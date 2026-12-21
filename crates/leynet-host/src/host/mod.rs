@@ -1,0 +1,1014 @@
+//! Strongly typed embeddable LeyNet v1 peer [`Host`].
+//!
+//! A stopped host retains profile approvals in memory but owns zero sockets,
+//! Noise sessions, virtual interfaces, or service gateways.
+
+mod channels;
+mod paths;
+mod worker;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use leynet_core::channel::AppScope;
+use leynet_core::config::{AddressPlan, DEFAULT_MESH_UDP_PORT, MeshConfig, PortPlan};
+use leynet_core::identity::{Id, Identity, format_contact_card};
+use leynet_core::mesh::{Access, Contact, LIMIT, Layer, Mesh, Status, contact_id};
+#[cfg(feature = "psk-gateway")]
+use leynet_core::psk_rpc;
+use leynet_core::rendezvous::{SelectorPolicy, validate_endpoint};
+use leynet_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+pub use worker::{ChannelHandle, ChannelInbound};
+
+use crate::Fence;
+use crate::invite::{DEFAULT_INVITE_TTL, Invitation, claim_invite};
+use crate::meeting;
+use crate::platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
+#[cfg(feature = "psk-gateway")]
+use crate::platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
+use crate::profiles::Profiles;
+use worker::Worker;
+
+/// Default maximum `LNS1` plaintext payload length (`1171` bytes).
+pub const DEFAULT_MAX_PSK_BODY: usize = 1171;
+/// Default maximum concurrent in-flight `LNS1` exchanges.
+pub const DEFAULT_MAX_PSK_INFLIGHT: usize = 16;
+
+/// Application-supplied runtime configuration for [`Host`].
+#[derive(Clone)]
+pub struct HostConfig {
+    pub address_plan: AddressPlan,
+    pub port_plan: PortPlan,
+    pub app_domain: [u8; 8],
+    pub stun: Option<String>,
+    pub local_discovery: bool,
+    pub local_ip_provider: Arc<dyn LocalIpProvider>,
+    pub max_psk_body: usize,
+    pub max_psk_inflight: usize,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            address_plan: AddressPlan::default(),
+            port_plan: PortPlan::default(),
+            app_domain: [0u8; 8],
+            stun: None,
+            local_discovery: false,
+            local_ip_provider: Arc::new(RouteTableIpProvider),
+            max_psk_body: DEFAULT_MAX_PSK_BODY,
+            max_psk_inflight: DEFAULT_MAX_PSK_INFLIGHT,
+        }
+    }
+}
+
+impl HostConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.address_plan.validate()?;
+        self.port_plan.validate()?;
+        if let Some(stun) = self.stun.as_deref() {
+            validate_stun_endpoint(stun)?;
+        }
+        if self.max_psk_body == 0
+            || self.max_psk_body > DEFAULT_MAX_PSK_BODY
+            || !(1..=64).contains(&self.max_psk_inflight)
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(())
+    }
+
+    pub fn mesh_config(&self, relay: bool) -> MeshConfig {
+        MeshConfig {
+            address_plan: self.address_plan.clone(),
+            port_plan: self.port_plan,
+            app_domain: self.app_domain,
+            relay,
+            local_discovery: self.local_discovery,
+        }
+    }
+}
+
+/// Role inside a managed switched network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedRole {
+    Owner,
+    Member,
+}
+
+/// Runtime startup options for [`Host::start`] / [`Host::start_switched`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Options {
+    pub port: u16,
+    #[serde(default)]
+    pub relay: bool,
+    #[serde(default)]
+    pub ipv6: bool,
+    pub gateway: Option<SocketAddr>,
+    pub layer: Option<Layer>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_MESH_UDP_PORT,
+            relay: false,
+            ipv6: false,
+            gateway: None,
+            layer: None,
+        }
+    }
+}
+
+/// Non-secret observable state snapshot of a [`Host`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub reconnecting: bool,
+    pub owner: Option<bool>,
+    pub meeting: Option<String>,
+    pub inviting: bool,
+    pub switched: bool,
+    pub network: String,
+    pub networks: Vec<String>,
+    pub id: String,
+    pub card: String,
+    pub address: String,
+    pub ipv6: String,
+    pub mac: String,
+    pub peers: Vec<Status>,
+    pub running: bool,
+    pub options: Option<Options>,
+    pub interface: Option<String>,
+    pub forwarded: u64,
+    pub dropped: u64,
+}
+
+struct ActiveMemberInvite {
+    invitation: Invitation,
+    access: Access,
+}
+
+pub struct Host {
+    config: HostConfig,
+    fence: Fence,
+    key: Zeroizing<[u8; 32]>,
+    profiles: Profiles,
+    running: Option<Worker>,
+    invitation: Option<ActiveMemberInvite>,
+    station: Option<meeting::Server>,
+}
+
+impl Host {
+    /// Construct a standalone host with default LeyNet addressing and ports.
+    pub fn new(key: [u8; 32], contacts: Vec<Contact>) -> Result<Self> {
+        Self::with_config(key, contacts, HostConfig::default())
+    }
+
+    /// Construct a standalone host with explicit [`HostConfig`].
+    pub fn with_config(key: [u8; 32], contacts: Vec<Contact>, config: HostConfig) -> Result<Self> {
+        Self::restore(key, Profiles::personal(contacts), config)
+    }
+
+    /// Restore a multi-profile host from a persisted [`Profiles`] store.
+    pub fn restore(key: [u8; 32], profiles: Profiles, config: HostConfig) -> Result<Self> {
+        if profiles.dedicated() {
+            return Err(Error::Denied);
+        }
+        Self::open(key, profiles, config, Fence::default())
+    }
+
+    /// Construct a single-purpose leased resident owner host (`resident` feature).
+    #[cfg(feature = "resident")]
+    pub fn resident(
+        key: [u8; 32],
+        profiles: Profiles,
+        config: HostConfig,
+        fence: Fence,
+    ) -> Result<Self> {
+        if !profiles.dedicated() || !fence.valid() {
+            return Err(Error::Denied);
+        }
+        Self::open(key, profiles, config, fence)
+    }
+
+    fn open(key: [u8; 32], profiles: Profiles, config: HostConfig, fence: Fence) -> Result<Self> {
+        config.validate()?;
+        profiles.validate(&key, &config.mesh_config(false))?;
+        Ok(Self {
+            config,
+            fence,
+            key: Zeroizing::new(key),
+            profiles,
+            running: None,
+            invitation: None,
+            station: None,
+        })
+    }
+
+    pub fn config(&self) -> &HostConfig {
+        &self.config
+    }
+
+    pub fn profiles(&self) -> &Profiles {
+        &self.profiles
+    }
+
+    pub fn identity(&self) -> Result<Identity> {
+        self.profiles.identity(&self.key)
+    }
+
+    pub fn local_id(&self) -> Result<Id> {
+        Ok(self.identity()?.id)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub fn is_inviting(&self) -> bool {
+        self.invitation
+            .as_ref()
+            .is_some_and(|inv| !inv.invitation.expired())
+    }
+
+    pub fn fence_valid(&self) -> bool {
+        self.fence.valid()
+    }
+
+    /// Use only platform-provided LAN sightings for addressless contacts instead
+    /// of emitting IPv4 UDP broadcasts.
+    pub fn with_local_discovery(mut self) -> Self {
+        self.config.local_discovery = true;
+        self
+    }
+
+    /// Configure or clear the STUN server (`host:port`) used on managed direct
+    /// UDP sockets. Empty string or `None` selects LAN-only direct discovery.
+    pub fn set_stun(&mut self, endpoint: Option<String>) -> Result<()> {
+        if self.running.is_some() {
+            return Err(Error::State);
+        }
+        let normalized = endpoint.filter(|s| !s.is_empty());
+        if let Some(ref s) = normalized {
+            validate_stun_endpoint(s)?;
+        }
+        self.config.stun = normalized;
+        Ok(())
+    }
+
+    /// Resolve a meeting endpoint, lazily starting an in-process LAN switch on
+    /// `config.port_plan.switch_ws` when `endpoint` is empty.
+    pub fn ensure_meeting(&mut self, endpoint: &str) -> Result<String> {
+        if !endpoint.is_empty() {
+            validate_endpoint(endpoint)?;
+            return Ok(endpoint.to_owned());
+        }
+        if self.station.is_none() {
+            let port = self.config.port_plan.switch_ws;
+            self.station = Some(meeting::Server::bind(([0, 0, 0, 0], port).into())?);
+        }
+        Ok(format!("127.0.0.1:{}", self.config.port_plan.switch_ws))
+    }
+
+    fn check_fence(&mut self) -> Result<()> {
+        if !self.fence.valid() {
+            self.stop();
+            return Err(Error::State);
+        }
+        if self
+            .invitation
+            .as_ref()
+            .is_some_and(|inv| inv.invitation.expired())
+        {
+            self.invitation = None;
+        }
+        Ok(())
+    }
+
+    pub fn release_station(&mut self) {
+        self.maybe_release_station();
+    }
+
+    fn maybe_release_station(&mut self) {
+        if self.running.is_none() && self.invitation.is_none() {
+            self.station = None;
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        let me = self.identity()?;
+        let id = me.id;
+        let plan = &self.config.address_plan;
+        let (peers, forwarded, dropped) = match &self.running {
+            Some(worker) => worker.status()?,
+            None => (
+                Mesh::new(
+                    self.identity()?,
+                    self.profiles.peers().to_vec(),
+                    self.config.mesh_config(false),
+                )?
+                .status(Instant::now()),
+                0,
+                0,
+            ),
+        };
+        let reconnecting = self.running.is_some()
+            && self.profiles.group().is_some_and(|g| !g.owner)
+            && !peers.iter().any(|peer| peer.via.is_none() && peer.online);
+        Ok(Snapshot {
+            reconnecting,
+            owner: self.profiles.group().map(|g| g.owner),
+            meeting: self.profiles.group().map(|g| g.meeting.clone()),
+            inviting: self.is_inviting(),
+            switched: self.running.as_ref().is_some_and(Worker::switched),
+            network: self.profiles.name(),
+            networks: self.profiles.names(),
+            id: id.text(),
+            card: me.contact(),
+            address: plan.ipv4_of(id).to_string(),
+            ipv6: plan.ipv6_of(id).to_string(),
+            mac: plan.hardware_of(id),
+            peers,
+            forwarded,
+            dropped,
+            running: self.running.is_some(),
+            options: self.running.as_ref().map(|w| w.options),
+            interface: self.running.as_ref().and_then(|w| w.interface.clone()),
+        })
+    }
+
+    pub fn start(&mut self, options: Options) -> Result<()> {
+        self.start_internal(options, None)
+    }
+
+    pub fn start_with_device(
+        &mut self,
+        options: Options,
+        device: Box<dyn PacketDevice>,
+    ) -> Result<()> {
+        self.start_internal(options, Some(device))
+    }
+
+    fn start_internal(
+        &mut self,
+        options: Options,
+        device: Option<Box<dyn PacketDevice>>,
+    ) -> Result<()> {
+        self.check_fence()?;
+        if self.running.is_some() {
+            return Err(Error::State);
+        }
+        if let Some(group) = self.profiles.group() {
+            let role = if group.owner {
+                ManagedRole::Owner
+            } else {
+                ManagedRole::Member
+            };
+            let meeting = group.meeting.clone();
+            let endpoint = self.ensure_meeting(&meeting)?;
+            return self.start_switched_internal(options, &endpoint, Some(role), device);
+        }
+        let node = Mesh::new(
+            self.identity()?,
+            self.profiles.peers().to_vec(),
+            self.config.mesh_config(options.relay),
+        )?;
+        self.running = Some(Worker::start(
+            node,
+            options,
+            None,
+            device,
+            self.config.max_psk_body,
+            self.config.max_psk_inflight,
+        )?);
+        Ok(())
+    }
+
+    pub fn start_switched(
+        &mut self,
+        options: Options,
+        endpoint: &str,
+        role: Option<ManagedRole>,
+    ) -> Result<()> {
+        self.start_switched_internal(options, endpoint, role, None)
+    }
+
+    pub fn start_switched_with_device(
+        &mut self,
+        options: Options,
+        endpoint: &str,
+        role: Option<ManagedRole>,
+        device: Box<dyn PacketDevice>,
+    ) -> Result<()> {
+        self.start_switched_internal(options, endpoint, role, Some(device))
+    }
+
+    fn start_switched_internal(
+        &mut self,
+        mut options: Options,
+        endpoint: &str,
+        role: Option<ManagedRole>,
+        device: Option<Box<dyn PacketDevice>>,
+    ) -> Result<()> {
+        self.check_fence()?;
+        let is_owner = role == Some(ManagedRole::Owner);
+        if self.running.is_some()
+            || (self.profiles.peers().is_empty() && !is_owner)
+            || options.ipv6
+            || (options.relay && !is_owner)
+        {
+            return Err(Error::State);
+        }
+        validate_endpoint(endpoint)?;
+        let identity = self.identity()?;
+        let mut contacts = self.profiles.peers().to_vec();
+        if contacts
+            .iter()
+            .any(|c| c.endpoint.is_some() || c.via.is_some() || c.meet.is_some())
+        {
+            return Err(Error::Denied);
+        }
+        let switch_marker = self.config.port_plan.switch_marker();
+        let channels = channels::Channels::start(
+            &identity,
+            &contacts,
+            endpoint,
+            self.config.app_domain,
+            switch_marker,
+            self.config.stun.clone(),
+            self.config.local_ip_provider.clone(),
+            self.fence.clone(),
+        )?;
+        for peer in &mut contacts {
+            peer.endpoint = Some(switch_marker);
+        }
+        options.relay = is_owner;
+        options.port = 0;
+        let mut node = Mesh::new(identity, contacts, self.config.mesh_config(options.relay))?;
+        match role {
+            Some(ManagedRole::Owner) => node.set_managed_owner()?,
+            Some(ManagedRole::Member) => {
+                let owner_id = contact_id(&self.profiles.peers()[0]).ok_or(Error::Denied)?;
+                node.set_managed_member(owner_id)?;
+            }
+            None => {}
+        }
+        self.running = Some(Worker::start(
+            node,
+            options,
+            Some(channels),
+            device,
+            self.config.max_psk_body,
+            self.config.max_psk_inflight,
+        )?);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.running = None;
+        self.invitation = None;
+        self.station = None;
+    }
+
+    pub fn select_profile(
+        &mut self,
+        name: String,
+        create: bool,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.running.is_some() || self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        let mut profiles = self.profiles.clone();
+        profiles.select(name, create)?;
+        profiles.validate(&self.key, &self.config.mesh_config(false))?;
+        persist(&profiles)?;
+        self.station = None;
+        self.profiles = profiles;
+        self.snapshot()
+    }
+
+    pub fn leave_profile(
+        &mut self,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.running.is_some() || self.invitation.is_some() || self.profiles.group().is_none() {
+            return Err(Error::State);
+        }
+        let mut profiles = self.profiles.clone();
+        profiles.remove_selected()?;
+        persist(&profiles)?;
+        self.stop();
+        self.profiles = profiles;
+        self.snapshot()
+    }
+
+    fn save_peers(
+        &mut self,
+        next: Vec<Contact>,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<()> {
+        let cfg = self.config.mesh_config(false);
+        Mesh::new(self.identity()?, next.clone(), cfg.clone())?;
+        let mut profiles = self.profiles.clone();
+        profiles.set_peers(next);
+        profiles.validate(&self.key, &cfg)?;
+        if let Err(error) = persist(&profiles) {
+            // Fail closed when removing or tightening a permission could not be persisted.
+            if self.profiles.peers().iter().any(|old| {
+                !profiles
+                    .peers()
+                    .iter()
+                    .any(|p| p.card == old.card && p.access == old.access)
+            }) {
+                self.stop();
+            }
+            return Err(error);
+        }
+        self.profiles = profiles;
+        if let Some(worker) = &self.running
+            && self.profiles.group().is_some_and(|g| g.owner)
+            && let Err(error) = worker.replace_members(self.identity()?, self.profiles.peers())
+        {
+            self.stop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn trust_contact(
+        &mut self,
+        contact: Contact,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.profiles.group().is_some() {
+            return Err(Error::Denied);
+        }
+        if self.running.is_some() || self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        let mut next = self.profiles.peers().to_vec();
+        next.retain(|c| !c.card.eq_ignore_ascii_case(&contact.card));
+        next.push(contact);
+        self.save_peers(next, persist)?;
+        self.snapshot()
+    }
+
+    pub fn set_member(
+        &mut self,
+        id: Id,
+        name: String,
+        access: Access,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        if !self.profiles.group().is_some_and(|g| g.owner) {
+            return Err(Error::Denied);
+        }
+        let mut next = self.profiles.peers().to_vec();
+        let contact = next
+            .iter_mut()
+            .find(|c| contact_id(c) == Some(id))
+            .ok_or(Error::Denied)?;
+        contact.name = name.trim().to_string();
+        contact.access = access;
+        self.save_peers(next, persist)?;
+        self.snapshot()
+    }
+
+    pub fn forget_peer(
+        &mut self,
+        id: Id,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        if self.profiles.group().is_some_and(|g| !g.owner) {
+            return Err(Error::Denied);
+        }
+        let mut next = self.profiles.peers().to_vec();
+        next.retain(|c| {
+            c.via
+                .as_deref()
+                .or(c.meet.as_deref())
+                .and_then(|s| Id::parse(s).ok())
+                != Some(id)
+                && contact_id(c) != Some(id)
+        });
+        if next.len() == self.profiles.peers().len() {
+            return Err(Error::Configuration);
+        }
+        if self.profiles.group().is_none() {
+            self.stop();
+        }
+        self.save_peers(next, persist)?;
+        self.snapshot()
+    }
+
+    /// Create a new managed owner profile and immediately issue its first
+    /// member enrollment code.
+    pub fn create_managed_network(
+        &mut self,
+        name: String,
+        meeting: String,
+        default_access: Access,
+        purpose: u8,
+        policy: SelectorPolicy,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<(Snapshot, String)> {
+        self.check_fence()?;
+        if self.running.is_some() || self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        let mut profiles = self.profiles.clone();
+        profiles.select(name, true)?;
+        profiles.manage(true, meeting.clone());
+        profiles.validate(&self.key, &self.config.mesh_config(false))?;
+        let endpoint = self.ensure_meeting(&meeting)?;
+        let (invitation, code) = Invitation::start(
+            endpoint,
+            self.config.app_domain,
+            purpose,
+            policy,
+            profiles.identity(&self.key)?,
+            DEFAULT_INVITE_TTL,
+        )?;
+        if let Err(err) = persist(&profiles) {
+            self.maybe_release_station();
+            return Err(err);
+        }
+        self.profiles = profiles;
+        self.invitation = Some(ActiveMemberInvite {
+            invitation,
+            access: default_access,
+        });
+        Ok((self.snapshot()?, code))
+    }
+
+    /// Issue a one-use member enrollment code on the active managed owner
+    /// profile.
+    pub fn issue_member_invite(
+        &mut self,
+        access: Access,
+        purpose: u8,
+        policy: SelectorPolicy,
+    ) -> Result<(Snapshot, String)> {
+        self.check_fence()?;
+        if self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        let group = self.profiles.group().ok_or(Error::State)?;
+        if !group.owner || self.profiles.peers().len() >= LIMIT {
+            return Err(Error::Denied);
+        }
+        let meeting = group.meeting.clone();
+        let endpoint = self.ensure_meeting(&meeting)?;
+        let (invitation, code) = Invitation::start(
+            endpoint,
+            self.config.app_domain,
+            purpose,
+            policy,
+            self.identity()?,
+            DEFAULT_INVITE_TTL,
+        )?;
+        self.invitation = Some(ActiveMemberInvite { invitation, access });
+        Ok((self.snapshot()?, code))
+    }
+
+    /// Poll an active managed member enrollment invitation. Returns
+    /// `(snapshot, completed)`. When `completed == true`, the peer has been
+    /// persisted and confirmed with the final SPAKE2 proof.
+    pub fn poll_member_invite(
+        &mut self,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<(Snapshot, bool)> {
+        self.check_fence()?;
+        let active = self.invitation.take().ok_or(Error::CodeExpired)?;
+        let Some(mut pair) = active.invitation.poll()? else {
+            self.invitation = Some(active);
+            return Ok((self.snapshot()?, false));
+        };
+        if self.identity()?.contact() != active.invitation.identity().contact() {
+            self.maybe_release_station();
+            return Err(Error::State);
+        }
+        let mut next = self.profiles.peers().to_vec();
+        let fresh = default_contact(pair.peer, "Device", active.access);
+        if let Some(existing) = next.iter_mut().find(|c| c.card == fresh.card) {
+            existing.access = active.access;
+        } else {
+            next.push(fresh);
+        }
+        self.save_peers(next, persist)?;
+        if !self.fence.valid() {
+            self.stop();
+            return Err(Error::State);
+        }
+        pair.confirm()?;
+        self.maybe_release_station();
+        Ok((self.snapshot()?, true))
+    }
+
+    pub fn cancel_invite(&mut self) {
+        self.invitation = None;
+        self.maybe_release_station();
+    }
+
+    /// Join an existing managed network using an 8-digit invitation code,
+    /// creating and persisting a new member profile.
+    pub fn join_managed_network(
+        &mut self,
+        meeting: String,
+        code: String,
+        purpose: u8,
+        profile_name_prefix: &str,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.running.is_some() || self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        validate_endpoint(&meeting)?;
+        let mut profiles = self.profiles.clone();
+        let prefix = if profile_name_prefix.trim().is_empty() {
+            "Shared network"
+        } else {
+            profile_name_prefix.trim()
+        };
+        let name = (1..=8)
+            .map(|n| {
+                if n == 1 {
+                    prefix.to_string()
+                } else {
+                    format!("{prefix} {n}")
+                }
+            })
+            .find(|candidate| {
+                !profiles
+                    .names()
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(candidate))
+            })
+            .ok_or(Error::Capacity)?;
+        profiles.select(name, true)?;
+        let identity = profiles.identity(&self.key)?;
+        let pair = claim_invite(
+            &meeting,
+            self.config.app_domain,
+            code,
+            purpose,
+            identity.public_key(),
+        )?;
+        profiles.set_peers(vec![default_contact(pair.peer, "Owner", Access::Services)]);
+        profiles.manage(false, meeting);
+        profiles.validate(&self.key, &self.config.mesh_config(false))?;
+        persist(&profiles)?;
+        self.profiles = profiles;
+        self.station = None;
+        self.snapshot()
+    }
+
+    pub fn nearby(&self, peer: Id, address: Option<SocketAddr>) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .nearby(peer, address)
+    }
+
+    pub fn inject(&self, layer: Layer, bytes: &[u8]) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .send(layer, bytes)
+    }
+
+    pub fn read(&self) -> Result<Option<(Layer, Vec<u8>)>> {
+        self.running.as_ref().ok_or(Error::State)?.receive()
+    }
+
+    /// Forward authenticated IP packets to a single nonblocking sink on the
+    /// worker thread. The sink must never re-enter this host.
+    pub fn attach_ip(&self, sink: impl Fn(&[u8]) -> bool + Send + 'static) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .attach(Box::new(sink))
+    }
+
+    pub fn path_revision(&self, peer: Id) -> Result<u64> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .path_revision(peer)
+    }
+
+    pub fn grant_app_scope(&self, peer: Id, scope: AppScope) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .grant_app_scope(peer, scope)
+    }
+
+    pub fn revoke_app_scope(&self, peer: Id, scope: AppScope) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .revoke_app_scope(peer, scope)
+    }
+
+    pub fn open_channel(&self, peer: Id, scope: AppScope) -> Result<ChannelHandle> {
+        let local_id = self.identity()?.id;
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .open_channel(local_id, peer, scope)
+    }
+
+    pub fn open_channel_inbox(
+        &self,
+        peer: Id,
+        scope: AppScope,
+    ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .open_channel_inbox(peer, scope)
+    }
+
+    pub fn send_channel_frame(
+        &self,
+        peer: Id,
+        scope: AppScope,
+        frame: &[u8],
+        expected_revision: u64,
+    ) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .send_channel_frame(peer, scope, frame, expected_revision)
+    }
+
+    pub fn close_channel_inbox(&self, peer: Id, scope: AppScope) {
+        if let Some(worker) = self.running.as_ref() {
+            worker.close_channel_inbox(peer, scope);
+        }
+    }
+
+    /// Share a loopback UDP `LNS1` service target exclusively with one peer
+    /// (`psk-gateway` feature).
+    #[cfg(feature = "psk-gateway")]
+    pub fn share_service_udp(&self, target: Option<(Id, u16)>) -> Result<()> {
+        self.running.as_ref().ok_or(Error::State)?.share_udp(target)
+    }
+
+    /// Attach a cross-platform in-process `LNS1` service channel exclusively
+    /// for one peer (`psk-gateway` feature). When running in managed mode and
+    /// `grant` is `Some`, advertises the 16-byte ephemeral grant in heartbeats
+    /// to that peer.
+    #[cfg(feature = "psk-gateway")]
+    pub fn attach_local_service(
+        &self,
+        peer: Id,
+        grant: Option<[u8; 16]>,
+    ) -> Result<LocalServiceEndpoint> {
+        let (transport, endpoint) = in_process_service_channel(64);
+        self.attach_service_transport(peer, grant, transport)?;
+        Ok(endpoint)
+    }
+
+    #[cfg(feature = "psk-gateway")]
+    pub fn attach_service_transport(
+        &self,
+        peer: Id,
+        grant: Option<[u8; 16]>,
+        transport: Box<dyn ServiceTransport>,
+    ) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .attach_service_transport(peer, grant, transport)
+    }
+
+    #[cfg(feature = "psk-gateway")]
+    pub fn detach_shared_service(&self) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .detach_shared_service()
+    }
+
+    #[cfg(feature = "psk-gateway")]
+    pub fn set_fleet_service_grant(&self, grant: Option<[u8; 16]>) -> Result<()> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .set_fleet_service_grant(grant)
+    }
+
+    #[cfg(feature = "psk-gateway")]
+    pub fn peer_service_grant(&self, peer: Id) -> Result<Zeroizing<[u8; 16]>> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .peer_service_grant(peer)
+    }
+
+    #[cfg(feature = "psk-gateway")]
+    pub fn exchange_psk(
+        &self,
+        peer: Id,
+        key: &psk_rpc::Key,
+        body: &[u8],
+        expected_revision: u64,
+    ) -> Result<Vec<u8>> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .exchange_psk(peer, key, body, expected_revision)
+    }
+}
+
+/// Execute one direct UDP `LNS1` PSK RPC exchange against `address`
+/// (`psk-gateway` feature).
+#[cfg(feature = "psk-gateway")]
+pub fn direct_psk_exchange(
+    address: SocketAddr,
+    key: &psk_rpc::Key,
+    body: &[u8],
+    max_body: usize,
+) -> Result<Vec<u8>> {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    leynet_core::mesh::validate_endpoint(address)?;
+    let socket = UdpSocket::bind(if address.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    socket.connect(address)?;
+    psk_rpc::exchange(key, body, max_body, |packet| {
+        let expected = psk_rpc::ExpectedReply::for_request(packet)?;
+        let deadline = Instant::now() + Duration::from_secs(7);
+        socket.send(packet)?;
+        let mut buffer = [0u8; psk_rpc::MAX + 1];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Unavailable);
+            }
+            socket.set_read_timeout(Some(remaining))?;
+            let n = socket.recv(&mut buffer).map_err(|_| Error::Unavailable)?;
+            if expected.matches(&buffer[..n]) {
+                return Ok(buffer[..n].to_vec());
+            }
+        }
+    })
+}
+
+fn default_contact(peer: [u8; 32], prefix: &str, access: Access) -> Contact {
+    let card = format_contact_card(&peer);
+    let suffix = hex::encode(&Sha256::digest(peer)[6..8]);
+    Contact {
+        name: format!("{prefix} {suffix}"),
+        card,
+        endpoint: None,
+        access,
+        via: None,
+        meet: None,
+        automatic: false,
+    }
+}
+
+fn validate_stun_endpoint(s: &str) -> Result<()> {
+    let (name, port) = s.rsplit_once(':').ok_or(Error::Configuration)?;
+    if name.is_empty()
+        || name.len() > 253
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        || port.parse::<u16>().unwrap_or_default() == 0
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(())
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Host>();
+};

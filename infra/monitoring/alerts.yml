@@ -1,0 +1,38 @@
+# Set job=leynet and distinct cluster and role labels on scrape targets.
+groups:
+  - name: leynet
+    rules:
+      - alert: LeyNetNoLeader
+        expr: (sum by (cluster, role) (leynet_ready{job="leynet"}) or 0 * count by (cluster, role) (up{job="leynet"})) == 0
+        for: 25s
+        labels:
+          severity: page
+        annotations:
+          summary: No active LeyNet instance
+      - alert: LeyNetMultipleLeaders
+        expr: sum by (cluster, role) (leynet_ready{job="leynet"}) > 1
+        for: 10s
+        labels:
+          severity: page
+        annotations:
+          summary: Check the database writer and isolate the conflicting instances
+      - alert: LeyNetLostRedundancy
+        expr: sum by (cluster, role) (up{job="leynet"}) < 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Fewer than two LeyNet processes are reachable
+      - alert: LeyNetRelayPressure
+        expr: rate(leynet_relay_refused_total{job="leynet"}[5m]) + rate(leynet_relay_limited_total{job="leynet"}[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Inspect source concentration and available relay capacity
+      - alert: LeyNetUnstableLease
+        expr: changes(leynet_epoch{job="leynet"}[10m]) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: Check database latency and clock synchronization

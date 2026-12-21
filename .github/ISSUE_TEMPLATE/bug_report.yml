@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a defect in LeyNet crates, daemons, FFI bindings, or infrastructure.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Please follow [our private reporting instructions](https://github.com/barewordlabs/leynet/blob/main/SECURITY.md) for suspected vulnerabilities. Never paste private keys, join codes, TLS keys, or database passwords.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - leynet-core
+        - leynet-host
+        - leynet-daemon (leynetd / leynet-meet)
+        - leynet-ffi (C ABI / Swift)
+        - infra/cloudflare
+        - infra/postgres / systemd / launchd / monitoring
+        - specs / documentation
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or Commit
+      placeholder: "e.g. v0.1.0 or commit SHA"
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Platform & Architecture
+      placeholder: "e.g. macOS 15 arm64, Ubuntu 24.04 x86_64, Windows 11 x86_64, ESP32-S3"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, expected behavior, and actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Steps, code snippet, or command to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs or Diagnostics
+      description: Relevant error output with all secrets and real keys removed.
+      render: text

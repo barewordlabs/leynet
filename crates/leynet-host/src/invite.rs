@@ -1,0 +1,280 @@
+//! Short-code SPAKE2 rendezvous (`LNJ1`) over a `/v1/meet` switch (`LNR1`).
+//!
+//! Applications supply an opaque `purpose: u8`, a `SelectorPolicy`, and their
+//! `app_domain`. Confirming a [`Pairing`] transmits the offerer's 32-byte
+//! proof only after the caller has durably recorded the peer or opened the
+//! target session.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use leynet_core::identity::Identity;
+use leynet_core::join::{CODE, Exchange, Role};
+use leynet_core::rendezvous::{JOIN_MAGIC, SelectorPolicy};
+use leynet_core::{Error, Result};
+use zeroize::Zeroizing;
+
+use crate::meeting::Wire;
+
+const STEP: Duration = Duration::from_secs(9);
+pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(180);
+
+/// Parameters describing one short-code invitation offer.
+#[derive(Debug, Clone)]
+pub struct InviteSpec {
+    /// Application-defined opaque purpose byte (`0..=255`).
+    pub purpose: u8,
+    /// Public 2-digit selector policy enforced by the switch on `ROLE_RESERVE`.
+    pub selector_policy: SelectorPolicy,
+    /// Meeting-point endpoint (`host` or private/loopback `ip:port`), or empty
+    /// to bind an automatic local switch on `port_plan.switch_ws`.
+    pub meeting: String,
+    /// Total invitation lifetime (`5..=300 s`, defaults to `180 s`).
+    pub ttl: Duration,
+}
+
+impl InviteSpec {
+    pub fn new(purpose: u8, meeting: impl Into<String>) -> Self {
+        Self {
+            purpose,
+            selector_policy: SelectorPolicy::unrestricted(),
+            meeting: meeting.into(),
+            ttl: DEFAULT_INVITE_TTL,
+        }
+    }
+
+    pub fn with_policy(mut self, policy: SelectorPolicy) -> Self {
+        self.selector_policy = policy;
+        self
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+}
+
+/// Completed SPAKE2 pairing awaiting final offerer confirmation (`confirm()`).
+pub struct Pairing {
+    pub peer: [u8; 32],
+    pub app_secret: Zeroizing<[u8; 16]>,
+    pending: Option<(Wire, [u8; 32])>,
+}
+
+impl Pairing {
+    /// Transmit the final 32-byte offerer confirmation proof. Call only after
+    /// durable persistence or session setup has succeeded.
+    pub fn confirm(&mut self) -> Result<()> {
+        if let Some((mut wire, proof)) = self.pending.take() {
+            wire.send(proof.to_vec())?;
+        }
+        Ok(())
+    }
+}
+
+fn generate_code(policy: SelectorPolicy) -> Result<Zeroizing<[u8; CODE]>> {
+    let mut valid_selectors = Vec::with_capacity(100);
+    for a in b'0'..=b'9' {
+        for b in b'0'..=b'9' {
+            if policy.matches(a, b) {
+                valid_selectors.push([a, b]);
+            }
+        }
+    }
+    if valid_selectors.is_empty() {
+        return Err(Error::Configuration);
+    }
+
+    let mut code = Zeroizing::new([0u8; CODE]);
+    // Uniformly choose starting selector from valid policy slots.
+    let count = valid_selectors.len() as u16;
+    let bound = (256u16 / count) * count;
+    let chosen = loop {
+        let [n] = crate::random()?;
+        if u16::from(n) < bound {
+            break valid_selectors[usize::from(u16::from(n) % count)];
+        }
+    };
+    code[0] = chosen[0];
+    code[1] = chosen[1];
+
+    // Six uniformly random secret digits (never sent during reservation).
+    for digit in &mut code[2..] {
+        loop {
+            let [n] = crate::random()?;
+            if n < 250 {
+                *digit = b'0' + n % 10;
+                break;
+            }
+        }
+    }
+    Ok(code)
+}
+
+fn receive_offerer(
+    mut wire: Wire,
+    code: &[u8; CODE],
+    purpose: u8,
+    public_key: [u8; 32],
+) -> Result<Pairing> {
+    if wire.next::<4>(STEP)? != *JOIN_MAGIC {
+        return Err(Error::Packet);
+    }
+    let (exchange, hello) = Exchange::start(Role::Offerer, code, &public_key, purpose)?;
+    wire.send(hello.to_vec())?;
+    let response = wire.next::<98>(STEP)?;
+    let (confirmation, proof) =
+        exchange.finish(response[..66].try_into().map_err(|_| Error::Packet)?)?;
+    let (peer, app_secret) =
+        confirmation.verify(response[66..].try_into().map_err(|_| Error::Packet)?)?;
+    Ok(Pairing {
+        peer,
+        app_secret,
+        pending: Some((wire, proof)),
+    })
+}
+
+/// Claim an active short-code invitation as the joiner.
+pub fn claim_invite(
+    endpoint: &str,
+    app_domain: [u8; 8],
+    code: String,
+    purpose: u8,
+    local_public_key: [u8; 32],
+) -> Result<Pairing> {
+    let text = Zeroizing::new(code);
+    let code: &[u8; CODE] = text.as_bytes().try_into().map_err(|_| Error::WrongCode)?;
+    if !code.iter().all(u8::is_ascii_digit) {
+        return Err(Error::WrongCode);
+    }
+    let mut wire = Wire::register_rendezvous(endpoint, app_domain, purpose, false, code)?;
+    wire.matched(Instant::now() + STEP, &AtomicBool::new(false))?;
+    wire.send(JOIN_MAGIC.to_vec())?;
+    let input = wire.next::<66>(STEP)?;
+    let (exchange, hello) = Exchange::start(Role::Joiner, code, &local_public_key, purpose)?;
+    let (confirmation, proof) = exchange.finish(&input)?;
+    wire.send([hello.as_slice(), &proof].concat())?;
+    let (peer, app_secret) = confirmation
+        .verify(
+            &wire
+                .next::<32>(Duration::from_secs(15))
+                .map_err(|_| Error::WrongCode)?,
+        )
+        .map_err(|_| Error::WrongCode)?;
+    Ok(Pairing {
+        peer,
+        app_secret,
+        pending: None,
+    })
+}
+
+struct Pending {
+    stop: Arc<AtomicBool>,
+    ready: std::sync::Mutex<mpsc::Receiver<Result<Pairing>>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Active background short-code offerer holding one reserved selector on a
+/// `/v1/meet` switch (at most 3 attempts within `ttl`).
+pub struct Invitation {
+    endpoint: String,
+    purpose: u8,
+    identity: Identity,
+    end: Instant,
+    pending: Pending,
+}
+
+impl Invitation {
+    pub fn start(
+        endpoint: String,
+        app_domain: [u8; 8],
+        purpose: u8,
+        policy: SelectorPolicy,
+        identity: Identity,
+        ttl: Duration,
+    ) -> Result<(Self, String)> {
+        if !(Duration::from_secs(5)..=Duration::from_secs(300)).contains(&ttl) {
+            return Err(Error::Configuration);
+        }
+        let mut code = generate_code(policy)?;
+        let mut wire = Wire::reserve(&endpoint, app_domain, purpose, policy, &mut code)?;
+        let text = String::from_utf8(code.to_vec()).map_err(|_| Error::Entropy)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = Instant::now() + ttl;
+        let (tx, ready) = mpsc::sync_channel(1);
+        let flag = stop.clone();
+        let key = identity.public_key();
+        let server = endpoint.clone();
+        thread::Builder::new()
+            .name("leynet-invite".into())
+            .spawn(move || {
+                let result = (|| {
+                    for attempt in 0..3 {
+                        wire.matched(end, &flag)?;
+                        if let Ok(pair) = receive_offerer(wire, &code, purpose, key) {
+                            if Instant::now() >= end || flag.load(Ordering::Acquire) {
+                                return Err(Error::CodeExpired);
+                            }
+                            return Ok(pair);
+                        }
+                        if attempt == 2 || Instant::now() >= end || flag.load(Ordering::Acquire) {
+                            return Err(Error::CodeExpired);
+                        }
+                        wire =
+                            Wire::register_rendezvous(&server, app_domain, purpose, true, &code)?;
+                    }
+                    Err(Error::CodeExpired)
+                })();
+                let _ = tx.send(result);
+            })?;
+        Ok((
+            Self {
+                endpoint,
+                purpose,
+                identity,
+                end,
+                pending: Pending {
+                    stop,
+                    ready: std::sync::Mutex::new(ready),
+                },
+            },
+            text,
+        ))
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn purpose(&self) -> u8 {
+        self.purpose
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub fn expired(&self) -> bool {
+        Instant::now() >= self.end
+    }
+
+    pub fn poll(&self) -> Result<Option<Pairing>> {
+        if self.expired() {
+            return Err(Error::CodeExpired);
+        }
+        let guard = self.pending.ready.lock().map_err(|_| Error::State)?;
+        match guard.try_recv() {
+            Ok(result) => result.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(_) => Err(Error::CodeExpired),
+        }
+    }
+}

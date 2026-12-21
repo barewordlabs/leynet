@@ -1,0 +1,25 @@
+name: Feature Request / RFC
+description: Propose a new protocol capability, platform seam, or operational enhancement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What use case or limitation are you running into?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the API, wire format, or infrastructure change you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Boundary & Portability Impact
+      description: Does this affect `leynet-core` sans-I/O purity, wire compatibility (`specs/leynet-v1.md`), `LNR1` Cloudflare parity, or cross-platform support?

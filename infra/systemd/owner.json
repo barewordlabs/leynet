@@ -1,0 +1,16 @@
+{
+  "cluster": "field",
+  "health": "127.0.0.1:9402",
+  "run_dir": "/run/leynet-owner",
+  "database": {
+    "host": "postgres.example.org",
+    "port": 5432,
+    "user": "leynet_owner",
+    "name": "leynet",
+    "password_file": "/etc/leynet/owner/postgres.password"
+  },
+  "service": {
+    "role": "owner",
+    "key_file": "/etc/leynet/owner/wrapping.key"
+  }
+}

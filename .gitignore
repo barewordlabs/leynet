@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+node_modules/
+dist/
+.cloudflare/
+.wrangler/
+.mf/
+.env
+.env.*
+*.pem
+*.key

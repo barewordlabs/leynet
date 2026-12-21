@@ -1,0 +1,272 @@
+use std::fs::File;
+use std::io::Read;
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use leynet_core::config::{AddressPlan, PortPlan, app_domain_from_namespace};
+use leynet_host::HostConfig;
+use leynet_host::meeting::Limits;
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use crate::{Failure, Result};
+
+pub const DEFAULT_INVITE_PURPOSE: u8 = 2;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub cluster: String,
+    pub health: SocketAddr,
+    pub run_dir: PathBuf,
+    pub database: Database,
+    pub service: Service,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub name: String,
+    pub password_file: Option<PathBuf>,
+    pub ca_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Service {
+    Owner {
+        key_file: PathBuf,
+        gateway: Option<SocketAddr>,
+        stun: Option<String>,
+        /// Optional application namespace hashed via `SHA-256(ns)[..8]` into `app_domain`.
+        #[serde(default)]
+        app_namespace: Option<String>,
+        /// Optional opaque `LNR1` rendezvous purpose byte (defaults to `2`).
+        #[serde(default)]
+        invite_purpose: Option<u8>,
+        /// Optional custom virtual subnet & MAC plan (defaults to `10.244.0.0/16`, `fd4c:4559:1::/64`).
+        #[serde(default)]
+        address_plan: Option<AddressPlan>,
+        /// Optional custom UDP/switch port plan (defaults to `48772`/`48774`).
+        #[serde(default)]
+        port_plan: Option<PortPlan>,
+    },
+    Relay {
+        listen: SocketAddr,
+        tls: Option<Tls>,
+        #[serde(default)]
+        limits: Limits,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    certificate: PathBuf,
+    private_key: PathBuf,
+}
+
+impl Service {
+    pub fn owner_host_config(&self) -> Result<HostConfig> {
+        let Service::Owner {
+            stun,
+            app_namespace,
+            address_plan,
+            port_plan,
+            ..
+        } = self
+        else {
+            return Err(Failure::Config);
+        };
+        let mut cfg = HostConfig::default();
+        if let Some(plan) = address_plan {
+            cfg.address_plan = plan.clone();
+        }
+        if let Some(ports) = port_plan {
+            cfg.port_plan = *ports;
+        }
+        if let Some(ns) = app_namespace {
+            cfg.app_domain = app_domain_from_namespace(ns);
+        }
+        cfg.stun = stun.clone().filter(|s| !s.is_empty());
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn invite_purpose(&self) -> u8 {
+        match self {
+            Service::Owner { invite_purpose, .. } => {
+                invite_purpose.unwrap_or(DEFAULT_INVITE_PURPOSE)
+            }
+            Service::Relay { .. } => DEFAULT_INVITE_PURPOSE,
+        }
+    }
+}
+
+pub fn private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() {
+        return Err(Failure::Permissions);
+    }
+    #[cfg(unix)]
+    if meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+        return Err(Failure::Permissions);
+    }
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    {
+        let opened = file.metadata()?;
+        if meta.ino() != opened.ino() || meta.dev() != opened.dev() || opened.mode() & 0o077 != 0 {
+            return Err(Failure::Permissions);
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max || bytes.is_empty() {
+        return Err(Failure::Config);
+    }
+    Ok(bytes)
+}
+
+/// Reloadable TLS certificate resolver enabling zero-downtime `SIGHUP`
+/// certificate rotation on active relay listeners without dropping live pairs.
+#[derive(Debug)]
+pub struct ReloadableCertResolver {
+    #[cfg(unix)]
+    certificate: PathBuf,
+    #[cfg(unix)]
+    private_key: PathBuf,
+    active: RwLock<Arc<CertifiedKey>>,
+}
+
+impl ReloadableCertResolver {
+    fn load_key(certificate: &Path, private_key: &Path) -> Result<Arc<CertifiedKey>> {
+        let chain = CertificateDer::pem_file_iter(certificate)
+            .map_err(|_| Failure::Tls)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Failure::Tls)?;
+        if chain.is_empty() {
+            return Err(Failure::Tls);
+        }
+        let key = PrivateKeyDer::from_pem_slice(&private_file(private_key, 65536)?)
+            .map_err(|_| Failure::Tls)?;
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|_| Failure::Tls)?;
+        let certified = CertifiedKey::new(chain, signing_key);
+        certified.keys_match().map_err(|_| Failure::Tls)?;
+        Ok(Arc::new(certified))
+    }
+
+    #[cfg(unix)]
+    pub fn reload(&self) -> Result<()> {
+        let next = Self::load_key(&self.certificate, &self.private_key)?;
+        let mut guard = self.active.write().map_err(|_| Failure::Tls)?;
+        *guard = next;
+        Ok(())
+    }
+}
+
+impl ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.active.read().ok().map(|guard| Arc::clone(&guard))
+    }
+}
+
+impl Tls {
+    pub fn build(&self) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>)> {
+        let certified = ReloadableCertResolver::load_key(&self.certificate, &self.private_key)?;
+        let resolver = Arc::new(ReloadableCertResolver {
+            #[cfg(unix)]
+            certificate: self.certificate.clone(),
+            #[cfg(unix)]
+            private_key: self.private_key.clone(),
+            active: RwLock::new(certified),
+        });
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Failure::Tls)?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver.clone());
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok((Arc::new(config), resolver))
+    }
+}
+
+impl Config {
+    pub fn read(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        if file.metadata()?.len() > 64 * 1024 {
+            return Err(Failure::Config);
+        }
+        let config: Self = serde_json::from_reader(file).map_err(|_| Failure::Config)?;
+        let db = &config.database;
+        if !config.health.ip().is_loopback()
+            || config.health.port() == 0
+            || !config.run_dir.is_absolute()
+            || db.port == 0
+            || db.host.is_empty()
+            || db.name.is_empty()
+            || db.user.is_empty()
+            || !(1..=63).contains(&config.cluster.len())
+            || config.cluster.starts_with('-')
+            || !config
+                .cluster
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(Failure::Config);
+        }
+        match &config.service {
+            Service::Owner { .. } => {
+                config.service.owner_host_config()?;
+            }
+            Service::Relay { listen, tls, .. } => {
+                if listen.port() == 0 || (!listen.ip().is_loopback() && tls.is_none()) {
+                    return Err(Failure::Tls);
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn role(&self) -> &'static str {
+        match self.service {
+            Service::Owner { .. } => "owner",
+            Service::Relay { .. } => "relay",
+        }
+    }
+
+    pub fn socket(&self) -> Result<PathBuf> {
+        let meta = self.run_dir.symlink_metadata()?;
+        if !meta.is_dir() {
+            return Err(Failure::Permissions);
+        }
+        #[cfg(unix)]
+        if meta.mode() & 0o077 != 0 {
+            return Err(Failure::Permissions);
+        }
+        #[cfg(unix)]
+        {
+            Ok(self.run_dir.join("control.sock"))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(self.run_dir.join("control.json"))
+        }
+    }
+}

@@ -1,0 +1,557 @@
+//! End-to-end live `Host` tests covering managed groups, custom AddressPlan/PortPlan,
+//! multi-app `app_domain` isolation, direct-UDP upgrade, custom `PacketDevice`,
+//! `LNC1` reliable channels, and optional `psk-gateway` `LNS1` service RPCs.
+
+#[cfg(feature = "psk-gateway")]
+use std::net::SocketAddr;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use leynet_host::channel::{AppScope, ChannelEvent, ChannelProfile, ChannelSession};
+use leynet_host::config::{AddressPlan, PortPlan, app_domain_from_namespace};
+use leynet_host::identity::Identity;
+use leynet_host::meeting::Server;
+use leynet_host::mesh::{Access, Contact, Layer};
+use leynet_host::rendezvous::SelectorPolicy;
+use leynet_host::{
+    ChannelInbound, Error, Host, HostConfig, LocalIpProvider, Options, PacketDevice, Profiles,
+    Result, claim_invite,
+};
+
+const PURPOSE_NETWORK: u8 = 2;
+
+fn poll<T>(mut f: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Some(value) = f()? {
+            return Ok(value);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(Error::Unavailable)
+}
+
+fn ip_packet(a: &Host, b: &Host) -> Result<Vec<u8>> {
+    let mut data = vec![0u8; 1280];
+    data[0] = 0x45;
+    data[2..4].copy_from_slice(&1280u16.to_be_bytes());
+    let src: Ipv4Addr = a.snapshot()?.address.parse().map_err(|_| Error::State)?;
+    let dst: Ipv4Addr = b.snapshot()?.address.parse().map_err(|_| Error::State)?;
+    data[12..16].copy_from_slice(&src.octets());
+    data[16..20].copy_from_slice(&dst.octets());
+    Ok(data)
+}
+
+fn enroll_member(
+    owner: &mut Host,
+    ep: &str,
+    code: String,
+    member_key: u8,
+    config: HostConfig,
+) -> Result<(Host, Profiles)> {
+    let meeting = ep.to_owned();
+    let handle = thread::spawn(move || {
+        let mut host = Host::with_config([member_key; 32], vec![], config)?;
+        let mut stored = None;
+        let snap =
+            host.join_managed_network(meeting, code, PURPOSE_NETWORK, "Shared network", |p| {
+                stored = Some(Profiles::decode(&p.encode()?)?);
+                Ok(())
+            })?;
+        assert_eq!(snap.owner, Some(false));
+        assert!(!snap.inviting);
+        Ok::<_, Error>((host, stored.ok_or(Error::State)?))
+    });
+    poll(|| {
+        let (_, done) = owner.poll_member_invite(|_| Ok(()))?;
+        Ok(done.then_some(()))
+    })?;
+    handle.join().map_err(|_| Error::State)?
+}
+
+struct FixedIp(Option<Ipv4Addr>);
+impl LocalIpProvider for FixedIp {
+    fn local_ipv4(&self) -> Option<Ipv4Addr> {
+        self.0
+    }
+}
+
+#[test]
+fn managed_group_enrollment_unicast_broadcast_revocation_and_custom_subnet() -> Result<()> {
+    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+    let ep = server.address().to_string();
+
+    let cfg = HostConfig {
+        address_plan: AddressPlan {
+            ipv4_prefix: [172, 25],
+            ipv6_prefix: [0xfd, 0xaa, 0xbb, 0xcc, 0x00, 0x02, 0x00, 0x00],
+            mac_prefix: [0x02, 0xaa],
+            excluded_ipv4: Vec::new(),
+        },
+        port_plan: PortPlan {
+            mesh_udp: 49112,
+            switch_ws: 49114,
+        },
+        app_domain: app_domain_from_namespace("integration.example/managed/v1"),
+        local_ip_provider: Arc::new(FixedIp(None)),
+        ..Default::default()
+    };
+
+    let mut owner = Host::with_config([121; 32], vec![], cfg.clone())?;
+    let (created_snap, first_code) = owner.create_managed_network(
+        "Team".into(),
+        ep.clone(),
+        Access::Full,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+        |_| Ok(()),
+    )?;
+    assert_eq!(created_snap.owner, Some(true));
+    assert!(created_snap.address.starts_with("172.25."));
+    assert!(created_snap.card.starts_with("lyn1-"));
+
+    let (mut a, stored_a) = enroll_member(&mut owner, &ep, first_code.clone(), 122, cfg.clone())?;
+
+    // Non-owner cannot issue invites.
+    assert!(
+        a.issue_member_invite(
+            Access::Full,
+            PURPOSE_NETWORK,
+            SelectorPolicy::unrestricted()
+        )
+        .is_err()
+    );
+    // Consumed code cannot be reused.
+    let mut stranger = Host::with_config([127; 32], vec![], cfg.clone())?;
+    assert!(
+        stranger
+            .join_managed_network(ep.clone(), first_code, PURPOSE_NETWORK, "Net", |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(stranger.snapshot()?.networks.len(), 1);
+
+    owner.start(Options::default())?;
+    let (_, second_code) = owner.issue_member_invite(
+        Access::Full,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+    )?;
+    let (mut b, _) = enroll_member(&mut owner, &ep, second_code, 123, cfg.clone())?;
+    assert!(owner.snapshot()?.running);
+
+    a = Host::restore([122; 32], stored_a, cfg.clone())?;
+    a.start(Options::default())?;
+    b.start(Options::default())?;
+
+    poll(|| {
+        Ok([&owner, &a, &b]
+            .iter()
+            .all(|h| {
+                h.snapshot()
+                    .is_ok_and(|s| s.peers.len() == 2 && s.peers.iter().all(|p| p.online))
+            })
+            .then_some(()))
+    })?;
+
+    // Unicast A -> B through owner.
+    let to_b = ip_packet(&a, &b)?;
+    a.inject(Layer::Ip, &to_b)?;
+    assert_eq!(poll(|| b.read())?, (Layer::Ip, to_b.clone()));
+    // Source IP spoofing rejected.
+    assert!(b.inject(Layer::Ip, &to_b).is_err());
+
+    // Directed broadcast under custom 172.25.0.0/16 plan.
+    let mut broadcast = ip_packet(&b, &a)?;
+    broadcast[16..20].copy_from_slice(&[172, 25, 255, 255]);
+    b.inject(Layer::Ip, &broadcast)?;
+    assert_eq!(poll(|| a.read())?, (Layer::Ip, broadcast.clone()));
+    assert_eq!(poll(|| owner.read())?, (Layer::Ip, broadcast));
+    assert!(owner.snapshot()?.forwarded > 0);
+
+    // Live revocation drops B while keeping A connected to owner.
+    let b_id = b.local_id()?;
+    owner.forget_peer(b_id, |_| Ok(()))?;
+    assert_eq!(owner.snapshot()?.peers.len(), 1);
+    poll(|| {
+        Ok((a.snapshot()?.peers.len() == 1 && owner.snapshot()?.peers[0].online).then_some(()))
+    })?;
+    assert!(a.inject(Layer::Ip, &to_b).is_err());
+
+    let to_owner = ip_packet(&a, &owner)?;
+    a.inject(Layer::Ip, &to_owner)?;
+    assert_eq!(poll(|| owner.read())?, (Layer::Ip, to_owner));
+
+    a.stop();
+    b.stop();
+    owner.stop();
+    let personal = a.leave_profile(|_| Ok(()))?;
+    assert_eq!(personal.network, "Personal");
+    Ok(())
+}
+
+#[test]
+fn re_enrolling_existing_identity_updates_access_in_place_and_wrong_code_does_not_burn_invite()
+-> Result<()> {
+    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+    let ep = server.address().to_string();
+    let cfg = HostConfig {
+        app_domain: app_domain_from_namespace("integration.example/reenroll/v1"),
+        ..Default::default()
+    };
+
+    let mut owner = Host::with_config([214; 32], vec![], cfg.clone())?;
+    let peer_identity = Identity::generate()?;
+    let peer_pk = peer_identity.public_key();
+
+    let (_, code1) = owner.create_managed_network(
+        "Fleet".into(),
+        ep.clone(),
+        Access::Services,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+        |_| Ok(()),
+    )?;
+
+    // Wrong 8-digit code must fail without disclosing membership or burning code1.
+    let wrong = format!(
+        "{}{}",
+        &code1[..7],
+        if code1.ends_with('9') { '1' } else { '9' }
+    );
+    assert!(claim_invite(&ep, cfg.app_domain, wrong, PURPOSE_NETWORK, [77; 32]).is_err());
+    thread::sleep(Duration::from_millis(300));
+
+    // Real peer claims code1.
+    let ep1 = ep.clone();
+    let dom1 = cfg.app_domain;
+    let join1 = thread::spawn(move || claim_invite(&ep1, dom1, code1, PURPOSE_NETWORK, peer_pk));
+    poll(|| {
+        let (_, done) = owner.poll_member_invite(|_| Ok(()))?;
+        Ok(done.then_some(()))
+    })?;
+    join1.join().map_err(|_| Error::State)??;
+
+    owner.set_member(
+        peer_identity.id,
+        "Lab Device".into(),
+        Access::Services,
+        |_| Ok(()),
+    )?;
+
+    // Re-enroll same persistent identity with upgraded Access::Full.
+    let (_, code2) = owner.issue_member_invite(
+        Access::Full,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+    )?;
+    let dom2 = cfg.app_domain;
+    let ep2 = ep.clone();
+    let join2 = thread::spawn(move || claim_invite(&ep2, dom2, code2, PURPOSE_NETWORK, peer_pk));
+    poll(|| {
+        let (_, done) = owner.poll_member_invite(|_| Ok(()))?;
+        Ok(done.then_some(()))
+    })?;
+    join2.join().map_err(|_| Error::State)??;
+
+    let snap = owner.snapshot()?;
+    assert_eq!(snap.peers.len(), 1);
+    assert_eq!(snap.peers[0].id, peer_identity.id.text());
+    assert_eq!(snap.peers[0].name, "Lab Device");
+    assert_eq!(snap.peers[0].access, Access::Full);
+    Ok(())
+}
+
+#[test]
+fn multi_app_domains_cannot_cross_claim_codes_on_shared_switch() -> Result<()> {
+    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+    let ep = server.address().to_string();
+
+    let cfg_a = HostConfig {
+        app_domain: app_domain_from_namespace("app-alpha.example/v1"),
+        ..Default::default()
+    };
+    let cfg_b = HostConfig {
+        app_domain: app_domain_from_namespace("app-beta.example/v1"),
+        ..Default::default()
+    };
+
+    let mut owner_a = Host::with_config([10; 32], vec![], cfg_a.clone())?;
+    let (_, code_a) = owner_a.create_managed_network(
+        "Alpha".into(),
+        ep.clone(),
+        Access::Full,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+        |_| Ok(()),
+    )?;
+
+    // App B attempting to claim App A's exact live 8-digit code must be rejected immediately.
+    let mut joiner_b = Host::with_config([11; 32], vec![], cfg_b)?;
+    assert!(
+        joiner_b
+            .join_managed_network(ep.clone(), code_a.clone(), PURPOSE_NETWORK, "Beta", |_| Ok(
+                ()
+            ))
+            .is_err()
+    );
+
+    // App A's own joiner succeeds cleanly with the untouched invitation.
+    let (_member_a, _) = enroll_member(&mut owner_a, &ep, code_a, 12, cfg_a)?;
+    assert_eq!(owner_a.snapshot()?.peers.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device_works()
+-> Result<()> {
+    let id_a = Identity::from_secret([51; 32])?;
+    let id_b = Identity::from_secret([52; 32])?;
+
+    let probe_a = UdpSocket::bind("127.0.0.1:0")?;
+    let port_a = probe_a.local_addr()?.port();
+    let probe_b = UdpSocket::bind("127.0.0.1:0")?;
+    let port_b = probe_b.local_addr()?.port();
+    drop(probe_a);
+    drop(probe_b);
+
+    let contact_b = Contact {
+        name: "B".into(),
+        card: id_b.contact(),
+        access: Access::Full,
+        automatic: false,
+        endpoint: Some(([127, 0, 0, 1], port_b).into()),
+        via: None,
+        meet: None,
+    };
+    let contact_a = Contact {
+        name: "A".into(),
+        card: id_a.contact(),
+        access: Access::Full,
+        automatic: false,
+        endpoint: Some(([127, 0, 0, 1], port_a).into()),
+        via: None,
+        meet: None,
+    };
+
+    // Plug in an in-memory PacketDevice on host B to verify the platform-neutral device seam.
+    struct MemoryDevice {
+        outbound: Arc<Mutex<Vec<Vec<u8>>>>,
+        inbound: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl PacketDevice for MemoryDevice {
+        fn layer(&self) -> Layer {
+            Layer::Ip
+        }
+        fn name(&self) -> &str {
+            "mem0"
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+            let mut q = self.outbound.lock().map_err(|_| Error::State)?;
+            if let Some(pkt) = q.pop() {
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                return Ok(Some(pkt.len()));
+            }
+            Ok(None)
+        }
+        fn write(&mut self, frame: &[u8]) -> Result<()> {
+            self.inbound
+                .lock()
+                .map_err(|_| Error::State)?
+                .push(frame.to_vec());
+            Ok(())
+        }
+    }
+
+    let b_inbound = Arc::new(Mutex::new(Vec::new()));
+    let dev = Box::new(MemoryDevice {
+        outbound: Arc::new(Mutex::new(Vec::new())),
+        inbound: b_inbound.clone(),
+    });
+
+    let mut host_a = Host::new([51; 32], vec![contact_b])?;
+    let mut host_b = Host::new([52; 32], vec![contact_a])?;
+    host_a.start(Options {
+        port: port_a,
+        ..Default::default()
+    })?;
+    host_b.start_with_device(
+        Options {
+            port: port_b,
+            ..Default::default()
+        },
+        dev,
+    )?;
+    assert_eq!(host_b.snapshot()?.interface.as_deref(), Some("mem0"));
+
+    poll(|| {
+        Ok(
+            (host_a.snapshot()?.peers[0].online && host_b.snapshot()?.peers[0].online)
+                .then_some(()),
+        )
+    })?;
+
+    // Verify PacketDevice delivery on B.
+    let pkt = ip_packet(&host_a, &host_b)?;
+    host_a.inject(Layer::Ip, &pkt)?;
+    poll(|| {
+        let got = b_inbound.lock().map_err(|_| Error::State)?;
+        Ok((got.as_slice() == [pkt.clone()]).then_some(()))
+    })?;
+
+    // Verify LNC1 ChannelHandle roundtrip with custom open AppScope(77).
+    let scope = AppScope::from_wire_tag(77)?;
+    let handle_a = host_a.open_channel(id_b.id, scope)?;
+    let handle_b = host_b.open_channel(id_a.id, scope)?;
+
+    let profile = ChannelProfile {
+        max_message_bytes: 64 * 1024,
+        initial_credit: 16,
+        max_outbound_queue: 64,
+        retransmit_interval: Duration::from_millis(250),
+        max_retransmits: 5,
+    };
+    let mut sess_a = ChannelSession::new(id_b.id, scope, handle_a.path_revision(), 1, profile)?;
+    let mut sess_b = ChannelSession::new(id_a.id, scope, handle_b.path_revision(), 1, profile)?;
+
+    handle_a.send_frame(&sess_a.open_frame()?)?;
+    match handle_b
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| Error::Unavailable)?
+    {
+        ChannelInbound::Frame {
+            path_revision,
+            body,
+        } => {
+            if let ChannelEvent::Opened { ack_frame } =
+                sess_b.receive_frame(&body, path_revision, Instant::now())?
+            {
+                handle_b.send_frame(&ack_frame)?;
+            } else {
+                return Err(Error::State);
+            }
+        }
+        ChannelInbound::PathReset { .. } => return Err(Error::State),
+    }
+    match handle_a
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| Error::Unavailable)?
+    {
+        ChannelInbound::Frame {
+            path_revision,
+            body,
+        } => {
+            sess_a.receive_frame(&body, path_revision, Instant::now())?;
+        }
+        ChannelInbound::PathReset { .. } => return Err(Error::State),
+    }
+
+    let payload = vec![0x5au8; 3200]; // spans 3 LNC1 fragments
+    let frames = sess_a.send_message(1, &payload, false, Instant::now())?;
+    assert!(frames.len() >= 3);
+    for f in frames {
+        handle_a.send_frame(&f)?;
+    }
+    let mut delivered = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while delivered.is_none() && Instant::now() < deadline {
+        if let Ok(ChannelInbound::Frame {
+            path_revision,
+            body,
+        }) = handle_b.recv_timeout(Duration::from_millis(200))
+        {
+            match sess_b.receive_frame(&body, path_revision, Instant::now())? {
+                ChannelEvent::Messages {
+                    messages,
+                    ack_frame,
+                } => {
+                    handle_b.send_frame(&ack_frame)?;
+                    if let Some(msg) = messages.into_iter().next() {
+                        delivered = Some(msg.payload);
+                    }
+                }
+                ChannelEvent::AckOnly { ack_frame } => {
+                    handle_b.send_frame(&ack_frame)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(delivered.as_deref(), Some(payload.as_slice()));
+    Ok(())
+}
+
+#[cfg(feature = "psk-gateway")]
+#[test]
+fn in_process_psk_service_channel_and_managed_grant_work_end_to_end() -> Result<()> {
+    use leynet_host::psk_rpc::{Key, Received, Responder};
+
+    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+    let ep = server.address().to_string();
+    let cfg = HostConfig {
+        app_domain: app_domain_from_namespace("integration.example/psk/v1"),
+        local_ip_provider: Arc::new(FixedIp(None)),
+        ..Default::default()
+    };
+
+    let mut owner = Host::with_config([181; 32], vec![], cfg.clone())?;
+    let (_, code) = owner.create_managed_network(
+        "Services".into(),
+        ep.clone(),
+        Access::Services,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+        |_| Ok(()),
+    )?;
+    let (mut member, _) = enroll_member(&mut owner, &ep, code, 182, cfg)?;
+
+    owner.start(Options::default())?;
+    member.start(Options::default())?;
+
+    poll(|| {
+        Ok((owner.snapshot()?.peers[0].online && member.snapshot()?.peers[0].online).then_some(()))
+    })?;
+
+    // Member attaches a cross-platform in-process LNS1 service exclusively for owner
+    // and advertises an ephemeral 16-byte grant in its Noise heartbeats.
+    let secret = [0x44u8; 16];
+    let owner_id = owner.local_id()?;
+    let member_id = member.local_id()?;
+    let service_ep = member.attach_local_service(owner_id, Some(secret))?;
+
+    let responder_thread = thread::spawn(move || {
+        let key = Key::derive(&secret, b"leynet/test-service/v1").unwrap();
+        let mut responder = Responder::new(key, 512).unwrap();
+        let synthetic_peer: SocketAddr = ([127, 0, 0, 1], 1).into();
+        for _ in 0..2 {
+            let req = service_ep.recv_timeout(Duration::from_secs(5)).unwrap();
+            match responder
+                .receive(synthetic_peer, &req, Instant::now())
+                .unwrap()
+            {
+                Received::Handshake(reply) => service_ep.send(reply).unwrap(),
+                Received::Operation(op) => {
+                    assert_eq!(op.body(), b"hello-service");
+                    service_ep.send(op.respond(b"ok-service").unwrap()).unwrap();
+                }
+            }
+        }
+    });
+
+    // Wait for owner to learn the ephemeral 16-byte grant from member's heartbeat.
+    let grant = poll(|| match owner.peer_service_grant(member_id) {
+        Ok(g) => Ok(Some(g)),
+        Err(Error::ServiceUnavailable) => Ok(None),
+        Err(e) => Err(e),
+    })?;
+    assert_eq!(*grant, secret);
+
+    let key = Key::derive(grant.as_slice(), b"leynet/test-service/v1")?;
+    let rev = owner.path_revision(member_id)?;
+    let reply = owner.exchange_psk(member_id, &key, b"hello-service", rev)?;
+    assert_eq!(reply, b"ok-service");
+
+    responder_thread.join().map_err(|_| Error::State)?;
+    Ok(())
+}

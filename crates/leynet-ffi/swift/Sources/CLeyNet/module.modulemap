@@ -1,0 +1,5 @@
+module CLeyNet {
+    header "../../../include/leynet.h"
+    link "leynet_ffi"
+    export *
+}

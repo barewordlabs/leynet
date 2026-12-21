@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Enforce LeyNet crate boundaries, sans-I/O purity, feature matrix compilation,
+# formatting, clippy, rustdoc, tests, and Cloudflare switch parity.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+echo "==> 1. Formatting"
+cargo fmt --check
+
+echo "==> 2. Crate license parity"
+for crate_dir in crates/*/; do
+    if ! cmp -s LICENSE "${crate_dir}LICENSE"; then
+        echo "FAIL: ${crate_dir}LICENSE is missing or differs from root LICENSE" >&2
+        exit 1
+    fi
+done
+
+echo "==> 3. leynet-core sans-I/O purity (cargo tree)"
+core_tree=$(cargo tree --locked -p leynet-core --all-features --prefix none)
+forbidden_core='^(tokio|futures-util|rustls|tokio-rustls|aws-lc|ring|openssl|tungstenite|tokio-tungstenite|tun|if-addrs|tokio-postgres|clap|reqwest|objc2|esp-idf-svc) '
+if printf '%s\n' "$core_tree" | grep -E "$forbidden_core"; then
+    echo "FAIL: forbidden I/O or OS crate leaked into leynet-core" >&2
+    exit 1
+fi
+
+echo "==> 4. leynet-daemon and leynet-ffi must never pull tun"
+daemon_tree=$(cargo tree --locked -p leynet-daemon --prefix none)
+if printf '%s\n' "$daemon_tree" | grep -E '^tun '; then
+    echo "FAIL: tun crate leaked into leynet-daemon" >&2
+    exit 1
+fi
+ffi_tree=$(cargo tree --locked -p leynet-ffi --all-features --prefix none)
+if printf '%s\n' "$ffi_tree" | grep -E '^tun '; then
+    echo "FAIL: tun crate leaked into leynet-ffi" >&2
+    exit 1
+fi
+
+echo "==> 5. Feature combination matrix"
+for f in "" "channel" "psk-rpc" "serde" "channel,serde" "channel,psk-rpc,serde"; do
+    if [[ -n "$f" ]]; then
+        cargo check --locked -p leynet-core --no-default-features --features "$f"
+    else
+        cargo check --locked -p leynet-core --no-default-features
+    fi
+done
+for f in "" "tun" "psk-gateway" "resident" "tun,psk-gateway" "psk-gateway,resident"; do
+    if [[ -n "$f" ]]; then
+        cargo check --locked -p leynet-host --no-default-features --features "$f"
+    else
+        cargo check --locked -p leynet-host --no-default-features
+    fi
+done
+cargo check --locked --workspace --all-features --all-targets
+
+echo "==> 6. Clippy (-D warnings)"
+cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+
+echo "==> 7. Rustdoc (-D warnings)"
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features
+
+echo "==> 8. Rust unit, integration, differential, FFI, and doc tests"
+cargo test --workspace --all-features --locked --lib --bins --tests
+cargo test --workspace --all-features --locked --doc
+
+echo "==> 9. Synthetic monitoring probe syntax"
+python3 -B -m py_compile infra/monitoring/probe.py
+
+echo "==> 10. Cloudflare Worker switch tests"
+(cd infra/cloudflare && node --test test/switch.test.mjs)
+
+if command -v promtool >/dev/null 2>&1; then
+    echo "==> 11. Prometheus alert rules"
+    promtool test rules infra/monitoring/alerts.test.yml
+fi
+
+echo "OK: all LeyNet boundary, purity, and verification gates passed."

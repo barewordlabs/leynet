@@ -1,0 +1,39 @@
+[package]
+name = "leynet-core"
+description = "Platform-neutral sans-I/O LeyNet peer transport, reliable channels, and rendezvous framing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-core"
+readme = "README.md"
+keywords = ["p2p", "mesh", "noise", "sans-io", "vpn"]
+categories = ["network-programming", "cryptography", "embedded"]
+publish.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+channel = []
+psk-rpc = []
+serde = ["dep:serde"]
+
+[dependencies]
+# Keep downstream resolution above the RUSTSEC-2026-0620 affected range.
+curve25519-dalek = { version = "5.1", default-features = false }
+getrandom.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+serde = { workspace = true, optional = true }
+sha2.workspace = true
+snow.workspace = true
+spake2.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,45 @@
+[package]
+name = "leynet-host"
+description = "Embeddable, platform-neutral LeyNet v1 peer runtime, profiles, and /v1/meet WebSocket switch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-host"
+readme = "README.md"
+keywords = ["p2p", "mesh", "noise", "tun", "nat-traversal"]
+categories = ["network-programming", "asynchronous", "cryptography"]
+publish.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+tun = ["dep:tun"]
+psk-gateway = ["leynet-core/psk-rpc"]
+resident = []
+
+[dependencies]
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+leynet-core = { workspace = true, features = ["channel", "serde"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tun = { workspace = true, optional = true }
+tungstenite.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[[example]]
+name = "managed_group"
+required-features = ["psk-gateway"]

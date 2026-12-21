@@ -1,0 +1,78 @@
+# Security Policy
+
+## Supported Versions
+
+During initial review, security fixes target `main`. Include the exact commit
+hash and platform when reporting an issue.
+
+## Reporting a Vulnerability
+
+**Do not open a public issue or pull request for a suspected security
+vulnerability.**
+
+Email [hello@barewordlabs.com](mailto:hello@barewordlabs.com) with the
+subject `LeyNet security report`. Start with a redacted summary and request
+a secure exchange channel for sensitive details. If the repository's
+[Advisories page](https://github.com/barewordlabs/leynet/security/advisories)
+offers **Report a vulnerability**, you can also use that private form.
+
+Please include:
+
+- Affected crate, binary, or infrastructure component (`leynet-core`,
+  `leynet-host`, `leynet-daemon`, `leynet-ffi`, or `infra/cloudflare`)
+- Version or commit SHA and target platform/architecture
+- Minimal reproduction steps, proof of concept, or packet trace (redacted)
+- Security impact assessment and any suggested mitigation
+
+Maintainers will acknowledge reports within 7 days, investigate and prioritize
+them, and coordinate a fix and disclosure timeline with the reporter. When
+active exploitation or user safety requires immediate action, a fix may be
+released without advance public notice.
+
+## Security Model & Scope
+
+LeyNet's wire and runtime security invariants are specified in
+[`specs/leynet-v1.md`](specs/leynet-v1.md). Issues that violate any of the
+following guarantees are strictly in scope:
+
+- **Mutual peer authentication (`LNM1`):** `Noise_KK_25519_ChaChaPoly_SHA256`
+  handshake authenticity, rejection of noncanonical or low-order public keys,
+  replay-window enforcement, and rekey bounds.
+- **Short-code rendezvous (`LNJ1`):** SPAKE2 reflection/substitution resistance,
+  key confirmation, and bounded attempt/expiry enforcement.
+- **`/v1/meet` switch (`LNR1`):** Isolation across 8-byte
+  `app_domain` namespaces, opaque payload forwarding, per-source quotas, and
+  Rust/Cloudflare behavioral parity.
+- **Fencing & bounds:** `LNC1` `path_revision` reset enforcement, `LNF1`
+  pre-allocation length validation, `LNS1` single-use PSK isolation, and
+  PostgreSQL RLS/lease-epoch fencing in `leynetd`.
+- **Memory safety & secret handling:** Unsafe FFI boundaries in `leynet-ffi`,
+  secret zeroization, and unintended secret leakage in logs or snapshots.
+
+### Explicit Non-Goals
+
+As documented in [`specs/leynet-v1.md`](specs/leynet-v1.md),
+LeyNet does **not** attempt to provide IP-layer or traffic-analysis anonymity:
+outer `LNM1` headers carry 8-byte peer IDs, and UDP endpoints and packet timing
+are visible to network observers. The switch sees registration metadata
+and keeps source buckets and pending room keys for admission and matching.
+See [retention and logging](infra/cloudflare/README.md#what-the-switch-sees-and-retains).
+
+## Sensitive Data Hygiene
+
+Never include real static private keys, contact cards from production peers,
+active `LNJ1` join codes, profile store files, wrapping keys, TLS private keys,
+or PostgreSQL credentials in issues, pull requests, or advisory attachments.
+Use synthetic keys and redact any diagnostic logs before sharing.
+
+## Release Artifact Integrity
+
+Binary release archives produced by `infra/scripts/package.sh` ship alongside a
+`.sha256` checksum file. Verify the checksum before deploying `leynetd` or
+`leynet-meet` binaries:
+
+```sh
+shasum -a 256 -c leynet-*.tar.gz.sha256
+# or on Linux:
+sha256sum -c leynet-*.tar.gz.sha256
+```

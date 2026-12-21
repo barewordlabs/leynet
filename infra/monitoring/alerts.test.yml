@@ -1,0 +1,80 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 5s
+
+tests:
+  - name: No page for a short election, then page for a sustained outage
+    interval: 5s
+    input_series:
+      - series: 'up{job="leynet",instance="a",cluster="field",role="owner"}'
+        values: '1+0x20'
+      - series: 'up{job="leynet",instance="b",cluster="field",role="owner"}'
+        values: '1+0x20'
+      - series: 'leynet_ready{job="leynet",instance="a",cluster="field",role="owner"}'
+        values: '1 0+0x19'
+      - series: 'leynet_ready{job="leynet",instance="b",cluster="field",role="owner"}'
+        values: '0 0 0 1 1 0+0x15'
+    alert_rule_test:
+      - eval_time: 35s
+        alertname: LeyNetNoLeader
+        exp_alerts: []
+      - eval_time: 50s
+        alertname: LeyNetNoLeader
+        exp_alerts:
+          - exp_labels: { cluster: field, role: owner, severity: page }
+            exp_annotations:
+              summary: No active LeyNet instance
+
+  - name: Missing readiness series, simultaneous leaders and capacity below two hosts
+    interval: 5s
+    input_series:
+      - series: 'up{job="leynet",instance="a",cluster="east",role="relay"}'
+        values: '0+0x30'
+      - series: 'up{job="leynet",instance="b",cluster="east",role="relay"}'
+        values: '0+0x30'
+      - series: 'leynet_ready{job="leynet",instance="a",cluster="west",role="relay"}'
+        values: '1+0x30'
+      - series: 'leynet_ready{job="leynet",instance="b",cluster="west",role="relay"}'
+        values: '1+0x30'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: LeyNetNoLeader
+        exp_alerts:
+          - exp_labels: { cluster: east, role: relay, severity: page }
+            exp_annotations:
+              summary: No active LeyNet instance
+      - eval_time: 15s
+        alertname: LeyNetMultipleLeaders
+        exp_alerts:
+          - exp_labels: { cluster: west, role: relay, severity: page }
+            exp_annotations:
+              summary: Check the database writer and isolate the conflicting instances
+      - eval_time: 2m
+        alertname: LeyNetLostRedundancy
+        exp_alerts:
+          - exp_labels: { cluster: east, role: relay, severity: warning }
+            exp_annotations:
+              summary: Fewer than two LeyNet processes are reachable
+
+  - name: Repeated election and sustained rejections
+    interval: 5s
+    input_series:
+      - series: 'leynet_epoch{job="leynet",instance="a",cluster="west",role="relay"}'
+        values: '1 1 2 3 3 4 4 5'
+      - series: 'leynet_relay_refused_total{job="leynet",instance="a",cluster="west",role="relay"}'
+        values: '0+7x70'
+      - series: 'leynet_relay_limited_total{job="leynet",instance="a",cluster="west",role="relay"}'
+        values: '0+3x70'
+    alert_rule_test:
+      - eval_time: 35s
+        alertname: LeyNetUnstableLease
+        exp_alerts:
+          - exp_labels: { job: leynet, instance: a, cluster: west, role: relay, severity: warning }
+            exp_annotations:
+              summary: Check database latency and clock synchronization
+      - eval_time: 5m
+        alertname: LeyNetRelayPressure
+        exp_alerts:
+          - exp_labels: { job: leynet, instance: a, cluster: west, role: relay, severity: warning }
+            exp_annotations:
+              summary: Inspect source concentration and available relay capacity

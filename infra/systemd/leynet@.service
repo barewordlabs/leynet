@@ -1,0 +1,44 @@
+[Unit]
+Description=LeyNet %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=8
+
+[Service]
+Type=exec
+User=leynet-%i
+Group=leynet-%i
+UMask=0077
+RuntimeDirectory=leynet-%i
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/local/libexec/leynetd --config /etc/leynet/%i/config.json check
+ExecStart=/usr/local/libexec/leynetd --config /etc/leynet/%i/config.json serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=35
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+LimitNOFILE=16384
+LimitCORE=0
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,976 @@
+//! Serverless bilateral mesh engine (`LNM1`).
+//!
+//! A contact contains only a public key (`lyn1-...`). Both endpoints must
+//! independently authorize that exact key. Relay routes are explicit, one hop,
+//! and carry the original end-to-end encrypted `LNM1` record.
+
+mod frame;
+mod introduction;
+mod link;
+mod members;
+mod paths;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+pub use frame::{Layer, MTU};
+pub use link::MAGIC;
+use link::{Event, Link, Packet};
+use members::{DIRECTORY, Directory};
+use paths::PATHS;
+
+use crate::config::MeshConfig;
+use crate::identity::{Id, Identity, card_id, parse_contact_card, validate_contributory_peer_key};
+use crate::{Error, Result};
+
+/// Maximum peers per profile.
+pub const LIMIT: usize = 32;
+/// Maximum `LNM1` datagram size in bytes.
+pub const DATAGRAM: usize = link::MAX;
+/// Maximum service request/response payload size carried in tags `5`/`6`.
+pub const MAX_SERVICE_DATAGRAM: usize = 1200;
+
+const MEET: u8 = 7;
+const ENDPOINT: u8 = 8;
+const RELAY: u8 = 3;
+const FORWARD: u8 = 4;
+const IP: u8 = 1;
+const ETHERNET: u8 = 2;
+const REQUEST: u8 = 5;
+const RESPONSE: u8 = 6;
+#[cfg(feature = "channel")]
+const CHANNEL: u8 = 11;
+
+/// Verify outer `LNM1` framing without decrypting or authenticating payload.
+pub fn framed(bytes: &[u8]) -> bool {
+    Packet::parse(bytes).is_ok_and(|p| p.from != p.to && bytes[36] <= 2)
+}
+
+/// Extract destination peer [`Id`] from an `LNM1` outer header.
+pub fn packet_destination(bytes: &[u8]) -> Result<Id> {
+    Ok(Packet::parse(bytes)?.to)
+}
+
+/// Check whether an `LNM1` outer header is addressed from `from` to `to`.
+pub fn packet_addressed_to(from: Id, to: Id, bytes: &[u8]) -> bool {
+    Packet::parse(bytes).is_ok_and(|p| p.from == from && p.to == to)
+}
+
+pub fn validate_endpoint(addr: SocketAddr) -> Result<()> {
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || matches!(ip, IpAddr::V4(a) if a.is_broadcast() || a.octets()[0] == 0)
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(())
+}
+
+/// Base peer access mode enforced independently by both sides on ingress and
+/// egress. Never implies [`crate::channel::AppScope`] authorization.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum Access {
+    #[default]
+    Full,
+    Services,
+    Packets,
+}
+
+impl Access {
+    pub const fn service(self) -> bool {
+        !matches!(self, Self::Packets)
+    }
+
+    pub const fn packets(self) -> bool {
+        !matches!(self, Self::Services)
+    }
+}
+
+/// Pinned peer contact definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct Contact {
+    pub name: String,
+    pub card: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub access: Access,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub automatic: bool,
+    pub endpoint: Option<SocketAddr>,
+    pub via: Option<String>,
+    pub meet: Option<String>,
+}
+
+/// Compute the 8-byte peer [`Id`] for a [`Contact`].
+pub fn contact_id(contact: &Contact) -> Option<Id> {
+    card_id(&contact.card)
+}
+
+struct Peer {
+    key: [u8; 32],
+    id: Id,
+    via: Option<Id>,
+    meet: Option<Id>,
+    contact: Contact,
+}
+
+impl Peer {
+    fn parse(contact: Contact, identity: &Identity) -> Result<Self> {
+        if contact.name.trim().is_empty()
+            || contact.name.len() > 64
+            || contact.name.chars().any(char::is_control)
+        {
+            return Err(Error::Configuration);
+        }
+        let key = parse_contact_card(&contact.card)?;
+        validate_contributory_peer_key(identity.secret_bytes(), &key)?;
+        let id = Id::of_public_key(&key);
+        if let Some(endpoint) = contact.endpoint {
+            validate_endpoint(endpoint)?;
+        }
+        let via = contact.via.as_deref().map(Id::parse).transpose()?;
+        let meet = contact.meet.as_deref().map(Id::parse).transpose()?;
+        if contact.automatic && via.is_none() {
+            return Err(Error::Configuration);
+        }
+        if [meet.is_some(), via.is_some(), contact.endpoint.is_some()]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+            > 1
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            id,
+            key,
+            via,
+            meet,
+            contact,
+        })
+    }
+}
+
+struct Entry {
+    peer: Peer,
+    link: Link,
+    shortcut: Option<Box<Link>>,
+    learned: Option<(SocketAddr, Instant)>,
+    candidate: Option<(SocketAddr, Instant)>,
+    nearby: Option<SocketAddr>,
+    asked: Option<Instant>,
+    remote_epoch: Option<[u8; 8]>,
+    path_revision: u64,
+}
+
+impl Entry {
+    fn new(peer: Peer) -> Self {
+        Entry {
+            shortcut: peer.contact.automatic.then(Box::default),
+            peer,
+            link: Link::default(),
+            learned: None,
+            candidate: None,
+            nearby: None,
+            asked: None,
+            remote_epoch: None,
+            path_revision: 0,
+        }
+    }
+
+    fn use_direct(&self, now: Instant) -> bool {
+        self.learned.is_some() && self.shortcut.as_ref().is_some_and(|l| l.live(now))
+    }
+
+    fn selected(&self, now: Instant) -> &Link {
+        match &self.shortcut {
+            Some(link) if self.use_direct(now) => link,
+            _ => &self.link,
+        }
+    }
+
+    fn helper(&self) -> Option<Id> {
+        if self.shortcut.is_some() {
+            self.peer.via
+        } else {
+            self.peer.meet
+        }
+    }
+
+    fn gateway(&self, now: Instant) -> bool {
+        self.peer.contact.access.service() && self.selected(now).gateway(now)
+    }
+
+    fn direct(&self) -> Option<SocketAddr> {
+        self.learned.map(|(a, _)| a).or(self.peer.contact.endpoint)
+    }
+
+    fn confirmed(&mut self, address: SocketAddr, now: Instant) {
+        self.learned = Some((address, now));
+        self.candidate = None;
+        self.asked = None;
+    }
+}
+
+/// Coarse local progress for a still-relayed managed link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum DirectCheck {
+    WaitingForPeer,
+    NoMatch,
+    Local,
+    Internet,
+}
+
+/// Non-secret status view of one peer in a [`Mesh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Status {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub ipv6: String,
+    pub mac: String,
+    pub endpoint: Option<SocketAddr>,
+    pub via: Option<String>,
+    pub meet: Option<String>,
+    pub online: bool,
+    pub gateway: bool,
+    pub path_revision: u64,
+    pub service_grant: bool,
+    pub automatic: bool,
+    pub relayed: bool,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub direct_check: Option<DirectCheck>,
+    pub access: Access,
+    pub latency_ms: Option<u64>,
+}
+
+/// Outbound encrypted `LNM1` datagram destined for a socket or switch marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Datagram(pub SocketAddr, pub Vec<u8>);
+
+/// Inbound event produced by [`Mesh::receive`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Send(Datagram),
+    Introduce(Datagram, Datagram),
+    Frame(Layer, Vec<u8>),
+    Service {
+        from: Id,
+        reply: bool,
+        body: Vec<u8>,
+    },
+    #[cfg(feature = "channel")]
+    Channel {
+        from: Id,
+        scope: crate::channel::AppScope,
+        path_revision: u64,
+        body: Vec<u8>,
+    },
+    None,
+}
+
+/// Pure sans-I/O LeyNet v1 peer mesh state machine.
+pub struct Mesh {
+    config: MeshConfig,
+    directory: Directory,
+    identity: Identity,
+    peers: BTreeMap<Id, Box<Entry>>,
+    gateway: bool,
+    shared: Option<Id>,
+    service_grant: Option<Zeroizing<[u8; 16]>>,
+    fleet_service_grant: Option<Zeroizing<[u8; 16]>>,
+    hints: [u8; 12],
+    path_epoch: [u8; 8],
+    next_hints: Option<Instant>,
+    pub forwarded: u64,
+    requests: BTreeMap<(Id, Id), Instant>,
+    relay_requests: BTreeMap<(Id, Id), Instant>,
+    #[cfg(feature = "channel")]
+    app_scopes: BTreeMap<Id, std::collections::BTreeSet<crate::channel::AppScope>>,
+}
+
+impl Mesh {
+    pub fn new(identity: Identity, contacts: Vec<Contact>, config: MeshConfig) -> Result<Self> {
+        config.validate()?;
+        if contacts.len() > LIMIT {
+            return Err(Error::Capacity);
+        }
+        let plan = &config.address_plan;
+        let mut peers = BTreeMap::<Id, Box<Entry>>::new();
+        for contact in contacts {
+            let peer = Peer::parse(contact, &identity)?;
+            if peers.keys().chain([&identity.id]).any(|id| {
+                plan.ipv4_of(*id) == plan.ipv4_of(peer.id)
+                    || plan.mac_of(*id) == plan.mac_of(peer.id)
+            }) {
+                return Err(Error::Configuration);
+            }
+            peers.insert(peer.id, Box::new(Entry::new(peer)));
+        }
+        for entry in peers.values() {
+            if let Some(via) = entry.peer.via.or(entry.peer.meet)
+                && peers
+                    .get(&via)
+                    .is_none_or(|r| r.peer.via.is_some() || r.peer.meet.is_some())
+            {
+                return Err(Error::Configuration);
+            }
+        }
+        Ok(Self {
+            config,
+            identity,
+            directory: Directory::None,
+            peers,
+            gateway: false,
+            shared: None,
+            service_grant: None,
+            fleet_service_grant: None,
+            hints: [0; 12],
+            path_epoch: [0; 8],
+            next_hints: None,
+            forwarded: 0,
+            requests: BTreeMap::new(),
+            relay_requests: BTreeMap::new(),
+            #[cfg(feature = "channel")]
+            app_scopes: BTreeMap::new(),
+        })
+    }
+
+    pub const fn id(&self) -> Id {
+        self.identity.id
+    }
+
+    pub const fn config(&self) -> &MeshConfig {
+        &self.config
+    }
+
+    pub fn set_local_discovery(&mut self, enabled: bool) {
+        self.config.local_discovery = enabled;
+    }
+
+    pub const fn local_discovery(&self) -> bool {
+        self.config.local_discovery
+    }
+
+    pub fn is_managed(&self) -> bool {
+        !matches!(self.directory, Directory::None)
+    }
+
+    pub fn is_authorized(&self, now: Instant) -> bool {
+        self.directory.authorized(now)
+    }
+
+    /// Supply a transient platform-discovered LAN address for an addressless
+    /// contact when `local_discovery` is enabled. Never persisted.
+    pub fn set_nearby(&mut self, id: Id, address: Option<SocketAddr>) -> Result<()> {
+        let entry = self.peers.get_mut(&id).ok_or(Error::Denied)?;
+        if !self.config.local_discovery
+            || entry.peer.contact.endpoint.is_some()
+            || entry.peer.via.is_some()
+            || entry.peer.meet.is_some()
+        {
+            return Err(Error::Denied);
+        }
+        if let Some(addr) = address {
+            validate_endpoint(addr)?;
+            let SocketAddr::V4(v4) = addr else {
+                return Err(Error::Configuration);
+            };
+            let ip = *v4.ip();
+            if !(ip.is_private() || ip.is_link_local())
+                || self.config.address_plan.is_excluded_ipv4(ip)
+                || ip.octets()[3] == 255
+            {
+                return Err(Error::Configuration);
+            }
+        }
+        entry.nearby = address;
+        Ok(())
+    }
+
+    /// Advertise or withdraw local service gateway availability on all links.
+    pub fn set_gateway(&mut self, enabled: bool) {
+        self.gateway = enabled;
+        for entry in self.peers.values_mut() {
+            entry.link.announce();
+            if let Some(link) = &mut entry.shortcut {
+                link.announce();
+            }
+        }
+    }
+
+    /// Share local service gateway availability exclusively with one selected peer.
+    pub fn share_service_with(
+        &mut self,
+        id: Option<Id>,
+        grant: Option<Zeroizing<[u8; 16]>>,
+    ) -> Result<()> {
+        if self.gateway
+            || id.is_some_and(|who| {
+                !self
+                    .peers
+                    .get(&who)
+                    .is_some_and(|p| p.peer.contact.access.service())
+            })
+        {
+            return Err(Error::Denied);
+        }
+        for peer in [self.shared, id].into_iter().flatten() {
+            if let Some(entry) = self.peers.get_mut(&peer) {
+                entry.link.announce();
+                if let Some(link) = &mut entry.shortcut {
+                    link.announce();
+                }
+            }
+        }
+        self.shared = id;
+        self.service_grant = if id.is_some() { grant } else { None };
+        Ok(())
+    }
+
+    /// Advertise an ephemeral 16-byte service grant to all authorized
+    /// `Full`/`Services` peers on a managed network (or `None` to withdraw).
+    pub fn set_fleet_service_grant(&mut self, key: Option<Zeroizing<[u8; 16]>>) {
+        self.fleet_service_grant = key;
+        for entry in self.peers.values_mut() {
+            entry.link.announce();
+            if let Some(link) = &mut entry.shortcut {
+                link.announce();
+            }
+        }
+    }
+
+    /// Current monotonic `path_revision` bound to `id`'s active first hop.
+    pub fn peer_path_revision(&self, id: Id) -> Option<u64> {
+        let first = self.peers.get(&id)?.peer.via.unwrap_or(id);
+        Some(self.peers.get(&first)?.path_revision)
+    }
+
+    pub fn can_reach_service(&self, id: Id, now: Instant) -> bool {
+        self.directory.authorized(now) && self.peers.get(&id).is_some_and(|peer| peer.gateway(now))
+    }
+
+    /// Return the ephemeral 16-byte service grant currently advertised by `id`
+    /// on a managed network.
+    pub fn peer_service_grant(&self, id: Id, now: Instant) -> Result<Zeroizing<[u8; 16]>> {
+        if !self.is_managed() || !self.directory.authorized(now) {
+            return Err(Error::Denied);
+        }
+        self.peers
+            .get(&id)
+            .filter(|p| p.gateway(now))
+            .and_then(|p| p.selected(now).service_grant(now))
+            .cloned()
+            .ok_or(Error::ServiceUnavailable)
+    }
+
+    /// Seal an outgoing service request (Tag `5`) to `to`.
+    pub fn seal_service_request(&mut self, to: Id, data: &[u8], now: Instant) -> Result<Datagram> {
+        self.seal_service(to, false, data, now)
+    }
+
+    /// Seal an outgoing service reply (Tag `6`) to `to`.
+    pub fn seal_service_reply(&mut self, to: Id, data: &[u8], now: Instant) -> Result<Datagram> {
+        self.seal_service(to, true, data, now)
+    }
+
+    fn seal_service(&mut self, to: Id, reply: bool, data: &[u8], now: Instant) -> Result<Datagram> {
+        if data.len() > MAX_SERVICE_DATAGRAM
+            || !self.directory.authorized(now)
+            || !self
+                .peers
+                .get(&to)
+                .is_some_and(|peer| peer.peer.contact.access.service())
+        {
+            return Err(Error::Denied);
+        }
+        self.envelope(to, if reply { RESPONSE } else { REQUEST }, data, now)
+    }
+
+    #[cfg(feature = "channel")]
+    pub fn grant_app_scope(&mut self, peer: Id, scope: crate::channel::AppScope) -> Result<()> {
+        if !self.peers.contains_key(&peer) {
+            return Err(Error::Denied);
+        }
+        self.app_scopes.entry(peer).or_default().insert(scope);
+        Ok(())
+    }
+
+    /// Dynamically pin a Noise-authenticated peer contact card (`lyn1-...`) with
+    /// `Access::Packets` (never granting `Access::Services`) and authorize `scope`.
+    #[cfg(feature = "channel")]
+    pub fn add_channel_peer(
+        &mut self,
+        name: String,
+        card: &str,
+        scope: crate::channel::AppScope,
+    ) -> Result<Id> {
+        let peer = Peer::parse(
+            Contact {
+                name,
+                card: card.trim().to_string(),
+                access: Access::Packets,
+                automatic: false,
+                endpoint: None,
+                via: None,
+                meet: None,
+            },
+            &self.identity,
+        )?;
+        let id = peer.id;
+        let plan = &self.config.address_plan;
+        if !self.peers.contains_key(&id) {
+            if self.peers.len() >= LIMIT {
+                return Err(Error::Capacity);
+            }
+            if self
+                .peers
+                .keys()
+                .chain([&self.identity.id])
+                .any(|existing| {
+                    plan.ipv4_of(*existing) == plan.ipv4_of(id)
+                        || plan.mac_of(*existing) == plan.mac_of(id)
+                })
+            {
+                return Err(Error::Configuration);
+            }
+            self.peers.insert(id, Box::new(Entry::new(peer)));
+        }
+        self.app_scopes.entry(id).or_default().insert(scope);
+        Ok(id)
+    }
+
+    #[cfg(feature = "channel")]
+    pub fn revoke_app_scope(&mut self, peer: Id, scope: crate::channel::AppScope) {
+        if let Some(scopes) = self.app_scopes.get_mut(&peer) {
+            scopes.remove(&scope);
+            if scopes.is_empty() {
+                self.app_scopes.remove(&peer);
+            }
+        }
+    }
+
+    #[cfg(feature = "channel")]
+    pub fn has_app_scope(&self, peer: Id, scope: crate::channel::AppScope) -> bool {
+        self.app_scopes
+            .get(&peer)
+            .is_some_and(|scopes| scopes.contains(&scope))
+    }
+
+    /// Re-initiate the outbound Noise session for a peer reconnecting from a
+    /// new socket address, advancing `path_revision` to fence stale channels.
+    #[cfg(feature = "channel")]
+    pub fn refresh_channel_peer_outbound(
+        &mut self,
+        id: Id,
+        address: SocketAddr,
+        now: Instant,
+    ) -> Option<u64> {
+        let entry = self.peers.get_mut(&id)?;
+        entry.link.clear_outbound();
+        entry.path_revision = entry.path_revision.wrapping_add(1);
+        entry.learned = Some((address, now));
+        Some(entry.path_revision)
+    }
+
+    pub fn peer_public_key(&self, id: Id) -> Option<[u8; 32]> {
+        self.peers.get(&id).map(|entry| entry.peer.key)
+    }
+
+    pub fn is_peer_live(&self, id: Id, now: Instant) -> bool {
+        self.directory.authorized(now)
+            && self
+                .peers
+                .get(&id)
+                .is_some_and(|entry| entry.selected(now).live(now))
+    }
+
+    #[cfg(feature = "channel")]
+    pub fn send_channel_frame(
+        &mut self,
+        to: Id,
+        scope: crate::channel::AppScope,
+        frame_bytes: &[u8],
+        now: Instant,
+    ) -> Result<(Datagram, u64)> {
+        if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
+            return Err(Error::Denied);
+        }
+        if frame_bytes.len() > crate::channel::MAX_ENCODED_FRAME {
+            return Err(Error::Packet);
+        }
+        let rev = self.peer_path_revision(to).ok_or(Error::Denied)?;
+        let mut payload = Vec::with_capacity(1 + frame_bytes.len());
+        payload.push(scope.wire_tag());
+        payload.extend_from_slice(frame_bytes);
+        let dgram = self.envelope(to, CHANNEL, &payload, now)?;
+        Ok((dgram, rev))
+    }
+
+    pub fn status(&self, now: Instant) -> Vec<Status> {
+        let authorized = self.directory.authorized(now);
+        let managed = self.is_managed();
+        let plan = &self.config.address_plan;
+        self.peers
+            .iter()
+            .map(|(&id, peer)| Status {
+                id: id.text(),
+                name: peer.peer.contact.name.clone(),
+                address: plan.ipv4_of(id).to_string(),
+                ipv6: plan.ipv6_of(id).to_string(),
+                mac: plan.hardware_of(id),
+                online: authorized && peer.selected(now).live(now),
+                automatic: peer.shortcut.is_some(),
+                relayed: (managed || peer.peer.via.is_some()) && !peer.use_direct(now),
+                direct_check: (managed && !peer.use_direct(now) && peer.link.live(now)).then(
+                    || match peer.candidate.map(|(addr, _)| addr.ip()) {
+                        Some(IpAddr::V4(addr)) if addr.is_private() => DirectCheck::Local,
+                        Some(_) => DirectCheck::Internet,
+                        None if peer.remote_epoch.is_none() => DirectCheck::WaitingForPeer,
+                        None => DirectCheck::NoMatch,
+                    },
+                ),
+                service_grant: authorized
+                    && managed
+                    && peer.gateway(now)
+                    && peer.selected(now).service_grant(now).is_some(),
+                gateway: authorized && peer.gateway(now),
+                path_revision: self.peer_path_revision(id).unwrap_or_default(),
+                access: if authorized {
+                    peer.peer.contact.access
+                } else {
+                    Access::Services
+                },
+                latency_ms: peer.selected(now).latency(now),
+                via: peer.peer.contact.via.clone(),
+                meet: peer.peer.contact.meet.clone(),
+                endpoint: peer.direct(),
+            })
+            .collect()
+    }
+
+    fn wrap(
+        &mut self,
+        to: Id,
+        packet: Vec<u8>,
+        address: Option<SocketAddr>,
+        now: Instant,
+    ) -> Result<Datagram> {
+        let peer = self.peers.get(&to).ok_or(Error::Denied)?;
+        match peer.peer.via {
+            None => {
+                let to = if let Some(addr) = address.or_else(|| {
+                    if self.is_managed() {
+                        peer.peer.contact.endpoint
+                    } else {
+                        peer.direct()
+                    }
+                }) {
+                    addr
+                } else if Packet::parse(&packet)?.is_hello() {
+                    if peer.peer.meet.is_some() {
+                        peer.candidate.ok_or(Error::Unavailable)?.0
+                    } else if self.config.local_discovery {
+                        peer.nearby.ok_or(Error::Unavailable)?
+                    } else {
+                        SocketAddr::from((Ipv4Addr::BROADCAST, self.config.port_plan.mesh_udp))
+                    }
+                } else {
+                    return Err(Error::Unavailable);
+                };
+                Ok(Datagram(to, packet))
+            }
+            Some(via) => self.envelope(via, RELAY, &packet, now),
+        }
+    }
+
+    fn envelope(&mut self, to: Id, tag: u8, data: &[u8], now: Instant) -> Result<Datagram> {
+        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
+        if matches!(tag, RELAY | FORWARD) && peer.peer.via.is_some() {
+            return Err(Error::Denied);
+        }
+        let mut plain = Vec::with_capacity(data.len() + 1);
+        plain.push(tag);
+        plain.extend_from_slice(data);
+        if peer.use_direct(now)
+            && let (Some(link), Some((endpoint, _))) = (&mut peer.shortcut, peer.learned)
+        {
+            return Ok(Datagram(
+                endpoint,
+                link.seal(self.identity.id, to, &plain, now)?,
+            ));
+        }
+        let packet = peer.link.seal(self.identity.id, to, &plain, now)?;
+        self.wrap(to, packet, None, now)
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
+        let mut result = Vec::new();
+        self.refresh_roster(now, &mut result);
+        let managed = self.is_managed();
+        if managed {
+            self.announce_hints(now, &mut result);
+        }
+        self.relay_requests
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(30));
+        self.requests
+            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(10));
+        for id in self.peers.keys().copied().collect::<Vec<_>>() {
+            let Some(peer) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            if peer
+                .learned
+                .is_some_and(|(_, at)| now.saturating_duration_since(at) >= Duration::from_secs(30))
+            {
+                peer.learned = None;
+            }
+            let gateway = self.directory.authorized(now)
+                && (self.gateway || self.shared == Some(id))
+                && peer.peer.contact.access.service();
+            let mut ad = Zeroizing::new(vec![0, u8::from(gateway)]);
+            if gateway {
+                if self.shared == Some(id)
+                    && let Some(key) = &self.service_grant
+                {
+                    ad[1] = 2;
+                    ad.extend_from_slice(key.as_slice());
+                } else if managed
+                    && self.gateway
+                    && let Some(key) = &self.fleet_service_grant
+                {
+                    ad[1] = 2;
+                    ad.extend_from_slice(key.as_slice());
+                }
+            }
+            if managed
+                && peer.candidate.is_some_and(|(_, t)| {
+                    now.saturating_duration_since(t) >= Duration::from_secs(25)
+                })
+            {
+                peer.candidate = None;
+            }
+            let mut introduce = None;
+            if !managed
+                && let Some(helper) = peer.helper()
+                && peer.learned.is_none()
+                && peer
+                    .candidate
+                    .is_none_or(|(_, at)| now.duration_since(at) >= Duration::from_secs(10))
+            {
+                peer.candidate = None;
+                if peer
+                    .asked
+                    .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(3))
+                {
+                    peer.asked = Some(now);
+                    introduce = Some(helper);
+                }
+            }
+            if let Some(link) = &mut peer.shortcut
+                && let Some((address, _)) = peer.learned.or(peer.candidate)
+                && let Ok(Some(bytes)) = link.tick(&self.identity, &peer.peer, now, &ad)
+                && (peer.learned.is_some() || Packet::parse(&bytes).is_ok_and(|p| p.is_hello()))
+            {
+                result.push(Datagram(address, bytes));
+            }
+            let main = if peer.direct().is_some()
+                || peer.candidate.is_some()
+                || peer.nearby.is_some()
+                || peer.peer.via.is_some()
+                || (!self.config.local_discovery && peer.peer.meet.is_none())
+            {
+                peer.link
+                    .tick(&self.identity, &peer.peer, now, &ad)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(helper) = introduce
+                && let Ok(request) = self.envelope(helper, MEET, id.as_bytes(), now)
+            {
+                result.push(request);
+            }
+            if let Some(bytes) = main
+                && let Ok(datagram) = self.wrap(id, bytes, None, now)
+            {
+                result.push(datagram);
+            }
+        }
+        result
+    }
+
+    pub fn transmit(&mut self, layer: Layer, data: &[u8], now: Instant) -> Vec<Datagram> {
+        if !self.directory.authorized(now) {
+            return Vec::new();
+        }
+        let tag = if layer == Layer::Ip { IP } else { ETHERNET };
+        let plan = &self.config.address_plan;
+        let targets: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| {
+                (p.peer.contact.access.packets()
+                    && p.selected(now).live(now)
+                    && layer.permits(plan, data, self.identity.id, id))
+                .then_some(id)
+            })
+            .collect();
+        targets
+            .into_iter()
+            .filter_map(|id| self.envelope(id, tag, data, now).ok())
+            .collect()
+    }
+
+    pub fn receive(&mut self, address: SocketAddr, bytes: &[u8], now: Instant) -> Result<Action> {
+        self.process(address, None, Packet::parse(bytes)?, now)
+    }
+
+    fn process(
+        &mut self,
+        address: SocketAddr,
+        via: Option<Id>,
+        packet: Packet<'_>,
+        now: Instant,
+    ) -> Result<Action> {
+        let from = packet.from;
+        if packet.to != self.identity.id {
+            return Err(Error::Denied);
+        }
+        let managed = self.is_managed();
+        let switch_marker = self.config.port_plan.switch_marker();
+        let entry = self.peers.get_mut(&from).ok_or(Error::Denied)?;
+        let direct = via.is_none()
+            && if managed {
+                address != switch_marker
+            } else {
+                entry.peer.via.is_some()
+            };
+        let learn = via.is_none() && (!managed || direct);
+        let active = if direct {
+            entry.shortcut.as_deref_mut().ok_or(Error::Denied)?
+        } else if entry.peer.via == via {
+            &mut entry.link
+        } else {
+            return Err(Error::Denied);
+        };
+        let was_live = active.live(now);
+        let received = active.receive(&self.identity, &entry.peer, &packet, now)?;
+        if managed && !was_live && active.live(now) {
+            if let Directory::Owner { next } = &mut self.directory {
+                *next = None;
+            }
+            if !direct {
+                self.next_hints = None;
+            }
+        }
+        let data = match received {
+            Event::Reply(bytes) if direct => return Ok(Action::Send(Datagram(address, bytes))),
+            Event::Reply(bytes) => {
+                return self.wrap(from, bytes, Some(address), now).map(Action::Send);
+            }
+            Event::Established(requested_at) => {
+                if learn && entry.learned.is_none_or(|(_, at)| at <= requested_at) {
+                    entry.confirmed(address, now);
+                }
+                return Ok(Action::None);
+            }
+            Event::Data { bytes, newest } => {
+                if !newest && matches!(bytes.first(), Some(&DIRECTORY | &PATHS)) {
+                    return Err(Error::Denied);
+                }
+                if learn && newest {
+                    entry.confirmed(address, now);
+                }
+                bytes
+            }
+        };
+        let (&kind, body) = data.split_first().ok_or(Error::Packet)?;
+        if matches!(kind, IP | ETHERNET | REQUEST | RESPONSE | FORWARD | RELAY)
+            && !self.directory.authorized(now)
+        {
+            return Err(Error::Denied);
+        }
+        match kind {
+            0 if body.len() == 1 && body[0] <= 1 => Ok(Action::None),
+            0 if managed && body.len() == 17 && body[0] == 2 => Ok(Action::None),
+            PATHS if managed && !direct => self.learn_hints(from, body, now),
+            IP | ETHERNET => {
+                let layer = if kind == IP {
+                    Layer::Ip
+                } else {
+                    Layer::Ethernet
+                };
+                if !entry.peer.contact.access.packets()
+                    || !layer.permits(&self.config.address_plan, body, from, self.identity.id)
+                {
+                    return Err(Error::Denied);
+                }
+                Ok(Action::Frame(layer, body.to_vec()))
+            }
+            DIRECTORY if via.is_none() => self.roster(from, body, now),
+            MEET if !managed && via.is_none() && self.config.relay => {
+                self.introduce(from, body, now)
+            }
+            ENDPOINT if !managed && via.is_none() => self.candidate(from, body, now),
+            RELAY if via.is_none() && self.config.relay => {
+                let inner = Packet::parse(body)?;
+                if inner.from != from || inner.to == from {
+                    return Err(Error::Denied);
+                }
+                if !self.reciprocal_relay(from, inner.to, now)? {
+                    return Ok(Action::None);
+                }
+                let datagram = self.envelope(inner.to, FORWARD, body, now)?;
+                self.forwarded = self.forwarded.saturating_add(1);
+                Ok(Action::Send(datagram))
+            }
+            FORWARD if via.is_none() => {
+                self.process(address, Some(from), Packet::parse(body)?, now)
+            }
+            REQUEST | RESPONSE
+                if entry.peer.contact.access.service() && body.len() <= MAX_SERVICE_DATAGRAM =>
+            {
+                Ok(Action::Service {
+                    from,
+                    reply: kind == RESPONSE,
+                    body: body.to_vec(),
+                })
+            }
+            #[cfg(feature = "channel")]
+            CHANNEL if self.directory.authorized(now) => {
+                let (&scope_tag, frame_bytes) = body.split_first().ok_or(Error::Packet)?;
+                let scope = crate::channel::AppScope::from_wire_tag(scope_tag)?;
+                if !self.has_app_scope(from, scope)
+                    || frame_bytes.len() > crate::channel::MAX_ENCODED_FRAME
+                {
+                    return Err(Error::Denied);
+                }
+                let path_revision = self.peer_path_revision(from).ok_or(Error::Denied)?;
+                Ok(Action::Channel {
+                    from,
+                    scope,
+                    path_revision,
+                    body: frame_bytes.to_vec(),
+                })
+            }
+            _ => Err(Error::Denied),
+        }
+    }
+}

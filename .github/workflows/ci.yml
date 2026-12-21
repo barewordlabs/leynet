@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  boundaries-and-tests:
+    name: Boundaries, Lint & Full Suite (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full boundary, purity, feature matrix, and test gate
+        run: ./infra/scripts/check-boundaries.sh
+
+      - name: Run the three loopback examples
+        run: |
+          cargo build --locked -p leynet-host --features psk-gateway --examples
+          ./target/debug/examples/basic_mesh
+          ./target/debug/examples/reliable_channel
+          ./target/debug/examples/managed_group
+
+  cross-platform:
+    name: Cross-Platform Build & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check workspace (all features, all targets)
+        run: cargo check --workspace --all-features --all-targets --locked
+
+      - name: Run workspace unit, integration, differential, FFI, and doc tests
+        run: |
+          cargo test --workspace --all-features --locked --lib --bins --tests
+          cargo test --workspace --all-features --locked --doc
+
+      - name: Check Cloudflare switch unit tests
+        working-directory: infra/cloudflare
+        run: node --test test/switch.test.mjs
+
+      - name: Check synthetic probe syntax
+        run: python -B -m py_compile infra/monitoring/probe.py
+
+      - name: Verify macOS release architecture and checksum
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release -p leynet-daemon --bins --locked
+          ./infra/scripts/check-macos-package.sh
+
+  packaging:
+    name: Crate & Release Packaging Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Package and verify workspace crates
+        run: cargo package --workspace --locked
+
+      - name: Build and verify Linux release archive
+        run: |
+          cargo build --release -p leynet-daemon --bins --locked --target x86_64-unknown-linux-gnu
+          archive=$(./infra/scripts/package.sh x86_64-unknown-linux-gnu)
+          (cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256")

@@ -1,0 +1,389 @@
+//! Optional `/v1/meet` WebSocket switch (`LNR1`).
+//!
+//! Both peers dial outbound. No names, credentials, roster, location, or
+//! chosen forwarding destinations are accepted here. Multiple applications may
+//! safely share one switch via distinct 8-byte `app_domain` namespaces.
+
+mod limits;
+mod switch;
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use leynet_core::config::DEFAULT_SWITCH_WS_PORT;
+use leynet_core::join::CODE;
+use leynet_core::mesh::DATAGRAM;
+use leynet_core::rendezvous::{
+    KIND_DATA, KIND_RENDEZVOUS, PATH, ROLE_JOINER, ROLE_OFFERER, ROLE_RESERVE, Registration,
+    SelectorPolicy, join_room, reserve_room, validate_endpoint,
+};
+use leynet_core::{Error, Result};
+use tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+pub use limits::{Limits, Traffic};
+pub use switch::Switch;
+
+pub const DEFAULT_PORT: u16 = DEFAULT_SWITCH_WS_PORT;
+pub const MEET_PATH: &str = PATH;
+
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(0)
+        .max_write_buffer_size(32768)
+        .max_frame_size(Some(DATAGRAM))
+        .max_message_size(Some(DATAGRAM))
+}
+
+fn temporary(err: &tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tungstenite::Error::Io(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            )
+    )
+}
+
+fn frame<S: Read + Write>(s: &mut WebSocket<S>) -> Result<Option<Vec<u8>>> {
+    match s.read() {
+        Ok(Message::Binary(data)) => Ok(Some(data.to_vec())),
+        Ok(Message::Ping(_) | Message::Pong(_)) => Ok(None),
+        Err(e) if temporary(&e) => Ok(None),
+        _ => Err(Error::CodeUnavailable),
+    }
+}
+
+pub struct Wire(WebSocket<MaybeTlsStream<TcpStream>>);
+
+impl Wire {
+    fn tcp(&self) -> Result<&TcpStream> {
+        match self.0.get_ref() {
+            MaybeTlsStream::Plain(s) => Ok(s),
+            MaybeTlsStream::Rustls(s) => Ok(&s.sock),
+            _ => Err(Error::Meeting),
+        }
+    }
+
+    /// Register one side of a bilateral `KIND_DATA` channel (`LNR1`).
+    pub fn register_data(
+        endpoint: &str,
+        app_domain: [u8; 8],
+        offerer: bool,
+        room: &[u8; 32],
+    ) -> Result<Self> {
+        let reg = Registration {
+            kind: KIND_DATA,
+            role: if offerer { ROLE_OFFERER } else { ROLE_JOINER },
+            purpose: 0,
+            app_domain,
+            room: *room,
+        };
+        let mut connection = Self::open_raw(endpoint, &reg.encode()?)?;
+        if connection.next::<1>(Duration::from_secs(6))? != [1] {
+            return Err(Error::CodeUnavailable);
+        }
+        Ok(connection)
+    }
+
+    /// Register an offerer or joiner on a fixed 2-digit rendezvous room (`LNR1`).
+    pub fn register_rendezvous(
+        endpoint: &str,
+        app_domain: [u8; 8],
+        purpose: u8,
+        offerer: bool,
+        code: &[u8; CODE],
+    ) -> Result<Self> {
+        let reg = Registration {
+            kind: KIND_RENDEZVOUS,
+            role: if offerer { ROLE_OFFERER } else { ROLE_JOINER },
+            purpose,
+            app_domain,
+            room: join_room(code)?,
+        };
+        let mut connection = Self::open_raw(endpoint, &reg.encode()?)?;
+        if connection.next::<1>(Duration::from_secs(6))? != [1] {
+            return Err(Error::CodeUnavailable);
+        }
+        Ok(connection)
+    }
+
+    /// Reserve an unoccupied 2-digit public selector matching `policy` inside
+    /// `(app_domain, purpose)` before displaying the join code. Secret digits
+    /// never cross the registration boundary.
+    pub fn reserve(
+        endpoint: &str,
+        app_domain: [u8; 8],
+        purpose: u8,
+        policy: SelectorPolicy,
+        code: &mut [u8; CODE],
+    ) -> Result<Self> {
+        let reg = Registration {
+            kind: KIND_RENDEZVOUS,
+            role: ROLE_RESERVE,
+            purpose,
+            app_domain,
+            room: reserve_room(code, policy)?,
+        };
+        let mut connection = Self::open_raw(endpoint, &reg.encode()?)?;
+        let [result, a, b] = connection.next::<3>(Duration::from_secs(6))?;
+        if result == 0 {
+            return Err(Error::Capacity);
+        }
+        if result != 1 || !policy.matches(a, b) {
+            return Err(Error::Packet);
+        }
+        code[..2].copy_from_slice(&[a, b]);
+        Ok(connection)
+    }
+
+    /// Open a `/v1/meet` WebSocket connection and send an arbitrary initial
+    /// binary frame (used by high-level registration methods and conformance
+    /// tests).
+    pub fn open_raw(endpoint: &str, initial_frame: &[u8]) -> Result<Self> {
+        validate_endpoint(endpoint)?;
+        let (addr, scheme) = if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+            (addr, "ws")
+        } else {
+            let addr = (endpoint, 443)
+                .to_socket_addrs()
+                .map_err(|_| Error::Meeting)?
+                // Select a single routable address in resolver order. A UDP
+                // connect checks the local route without sending any bytes.
+                .find(|addr| {
+                    let any = if addr.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    };
+                    UdpSocket::bind(any).and_then(|s| s.connect(addr)).is_ok()
+                })
+                .ok_or(Error::Meeting)?;
+            (addr, "wss")
+        };
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(7))
+            .map_err(|_| Error::Meeting)?;
+        tcp.set_nodelay(true)?;
+        tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::Meeting)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let (ws, _) = tungstenite::client_tls_with_config(
+            format!("{scheme}://{endpoint}{PATH}"),
+            tcp,
+            Some(config()),
+            Some(tungstenite::Connector::Rustls(Arc::new(tls))),
+        )
+        .map_err(|_| Error::Meeting)?;
+        let mut connection = Self(ws);
+        connection.send(initial_frame.to_vec())?;
+        Ok(connection)
+    }
+
+    pub fn send(&mut self, data: Vec<u8>) -> Result<()> {
+        self.0
+            .send(Message::Binary(data.into()))
+            .map_err(|_| Error::CodeUnavailable)
+    }
+
+    pub fn next<const N: usize>(&mut self, timeout: Duration) -> Result<[u8; N]> {
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::CodeUnavailable);
+            }
+            self.tcp()?.set_read_timeout(Some(left))?;
+            if let Some(bytes) = frame(&mut self.0)? {
+                return bytes.try_into().map_err(|_| Error::Packet);
+            }
+        }
+    }
+
+    pub fn next_vec(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let until = Instant::now() + timeout;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::CodeUnavailable);
+            }
+            self.tcp()?.set_read_timeout(Some(left))?;
+            if let Some(bytes) = frame(&mut self.0)? {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    pub fn matched(&mut self, end: Instant, stop: &AtomicBool) -> Result<()> {
+        self.tcp()?
+            .set_read_timeout(Some(Duration::from_millis(300)))?;
+        let mut ping = Instant::now();
+        while !stop.load(Ordering::Acquire) && Instant::now() < end {
+            if let Some(bytes) = frame(&mut self.0)? {
+                return if bytes == [2] {
+                    Ok(())
+                } else {
+                    Err(Error::Packet)
+                };
+            }
+            if ping.elapsed() >= Duration::from_secs(20) {
+                self.0
+                    .send(Message::Ping(Default::default()))
+                    .map_err(|_| Error::Meeting)?;
+                ping = Instant::now();
+            }
+        }
+        Err(Error::CodeExpired)
+    }
+
+    pub fn read_data(&mut self) -> Result<Option<Vec<u8>>> {
+        frame(&mut self.0)
+    }
+
+    pub fn fast(&self) -> Result<()> {
+        self.tcp()?
+            .set_read_timeout(Some(Duration::from_millis(12)))?;
+        Ok(())
+    }
+}
+
+struct MeetingUpgrade;
+
+impl Callback for MeetingUpgrade {
+    fn on_request(
+        self,
+        req: &Request,
+        reply: Response,
+    ) -> std::result::Result<Response, ErrorResponse> {
+        if req.uri().path_and_query().map(|u| u.as_str()) != Some(PATH)
+            || req.headers().contains_key("origin")
+        {
+            let mut error = ErrorResponse::new(None);
+            *error.status_mut() = tungstenite::http::StatusCode::NOT_FOUND;
+            return Err(error);
+        }
+        Ok(reply)
+    }
+}
+
+/// Serve a local or self-hosted `/v1/meet` switch with the specified `Limits`.
+pub fn serve_with_limits(listener: TcpListener, limits: Limits, stop: &AtomicBool) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let switch = Switch::new(limits)?;
+            tokio::select! {
+                result = switch.serve(listener, None, crate::Fence::default()) => result,
+                () = async {
+                    while !stop.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                } => Ok(()),
+            }
+        })
+}
+
+/// LAN and managed listeners share registration, pairing, and limits.
+pub fn serve(listener: TcpListener, stop: &AtomicBool) -> Result<()> {
+    serve_with_limits(listener, Limits::default(), stop)
+}
+
+pub struct Server {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Server {
+    pub fn bind(address: SocketAddr) -> Result<Self> {
+        Self::bind_with_limits(address, Limits::default())
+    }
+
+    pub fn bind_with_limits(address: SocketAddr, limits: Limits) -> Result<Self> {
+        limits.check()?;
+        let listener = TcpListener::bind(address)?;
+        let address = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::Builder::new()
+            .name("leynet-meet".into())
+            .spawn(move || serve_with_limits(listener, limits, &flag))?;
+        Ok(Self {
+            address,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use leynet_core::config::app_domain_from_namespace;
+    use leynet_core::rendezvous::SelectorParity;
+
+    #[test]
+    fn concurrent_issuers_respect_policy_and_isolate_app_domains() -> Result<()> {
+        let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+        let ep = server.address().to_string();
+        let app_a = app_domain_from_namespace("app-a.example/v1");
+        let app_b = app_domain_from_namespace("app-b.example/v1");
+        let policy = SelectorPolicy::new(b'0', b'4', SelectorParity::Odd)?;
+
+        let mut clients = Vec::new();
+        let mut slots = std::collections::BTreeSet::new();
+        // 0..=4 tens with odd ones => exactly 25 slots.
+        for _ in 0..25 {
+            let mut code = *b"01123456";
+            clients.push(Wire::reserve(&ep, app_a, 0, policy, &mut code)?);
+            assert_eq!(&code[2..], b"123456");
+            assert!(policy.matches(code[0], code[1]));
+            assert!(slots.insert((code[0], code[1])));
+        }
+        let mut extra = *b"01123456";
+        assert!(matches!(
+            Wire::reserve(&ep, app_a, 0, policy, &mut extra),
+            Err(Error::Capacity)
+        ));
+
+        // Different app_domain on the same switch has its own fresh 25-slot pool.
+        let mut other_app_code = *b"01999999";
+        let _other = Wire::reserve(&ep, app_b, 0, policy, &mut other_app_code)?;
+        assert_eq!(&other_app_code[..2], b"01");
+
+        // Different purpose under app_a also has its own fresh pool.
+        let mut other_purpose_code = *b"01888888";
+        let _other_p = Wire::reserve(&ep, app_a, 1, policy, &mut other_purpose_code)?;
+        assert_eq!(&other_purpose_code[..2], b"01");
+        Ok(())
+    }
+}

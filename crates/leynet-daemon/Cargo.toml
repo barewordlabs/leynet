@@ -1,0 +1,43 @@
+[package]
+name = "leynet-daemon"
+description = "PostgreSQL-leased HA owner/relay daemon (leynetd) and standalone /v1/meet switch (leynet-meet)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-daemon"
+readme = "README.md"
+keywords = ["p2p", "mesh", "relay", "daemon", "websocket"]
+categories = ["network-programming", "command-line-utilities"]
+publish.workspace = true
+
+[dependencies]
+chacha20poly1305.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+leynet-core = { workspace = true, features = ["serde", "channel", "psk-rpc"] }
+leynet-host = { workspace = true, features = ["resident", "psk-gateway"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "io-util"] }
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[[bin]]
+name = "leynet-meet"
+path = "src/bin/leynet-meet.rs"
+
+[[bin]]
+name = "leynetd"
+path = "src/bin/leynetd/main.rs"

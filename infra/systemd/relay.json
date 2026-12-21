@@ -1,0 +1,28 @@
+{
+  "cluster": "meet-us",
+  "health": "127.0.0.1:9401",
+  "run_dir": "/run/leynet-relay",
+  "database": {
+    "host": "postgres.example.org",
+    "port": 5432,
+    "user": "leynet_relay",
+    "name": "leynet",
+    "password_file": "/etc/leynet/relay/postgres.password"
+  },
+  "service": {
+    "role": "relay",
+    "listen": "0.0.0.0:8443",
+    "tls": {
+      "certificate": "/etc/leynet/relay/fullchain.pem",
+      "private_key": "/etc/leynet/relay/private.pem"
+    },
+    "limits": {
+      "connections": 4096,
+      "handshakes": 128,
+      "per_source": 128,
+      "offers_per_source": 8,
+      "attempts_per_minute": 480,
+      "bytes_per_second": 4194304
+    }
+  }
+}
