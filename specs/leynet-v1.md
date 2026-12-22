@@ -633,3 +633,23 @@ after replacing durable voter files.
 - `Configuration`, `Entropy`, `Authentication`, `Packet`
 - `Unavailable`, `ServiceHandshake`, `ServiceReply`, `ServiceUnavailable`
 - `NoRoute`, `Capacity`, `Denied`, `State`, `Interface`, `Io` *(when `std::io` enabled)*
+
+### Optional local managed-pair restrictions
+
+Restricted peers retain the v1 encodings. The only accepted member roster
+is a single byte `02` (Packets) with no additional keys. A broader or changed
+grant withdraws the member lease. Control traffic for authentication,
+roster renewal, NAT traversal and heartbeats remains available independently
+of IP permission. No service request, Ethernet frame or nested forwarding
+record is accepted. Only explicitly authorized LNC1 scopes are available.
+
+Direct-only IP requires the live authenticated UDP shortcut. A candidate or
+WebSocket registration cannot activate it. The host excludes relayed IP at
+selection, queue admission, WebSocket send and authenticated receive.
+After direct loss a direct-only worker requires replacement for further IP.
+`Host::direct_ready` reports current eligibility. `Host::carrier_bytes`
+reports cumulative IP payload octets since worker start, by UDP or switched
+carrier and direction. Transmission counts successful socket writes, excluding
+queue admission. Reception counts authenticated policy-accepted IP frames
+before local sink processing. Neither counter proves remote application
+delivery. Subtract snapshots of the same worker to classify a transfer.

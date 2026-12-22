@@ -236,3 +236,34 @@ Its public fields are `peer` and `app_secret`.
    lease expiry, stale owner fencing and interrupted `move-owner` recovery
    with the deployed schema and restricted service logins. Plain Cargo test
    runs leave these tests ignored until the script provisions the database.
+
+## Single-peer managed hosts
+
+A host using `HostConfig.network = Some(Arc<dyn NetworkIo>)` delegates all
+managed network operations to that generation, including reservation,
+invitation claims and retries, WebSocket reconnects, route checks, STUN
+resolution, LAN hints and the UDP data socket. The embedding platform must
+scope DNS and bind sockets before connect or send. It must permanently
+invalidate the generation on interface change, stop its host and discard
+callbacks from that generation. No system resolver, unbound socket or
+implicit local server substitutes for a failed scoped operation. TLS still
+verifies the original hostname. The switch address syntax is unchanged.
+
+`HostConfig.policy` defaults to `HostPolicy::Standard`. Restricted hosts
+use an isolated managed profile with one `Access::Packets` contact and no
+gateway, packet device, LAN server or forwarding role. Start a new host
+from the protected profiles and identity for each change of authority.
+
+* `Setup { scope }` permits a single enrollment into an empty profile and
+  only the specified application scope. Its packet contact grants no live
+  IP access. An owner must request `Access::Packets` for the invitation.
+* `Verifying { peer, direct_only, scope }` pins the complete public key and
+  permits IP plus the specified scope for a caller-bounded check.
+* `Packets { peer, direct_only }` pins the complete public key and permits
+  only IP. All three modes deny Ethernet and general services. The embedder
+  enforces IP flow restrictions and authorization deadlines.
+
+Open a scoped handle after authentication. Revocation closes the restricted
+grant for this worker. Drop outstanding inboxes and handles on revocation,
+session loss or shutdown. A meeting reset after pairing ends a temporary
+worker. The permanent packet host can reconnect without acquiring new grants.

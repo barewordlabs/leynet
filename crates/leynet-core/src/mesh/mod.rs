@@ -422,6 +422,18 @@ impl Mesh {
         Ok(())
     }
 
+    /// True only while the pinned pair has a live, authorized UDP shortcut.
+    pub fn pair_direct_ready(&self, now: Instant) -> bool {
+        self.policy != HostPolicy::Standard
+            && self.policy.permits_ip(true)
+            && self.directory.authorized(now)
+            && self
+                .peers
+                .values()
+                .next()
+                .is_some_and(|p| p.use_direct(now))
+    }
+
     pub const fn id(&self) -> Id {
         self.identity.id
     }
@@ -987,7 +999,8 @@ impl Mesh {
         }
         if self.policy != HostPolicy::Standard
             && (matches!(kind, FORWARD | RELAY | ETHERNET | REQUEST | RESPONSE)
-                || (kind == IP && !self.policy.permits_ip(direct)))
+                || (kind == IP
+                    && (!self.policy.permits_ip(direct) || (direct && !entry.use_direct(now)))))
         {
             return Err(Error::Denied);
         }

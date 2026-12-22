@@ -167,6 +167,15 @@ fn local_discovery_respects_custom_address_plan_and_never_persists_sightings() {
 
 #[test]
 fn managed_paths_authenticate_before_upgrade_and_survive_independent_outages() {
+    exercise_paths(false);
+}
+
+#[test]
+fn direct_only_pair_requires_confirmed_udp_and_never_falls_back() {
+    exercise_paths(true);
+}
+
+fn exercise_paths(direct_only: bool) {
     let custom_ports = PortPlan {
         mesh_udp: 49100,
         switch_ws: 49102,
@@ -193,8 +202,10 @@ fn managed_paths_authenticate_before_upgrade_and_survive_independent_outages() {
         via: None,
         meet: None,
         automatic: false,
-        access: Access::default(),
+        access: Access::Packets,
     };
+    let left_key = left.public_key();
+    let right_key = right.public_key();
     let a = contact(&left);
     let b = contact(&right);
     let mut owner = Mesh::new(left, vec![b], cfg.clone()).unwrap();
@@ -209,6 +220,29 @@ fn managed_paths_authenticate_before_upgrade_and_survive_independent_outages() {
     .unwrap();
     owner.set_managed_owner().unwrap();
     member.set_managed_member(owner.id()).unwrap();
+    if direct_only {
+        owner
+            .restrict_pair(super::HostPolicy::Packets {
+                peer: right_key,
+                direct_only,
+            })
+            .unwrap();
+        member
+            .restrict_pair(super::HostPolicy::Packets {
+                peer: left_key,
+                direct_only,
+            })
+            .unwrap();
+        let mut expanded = vec![2, 2];
+        expanded.extend_from_slice(&[23; 32]);
+        assert!(
+            member
+                .roster(owner.id(), &expanded, Instant::now())
+                .is_err()
+        );
+        assert!(member.roster(owner.id(), &[0], Instant::now()).is_err());
+        assert_eq!(member.status(Instant::now()).len(), 1);
+    }
     owner.set_udp_hints([192, 168, 1, 9, 32, 0, 11, 12, 13, 14, 42, 0]);
     member.set_udp_hints([0, 0, 0, 0, 0, 0, 21, 22, 23, 24, 52, 0]);
     let start = Instant::now();
@@ -250,6 +284,25 @@ fn managed_paths_authenticate_before_upgrade_and_survive_independent_outages() {
         let peer = &from.status(when)[0];
         assert!(peer.online);
         assert_eq!(peer.relayed, via == marker);
+        if direct_only {
+            let mut frame = vec![0; 20];
+            frame[0] = 0x45;
+            frame[2..4].copy_from_slice(&20u16.to_be_bytes());
+            frame[12..16].copy_from_slice(&custom_plan.ipv4_of(from.id()).octets());
+            frame[16..20].copy_from_slice(&custom_plan.ipv4_of(to.id()).octets());
+            assert_eq!(from.pair_direct_ready(when), via != marker);
+            let packets = from.transmit(Layer::Ip, &frame, when);
+            if via == marker {
+                assert!(packets.is_empty());
+            } else {
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].0, via);
+                assert!(
+                    matches!(to.receive(address,&packets[0].1,when),Ok(Action::Frame(Layer::Ip,x)) if x == frame)
+                );
+            }
+            return;
+        }
         let mut frame = custom_plan.mac_of(to.id()).to_vec();
         frame.extend(custom_plan.mac_of(from.id()));
         frame.extend([0x88, 0xb5]);

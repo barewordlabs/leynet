@@ -506,11 +506,7 @@ impl Host {
 
     /// True only for an authorized, live direct path to a pinned IP peer.
     pub fn direct_ready(&self) -> Result<bool> {
-        let peers = self.running.as_ref().ok_or(Error::State)?.status()?.0;
-        Ok(matches!(
-            self.config.policy,
-            HostPolicy::Packets { .. } | HostPolicy::Verifying { .. }
-        ) && matches!(peers.as_slice(), [p] if p.online && !p.relayed && p.access == Access::Packets))
+        self.running.as_ref().ok_or(Error::State)?.direct_ready()
     }
 
     pub fn stop(&mut self) {

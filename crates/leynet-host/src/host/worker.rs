@@ -49,7 +49,7 @@ pub struct ChannelHandle {
     scope: AppScope,
     path_revision: u64,
     rx: mpsc::Receiver<ChannelInbound>,
-    core: Arc<Mutex<Core>>,
+    core: std::sync::Weak<Mutex<Core>>,
 }
 
 impl ChannelHandle {
@@ -70,7 +70,8 @@ impl ChannelHandle {
     }
 
     pub fn send_frame(&self, frame: &[u8]) -> Result<()> {
-        let mut core = self.core.lock().map_err(|_| Error::State)?;
+        let handle = self.core.upgrade().ok_or(Error::State)?;
+        let mut core = handle.lock().map_err(|_| Error::State)?;
         if !core.authorized() || core.node.peer_path_revision(self.peer) != Some(self.path_revision)
         {
             return Err(Error::State);
@@ -86,8 +87,11 @@ impl ChannelHandle {
         timeout: Duration,
     ) -> std::result::Result<ChannelInbound, mpsc::RecvTimeoutError> {
         let event = self.rx.recv_timeout(timeout)?;
-        let core = self
+        let handle = self
             .core
+            .upgrade()
+            .ok_or(mpsc::RecvTimeoutError::Disconnected)?;
+        let core = handle
             .lock()
             .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
         if !core.authorized()
@@ -103,7 +107,9 @@ impl ChannelHandle {
 
 impl Drop for ChannelHandle {
     fn drop(&mut self) {
-        if let Ok(mut core) = self.core.lock() {
+        if let Some(handle) = self.core.upgrade()
+            && let Ok(mut core) = handle.lock()
+        {
             core.channel_inboxes.remove(&(self.peer, self.scope));
         }
     }
@@ -237,6 +243,8 @@ impl Gateway {
 struct Core {
     stop: Arc<AtomicBool>,
     policy: HostPolicy,
+    direct_established: bool,
+    direct_lost: bool,
     network: Network,
     bytes: CarrierBytes,
     node: Mesh,
@@ -258,6 +266,18 @@ struct Core {
 }
 
 impl Core {
+    // Once a direct-only session loses its path, a fresh worker is required.
+    // Keep counters available to the caller after the cutoff.
+    fn observe_direct(&mut self, now: Instant) -> bool {
+        let ready = self.node.pair_direct_ready(now);
+        if !self.policy.permits_ip(false) && self.direct_established && !ready {
+            self.direct_lost = true;
+            self.inbound.clear();
+        }
+        self.direct_established |= ready;
+        ready && !self.direct_lost
+    }
+
     fn check_scope(&self, scope: AppScope) -> Result<()> {
         if !self.policy.permits_scope(scope)
             || self
@@ -305,7 +325,11 @@ impl Core {
         {
             return Err(Error::Denied);
         }
-        let packets = self.node.transmit(layer, packet, Instant::now());
+        let now = Instant::now();
+        if !self.policy.permits_ip(false) && !self.observe_direct(now) {
+            return Err(Error::NoRoute);
+        }
+        let packets = self.node.transmit(layer, packet, now);
         if packets.is_empty() {
             self.errors = self.errors.saturating_add(1);
             return Err(Error::NoRoute);
@@ -343,7 +367,7 @@ impl Core {
                 }
                 if layer == Layer::Ip {
                     let direct = self.channels.is_none() || from != self.switch_marker;
-                    if !self.policy.permits_ip(direct) {
+                    if !self.policy.permits_ip(direct) || self.direct_lost {
                         return Err(Error::Denied);
                     }
                     let counter = if direct {
@@ -543,6 +567,8 @@ impl Worker {
 
         let core = Arc::new(Mutex::new(Core {
             policy: config.policy,
+            direct_established: false,
+            direct_lost: false,
             network,
             stop: stop.clone(),
             bytes: CarrierBytes::default(),
@@ -582,6 +608,17 @@ impl Worker {
                                 let Ok(mut core) = thread_core.lock() else {
                                     break;
                                 };
+                                if core.node.peer_path_revision(id).is_some_and(|n| n > 0)
+                                    && matches!(
+                                        core.policy,
+                                        HostPolicy::Setup { .. } | HostPolicy::Verifying { .. }
+                                    )
+                                {
+                                    cancel.store(true, Ordering::Release);
+                                    core.channel_inboxes.clear();
+                                    core.channels = None;
+                                    break;
+                                }
                                 core.node.reset_peer_path(id);
                                 let Core {
                                     node,
@@ -610,6 +647,7 @@ impl Worker {
                                     break;
                                 };
                                 core.node.set_udp_hints(hints);
+                                core.observe_direct(Instant::now());
                                 due = Instant::now();
                                 continue;
                             }
@@ -637,6 +675,7 @@ impl Worker {
                         break;
                     }
                     let now = Instant::now();
+                    core.observe_direct(now);
                     match received {
                         Ok((n, from)) => {
                             #[cfg(feature = "psk-gateway")]
@@ -713,6 +752,10 @@ impl Worker {
         Ok(core)
     }
 
+    pub fn direct_ready(&self) -> Result<bool> {
+        Ok(self.core()?.observe_direct(Instant::now()))
+    }
+
     pub fn carrier_bytes(&self) -> Result<CarrierBytes> {
         let core = self.core()?;
         let mut bytes = core.bytes;
@@ -766,6 +809,11 @@ impl Worker {
                 if !core.node.is_managed() {
                     peer.relayed = true;
                 }
+            }
+        }
+        if core.direct_lost {
+            for peer in &mut peers {
+                peer.online = false;
             }
         }
         Ok((peers, core.node.forwarded, core.errors))
@@ -954,7 +1002,7 @@ impl Worker {
             scope,
             path_revision,
             rx,
-            core: Arc::clone(&self.core),
+            core: Arc::downgrade(&self.core),
         })
     }
 

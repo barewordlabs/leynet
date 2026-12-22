@@ -400,6 +400,11 @@ fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device
         Ok((got.as_slice() == [pkt.clone()]).then_some(()))
     })?;
 
+    assert_eq!(host_a.carrier_bytes()?.direct_tx, pkt.len() as u64);
+    assert_eq!(host_b.carrier_bytes()?.direct_rx, pkt.len() as u64);
+    assert_eq!(host_a.carrier_bytes()?.relay_tx, 0);
+    assert_eq!(host_b.carrier_bytes()?.relay_rx, 0);
+
     // Verify LNC1 ChannelHandle roundtrip with custom open AppScope(77).
     let scope = AppScope::from_wire_tag(77)?;
     let handle_a = host_a.open_channel(id_b.id, scope)?;
@@ -553,5 +558,211 @@ fn in_process_psk_service_channel_and_managed_grant_work_end_to_end() -> Result<
     assert_eq!(reply, b"ok-service");
 
     responder_thread.join().map_err(|_| Error::State)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ScopedNetwork {
+    invalid: std::sync::atomic::AtomicBool,
+    calls: Mutex<Vec<String>>,
+}
+
+impl leynet_host::NetworkIo for ScopedNetwork {
+    fn valid(&self) -> bool {
+        !self.invalid.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        self.calls.lock().unwrap().push(format!("resolve {host}"));
+        Ok(vec![([127, 0, 0, 1], port).into()])
+    }
+    fn bind_udp(&self, local: std::net::SocketAddr) -> std::io::Result<UdpSocket> {
+        self.calls.lock().unwrap().push("udp".into());
+        UdpSocket::bind(local)
+    }
+    fn connect_tcp(
+        &self,
+        addr: std::net::SocketAddr,
+        timeout: Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        self.calls.lock().unwrap().push("tcp".into());
+        if addr.port() == 443 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        std::net::TcpStream::connect_timeout(&addr, timeout)
+    }
+    fn local_ipv4(&self) -> Option<Ipv4Addr> {
+        self.calls.lock().unwrap().push("hint".into());
+        None
+    }
+}
+
+#[test]
+fn managed_pair_isolates_setup_verification_and_packet_carriers() -> Result<()> {
+    use leynet_host::{CarrierBytes, HostPolicy};
+    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+    let ep = server.address().to_string();
+    let network = Arc::new(ScopedNetwork::default());
+    let scope = AppScope::from_wire_tag(78)?;
+    let other = AppScope::from_wire_tag(79)?;
+    let cfg = HostConfig {
+        policy: HostPolicy::Setup { scope },
+        network: Some(network.clone()),
+        stun: Some("stun.invalid:3478".into()),
+        ..Default::default()
+    };
+    let mut owner = Host::with_config([141; 32], vec![], cfg.clone())?;
+    let offer = |owner: &mut Host, endpoint: String| {
+        owner.create_managed_network(
+            "Pair".into(),
+            endpoint,
+            Access::Packets,
+            PURPOSE_NETWORK,
+            SelectorPolicy::unrestricted(),
+            |_| Ok(()),
+        )
+    };
+    assert!(offer(&mut owner, "switch.invalid".into()).is_err());
+    assert_eq!(
+        network.calls.lock().unwrap().as_slice(),
+        ["resolve switch.invalid", "udp", "tcp"]
+    );
+    let (_, code) = offer(&mut owner, ep.clone())?;
+    let (mut member, member_profiles) = enroll_member(&mut owner, &ep, code, 142, cfg.clone())?;
+    let owner_profiles = owner.profiles().clone();
+    let owner_key = owner.identity()?.public_key();
+    let member_key = member.identity()?.public_key();
+    let owner_id = owner.local_id()?;
+    let member_id = member.local_id()?;
+    let connect = |a: &mut Host, b: &mut Host| -> Result<()> {
+        a.start(Options::default())?;
+        b.start(Options::default())?;
+        poll(|| Ok((a.snapshot()?.peers[0].online && b.snapshot()?.peers[0].online).then_some(())))
+    };
+    assert!(
+        owner
+            .issue_member_invite(
+                Access::Packets,
+                PURPOSE_NETWORK,
+                SelectorPolicy::unrestricted()
+            )
+            .is_err()
+    );
+    assert!(
+        owner
+            .start(Options {
+                relay: true,
+                ..Default::default()
+            })
+            .is_err()
+    );
+    connect(&mut owner, &mut member)?;
+    assert_ne!(
+        owner.snapshot()?.options.unwrap().port,
+        member.snapshot()?.options.unwrap().port
+    );
+    {
+        let calls = network.calls.lock().unwrap();
+        for (what, expected) in [
+            ("tcp", 5),
+            ("udp", 3),
+            ("hint", 2),
+            ("resolve stun.invalid", 2),
+        ] {
+            assert!(
+                calls.iter().filter(|v| v.as_str() == what).count() >= expected,
+                "{calls:?}"
+            );
+        }
+    }
+    for (sender, receiver) in [(&owner, &member), (&member, &owner)] {
+        let id = receiver.local_id()?;
+        assert!(sender.grant_app_scope(id, other).is_err());
+        assert!(sender.open_channel(id, other).is_err());
+        assert!(sender.open_channel_inbox(id, other).is_err());
+        assert!(sender.attach_ip(|_| true).is_err());
+        assert!(
+            sender
+                .inject(Layer::Ip, &ip_packet(sender, receiver)?)
+                .is_err()
+        );
+        #[cfg(feature = "psk-gateway")]
+        assert!(sender.attach_local_service(id, None).is_err());
+    }
+    let a = owner.open_channel(member_id, scope)?;
+    let b = member.open_channel(owner_id, scope)?;
+    a.send_frame(b"offer")?;
+    assert!(
+        matches!(b.recv_timeout(Duration::from_secs(3)),Ok(ChannelInbound::Frame { body,.. }) if body == b"offer")
+    );
+    assert_eq!(owner.carrier_bytes()?, CarrierBytes::default());
+    member.revoke_app_scope(owner_id, scope)?;
+    assert!(b.send_frame(b"closed").is_err());
+    assert!(member.grant_app_scope(owner_id, scope).is_err());
+    owner.stop();
+    assert!(a.send_frame(b"stale").is_err());
+    member.stop();
+    let packets = |peer, direct_only| HostConfig {
+        policy: HostPolicy::Packets { peer, direct_only },
+        ..cfg.clone()
+    };
+    let mut wrong = Host::restore([141; 32], owner_profiles.clone(), packets([7; 32], false))?;
+    assert!(wrong.start(Options::default()).is_err());
+    let mut owner = Host::restore(
+        [141; 32],
+        owner_profiles.clone(),
+        HostConfig {
+            policy: HostPolicy::Verifying {
+                peer: member_key,
+                direct_only: false,
+                scope,
+            },
+            ..cfg.clone()
+        },
+    )?;
+    let mut member = Host::restore(
+        [142; 32],
+        member_profiles.clone(),
+        packets(owner_key, false),
+    )?;
+    connect(&mut owner, &mut member)?;
+    assert!(!owner.direct_ready()?);
+    assert!(owner.grant_app_scope(member_id, scope).is_ok());
+    assert!(owner.grant_app_scope(member_id, other).is_err());
+    assert!(member.open_channel(owner_id, scope).is_err());
+    let packet = ip_packet(&owner, &member)?;
+    owner.inject(Layer::Ip, &packet)?;
+    assert_eq!(poll(|| member.read())?, (Layer::Ip, packet.clone()));
+    assert_eq!(
+        owner.carrier_bytes()?,
+        CarrierBytes {
+            relay_tx: 1280,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        member.carrier_bytes()?,
+        CarrierBytes {
+            relay_rx: 1280,
+            ..Default::default()
+        }
+    );
+    owner.stop();
+    member.stop();
+    let mut owner = Host::restore([141; 32], owner_profiles, packets(member_key, true))?;
+    let mut member = Host::restore([142; 32], member_profiles, packets(owner_key, false))?;
+    connect(&mut owner, &mut member)?;
+    assert!(!owner.direct_ready()?);
+    assert!(owner.inject(Layer::Ip, &packet).is_err());
+    let before = owner.snapshot()?.dropped;
+    member.inject(Layer::Ip, &ip_packet(&member, &owner)?)?;
+    poll(|| Ok((owner.snapshot()?.dropped > before).then_some(())))?;
+    assert_eq!(owner.read()?, None);
+    assert_eq!(owner.carrier_bytes()?, CarrierBytes::default());
+    assert_eq!(member.carrier_bytes()?.relay_tx, 1280);
+    network
+        .invalid
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(member.inject(Layer::Ip, &packet).is_err());
+    assert!(owner.direct_ready().is_err());
     Ok(())
 }
