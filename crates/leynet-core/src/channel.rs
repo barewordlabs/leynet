@@ -1080,7 +1080,9 @@ impl ChannelSession {
         if frame.ack_seq > self.highest_sent_seq {
             return Err(Error::Packet);
         }
-        if !frame.payload.len().is_multiple_of(8) || frame.payload.len() > usize::from(MAX_WINDOW) / 8 {
+        if !frame.payload.len().is_multiple_of(8)
+            || frame.payload.len() > usize::from(MAX_WINDOW) / 8
+        {
             return Err(Error::Packet);
         }
         let mut sacked = Vec::new();

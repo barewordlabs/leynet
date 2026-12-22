@@ -18,47 +18,65 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Use [LeyNet::recovery] for durable jobs and [Builder::transport] to
-//! augment managed routes. [Host] exposes the lower-level packet runtime.
+//! # Two layers
+//!
+//! **The application layer** is [LeyNet] and everything reached from it:
+//! [Peer], [MessageChannel], [Listener], [ServiceClient], [GroupChannel],
+//! [Broadcast], file transfers and [Recovery]. It stores the roster, reconnects,
+//! paces traffic and survives restarts. New code should start here.
+//!
+//! **The packet layer** is [Host]. It moves IP, Ethernet and raw `LNC1` frames
+//! and leaves storage, policy and retries to the caller. Use it to build a VPN,
+//! a daemon or another application layer. [Host] and [LeyNet] speak the same
+//! protocol, so the two can share a network.
+//!
+//! Use [Builder::transport] to add a carrier of your own to a [LeyNet].
 
-pub use application::{
-    ConnectionState, Connectivity, Inventory, NetworkConditions, Operation, PeerLimits, Problem,
-    RecoveryBook, RecoveryOutcome, RecoveryResult, RecoveryWatch, ResourceKind, ResourceUse, Retry,
-    Unresolved, WorkDetails, WorkItem, WorkState, WriterStatus,
-};
-pub use leynet_core::mesh::Interests;
 mod application;
-#[cfg(feature = "simulation")]
-pub use application::simulation;
-mod multipath;
-pub use multipath::{
-    Measurement, Multipath, PathPolicy, PathPreferences, PathQuality, PathStats, PathUsage,
-    PreferResponsive,
-};
 mod messages;
+mod multipath;
+mod network;
 mod rpc;
 mod transfer;
-pub use application::{
-    Broadcast, BroadcastClient, Builder, ChannelBuilder, ChannelKind, DEFAULT_RECEIPT_DEPTH,
-    Delivery, DeploymentProfile, Diagnostics, DiscoveryProvider, Enrollment, FileStorage,
-    FlowLimits, FlowSample, GroupChannel, GroupJob, GroupReceipt, IdentityProvider, LeyNet,
-    Listener, MemoryStorage, Nearby, NearbyDevice, NetworkEvent, Observation, Ordered, PairCode,
-    PayloadStore, Peer, PendingApproval, Policy, Pressure, Priority, Publication, Recovery,
-    Reliable, ResourceBudget, Scheduler, Storage, TrustRequest, Trustees, Unreliable,
-};
-pub use messages::{ChannelState, ChannelStats, MAX_MESSAGE, Message, MessageChannel, Receipt};
-pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener};
-pub use transfer::{TransferControl, TransferJob, TransferProgress, TransferReceipt};
+
 pub mod fence;
 pub mod host;
 pub mod invite;
 pub mod meeting;
-mod network;
-pub use network::NetworkIo;
 pub mod platform;
 pub mod profiles;
-pub use profiles::{KeyStore, MAX_NETWORKS, check_key_store};
 
+// Shared by both layers.
+pub use leynet_core::mesh::Interests;
+#[cfg(feature = "psk-gateway")]
+pub use leynet_core::psk_rpc;
+pub use leynet_core::{
+    Error, Result, channel, compat, config, identity, join, mesh, rendezvous, stream_carrier, stun,
+};
+
+// The application layer.
+#[cfg(feature = "simulation")]
+pub use application::simulation;
+pub use application::{
+    Broadcast, BroadcastClient, Builder, ChannelBuilder, ChannelKind, ConnectionState,
+    Connectivity, DEFAULT_RECEIPT_DEPTH, Delivery, DeploymentProfile, Diagnostics,
+    DiscoveryProvider, Enrollment, FileStorage, FlowLimits, FlowSample, GroupChannel, GroupJob,
+    GroupReceipt, IdentityProvider, Inventory, LeyNet, Listener, MemoryStorage, Nearby,
+    NearbyDevice, NetworkConditions, NetworkEvent, Observation, Operation, Ordered, PairCode,
+    PayloadStore, Peer, PeerLimits, PendingApproval, Policy, Pressure, Priority, Problem,
+    Publication, Recovery, RecoveryBook, RecoveryOutcome, RecoveryResult, RecoveryWatch, Reliable,
+    ResourceBudget, ResourceKind, ResourceUse, Retry, Scheduler, Storage, TrustRequest, Trustees,
+    Unreliable, Unresolved, WorkDetails, WorkItem, WorkState, WriterStatus,
+};
+pub use messages::{ChannelState, ChannelStats, MAX_MESSAGE, Message, MessageChannel, Receipt};
+pub use multipath::{
+    Measurement, Multipath, PathPolicy, PathPreferences, PathQuality, PathStats, PathUsage,
+    PreferResponsive,
+};
+pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener};
+pub use transfer::{TransferControl, TransferJob, TransferProgress, TransferReceipt};
+
+// The packet layer.
 pub use fence::{Fence, LeaseStart};
 #[cfg(feature = "psk-gateway")]
 pub use host::direct_psk_exchange;
@@ -68,17 +86,16 @@ pub use host::{
     SavedDirectory, Snapshot,
 };
 pub use invite::{DEFAULT_INVITE_TTL, Invitation, InviteSpec, Pairing, claim_invite};
-#[cfg(feature = "psk-gateway")]
-pub use leynet_core::psk_rpc;
-pub use leynet_core::{
-    Error, Result, channel, compat, config, identity, join, mesh, rendezvous, stream_carrier, stun,
-};
+pub use network::NetworkIo;
 #[cfg(feature = "tun")]
 pub use platform::TunPacketDevice;
 pub use platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
 pub use platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
-pub use profiles::{Group, PROFILE_BYTES, Profiles, RESIDENT_BYTES, STORE_BYTES, lock_profiles};
+pub use profiles::{
+    Group, KeyStore, MAX_NETWORKS, PROFILE_BYTES, Profiles, RESIDENT_BYTES, STORE_BYTES,
+    check_key_store, lock_profiles,
+};
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
