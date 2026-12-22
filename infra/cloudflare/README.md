@@ -3,6 +3,12 @@
 The Worker forwards encrypted application traffic through a Durable Object
 (`LeyNetMeetingSwitch`). Each 8-byte `app_domain` has separate matching pools.
 
+Workers cannot answer on UDP, so this meeting point does not tell devices their
+public address. Without that, devices behind different routers stay on the
+relay. Set a STUN server that you trust on every device, with `HostConfig::stun`,
+the `stun` configuration field or `leynet create --stun` and `leynet join
+--stun`. That server sees the address of each device that asks.
+
 ## What the switch sees and retains
 
 - It reads registration fields, public selectors and frame headers, including

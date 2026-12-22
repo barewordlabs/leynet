@@ -8,9 +8,12 @@ group invitations (`LNJ1`), pluggable platform seams (`LocalIpProvider`,
 `PacketDevice`, `ServiceTransport`), and an in-process `/v1/meet`
 WebSocket `Switch` and `Server`.
 
-Start with `LeyNet::builder()` for persistent pairing, named reliable channels
-and request/reply services. The [application guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md)
-describes the receiving side, restart behavior and resource limits.
+The crate has two layers. `LeyNet` is the application layer: persistent
+pairing, named channels, services, files and recovery. New code should start
+there, with the [application guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md).
+`Host` is the packet layer below it. It moves IP, Ethernet and raw channel
+frames for VPNs and daemons and leaves storage and retries to the caller.
+
 Use `LeyNet::pressure` for aggregate queue, recovery and path usage.
 `LeyNet::account_peer` selects a confirmed device. `Broadcast::advance`
 changes a drained roster while preserving service on validation failure.
@@ -19,10 +22,8 @@ and [recovery actions](../../specs/application-api.md#find-and-reconcile-outstan
 
 Use `Peer::open_stream` for independently ordered streams and
 `Peer::send_file` with `Peer::receive_file` to transfer and resume files
-with a verified publication receipt. Both require Channel revision 2 or later.
-Revision 3 adds best-effort updates, pipelined writes and streaming service
-calls. Revision 4 adds independent flow control and reserved completion
-space for each call. Use `Builder::profile` to bound resource use,
+with a verified publication receipt. Use `MessageChannel::queue` to move many
+messages without a round trip for each. Use `Builder::profile` to bound resource use,
 `LeyNet::accept_with` for an asynchronous approval prompt, and
 `TransferJob` to resume a durable job. Use `LeyNet::listen` to accept from a set of enrolled IDs and
 `LeyNet::subscribe` for typed lifecycle changes.
@@ -61,15 +62,11 @@ profile jobs. For independently pinned carriers, `Multipath` ranks available lin
 
 ## Updating a host
 
-`Profiles::decode` accepts original contact arrays, legacy profile objects
-and format 1. Validate with the root key and mesh configuration before
-starting a host. A successful `Profiles::encode` emits format 1. Keep a
-protected backup if an older client still needs to open the store.
-For a network of upgraded peers, call `host.require_negotiation(true)?`
-while stopped to require authenticated agreement before data flows.
-See the selected revisions in peer status. The default also permits
-legacy v1 peers without an offer. The host re-exports `compat` for applications negotiating wire revisions
-on their own authenticated channel. See the
+`Profiles::decode` accepts format 1 and refuses anything else. Validate with the root key and mesh configuration before
+starting a host. Keep a
+protected backup before an upgrade.
+The host re-exports `compat` for applications that agree on their own versions
+over an authenticated channel. See the
 [compatibility contract](https://github.com/barewordlabs/leynet/blob/main/specs/compatibility.md).
 
 ## License

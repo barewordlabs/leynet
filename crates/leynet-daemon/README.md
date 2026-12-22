@@ -1,17 +1,20 @@
 # leynet-daemon
 
-Operational binaries for [LeyNet v1](https://github.com/barewordlabs/leynet):
+The programs of [LeyNet](https://github.com/barewordlabs/leynet):
 
+- **`leynet`** connects your own devices from a terminal. It pairs them, sends
+  files, shares TCP services and forwards ports.
 - **`leynetd`** — Standalone or highly available `owner` and `relay`
   daemon with monotonic lease fencing, zero-downtime `SIGHUP` TLS certificate
   reload (Unix), Prometheus `/metrics`, and private control channel. Never
   pulls `tun`.
 - **`leynet-meet`** — Standalone self-hosted `/v1/meet`
   WebSocket switch with native TLS termination, configurable rate/connection
-  limits, and graceful `SIGTERM` drain.
+  limits, and graceful `SIGTERM` drain. With `--stun-listen` it also tells
+  devices their public address, so that they can connect directly.
 
 Default builds use an exclusive local SAC live store. The optional `postgres`
-feature accepts the existing `database` configuration. The optional `raft`
+feature adds the `database` configuration. The optional `raft`
 feature adds Raft consensus with learner promotion, leadership transfer,
 encrypted exports, authenticated voter connections and a durable SAC journal
 per member. The Prost-only Raft dependency bundles `protoc`.
@@ -29,10 +32,6 @@ See [infra/README.md](https://github.com/barewordlabs/leynet/blob/main/infra/REA
 for deployment guides, PostgreSQL RLS schema, `systemd` / `launchd` units, and
 Prometheus alerts.
 
-## License
-
-MIT — see [LICENSE](https://github.com/barewordlabs/leynet/blob/main/LICENSE).
-
 ## Ordered topic service
 
 An owner with a fixed service-enabled roster can host one ordered topic.
@@ -46,16 +45,14 @@ independent of the voters. Set these fields in the owner service object.
   "role": "owner",
   "key_file": "/private/owner.key",
   "app_namespace": "com.example.workspace",
-  "require_negotiation": true,
   "broadcast": "changes"
 }
 ```
 
 Use the normal standalone, PostgreSQL or Raft deployment procedure. For
 Raft, provision identical owner keys and topic configuration on every
-upgraded voter. Seed from the same offline, unstarted SAC image. Only
-the leased leader serves the original owner identity. The first topic
-commit upgrades the sealed payload. Removing the topic configuration
+voter. Seed from the same offline, unstarted SAC image. Only
+the leased leader serves the original owner identity. Removing the topic configuration
 or changing its roster, name or namespace prevents serving that image.
 
 Clients use `owner.broadcast_client("changes").await?`. After a leadership
@@ -65,8 +62,12 @@ through the existing epoch and revision check. Ambiguous storage failure
 withdraws the grant. A new leader must restore committed state before
 serving requests. Local client jobs remain on their originating devices.
 
-The resident reserves its 256 KiB budget for the encoded roster, topic
-metadata and unread rows combined. Use `status` to monitor `position` and
+The encoded roster, topic metadata and unread rows share one budget of 12 MiB,
+or 256 KiB with Raft. Use `status` to monitor `position` and
 `max_lag`. All participants must acknowledge before a row is reclaimed.
 Use an application-hosted log for larger retention or coordinated
 membership changes. Topic mode refuses roster mutations and invitations.
+
+## License
+
+MIT — see [LICENSE](https://github.com/barewordlabs/leynet/blob/main/LICENSE).

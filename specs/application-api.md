@@ -47,7 +47,7 @@ channel.send(document).await?;
 
 The owner saves the contact before sending the final SPAKE2 proof. The
 recipient saves its managed profile before starting the worker. Each side
-reports success only after observing the authenticated, negotiated
+reports success only after observing the authenticated
 connection and saving confirmation. These commits are independent. A
 lost connection or rejected card can leave one side pending. A pending
 entry is an approved roster member and can have its granted access.
@@ -134,8 +134,8 @@ the embedded meeting listener to close before releasing the profile.
 A standalone `meeting::Server` also offers `shutdown().await` for
 immediate rebinding. Use `network.snapshot()?.peers`
 and `network.peer(id)?` to get existing members. Do not reuse the invitation.
-`Peer::status()` reports the selected path, transport revision, negotiated
-families and readiness. A mesh path can be connecting, negotiating,
+`Peer::status()` reports the selected path, its revision, the agreed
+protocol versions and readiness. A mesh path can be connecting, negotiating,
 incompatible, awaiting a directory lease or online. Scope authorization and
 base packet permissions are checked separately.
 
@@ -219,20 +219,15 @@ with a short burst allowance. ACKs and control records have separate
 costs. Each call can buffer up to 16 response chunks and a terminal
 record. Budget separately for file buffers, reassembly, native handles
 and the runtime. These limits do not bound total process memory.
-Profiles interoperate without changing negotiated wire sizes. A mesh can
-hold up to 65,023 peer entries within its /16 address plan. The owner uses
-[paged publications](leynet-v1.md#44-inner-transport-tags) when a member
-can see more than 31 other members. Upgrade every affected peer to Mesh
-v2 or later before growing past 32 members. Use Mesh v4 above 1,024.
-Host profiles must fit in 24 MiB. The previous lease expires if the recipient
-cannot assemble a complete refresh.
+Devices with different profiles work together. A network holds up to 65,023
+devices in its /16 address plan. The owner publishes the list
+[in pages](leynet-v1.md#directory), and profiles must fit in 24 MiB.
 
 For applications that contact a subset of a large roster, add
 `.on_demand()` to the builder or call `network.set_on_demand(true)?`
 before joining. The owner link stays active. A new member-to-member
 session waits for an explicit `network.peer(id)?` lookup, a connection hint from the authenticated
-owner or an authenticated incoming handshake. Older owners use eager
-setup because they cannot signal interest before reciprocal relay. A snapshot lists the roster without triggering
+owner or an authenticated incoming handshake. A snapshot lists the roster without triggering
 connections. Disabling the option wakes dormant entries. Existing
 sessions continue until normal teardown. Configure the option again
 when rebuilding the network. Use eager mode for applications that need
@@ -244,12 +239,59 @@ member from one source. The default switch permits 128 per source and
 1,024 total. Reserve headroom for invitations and reconnects. For larger
 deployments configure a dedicated meeting point with appropriate
 `Limits`. Outbound meeting legs share a bounded Tokio runtime.
-With Mesh v3 or v4, an unchanged large roster needs one renewal and one ACK
+An unchanged large roster needs one renewal and one ACK
 per connected member every four seconds. Initial snapshots, membership
 churn and lost acknowledgments can still require quadratic total records. File size,
 descriptor budgets, the number of open channels and virtual address
 collisions can bind before the mesh limit. The address plan rejects IPv4
 and MAC collisions. Use a different key for a conflicting contact.
+
+## When the owner is away
+
+Only the owner approves and removes devices. Members keep the last list it
+published for an offline window that the owner sets, one day by default and at
+most 30 days.
+
+```rust
+let network = LeyNet::builder()
+    .identity(identity)
+    .namespace("com.example.workspace")
+    .storage(storage)
+    .meeting("meet.example.com")
+    .offline_window(Duration::from_secs(8 * 3600))
+    .build()
+    .await?;
+```
+
+During the window members keep their direct paths and meet each other through
+the meeting point, also after a restart if the store implements
+`save_directory`, as `FileStorage` does. Up to 64 members get such a room at
+once. `network.snapshot()?.directory` says whether the list is `Current`,
+`Offline` with the seconds left, or `Missing`. `network.owner()?` returns the
+owner of a network that this device joined.
+
+Choose the window by what you can accept after removing a device. Members that
+can reach the owner refuse the removed device immediately. Members that cannot
+may accept it until the window ends. With a window of zero, members only work
+while the owner does.
+
+If you set no `.meeting(...)`, the owner hosts the meeting point on its own
+loopback address, which only suits tests and one computer. When the owner
+hosts it on a local network, members keep only the direct paths that are
+already open once the owner leaves.
+
+## Direct paths
+
+Devices start on the relay and move to a direct path when one works. On one
+local network they use local addresses. Elsewhere each device needs to know
+its public address, and by default it asks the meeting point's host name on
+UDP 3478. `leynet-meet --stun-listen` and the `stun_listen` setting of a
+`leynetd` relay answer there. Set `HostConfig::stun` to `host:port` to use
+another STUN server, or to an empty string to use local addresses only.
+
+Two ordinary home routers allow a direct path. When a router picks a new port
+for each destination, as some mobile and office networks do, the pair stays on
+the relay. `Peer::status()?.relayed` tells you which path is in use.
 
 ## Delivery contract
 
@@ -259,8 +301,7 @@ Both endpoints can open concurrently. Alternatively, wait passively with
 IDs explicitly. The allowed set must fit the profile's channel budget.
 The listener permits one live channel per allowed peer, and
 `channel.peer()` identifies the sender. Call `accept` again for the next
-peer or the same peer after channel termination. No allowed peers yields `Error::Denied`. A passive open requires
-revision 2 or higher. Use a caller timeout to bound the wait. Dropping the
+peer or the same peer after channel termination. No allowed peers yields `Error::Denied`. Use a caller timeout to bound the wait. Dropping the
 listener releases outstanding opens. Application policy checks the name
 and channel kind before registering each route.
 
@@ -269,10 +310,7 @@ printable non-space ASCII bytes. The lower peer ID initiates LNC1. The host
 retries OPEN, validates the name in both directions, reassembles messages,
 processes selective acknowledgements, and retransmits missing frames. The
 host uses the existing path selection, including managed relay and direct
-UDP upgrades. An authenticated direct heartbeat can precede its protocol
-offer. Existing negotiated traffic stays on the working path until the new
-link agrees on the wire versions. During rekey, an unconfirmed agreement
-pauses routed sends and normal retransmission resumes delivery.
+UDP upgrades. Moving to a direct path does not reset an open channel.
 
 The relay connection paces the combined encrypted traffic of all channels.
 It charges the greater of 256 bytes and the wire length for each message,
@@ -290,11 +328,9 @@ peer and channel handles still exist. Those handles cannot operate on
 the reopened network. Suspending retains ownership of the store.
 
 A host admits 128 channel inboxes total and 32 per peer, including raw
-inboxes, services, file transfers and independent streams. With Channel
-revision 2 or later, distinct names can share a routing byte. The full binding is
-still verified after routing. A duplicate live binding returns `Error::State`.
-A raw inbox owns its whole scope. With a revision 1 peer, the original
-one-binding-per-scope rule applies. See the [wire binding](leynet-v1.md#named-application-channels).
+inboxes, services, file transfers and independent streams. Distinct names
+never collide. Opening a name that is already open for the same peer and
+purpose returns `Error::State`. A raw inbox owns its whole scope. See the [wire binding](leynet-v1.md#named-application-channels).
 
 * `send` uses stream 1. `send_on` and `receive_message` preserve stream IDs
   1 through 16. All streams on a channel share one ordered sequence.
@@ -304,24 +340,29 @@ one-binding-per-scope rule applies. See the [wire binding](leynet-v1.md#named-ap
   `Error::Expired` before admission. After submission a timeout or reset
   returns `Error::DeliveryUncertain`. Check the application receipt before
   retrying any mutation. Dropping the future cannot undo a submitted write.
-* Reliable messages hold 0 through 65,536 bytes. Desktop has eight
-  queue slots per direction. Revisions 3 and 4 allow up to eight concurrent
-  reliable writes with 64 frames of receive credit. Older revisions admit
-  one write and eight frames. Launch concurrent sends to use the pipeline.
-  Waiting for admission avoids a payload copy. A full receiver continues
-  to acknowledge duplicates. Drain both directions during sustained use.
-* Each channel starts at four frames. Revision 3 or later grows by acknowledged
-  frames until loss, then adds one frame per acknowledged window and
-  halves its window once per loss episode. Remote credit always applies.
-  Channels to the same peer also share a budget for outstanding bytes.
-  Desktop starts at 128 KiB. Loss halves the budget down to one maximum
-  message. Successful delivery grows it toward two estimated bandwidth-delay
-  products plus one message, clamped to the profile. Application writes
-  share admission and priority aging. Each reliable pump reserves one data
-  packet at a time on a shared pacing clock. Control frames and inbound
-  ACKs continue while data waits. Waiting priorities age one unit per
-  10 ms. Check `peer_window_bytes`, `delivered_bytes_per_second`,
-  `queue_capacity` and `pacing_queue` in the statistics.
+* Reliable messages hold 0 through 65,536 bytes. `send` waits for the peer,
+  so a loop of sends moves one message per round trip. To move many, call
+  `queue`, which returns when the channel has room, and await only the last
+  receipt. Receipts complete in order.
+
+  ```rust
+  let mut last = None;
+  for row in rows {
+      last = Some(channel.queue(row).await?);
+  }
+  if let Some(receipt) = last {
+      receipt.delivered().await?;
+  }
+  ```
+
+* Each channel paces itself to its path with CUBIC and stays inside the
+  receiver's window of 64, 256 or 1,024 frames, by deployment profile.
+  Channels to the same peer also share a budget for outstanding bytes. Data
+  waits its turn on one pacing clock, while control frames and
+  acknowledgements continue. Waiting work gains one priority unit per 10 ms.
+  A full receiver still acknowledges what it holds, so drain both directions.
+  Check `peer_window_bytes`, `delivered_bytes_per_second`, `queue_capacity`
+  and `pacing_queue` in the statistics.
 
 * The active open deadline is 30 seconds. A submitted write has its own
   30-second deadline. Data timers start at 250 ms. Newly acknowledged
@@ -330,7 +371,7 @@ one-binding-per-scope rule applies. See the [wire binding](leynet-v1.md#named-ap
   minimum interval is 100 ms. Up to 40 retries are allowed per frame.
   A stalled receiver eventually causes the channel to fail. An idle path reset can reopen the session.
   A write crossing a path revision fails without automatic replay.
-* `stats()` exposes the channel revision, readiness, path revision, byte
+* `stats()` exposes readiness, path revision, byte
   and message counts, retries and pressure counters.
   It also reports the congestion window, queued writes, unread messages,
   estimated round-trip time in microseconds and retry timeout in milliseconds.
@@ -339,7 +380,7 @@ one-binding-per-scope rule applies. See the [wire binding](leynet-v1.md#named-ap
   Close with `channel.close().await` before reopening the same name.
   Dropping a handle signals cancellation. On normal close the channel
   task gives the peer's relay leg up to two seconds to flush the last
-  acknowledgement and close frame. With revision 4, a task holding the
+  acknowledgement and close frame. A task holding the
   last network handle can also wait up to two seconds for a matching
   close response before releasing its inbox. Drop does not wait for this work. A cancelled send that already entered the transport may
   still complete. Before leaving the runtime, await `network.shutdown()`
@@ -367,7 +408,7 @@ let cursor = peer.channel("cursor")
 cursor.send(position).await?;
 ```
 
-Revision 3 and 4 datagrams carry 0 through 1,200 bytes on stream 1. Success
+Datagrams carry 0 through 1,200 bytes on stream 1. Success
 means local transport submission. No retries or peer acknowledgements
 follow. Plain datagrams may arrive out of order. Sequenced delivery
 discards older sequence numbers. Latest-only also replaces unread updates
@@ -378,8 +419,10 @@ and dequeue check expiry. Use the reliable path for mutations.
 
 ### Stream service responses
 
-Use a long-lived revision 3 or 4 service when multiple requests may overlap.
-Start the listener and client concurrently on opposite peers.
+Use a long-lived service when multiple requests may overlap. Start the
+listener and client concurrently on opposite peers. A service name has one
+serving side for each pair of devices. If both sides offer the same service,
+include the server's ID in the name.
 
 ```rust
 let mut server = peer.listen_service("history").await?;
@@ -398,12 +441,11 @@ while let Some(page) = pages.next().await? {
 ```
 
 Clone the client for concurrent calls. Desktop admits up to 32 active
-calls with 65,527 bytes per request or chunk. Revision 4 gives each call
+calls with 65,527 bytes per request or chunk. Each call has
 16 initial response credits. Reading more replenishes eight at a time.
 A stalled reader blocks only that handler when its credits run out.
 Completion and failure have a reserved slot. Run producers and consumers
-concurrently for longer streams. Under revision 3 a stalled consumer can
-back up the whole shared channel. Upgrade both peers for isolated credit.
+concurrently for longer streams.
 
 Dropping a response stream requests cancellation. Handlers can await
 `request.cancelled()`. Dropping an unfinished request reports failure.
@@ -451,7 +493,7 @@ let presence = peer.open_stream("documents", 2).await?;
 presence.send(b"active").await?;
 ```
 
-An upgraded peer can re-establish an idle stream after a one-sided reset.
+A peer can re-establish an idle stream after a one-sided reset.
 Frames queued by the preceding open cannot be received as new messages.
 An interrupted send can still have taken effect. Use application-level
 receipts and idempotent operations when recovering from uncertainty.
@@ -500,7 +542,6 @@ Use `TransferControl::default()` once per attempt. Pass a reference to
 apply. `cancel()` stops the local operation and is terminal. If publication
 has already started, verify the destination before retrying.
 
-Independent streams and file transfers require Channel revision 2 or later.
 Both APIs are also available in C, Swift and Kotlin/JVM. Run the
 [loopback file example](../crates/leynet-host/examples/file_transfer.rs)
 with `cargo run --locked -p leynet-host --example file_transfer -- SOURCE DESTINATION`.
@@ -622,7 +663,7 @@ connection available for enrollment, leases, session establishment and control.
 Packet injection, discovery and gateway traffic continue to use managed routes.
 
 For managed channel data, `Builder::path_policy` scores the primary route
-(index 0), application carrier (1) and negotiated UDP shortcut (2).
+(index 0), application carrier (1) and direct UDP path (2).
 Lower costs win. Return `None` to exclude a route from data selection.
 Control messages still use the managed network. Use `traffic_cost` for
 priority-specific costs such as a radio wakeup for background sync.
@@ -836,7 +877,7 @@ direction through the optional receive limit, digest and progress when
 available. Ask the caller for the original file path. A publication lists
 each recipient and its delivery state. Commands and topic writes identify
 the peer, service or topic, sequence, digest and applicable epoch. Supply
-the original bytes for retries. Legacy checkpoints may lack a route.
+the original bytes for retries.
 `writers` includes retained sequence fences, even after releasing a key.
 `leased_keys` includes active handles without a committed item yet.
 Keep this administrative data local. Names, keys, digests and peer IDs
@@ -911,7 +952,7 @@ for result in book.resume_safe(std::time::Duration::from_secs(5)).await? {
 }
 ```
 
-A pass confirms online negotiated enrollments and attempts pending
+A pass confirms online enrollments and attempts pending
 publications under the original card pins. A bounded channel open can
 activate an on-demand route or wait for authentication after resume.
 It checks the message gate before requesting a route.
@@ -1187,7 +1228,7 @@ Background admission leaves up to 16 KiB of the active window available
 for other work when a whole message still fits. Interactive messages can
 use up to 4,800 additional bytes per peer. One such burst can advance
 past the message admission clock. The same clock accounts for the debt,
-and individual frames remain paced. ACKs and channel negotiation bypass
+and individual frames remain paced. ACKs and channel setup bypass
 the data pacing queue. On the managed relay the 64-slot FIFO admits
 background packets up to occupancy 40, ordinary packets through 48,
 interactive data through 56 and channel protocol frames through 60.
@@ -1199,7 +1240,7 @@ not guarantee a particular latency.
 
 `Multipath::new(links)?` accepts one to eight caller-owned datagram carriers.
 For pinned `.carrier()` mode supply the same logical source addresses to `drive` for all links.
-Keep calling `drive(None)` on idle ticks. With Mesh v4 on pinned
+Keep calling `drive(None)` on idle ticks. On pinned
 standard external paths, the host automatically sends padded probes.
 Inspect `measurements(id)?` for RTT, timeouts, loss estimate and largest
 verified datagram per outbound path. Replies can use another return

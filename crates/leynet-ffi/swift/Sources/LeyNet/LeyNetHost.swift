@@ -1067,8 +1067,8 @@ public struct NetworkSnapshot: Decodable, Sendable {
     public let running, reconnecting, inviting: Bool
     public let forwarded, dropped: UInt64
     public let peers: [Peer]
-    /// How a member knows the other members. nil for an owner.
-    public let directory: DirectoryStatus?
+    /// How this device knows the other members. Always current for an owner.
+    public let directory: DirectoryStatus
 }
 
 /// Route masks use primary = 1, application carrier = 2 and direct = 4.

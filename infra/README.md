@@ -1,5 +1,11 @@
 # Operating LeyNet
 
+A meeting point introduces devices to each other and relays for them. An owner
+decides who belongs to a network. Any device can be the owner, including one
+that runs the `leynet` command or an app. This guide covers the unattended
+programs: `leynet-meet`, a stateless meeting point, and `leynetd`, an owner or
+relay with durable state and failover.
+
 A `/v1/meet` switch matches outbound connections and forwards opaque `LNM1` /
 `LNJ1` traffic without decrypting application payloads. Source buckets, registration
 fields and public frame headers are visible to the switch.
@@ -10,6 +16,22 @@ A resident group owner decides who belongs and which connections it forwards.
 They are separate services: run the owner only on machines trusted by the group.
 For a zero-ops serverless meeting point backed by Cloudflare Workers + SQLite
 Durable Objects, see the [Cloudflare guide on GitHub](https://github.com/barewordlabs/leynet/blob/main/infra/cloudflare/README.md).
+
+## Run a meeting point
+
+```sh
+leynet-meet --listen 0.0.0.0:443 --stun-listen 0.0.0.0:3478 \
+  --tls-cert fullchain.pem --tls-key private.pem
+```
+
+Devices connect to its DNS name on TCP 443 and ask UDP 3478 for their public
+address. Open both. Without the UDP port, devices behind different routers stay
+on the relay. A proxy or load balancer that ends TLS must pass UDP to the same
+machine. A `leynetd` relay does the same with the `stun_listen` field, which
+the relay template sets.
+
+`leynet-meet` keeps nothing on disk and can be restarted at any time. Use a
+`leynetd` relay when you need failover, metrics and a health check.
 
 ## Prepare the service
 
@@ -38,8 +60,12 @@ build both features. Selection is per config, for either role.
 | `database` only | PostgreSQL lease and row | Initialize once, share the row |
 | `raft` and optional `state_file` | Replicated SAC state | Seed once, then start three or five voters |
 
-Unknown or mixed backends fail configuration validation. Existing PostgreSQL
-configs still work with the PostgreSQL feature. Changing backend fields does
+An owner stores up to 12 MiB, enough for a full network of 65,023 devices. With
+Raft the limit is 256 KiB, about 1,300 devices, because every change copies the
+whole record to each voter. A change that does not fit is refused, and the
+owner keeps running.
+
+Unknown or mixed backends fail configuration validation. Changing backend fields does
 not migrate an existing cluster. Never initialize independent owners for an
 existing network.
 
@@ -52,7 +78,8 @@ the parent with mode `0700` before initialization and protect the file with
 mode `0600`. On Windows use local NTFS and restrict the directory ACL to the
 service account. Allow creation of sibling locks and temporary files.
 
-Run `init` once, then `check` and `serve`. The writable SAC handle excludes
+Run `init` once, then `check` and `serve`. `init` creates the network for an
+owner and needs `--name` and `--meeting`. The writable SAC handle excludes
 a second writer. Use `status` for a running node. Run `check` offline.
 A standalone relay stores only service metadata. For a stateless switch
 use `leynet-meet`. Restart a failed daemon against the same file. If SAC
@@ -112,31 +139,15 @@ The unit creates its runtime directory on start and removes it on stop.
 For an offline `check` create the matching private runtime directory again
 or let the unit's pre-start check do it.
 
-1. Confirm a healthy majority. Back up the stopped state and credentials
-   separately. For a rolling upgrade stop only one process at a time.
-2. Upgrade followers first. Stop the process, install the new binary, run
-   `leynetd --config "$cfg" migrate` and then `leynetd --config "$cfg" check`.
-   Start the service. Confirm it has caught up before continuing.
-   The same offline migration works for standalone SAC. Retry a failed
-   migration only when SAC admits the store. If SAC requires recovery,
-   preserve the damaged file. An immediate closed pre-migration copy
-   can be restored only if the service has remained offline throughout
-   and no intervening vote, grant or mutation was possible. Otherwise
-   use voter replacement or fenced group recovery.
-3. Upgrade the leader last. Expect a handoff delay. Where supported, first
-   transfer leadership to an upgraded voter using the command below.
-   Verify one ready leader and matching committed indexes.
-4. Wait for `membership_enabled: true` in every member's `raft status`.
-   New clusters start enabled. During an upgrade the leader first needs
-   authenticated heartbeats from all original voters at the current index.
-   The leader then commits activation. Until then, membership commands
-   return an upgrade error. Bring missing original members back with
-   their current stores. A permanently lost voter before activation requires
-   recovery into a fresh group if it cannot be brought back.
-   Do not change membership until **all** members run the new version.
-   Old voters only understand the original snapshot and fixed roster.
-   The new on-disk version is a forward migration. Do not downgrade by
-   restoring a stale voter. Stop the rollout if a member cannot catch up.
+1. Read the changelog. It says when a version cannot run beside the previous
+   one or changes a stored format. Back up the stopped state and credentials
+   separately.
+2. Confirm a healthy majority. Upgrade followers one at a time: stop the
+   process, install the program, run `leynetd --config "$cfg" check` and start
+   it. Wait until it has caught up before you continue.
+3. Transfer leadership to an upgraded voter, then upgrade the last one. Expect
+   the handoff delay. Verify one ready leader and matching indexes.
+4. Do not change voters until every one runs the new version.
 
 #### Observe and transfer leadership
 
@@ -152,7 +163,7 @@ Verify the target actually becomes ready before maintenance. Other commands
 below require the current active leader unless designated offline. A timeout
 has an ambiguous outcome. Inspect committed membership before retrying.
 
-Scrape `leynet_raft_membership_enabled`, `leynet_raft_term`, `leynet_raft_has_leader`,
+Scrape `leynet_raft_term`, `leynet_raft_has_leader`,
 `leynet_raft_commit_index` and `leynet_raft_applied_index` on each member.
 The leader also exposes `leynet_raft_replication_lag` in entries and
 `leynet_raft_recent_active` per member ID. Recent activity is a sampling
@@ -244,16 +255,7 @@ prove that the old authority is dead or that no newer revision exists.
 
 ### PostgreSQL (optional)
 
-For an existing unversioned database, run this once as table owner from the
-archive root or `infra/postgres/` before upgrading any replicas. It adds the
-version column with a default for older writers and preserves deployed grants
-and policies. Re-running the migration is safe.
-
-```sh
-psql -X -v ON_ERROR_STOP=1 -f migrate-001.sql
-```
-
-For a new database use the schema and access scripts below.
+Use the schema and access scripts below.
 Build with `--features postgres`. Replace `state_file` in the template with
 a top-level `database` object. For example, an owner can use
 
@@ -351,7 +353,7 @@ before serving. Create the persistent directories before the first manual
 initialization. SAC uses a private `.sac-native` directory under `HOME` for
 native file leases. The unit sets `HOME` to the role's persistent state
 directory so that `ProtectHome` can stay enabled. Use the same service
-account and `HOME` for every offline operation including migration, check,
+account and `HOME` for every offline operation including check,
 installation and recovery. Copy only closed SAC files between machines.
 The example below starts two independent standalone services.
 
@@ -383,12 +385,15 @@ sudo -u _leynetowner env HOME=/usr/local/var/lib/leynet-owner /usr/local/libexec
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.leynet.owner.plist
 ```
 
-## Peer compatibility
+## Settings for the owner
 
-Set `"require_negotiation": true` inside an owner service object to require
-authenticated revision offers. Configure both ends after upgrading all
-peers. Older profiles and templates default to legacy-compatible mode.
-Relay services forward the end-to-end encrypted records unchanged.
+These fields of an owner's `service` object change how members behave.
+
+| Field | Meaning |
+|---|---|
+| `offline_window_seconds` | How long members keep working without this owner. The default is one day. A removed device that cannot reach the owner may still be accepted by members that cannot reach it either, for up to this long. Zero ends the network with the owner |
+| `stun` | Where this owner asks for its public address. The default is the meeting point on UDP 3478. An empty string uses local addresses only |
+| `app_namespace` | The namespace of the application whose devices may join |
 
 ## Membership & Synthetic Monitoring
 
@@ -398,8 +403,7 @@ Relay services forward the end-to-end encrypted records unchanged.
 - Scrape `/metrics` on the loopback health port with `job="leynet"` and evaluate
   `alerts.yml`. Set distinct `cluster` and `role` labels. Set `ha="true"` on
   HA targets so redundancy alerts still fire when discovery drops to one
-  target. Single standalone deployments need no HA label. Raft upgrades
-  pending for 30 minutes raise a warning. Run `promtool test rules alerts.test.yml` to test the rules.
+  target. Single standalone deployments need no HA label. Run `promtool test rules alerts.test.yml` to test the rules.
 - For the alert tests and probe, use the archive root or `infra/monitoring/`
   in a checkout. Replace the example hostname to probe your switch without
   enrolling a device.

@@ -68,12 +68,17 @@ Use synthetic keys and redact any diagnostic logs before sharing.
 
 ## Release Artifact Integrity
 
-Binary release archives produced by `infra/scripts/package.sh` ship alongside a
-`.sha256` checksum file. Verify the checksum before deploying `leynetd` or
-`leynet-meet` binaries:
+Each archive has a `.sha256` file beside it. Check it before you install.
 
 ```sh
-shasum -a 256 -c leynet-*.tar.gz.sha256
-# or on Linux:
-sha256sum -c leynet-*.tar.gz.sha256
+shasum -a 256 -c leynet-*.sha256
 ```
+
+Releases also carry a build attestation that ties the archive to this
+repository, the commit and the workflow.
+
+```sh
+gh attestation verify leynet-*.tar.gz --repo barewordlabs/leynet
+```
+
+macOS programs are signed and notarized. Windows programs are not signed yet.

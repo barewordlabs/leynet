@@ -21,12 +21,13 @@ leynet/
 ├── specs/
 │   ├── leynet-v1.md                   # Wire & daemon protocol spec
 │   ├── application-api.md             # Pairing, storage and delivery contract
-│   ├── compatibility.md               # Wire and persistence upgrades
+│   ├── compatibility.md               # Version rules and stored formats
+│   ├── qualification.md               # What is tested and how to measure
 │   └── architecture-and-boundaries.md # This document
 ├── crates/
 │   ├── leynet-core/                   # Pure sans-I/O protocol crate
 │   ├── leynet-host/                   # Embeddable platform-neutral peer runtime & switch
-│   ├── leynet-daemon/                 # HA owner/relay daemon (`leynetd`) & `leynet-meet`
+│   ├── leynet-daemon/                 # `leynet`, `leynetd` & `leynet-meet`
 │   └── leynet-ffi/                    # Reusable C ABI (`include/leynet.h`) & Swift Package
 └── infra/
     ├── cloudflare/                    # Cloudflare Worker + Durable Object `/v1/meet` switch
@@ -196,7 +197,7 @@ Its public fields are `peer` and `app_secret`.
 The [application API](application-api.md) owns a managed `Host`, storage
 and an optional loopback switch. C, Swift and Kotlin/JVM use those Rust handles.
 The host worker owns the authenticated mesh and keys registrations by
-peer, scope and optional LNC2 route. A raw registration reserves its
+peer, scope and optional LNE1 route. A raw registration reserves its
 scope. Routed registrations share an implicit scope grant until the last
 one closes. The core owns the routed exchange and LNC1 session. The
 host owns bounded queues and file I/O. A path revision fences the transport. An independent
@@ -226,7 +227,7 @@ Control traffic bypasses the data clock. The pump continues reading while
 waiting and records actual transmission time in the core for RTT estimation.
 The message scheduler ages pending writes, bounds admitted bytes using
 delivery rate and RTT, and reduces admission on loss. Deployment profiles
-bound live pumps, outstanding calls and queue capacity. A revision 3 or 4 receiver can
+bound live pumps, outstanding calls and queue capacity. A receiver can
 coalesce acknowledgments within a single bounded drain before message
 completion. The daemon
 and FFI builds have no runtime dependency on the simulator.
@@ -310,7 +311,7 @@ The lower-level `Host` exposes these operations directly.
      Rust `leynet-host::meeting::Switch` and `infra/cloudflare/src/switch.mjs`
      (Node test runner).
 4. **Daemon tests** exercise the default local writer, failed publication,
-   migrations, service restart and, with `raft`, quorum loss, snapshot
+   service restart and, with `raft`, quorum loss, snapshot
    catch-up, voter replacement, leadership transfer and recovery over
    authenticated TCP. A separate virtual network test checks that a
    partitioned leader's uncommitted suffix disappears on convergence.
@@ -318,7 +319,7 @@ The lower-level `Host` exposes these operations directly.
    default and individual HA feature builds as well as the combined build.
 5. **Live PostgreSQL tests** run via [`test-postgres.sh`](../infra/scripts/test-postgres.sh)
    on Unix, including the Linux CI job. They exercise relay takeover after
-   lease expiry, upgrading a legacy table twice, stale owner fencing and
+   lease expiry, stale owner fencing and
    interrupted `move-owner` recovery
    with the deployed schema and restricted service logins. Plain Cargo test
    runs leave these tests ignored until the script provisions the database.
@@ -408,13 +409,13 @@ dedicated blocking read thread for the device. The simulation lab has its own 1,
 because it materializes a full topology.
 
 Optional on-demand operation defers handshakes for newly learned member
-pairs. The owner link remains active. The v3 or v4 owner may notify the other
+pairs. The owner link remains active. The owner may notify the other
 member of interest in a handshake. Both relay requests are still necessary
-before forwarding. Earlier owners use eager handshakes. A directory lease
+before forwarding. The directory
 governs dormant and active peers equally. A snapshot has no side effects.
 
-Mesh v2 authenticates individual directory pages and applies a complete
-publication through the same validator as a short roster. Validation uses
+The mesh authenticates each directory page and applies only a complete
+publication. Validation uses
 sets for virtual address uniqueness. Point status requests use the peer
 map directly. The message pump transfers validated frame ownership into
 the session and drains up to four already-due data frames before yielding.

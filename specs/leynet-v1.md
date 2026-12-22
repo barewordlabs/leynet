@@ -43,10 +43,9 @@ desktop, mobile, server, and embedded platforms with:
 
 ### Version and extension policy
 
-The [compatibility contract](compatibility.md) defines the authenticated
-application descriptor, reserved bits, migration and retirement rules.
-Existing v1 peers exchange no extra frames. LNC1 flags outside the two
-DATA flags are reserved and must be zero.
+Everything here is version 1, the only version. The
+[compatibility contract](compatibility.md) covers how peers agree and how a
+later version may be added. Reserved bits must be zero.
 
 ## 2. Identity, Contact Cards, and Multi-Profile Derivation
 
@@ -78,14 +77,13 @@ DATA flags are reserved and must be zero.
 
 ### 2.3 Local Profiles
 
-The writer emits `format_version: 1`. The reader upgrades a legacy array
-or unversioned profile object in memory and rejects unknown versions and
-invalid selections before exposing accessors.
+The store carries `format_version: 1`. A reader rejects any other version and
+an invalid selection before exposing anything.
 
 - A local `Profiles` store holds up to `MAX_NETWORKS = 8` independent profiles,
   each with up to `mesh::LIMIT = 65023` peers and a shared 24 MiB
-  serialized profile limit. The legacy sealed resident owner format retains
-  its 256 KiB ceiling.
+  serialized profile limit. A `leynetd` owner stores up to 12 MiB, or 256 KiB
+  with Raft, which copies the whole record in one message.
 - Only one profile runs per `Host` at a time. Switching profiles or modifying
   manual trust requires a stopped host.
 - Profile `0` (`Personal` by default, or the sole profile of a dedicated
@@ -203,15 +201,28 @@ Minimum valid `LNM1` record length is `37 + 16 = 53` bytes.
   - Ordinary link: the 37-byte initiating header (`kind = 0, sequence = 0`).
   - Managed direct UDP upgrade link: the 37-byte initiating header concatenated
     with ASCII `b"leynet/v1/managed-udp"`.
-- Both handshake messages (`kind = 0` and `kind = 1`) carry empty Noise
-  payloads (48 bytes on the wire).
+- **Handshake frames** (`kind = 0` and `kind = 1`) are 118 bytes: the outer
+  header, a 65-byte Noise message and a 16-byte tag. The Noise payload is the
+  sender's 17-byte [version offer](compatibility.md#agreement-between-peers),
+  so no session exists without agreement.
+- **Tag:** HMAC-SHA-256 over the header and Noise message, truncated to 16
+  bytes. Both peers derive its key once with HKDF-SHA-256 from their static
+  X25519 agreement, salted with `leynet/v1/hello`. Check it before any other
+  work, so that forged frames cost one MAC and cannot use up a rate limit.
+- **Stamp:** the header's `sequence` of an initiation is the sender's Unix time
+  in microseconds, or one more than its last stamp if that is larger. The
+  answer repeats the token and stamp. An initiation with a stamp at or below
+  the highest seen is a replay or a peer whose clock went back. Rate-limit it
+  separately, and never let it replace an unconfirmed attempt younger than 2 s.
 - Transport encryption uses the initiator's sending cipher (`StatelessTransportState`),
   passing the complete 37-byte outer header as AEAD associated data and
   `sequence` as the nonce (`u64::MAX` is rejected).
 - **Timers & Replay Protection:**
   - Session lifetime: `300 s`; proactive rekey starts at `270 s`.
-  - Handshake attempt timeout: `3 s`. Inbound initiation rate limit: `200 ms`
-    per peer link.
+  - Handshake attempt timeout: `3 s`. When an initiation from the peer arrives
+    first, retry an unanswered attempt after `250 ms`, since the peer may not
+    have been there to receive it. Authenticated initiations from one peer are
+    at least `200 ms` apart.
   - A newly negotiated receive session (`offered`) becomes active (`inbound`)
     only upon decrypting its first valid transport record (`kind = 2`).
   - Sliding replay window: `128` records (`u128` bitmask), updated strictly
@@ -249,21 +260,22 @@ Every decrypted `LNM1` transport payload starts with a 1-byte tag:
 | `6` | `SERVICE_RES` | Opaque `LNS1` (or service-layer) reply datagram (`<= 1,200` B). Requires `Access::service()`. |
 | `7` | `MEET` | Reciprocal introduction request: 8-byte target peer `Id`. Sent only to a configured helper with `relay = true`. |
 | `8` | `ENDPOINT` | Reciprocal introduction response: 8-byte target peer `Id` followed by UTF-8 literal `SocketAddr`. Issued only when both peers requested each other within `10 s`. Authorizes only a direct Noise handshake; never routes app data. |
-| `9` | `DIRECTORY` | Managed owner roster update: `recipient_access (1B)` followed by `0..=31` entries of `(intersected_access (1B), member_public_key (32B))`. Disjoint `(Services, Packets)` pairs are omitted. Owner publishes every `4 s`; member lease expires after `24 s` or owner link drop. |
+| `9` | `DIRECTORY` | One page of the owner's directory: generation (8 B), total records (u16), page index from zero (u16), offline window in seconds (u32), recipient access (1 B), then up to 31 records of access (1 B) and public key (32 B) in peer ID order. |
 | `10` | `PATHS` | Managed direct UDP candidate advertisement: `path_epoch (8B) \|\| local_ipv4 (4B) \|\| local_port_be (2B) \|\| public_ipv4 (4B) \|\| public_port_be (2B)`. Sent only over the authenticated coordination link. |
-| `11` | `CHANNEL` | One scope byte (1..=255) followed by an LNC1 frame (up to 1,226 B) or a negotiated LNC2 envelope (up to 1,262 B). Requires explicit `AppScope(scope_tag)` grant and authorized directory state. |
-| `12` | `OFFER` | Exactly 17 bytes of [LNV1 agreement](compatibility.md). The Noise transport record authenticates the offer. Legacy receivers can discard this record independently of the heartbeat. |
-| `13` | `DIRECTORY_PAGE` | Mesh v2 through v4. Publication ID (8 random bytes), total records (u16 BE), page index (u16 BE, zero-based), recipient access (1 byte), then tag 9 records in peer ID order. |
-| `14` | `DIRECTORY_DELTA` | Mesh v3 and v4. Previous publication ID (8 bytes), new publication ID (8 bytes), zero to 31 changes of one operation byte and a 32-byte member public key. |
-| `15` | `APPLIED` | Mesh v3 and v4. Exactly the 8-byte ID of a complete publication applied by the authenticated sender. |
-| `16` | `INTEREST` | Mesh v3 and v4. Owner-authenticated 8-byte initiator ID. Only wakes an already authorized directory contact. |
-| `17` | `PROBE` | Mesh v4. 16 random bytes followed by zero padding to the requested encrypted packet size (96 through 1,690 bytes). |
-| `18` | `SAMPLE` | Mesh v4. Echo exactly the 16 bytes on an authenticated return route. |
+| `11` | `CHANNEL` | One scope byte (1..=255) followed by an LNC1 frame (up to 1,226 B) or an LNE1 envelope (up to 1,262 B). Requires explicit `AppScope(scope_tag)` grant and authorized directory state. |
+| `14` | `DIRECTORY_DELTA` | Previous generation (8 B), new generation (8 B), then up to 31 changes of one operation byte and a public key. |
+| `15` | `APPLIED` | The 8-byte generation that the authenticated sender has fully applied. |
+| `16` | `INTEREST` | From the owner, the 8-byte ID of an authorized contact that wants to connect. |
+| `17` | `PROBE` | 16 random bytes, then zero padding to the requested encrypted packet size (96 through 1,690 bytes). |
+| `18` | `SAMPLE` | The 16 bytes of a probe, sent back on an authenticated route. |
+| `19` | `BYE` | Empty. The sender is leaving. End its session at once instead of waiting for a timeout. |
 
-Probes require standard policy and a live negotiated v4 link. Unmanaged
+Tags 12 and 13 are unassigned.
+
+Probes require standard policy and a live link. Unmanaged
 links require a pinned direct endpoint. Managed probes require current
 directory authorization. An application carrier may inject only encrypted
-v4 channel frames and probes on a previously negotiated primary session.
+channel frames and probes on an established primary session.
 It cannot create a link, grant a scope or renew a directory lease. A carrier sample measures the outbound link and the available
 return route together. The echo establishes receipt of the outbound size.
 
@@ -275,52 +287,69 @@ acknowledged bases and starts new snapshots. Relay requests also require
 a current edge. A graph admits up to 65,023 IDs and
 520,184 edges within the profile byte budget.
 
-For 0 to 31 visible records send tag 9. For 32 to 1,023 (65,022 under
-Mesh v4) start with consecutive
-pages of 31 records, with the exact remainder in the last page. The owner
-excludes the recipient and applies the same access intersections as tag 9.
-A v1 recipient whose visible set exceeds 31 gets no renewal. Never truncate
-the set or split it into successive replacements.
+#### Directory
 
-Only the pinned owner can publish directly on an authenticated path.
-A new assembly must advance the session replay window. Hold at most one
-assembly for four seconds, or 24 seconds above 1,023 records. The
-publisher streams at most 32 pages per recipient and 2,048 pages in
-total per tick from one immutable generation. Membership edits cancel
-unfinished publication work. Reordered pages must match its Noise session
-token, publication ID, count and recipient access. Reject duplicate indices,
-invalid lengths and out-of-range counts before copying. A newer publication
-supersedes a partial one. Only after complete validation of all grants, keys
-and address uniqueness does the new roster replace the previous roster and
-renew its 24-second lease. Missing pages leave the previous expiry unchanged.
-A complete tag 9 replacement also discards any partial publication.
+The owner sends each connected member the contacts it may reach, without the
+member itself. Each record carries the access that both sides share. Pairs
+without any, one with Services and one with Packets, are left out. A directory
+of up to 65,022 records is split into pages of 31, and an empty one is still
+one page. Never truncate it.
 
-For v3 and v4, acknowledge a completed paged snapshot or delta only after it
-has been applied. The owner keeps a single previous online view and an
-acknowledgment set keyed by authenticated member ID. Only a recipient
-that acknowledged the previous generation and whose own grant remains
-unchanged can receive a delta. Intersect each change with the recipient's
-grant. Operations 0, 1 and 2 insert or update Full, Services and Packets
-respectively. Operation 3 removes the exact key. Send zero changes for a
-lease renewal. Fall back to a complete publication if the prior ACK is
-absent, generations cannot be matched, the recipient's grant changed,
-or more than 31 contacts changed.
+Only the pinned owner can publish, on a path it authenticated. Generations are
+stamps like those of a handshake, so within one owner session a newer directory
+always has a larger one. Refuse a page whose generation is not newer than the
+last complete one in the same session. Check the count, index, access and
+length before allocating. Hold one incomplete directory at a time, for 4 s, or
+24 s above 1,023 records. Pages may arrive in any order. Replace the previous
+directory only when every page has arrived and every key, access and derived
+address is valid. Then send its generation as `APPLIED`.
 
-Accept a delta only from the owner on a negotiated v3 or v4 path, on a fresh
-packet, with a live lease and a matching base ID. The next ID must differ.
-Validate the reconstructed view before changing grants or renewing the
-lease. Reject repeated IDs, self or owner references, unknown removals,
-incompatible permissions and invalid sizes. A failed update leaves the
-lease and outstanding grants unchanged. Clear incremental state on lease
-loss. A member never uses an update to extend another member's lease.
+The owner publishes every 4 s and once more after 1 s if a connected member has
+not confirmed. It sends at most 32 pages for each member and 2,048 in total per
+tick. Membership changes cancel what is still queued. For 30 s after it starts,
+an owner of up to 1,023 members lists all of them, and it keeps listing a
+member for 30 s after losing it, so that others keep their direct paths.
 
-On the first one-way relay handshake the owner can send tag 16 to
-the destination if it negotiated Mesh v3 or v4 and both grants intersect.
-No packet is forwarded until the relay requests are reciprocal. Accept
-the hint only from the pinned owner during a live lease, for an existing
-contact routed through that owner. The hint allows that contact's own
-handshake to begin. It cannot add grants or authenticate the initiator.
-With older owners use eager connection setup.
+A member that confirmed the previous generation, and whose own access has not
+changed, receives a delta instead. Operations 0, 1 and 2 add or update a
+contact with full, services or packets access, and 3 removes one. No changes
+renew the directory. Accept a delta only while the directory is valid, when
+the previous generation matches and the new one is larger. Refuse repeated
+keys, the owner, the member itself, unknown removals and access outside the
+member's own. A refused delta changes nothing. More than 31 changes need a
+full directory.
+
+#### Working without the owner
+
+A directory is valid for 24 s after its last renewal, or for the owner's
+offline window if that is longer. The window is between zero and 30 days.
+Without the owner a member keeps its contacts, its direct paths and its
+channel grants until then. It also opens a meeting room for up to 64 contacts.
+The room's label is derived from the static agreement of the two members and
+the application domain, as for a paired channel, and the pair's own Noise link
+authenticates everything in it. When the directory expires, only the owner
+remains reachable. Time that the system spent asleep counts.
+
+A removed member that reaches the owner loses its access immediately, as does
+every member that receives the new directory. Members that cannot reach the
+owner may still accept it until the window ends.
+
+#### Saved directory
+
+A member may store its directory to restart without the owner. The record is
+the window in seconds (u32), the member's own access (1 B) and the contacts as
+in a page. Store the time of the last renewal beside it and refuse the record
+once the window has passed since then or if that time is in the future.
+Whoever can replace this file chooses which contacts the member accepts until
+the owner returns, so protect it like the profile.
+
+#### Interest
+
+On the first one-way relay handshake the owner can send `INTEREST` to the
+destination if their access intersects. Nothing is forwarded until both ask
+for the relay. Accept the hint only from the owner, with a valid directory and
+for a contact routed through that owner. It lets that contact's own handshake
+begin. It cannot grant access or authenticate anyone.
 
 ### 4.5 Path Selection, Managed Direct Upgrade, and `path_revision`
 
@@ -344,8 +373,8 @@ With older owners use eager connection setup.
 - **`path_revision`:**
   - Each peer entry maintains a monotonic `u64` `path_revision`, incremented on
     explicit resets and outbound refreshes. A meeting leg reset also fences
-    the route unless a standard managed peer has an independent live,
-    negotiated direct path and the directory remains authorized.
+    the route unless a standard managed peer has an independent live
+    direct path and the directory remains authorized.
   - A peer's effective `path_revision` is the revision of its first hop
     (`via.unwrap_or(peer_id)`).
   - Normal Noise transport rekeying on an uninterrupted path leaves
@@ -416,8 +445,7 @@ record):
   `ack_seq + 1` frame. It consumes one retry. Suppress RTT sampling
   for that frame and reduce the congestion window once per recovery
   window. Timeout backoff still applies on actual timeout.
-- **`Close` (0 B)** ends the matching channel. Revision 4 named channels
-  may reply once with their own Close. A pump already closing consumes
+- **`Close` (0 B)** ends the matching channel. Named channels may reply once with their own Close. A pump already closing consumes
   the reply without echoing it. On final handle teardown a pump can wait
   up to two seconds for the matching response to keep the relay available
   for preceding frames. The response is optional for compatibility and
@@ -441,8 +469,7 @@ record):
 
 ### Named application channels
 
-The [application API](application-api.md) requires authenticated Mesh v1 through v4
-and Channel agreement. The binding is a byte sequence in this order.
+The [application API](application-api.md) requires an agreed Channel version. The binding is a byte sequence in this order.
 
 | Field | Encoding |
 |---|---|
@@ -453,24 +480,20 @@ and Channel agreement. The binding is a byte sequence in this order.
 
 The first SHA-256 byte of the binding selects the scope, mapping zero to
 one. Both peers compare the complete binding before delivering messages.
-Channel v1 uses the original bare LNC1 codec and permits only purposes 0
-and 1 with one binding per scope. Channel v2 permits purposes 0 through 3.
-Channel v3 and v4 permit all eight. Revisions 2 through 4 retain bare LNC1
-for raw consumers and route named applications through the LNC2 envelope.
-The raw and routed forms cannot own the same scope simultaneously.
+Named applications use the LNE1 envelope. A raw consumer uses bare LNC1 and owns
+its whole scope. The two cannot share a scope.
 
-#### LNC2 envelope
+#### LNE1 envelope
 
-Only use after selection of Channel v2 through v4 on the authenticated path. Every
-envelope has a 36-byte header followed by one of the bodies below.
+Every envelope has a 36-byte header followed by one of the bodies below.
 
 | Offsets | Encoding |
 |---|---|
-| 0..4 | ASCII `LNC2` |
+| 0..4 | ASCII `LNE1` |
 | 4..20 | First 16 bytes of SHA-256 of the complete binding, without zero remapping |
 | 20..28 | Source open identifier, a fresh nonzero random big-endian u64 |
 | 28..36 | Destination open identifier, a big-endian u64 |
-| 36.. | Empty hello, single byte 0x01 confirmation, a complete LNC1 frame, or an LND1 body under v3 or v4 |
+| 36.. | Empty hello, single byte 0x01 confirmation, a complete LNC1 frame, or an LND1 body |
 
 A zero destination is valid only for an initial empty hello. Reply with
 an empty hello addressed to its source. A matching addressed hello learns
@@ -492,20 +515,20 @@ is the binding on stream 0xffffffff. It carries no mutation flag. Both the
 peer binding and acknowledgement of the local binding are required before
 releasing the channel to the application. Subsequent reliable messages use streams
 1 through 16, carry the mutation flag and share an ordered sequence.
-The named receive window is eight frames under v1 and v2 and 64 under v3 and v4.
-The maximum reliable message is 65,536 bytes. Under v3 and v4 each write completes
-only when the cumulative ACK covers its final fragment. Selective ACKs
+The receiver advertises a window of 64, 256 or 1,024 frames, depending on its
+deployment profile. The sender paces with CUBIC inside that window.
+The maximum reliable message is 65,536 bytes. A write completes only when the cumulative ACK covers its final fragment. Selective ACKs
 suppress retransmissions. Receivers must reserve delivery space before
-selectively acknowledging a final fragment beyond a gap. A v3 or v4 receiver
+selectively acknowledging a final fragment beyond a gap. A receiver
 may coalesce intermediate fragment ACKs within one receive batch. Flush
 the latest ACK at batch end and acknowledge a completed message immediately.
 A path revision change always discards the old session. Pending user writes
 are never silently transferred to another session.
 
-#### Channel v3 and v4 datagrams
+#### Datagrams
 
 Purposes 4, 5 and 6 first complete the same reliable binding exchange.
-User records then use `LND1` inside the established LNC2 envelope.
+User records then use `LND1` inside the established LNE1 envelope.
 
 | Offset | Field |
 |---|---|
@@ -519,7 +542,7 @@ Purposes 5 and 6 drop any sequence at or below the highest accepted one.
 Purpose 6 retains only the latest unread update. Sequence counters reset
 only when a new open is established. Priority is a local scheduling choice.
 
-#### Channel v3 and v4 service records
+#### Service records
 
 Purpose 7 uses reliable stream 1. Each message starts with a one-byte
 operation and a nonzero big-endian u64 request ID. The client assigns an
@@ -530,14 +553,13 @@ to different IDs can interleave. Clients discard late responses for retired
 IDs. A route change terminates outstanding calls. A fresh service session starts a new ID space. No application request
 is replayed automatically. This protocol is independent of the LNS1 gateway.
 
-Channel v4 grants each new call 16 response chunks, including empty
+Each new call starts with 16 response chunks, including empty
 chunks. Op 6 is a nine-byte client-to-server CREDIT record with no body.
 Each grants eight additional chunks after eight have been consumed and
 the client seeks more. The sender blocks at zero. Reject grants that
 would exceed 16 available credits. END, FAIL and CANCEL consume no
 credit. Reserve one extra queue slot for a terminal response. Ignore late
-credits and cancellation for retired calls. Channel v3 never sends op 6.
-A v3 receiver applies pressure to the shared stream when one queue fills.
+credits and cancellation for retired calls.
 
 ##### Optional sequential command service
 
@@ -729,6 +751,22 @@ First binary WebSocket message after upgrade:
 
 ---
 
+### 7.4 Address lookup
+
+A meeting point can answer STUN Binding requests (RFC 8489) over IPv4 UDP, on
+port 3478 by default. A managed device asks from the socket that carries its
+peer traffic, every 6 s until it has an answer and every 18 s after. It sends
+the address to its peers as the public candidate in `PATHS`, never to the
+meeting point. The default server is port 3478 of the meeting point's host
+name. A meeting point with an IP address serves one local network and is not
+asked.
+
+The answer is 32 bytes and holds only `XOR-MAPPED-ADDRESS`. Ignore a request
+with a required attribute, a false length or any other message type. Answer at
+most 128 requests from one address in 10 s, and at most 16,384 addresses.
+
+---
+
 ## 8. Optional Single-Shot PSK RPC (`LNS1`)
 
 Opt-in feature `psk-rpc` in `leynet-core`. Provides bounded, replay-proof
@@ -841,13 +879,7 @@ protobuf string field 50001 on Append, Heartbeat and Snapshot. A lagging
 replica may use this authenticated hint for the immediate response to a
 newer, unknown member ID only. Existing routes take precedence. The hint
 never authorizes voting or changes the address book.
-Authenticated protobuf uint32 field 50002 advertises supported features.
-Bit 0 denotes membership support. An absent field means zero. For a legacy
-cluster the leader waits for current-term heartbeat responses advertising
-support from every other bootstrap voter and full replication of the
-committed log. It then proposes an empty normal entry with an activation
-context. Only application of this committed entry enables ConfChange.
-New seeds include the initial address book from inception.
+Every seed includes the initial address book.
 The protocol assumes trusted voters and stable local disks. It provides
 no Byzantine fault tolerance or rollback defense
 after replacing durable voter files.

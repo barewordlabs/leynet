@@ -18,11 +18,13 @@ specification and tests in the same pull request so code and specs never drift.
 - **Rust `1.97+`** (pinned via [`rust-toolchain.toml`](rust-toolchain.toml) with
   `rustfmt` and `clippy`)
 - **Node.js `22+`** (for `infra/cloudflare` switch parity tests)
-- **Python `3.10+`** for monitoring checks and release notices
+- **Python `3.11+`** for checks and packaging
 - **C++ compiler and Make** for the bundled Raft build tools on Unix
 - **PostgreSQL server tools** for the full Unix gate (`initdb`, `pg_ctl`,
   `psql` and either `pg_config` on PATH or `PG_BINDIR` set to their directory)
-- **Optional:** `promtool` (to validate `infra/monitoring/alerts.test.yml`)
+- **Optional:** `promtool` for the alert rules, `cargo-audit` for advisories and
+  `cargo-fuzz` with the nightly toolchain named in
+  `.github/workflows/ci.yml`
 
 ## Local Verification
 
@@ -94,84 +96,29 @@ be licensed under the [MIT License](LICENSE).
   [`SECURITY.md`](SECURITY.md).
 
 
-## Release dependencies
+## Test
 
-The experimental Raft backend pins the Prost-only `hydra-raft` fork of
-raft-rs. Keep the legacy `protobuf` and `fxhash` crates out of the dependency
-graph. Run `cargo audit` on the locked graph when updating it. Test journal
-recovery and snapshot compatibility before changing codecs.
+Write tests with the change. The full gate runs everything below except the
+consumer programs, packages and fuzzing.
 
-For Linux and macOS releases, build both daemon binaries with all features
-and run `infra/scripts/package.sh <target>` in the same checkout. The script
-collects license texts from Cargo's locked runtime dependencies for that
-target. The two objc2 framework packages omit their shared license files,
-so we select their Apache-2.0 option and provide the text in
-`infra/licenses/Apache-2.0.txt`. Missing notices stop packaging. Check an
-archive with `python3 infra/scripts/notices.py <target> <archive>` and
-`python3 infra/scripts/check-package.py <target> <archive>`. The second
-check compares the platform templates, SQL and monitoring files against
-the checkout and verifies the file arguments in the packaged guide.
+| To test | Run |
+|---|---|
+| The protocol | `cargo test --locked -p leynet-core --all-features` |
+| The application API | `cargo test --locked -p leynet-host --features simulation --test application` |
+| The programs | `cargo test --locked -p leynet-daemon --all-features` |
+| C and Swift | `python3 infra/scripts/check-consumers.py` |
+| Kotlin, after a debug build of `leynet-ffi` | `python3 infra/scripts/check-kotlin.py` |
+| A rolling restart | `python3 infra/scripts/check-rollout.py` |
+| Speed and replay | [Measure it yourself](specs/qualification.md#measure-it-yourself) |
 
-## Compatibility and deterministic simulation
+A change to a wire or stored format also needs the rules in
+[compatibility](specs/compatibility.md) and new vectors in `wire_v1.rs`.
 
-The [qualification guide](specs/qualification.md) explains the concurrent
-throughput and latency example, JVM and native client checks and how to
-record deployment evidence. Run `python3 infra/scripts/check-kotlin.py`
-after building the current debug FFI library. Use a 64-bit JDK 17 or 21.
-The script verifies each compiler and runtime jar against a pinned digest.
-It builds the LeyNet JAR separately so the consumer can only reach public
-APIs. For transport changes run the [performance and replay checks](specs/qualification.md).
-The checker exercises independent processes, a restart, trace corruption,
-diagnostic privacy and interactive latency under bulk load. Use a fixed
-runner for performance comparisons and retain the sample count.
+### Simulated networks
 
-Run `cargo test --locked -p leynet-host --features simulation --test application`
-for the managed application API, including the real host worker on a
-paused clock. The [guide](specs/application-api.md) explains its virtual
-UDP adapter. The documents example exercises the same API over live
-meeting sockets. The file transfer example accepts a regular source file
-and an unused destination in a private directory. Compare the result
-with `cmp`. Run it again to check that both receipts acknowledge the
-already complete file.
-
-The compatibility script builds current C and Swift applications in
-addition to the original packet fixtures. On macOS the two processes
-exchange an invitation over an inherited pipe. Swift uploads a random
-file to C, C sends it back under another binding, and Python compares
-both results to the original. Run
-`python3 infra/scripts/check-compatibility.py --consumers-only`
-to exercise those clients without running a relay rollout.
-
-From a full checkout on Linux or macOS with Python, OpenSSL, Git and tar,
-run `python3 infra/scripts/check-compatibility.py` for the mixed-version
-upgrade. It builds a temporary snapshot of the pinned v1 baseline and
-the current relay, exercises real loopback connections and removes the
-temporary state. No external service or deployment is required.
-
-```sh
-cargo test --locked -p leynet-core --all-features --lib --test wire_v1
-cargo test --locked -p leynet-host --test topology
-cargo test --locked -p leynet-daemon --features raft --bin leynetd --test services
-```
-
-Use `leynet_core::simulation::Network<T>` with the `simulation` feature
-for new scenarios. Construct it with a node count, queue capacity and seed.
-Configure directional `Link` delay, millisecond jitter, loss and duplication
-per thousand sends. Call `send`, advance the virtual clock and drain `pop`
-until empty. Equal deadlines preserve insertion order. A full queue reports
-capacity failure. `partition` discards crossing traffic, `disconnect` clears
-a generation's queued events and `reset_links` restores reliable links.
-Record the seed and operation sequence when reproducing a failure.
-Use `simulation::minimize(&events, reproduces)` on ordered deliveries or
-scenario commands. Rebuild initial state in the predicate on every call.
-The result preserves the failure and the relative order of retained events.
-The scheduler controls timing and delivery decisions. Mesh handshakes
-still use production entropy. Assert observable delivery and state, never
-identical encrypted packets.
-
-For example, this test delays a frame, cuts the link before it arrives,
-then checks delivery after the partition heals. Use a development
-dependency on `leynet-core` with the `simulation` feature.
+`leynet_core::simulation::Network` delays, drops, repeats and partitions
+messages in virtual time. Equal seeds give equal schedules. Handshakes still
+use real randomness, so compare what arrives, never encrypted bytes.
 
 ```rust
 use leynet_core::simulation::{Link, Network};
@@ -194,31 +141,52 @@ fn partition_discards_in_flight_frames() -> leynet_core::Result<()> {
 }
 ```
 
-The topology suite drives real mesh instances through NAT, relay loss,
-delayed duplicates, suspend and address changes. The Raft simulation
-uses the production journal and RawNode with deterministic election
-deadlines. It partitions a leader with an uncommitted suffix, elects the
-majority, heals with duplicates and checks the reopened SAC files.
-It also interrupts snapshot publication, reopens the failed disk, installs
-learners and transfers leadership in both directions at three to six voters.
-The 2,048 seeded schedules exercise asymmetric loss, delay, duplication
-and quorum reads. To replay through a schedule including the preceding election and heartbeat phases, run
-`LEYNET_REPLAY_SEED=731 cargo test --locked -p leynet-daemon --features raft --bin leynetd resize_transfer_and_replay_seeded_links`.
+`simulation::minimize` shortens a failing sequence of events. The host's
+`simulation::Lab` runs real host workers and the application API on the same
+kind of network. A failing Raft schedule prints its seed. Replay it with
+`LEYNET_REPLAY_SEED`.
 
-The compatibility script compiles historical C consumers and on macOS
-also builds the Swift wrapper. Use `--consumers-only` to skip Raft and
-`LEYNET_ROUND_TRIPS=4096` to sample more encrypted 1 KiB UDP exchanges.
-The reported percentiles include host scheduling and the callbacks.
+### Fuzzing
 
-For the packaged systemd workflow on macOS with OrbStack installed, run
-`python3 infra/scripts/check-linux-cluster.py ARCHIVE --seconds 300` with
-a native Linux archive. This creates three disposable, isolated Debian
-machines, installs Python and OpenSSL if needed, exercises handoffs,
-failover, encrypted export and fenced recovery, verifies real TLS WebSocket
-traffic on every new leader,
-then deletes only the machines it created. Use a longer duration for soak
-testing. The three machines share one physical host.
+```sh
+cargo +nightly-2026-09-21 fuzz run --fuzz-dir fuzz decoders -- -max_total_time=300
+```
 
-The separate CLI suite exercises real sockets, process exits and wall
-clock fencing. See [compatibility](specs/compatibility.md) before changing
-a format.
+The targets are `decoders`, `mesh`, `channel` and `saved`. Run `mesh` with
+`-s none`, because the crates it covers contain no unsafe code and the
+sanitizer slows its handshakes a lot. A crash is saved under `fuzz/artifacts`.
+Turn it into an ordinary test with the fix.
+
+## Dependencies
+
+Run `cargo audit` when you change the lockfile. CI fails on any advisory. The
+Raft backend pins a fork without the old `protobuf` and `fxhash` crates, and the
+gate keeps them out. `leynetd` pins SAC to a Git commit, so `leynet-daemon` is
+not published as a crate.
+
+Release archives contain the license texts of every dependency. Packaging stops
+if one is missing.
+
+## Release
+
+A release needs someone with access to the `release` environment on GitHub and
+to the crates on crates.io.
+
+1. Move the changelog entries under a heading with the new version and date,
+   and set the same version in `Cargo.toml`. Merge that.
+2. Tag the commit `v` plus the version and push the tag. The release workflow
+   builds every package, signs and notarizes the macOS programs, verifies and
+   attests all of it and creates a draft release.
+3. Install the archives from the draft on a clean machine of each system. Then
+   publish the draft.
+4. Publish the crates in order: `leynet-core`, `leynet-host`, `leynet-ffi`.
+
+macOS signing needs the secrets `APPLE_CERTIFICATE_P12`,
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_P8`,
+`APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER` in that environment. The
+workflow stops without them. Windows programs are not signed yet.
+
+To build a package locally, follow the commands at the top of
+`infra/scripts/package.py` and check it with `infra/scripts/check-package.py`.
+On macOS with OrbStack, `infra/scripts/check-linux-cluster.py ARCHIVE` runs a
+Linux archive as a three-machine cluster in disposable machines.

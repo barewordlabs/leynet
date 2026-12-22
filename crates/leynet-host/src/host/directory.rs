@@ -8,7 +8,7 @@ use leynet_core::mesh::DirectoryState;
 use leynet_core::{Error, Result};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 4] = b"LNK1";
+const MAGIC: &[u8; 4] = b"LNH1";
 const HEADER: usize = 4 + 8 + 8;
 /// Fits a complete roster of [`leynet_core::mesh::LIMIT`] members.
 pub const DIRECTORY_BYTES: usize = 4 * 1024 * 1024;
