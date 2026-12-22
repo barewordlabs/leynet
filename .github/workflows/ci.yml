@@ -123,4 +123,5 @@ jobs:
           cargo build --release -p leynet-daemon --all-features --bins --locked --target x86_64-unknown-linux-gnu
           archive=$(./infra/scripts/package.sh x86_64-unknown-linux-gnu)
           python3 infra/scripts/notices.py x86_64-unknown-linux-gnu "$archive"
+          python3 infra/scripts/check-package.py x86_64-unknown-linux-gnu "$archive"
           (cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256")

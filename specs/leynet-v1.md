@@ -616,6 +616,11 @@ after replacing durable voter files.
 
 ### 10.3 Administration & Observability
 
+- On Unix, offline `check` validates the full control socket pathname against
+  the platform's address limit. On all platforms, `serve` must acquire the
+  runtime lock and bind the control and health listeners before starting
+  leadership selection. A failure during this setup must leave the stored
+  epoch unchanged and must never announce an active service.
 - Admin commands travel over a mode-`0600` Unix domain socket in the service
   account's `0700` `run_dir` on Unix, or a token-authenticated loopback endpoint
   on Windows. The Windows service generates a fresh 32-byte token on startup,

@@ -47,7 +47,7 @@ COPYFILE_DISABLE=1 tar "$@" -czf "$archive" \
     -C "$unit_dir" owner.json \
     -C "$root/infra/systemd" relay.json \
     -C "$root/infra/postgres" schema.sql access.sql \
-    -C "$root/infra/monitoring" alerts.yml probe.py \
+    -C "$root/infra/monitoring" alerts.yml alerts.test.yml probe.py \
     -C "$root/infra" README.md \
     -C "$stage" THIRD_PARTY_NOTICES.txt \
     -C "$root" LICENSE

@@ -107,4 +107,7 @@ collects license texts from Cargo's locked runtime dependencies for that
 target. The two objc2 framework packages omit their shared license files,
 so we select their Apache-2.0 option and provide the text in
 `infra/licenses/Apache-2.0.txt`. Missing notices stop packaging. Check an
-archive with `python3 infra/scripts/notices.py <target> <archive>`.
+archive with `python3 infra/scripts/notices.py <target> <archive>` and
+`python3 infra/scripts/check-package.py <target> <archive>`. The second
+check compares the platform templates, SQL and monitoring files against
+the checkout and verifies the file arguments in the packaged guide.

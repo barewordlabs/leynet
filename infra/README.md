@@ -9,15 +9,22 @@ Multiple applications can safely share one switch using distinct 8-byte
 A resident group owner decides who belongs and which connections it forwards.
 They are separate services: run the owner only on machines trusted by the group.
 For a zero-ops serverless meeting point backed by Cloudflare Workers + SQLite
-Durable Objects, see [cloudflare/README.md](cloudflare/README.md).
+Durable Objects, see the [Cloudflare guide on GitHub](https://github.com/barewordlabs/leynet/blob/main/infra/cloudflare/README.md).
 
 ## Prepare the service
 
-Paths below are relative to `infra/` in a checkout. In a release archive the
-files are at the archive root. Use the included service definition and owner
-template for that platform. Run the commands with the corresponding service
-account and permissions. Install `leynetd` at `/usr/local/libexec/leynetd`.
+Run the commands below from the extracted archive root. Each archive
+contains the service definition and owner template for its platform.
+If working from a checkout, use the source directories given in each section.
+Run service commands as the corresponding service account. Install
+`leynetd` at `/usr/local/libexec/leynetd`.
 Keep `LICENSE` and `THIRD_PARTY_NOTICES.txt` with distributed binaries.
+
+Run `check` offline. On Unix it checks that the full `run_dir/control.sock`
+path fits the platform's socket address. Choose a shorter private directory
+if necessary. `check` does not reserve ports. On startup, `serve` must bind
+both the control endpoint and the loopback health listener before competing
+for leadership. Give each instance its own run directory and health address.
 
 ### Choose one storage backend
 
@@ -112,13 +119,14 @@ a top-level `database` object. For example, an owner can use
 
 Create a database and dedicated LOGIN roles `leynet_owner` and `leynet_relay`.
 Neither service role may own the database or table, be a superuser, or have
-`BYPASSRLS`. Connect as the schema administrator to that database. Run once,
-substituting the role and cluster names from your configuration.
+`BYPASSRLS`. Connect as the schema administrator to that database. Run once
+from the archive root or `infra/postgres/` in a checkout, substituting the
+role and cluster names from your configuration.
 
 ```sh
-psql -X -v ON_ERROR_STOP=1 -f postgres/schema.sql
+psql -X -v ON_ERROR_STOP=1 -f schema.sql
 psql -X -v ON_ERROR_STOP=1 -v owner_user=leynet_owner -v owner_cluster=field \
-  -v relay_user=leynet_relay -v relay_cluster=meet-us -f postgres/access.sql
+  -v relay_user=leynet_relay -v relay_cluster=meet-us -f access.sql
 ```
 
 Edit `database.host`, `port`, `user`, `name` and `cluster` in each config.
@@ -181,8 +189,9 @@ service is stopped. Treat it as confidential.
 ### Linux with systemd
 
 Create separate `leynet-owner` and `leynet-relay` accounts and groups.
-Install `systemd/leynet@.service` in `/etc/systemd/system/`. Copy
-`systemd/owner.json` and `systemd/relay.json` to the appropriate
+Use the Linux archive root or `infra/systemd/` in a checkout.
+Install `leynet@.service` in `/etc/systemd/system/`. Copy
+`owner.json` and `relay.json` to the appropriate
 `/etc/leynet/<role>/config.json`. Credentials live in those same directories.
 The unit manages private state and runtime directories and runs `check`
 before serving. Create the persistent directories before the first manual
@@ -200,12 +209,13 @@ sudo systemctl enable --now leynet@owner
 
 ### macOS owner with launchd
 
-Create the `_leynetowner` service account and group. Copy `launchd/owner.json`
+Create the `_leynetowner` service account and group. Use the macOS archive
+root or `infra/launchd/` in a checkout. Copy `owner.json`
 to `/usr/local/etc/leynet/owner.json`. Set up the credentials in
-`/usr/local/etc/leynet/owner/` the state directory
-`/usr/local/var/lib/leynet-owner/` and the control socket directory
+`/usr/local/etc/leynet/owner/`, the state directory
+`/usr/local/var/lib/leynet-owner/`, and the control socket directory
 `/usr/local/var/leynet/owner/`, all owned by `_leynetowner` with mode `0700`.
-Install `launchd/dev.leynet.owner.plist` in `/Library/LaunchDaemons/` as
+Install `dev.leynet.owner.plist` in `/Library/LaunchDaemons/` as
 `root:wheel` with mode `0644`. This template runs only the owner. Provision a
 meeting switch separately.
 
@@ -221,9 +231,11 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.leynet.owner.plist
   `leynetd --config /etc/leynet/owner/config.json status|invite|cancel|member|remove`.
   On macOS use `--config /usr/local/etc/leynet/owner.json`.
 - Scrape `/metrics` on the loopback health port with `job="leynet"` and evaluate
-  `monitoring/alerts.yml` (verified via `monitoring/alerts.test.yml`).
-- Probe any public switch without enrolling a device:
+  `alerts.yml`. Run `promtool test rules alerts.test.yml` to test the rules.
+- For the alert tests and probe, use the archive root or `infra/monitoring/`
+  in a checkout. Replace the example hostname to probe your switch without
+  enrolling a device.
 
 ```sh
-python3 -I monitoring/probe.py meet.example.org
+python3 -I probe.py meet.example.org
 ```

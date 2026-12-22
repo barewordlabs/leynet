@@ -167,6 +167,88 @@ fn standalone_relay_survives_abrupt_restart() {
     cluster(1);
 }
 
+fn assert_startup_rejected(node: &mut Replica) {
+    node.child = Some(
+        node.command("serve")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    while node.child.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "invalid service kept running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = node.child.take().unwrap().wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let events = String::from_utf8_lossy(&output.stderr);
+    assert!(events.contains("leynet_service_failed"));
+    assert!(!events.contains(r#"event="active""#));
+}
+
+#[test]
+fn management_bind_failures_do_not_advance_the_relay_epoch() {
+    #[cfg(unix)]
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
+    let temp = tempfile::tempdir().unwrap();
+    private(temp.path());
+    let health = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut node = Replica {
+        config: temp.path().join("relay.json"),
+        health: health.local_addr().unwrap(),
+        child: None,
+    };
+    let config = json!({
+        "cluster":"relay", "health":node.health, "run_dir":temp.path(),
+        "service":{"role":"relay","listen":relay.local_addr().unwrap()}
+    });
+    fs::write(&node.config, config.to_string()).unwrap();
+    assert!(node.command("init").status().unwrap().success());
+    drop(relay);
+
+    // Occupied health port. No control endpoint should be published.
+    assert_startup_rejected(&mut node);
+    drop(health);
+    #[cfg(unix)]
+    let endpoint = temp.path().join("control.sock");
+    #[cfg(not(unix))]
+    let endpoint = temp.path().join("control.json");
+    assert!(!endpoint.exists());
+
+    #[cfg(unix)]
+    {
+        let long = temp.path().join("x".repeat(128));
+        fs::create_dir(&long).unwrap();
+        private(&long);
+        let mut invalid = config.clone();
+        invalid["run_dir"] = json!(long);
+        fs::write(&node.config, invalid.to_string()).unwrap();
+        assert!(!node.command("check").status().unwrap().success());
+        assert_startup_rejected(&mut node);
+        fs::write(&node.config, config.to_string()).unwrap();
+    }
+
+    // Refuse to replace an unrelated file at the control path.
+    fs::write(&endpoint, b"keep").unwrap();
+    assert_startup_rejected(&mut node);
+    assert_eq!(fs::read(&endpoint).unwrap(), b"keep");
+    fs::remove_file(endpoint).unwrap();
+
+    assert!(node.command("check").status().unwrap().success());
+    node.start();
+    wait_for(std::slice::from_mut(&mut node), 1);
+    let output = node
+        .command("status")
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["epoch"], 1);
+}
+
 #[cfg(feature = "raft")]
 #[test]
 fn raft_relays_fail_over_and_withdraw_readiness_without_quorum() {

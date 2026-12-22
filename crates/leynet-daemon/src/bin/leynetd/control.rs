@@ -1,12 +1,10 @@
 //! A private local management socket carries commands. The independent
 //! loopback HTTP listener exposes only fixed probes and aggregate counters.
 
-use std::fs;
-#[cfg(unix)]
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -348,95 +346,112 @@ async fn handle_tcp(mut stream: TcpStream, expected_token: &str, status: &Monito
     Ok(())
 }
 
-#[cfg(unix)]
-pub async fn run(cfg: Arc<Config>, monitor: Arc<Monitor>) -> Result<()> {
-    let socket = cfg.socket()?;
-    let _lock = File::open(&cfg.run_dir)?;
-    _lock.try_lock().map_err(|_| Failure::Busy)?;
-    if let Ok(m) = socket.symlink_metadata() {
-        if !m.file_type().is_socket() {
-            return Err(Failure::Permissions);
-        }
-        fs::remove_file(&socket)?;
-    }
-    let control = UnixListener::bind(socket)?;
-    let health = TcpListener::bind(cfg.health).await?;
-    let http_slots = Arc::new(Semaphore::new(32));
-    let ctl_slots = Arc::new(Semaphore::new(8));
-    loop {
-        let status = monitor.clone();
-        tokio::select! {
-            incoming = health.accept() => {
-                let (stream, _) = incoming?;
-                if let Ok(permit) = http_slots.clone().try_acquire_owned() {
-                    tokio::spawn(async move {
-                        let _hold = permit;
-                        let _ = timeout(Duration::from_secs(2), probe(stream, &status)).await;
-                    });
-                }
-            }
-            incoming = control.accept() => {
-                let (stream, _) = incoming?;
-                if let Ok(permit) = ctl_slots.clone().try_acquire_owned() {
-                    tokio::spawn(async move {
-                        let _hold = permit;
-                        let _ = timeout(Duration::from_secs(30), handle(stream, &status)).await;
-                    });
-                }
-            }
-        }
-    }
+/// Keep both listeners and the exclusive runtime directory lock for the
+/// entire leadership loop, including standby, retries and graceful shutdown.
+pub struct Listeners {
+    health: TcpListener,
+    #[cfg(unix)]
+    control: UnixListener,
+    #[cfg(not(unix))]
+    control: TcpListener,
+    #[cfg(not(unix))]
+    token: Arc<Zeroizing<String>>,
+    #[cfg(windows)]
+    _endpoint: File,
+    _lock: File,
+    #[cfg(windows)]
+    _directory: File,
 }
 
-#[cfg(not(unix))]
-pub async fn run(cfg: Arc<Config>, monitor: Arc<Monitor>) -> Result<()> {
-    #[cfg(windows)]
-    let _directory = crate::windows::directory(&cfg.run_dir)?;
-    let control_path = cfg.socket()?;
-    let lock_path = cfg.run_dir.join(".lock");
-    let _lock = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&lock_path)?;
-    _lock.try_lock().map_err(|_| Failure::Busy)?;
-    let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let token = {
-        let mut raw = Zeroizing::new([0u8; 32]);
-        getrandom::fill(raw.as_mut_slice()).map_err(|_| Failure::Config)?;
-        Arc::new(Zeroizing::new(hex::encode(raw.as_slice())))
-    };
-    let endpoint = ControlEndpoint {
-        addr: control.local_addr()?,
-        token: token.as_str(),
-    };
-    #[cfg(windows)]
-    let _endpoint_file =
-        crate::windows::publish(&control_path, protected_json(&endpoint)?.as_slice())?;
-    #[cfg(not(windows))]
-    fs::write(&control_path, protected_json(&endpoint)?.as_slice())?;
-    let health = TcpListener::bind(cfg.health).await?;
-    let http_slots = Arc::new(Semaphore::new(32));
-    let ctl_slots = Arc::new(Semaphore::new(8));
-    loop {
-        let status = monitor.clone();
-        let tok = token.clone();
-        tokio::select! {
-            incoming = health.accept() => {
-                let (stream, _) = incoming?;
-                if let Ok(permit) = http_slots.clone().try_acquire_owned() {
-                    tokio::spawn(async move {
-                        let _hold = permit;
-                        let _ = timeout(Duration::from_secs(2), probe(stream, &status)).await;
-                    });
+impl Listeners {
+    #[cfg(unix)]
+    pub async fn bind(cfg: &Config) -> Result<Self> {
+        let socket = cfg.socket()?;
+        let lock = File::open(&cfg.run_dir)?;
+        lock.try_lock().map_err(|_| Failure::Busy)?;
+        let health = TcpListener::bind(cfg.health).await?;
+        match socket.symlink_metadata() {
+            Ok(m) if m.file_type().is_socket() => fs::remove_file(&socket)?,
+            Ok(_) => return Err(Failure::Permissions),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        let control = UnixListener::bind(&socket)?;
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+        Ok(Self {
+            health,
+            control,
+            _lock: lock,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub async fn bind(cfg: &Config) -> Result<Self> {
+        #[cfg(windows)]
+        let directory = crate::windows::directory(&cfg.run_dir)?;
+        let control_path = cfg.socket()?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cfg.run_dir.join(".lock"))?;
+        lock.try_lock().map_err(|_| Failure::Busy)?;
+        let health = TcpListener::bind(cfg.health).await?;
+        let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let token = {
+            let mut raw = Zeroizing::new([0u8; 32]);
+            getrandom::fill(raw.as_mut_slice()).map_err(|_| Failure::Config)?;
+            Arc::new(Zeroizing::new(hex::encode(raw.as_slice())))
+        };
+        let endpoint = ControlEndpoint {
+            addr: control.local_addr()?,
+            token: token.as_str(),
+        };
+        #[cfg(windows)]
+        let file = crate::windows::publish(&control_path, protected_json(&endpoint)?.as_slice())?;
+        #[cfg(not(windows))]
+        fs::write(&control_path, protected_json(&endpoint)?.as_slice())?;
+        Ok(Self {
+            health,
+            control,
+            token,
+            #[cfg(windows)]
+            _endpoint: file,
+            _lock: lock,
+            #[cfg(windows)]
+            _directory: directory,
+        })
+    }
+
+    pub async fn run(&self, monitor: Arc<Monitor>) -> Result<()> {
+        let http_slots = Arc::new(Semaphore::new(32));
+        let ctl_slots = Arc::new(Semaphore::new(8));
+        loop {
+            let status = monitor.clone();
+            tokio::select! {
+                incoming = self.health.accept() => {
+                    let (stream, _) = incoming?;
+                    if let Ok(permit) = http_slots.clone().try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _hold = permit;
+                            let _ = timeout(Duration::from_secs(2), probe(stream, &status)).await;
+                        });
+                    }
                 }
-            }
-            incoming = control.accept() => {
-                let (stream, _) = incoming?;
-                if let Ok(permit) = ctl_slots.clone().try_acquire_owned() {
-                    tokio::spawn(async move {
-                        let _hold = permit;
-                        let _ = timeout(Duration::from_secs(30), handle_tcp(stream, &tok, &status)).await;
-                    });
+                incoming = self.control.accept() => {
+                    let (stream, _) = incoming?;
+                    if let Ok(permit) = ctl_slots.clone().try_acquire_owned() {
+                        #[cfg(not(unix))]
+                        let token = self.token.clone();
+                        tokio::spawn(async move {
+                            let _hold = permit;
+                            #[cfg(unix)]
+                            let request = handle(stream, &status);
+                            #[cfg(not(unix))]
+                            let request = handle_tcp(stream, &token, &status);
+                            let _ = timeout(Duration::from_secs(30), request).await;
+                        });
+                    }
                 }
             }
         }

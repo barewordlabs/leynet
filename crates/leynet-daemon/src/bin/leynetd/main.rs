@@ -155,8 +155,9 @@ async fn serve(cfg: Arc<Config>) -> Result<()> {
     let mut hangup = signal(SignalKind::hangup())?;
     let (stop, rx) = watch::channel(false);
     let monitor = Arc::new(control::Monitor::default());
-    let leader = supervisor::run(cfg.clone(), monitor.clone(), rx);
-    let controller = control::run(cfg, monitor.clone());
+    let listeners = control::Listeners::bind(&cfg).await?;
+    let leader = supervisor::run(cfg, monitor.clone(), rx);
+    let controller = listeners.run(monitor.clone());
     tokio::pin!(leader, controller);
     loop {
         tokio::select! {
@@ -175,8 +176,9 @@ async fn serve(cfg: Arc<Config>) -> Result<()> {
 async fn serve(cfg: Arc<Config>) -> Result<()> {
     let (stop, rx) = watch::channel(false);
     let monitor = Arc::new(control::Monitor::default());
-    let leader = supervisor::run(cfg.clone(), monitor.clone(), rx);
-    let controller = control::run(cfg, monitor);
+    let listeners = control::Listeners::bind(&cfg).await?;
+    let leader = supervisor::run(cfg, monitor.clone(), rx);
+    let controller = listeners.run(monitor);
     tokio::pin!(leader, controller);
     tokio::select! {
         result = &mut leader => return result,

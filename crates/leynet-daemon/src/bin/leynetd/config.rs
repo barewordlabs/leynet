@@ -316,7 +316,10 @@ impl Config {
         }
         #[cfg(unix)]
         {
-            Ok(self.run_dir.join("control.sock"))
+            let path = self.run_dir.join("control.sock");
+            // The OS limit applies to the encoded path including the filename.
+            std::os::unix::net::SocketAddr::from_pathname(&path)?;
+            Ok(path)
         }
         #[cfg(not(unix))]
         {
