@@ -39,6 +39,8 @@ pub struct Active {
 
 #[derive(Default)]
 pub struct Monitor {
+    #[cfg(feature = "raft")]
+    pub store: Mutex<std::sync::Weak<crate::store::Store>>,
     active: Mutex<Option<Active>>,
     pub epoch: AtomicI64,
     pub revision: AtomicI64,
@@ -148,6 +150,45 @@ impl Monitor {
             "Total member revocations committed by this owner process.",
             self.revocations.load(Relaxed)
         );
+        #[cfg(feature = "raft")]
+        if let Ok(store) = self.store.lock()
+            && let Some(db) = store.upgrade()
+            && let crate::store::Store::Raft(client) = &*db
+            && let Ok(s) = client.status()
+        {
+            metric_line!("leynet_raft_term", "gauge", "Current Raft term.", s.term);
+            metric_line!(
+                "leynet_raft_commit_index",
+                "gauge",
+                "Locally committed Raft index.",
+                s.commit
+            );
+            metric_line!(
+                "leynet_raft_applied_index",
+                "gauge",
+                "Durably applied Raft index.",
+                s.applied
+            );
+            metric_line!(
+                "leynet_raft_has_leader",
+                "gauge",
+                "Whether this member knows a leader.",
+                u8::from(s.leader != 0)
+            );
+            metric_line!(
+                "leynet_raft_membership_enabled",
+                "gauge",
+                "Whether this member has committed dynamic membership support.",
+                u8::from(s.membership_enabled)
+            );
+            if s.id == s.leader {
+                for m in s.members {
+                    if let Some(index) = m.matched {
+                        out.push_str(&format!("leynet_raft_replication_lag{{member=\"{}\"}} {}\nleynet_raft_recent_active{{member=\"{}\"}} {}\n",m.id,s.last_index.saturating_sub(index),m.id,u8::from(m.active)));
+                    }
+                }
+            }
+        }
         if let Some(t) = active.and_then(|a| a.traffic) {
             metric_line!(
                 "leynet_relay_connected",
@@ -227,6 +268,19 @@ impl Monitor {
 
     async fn command(&self, cmd: Command) -> Result<Value> {
         let active = self.current();
+        #[cfg(feature = "raft")]
+        if let Command::Raft { command } = cmd {
+            let db = self
+                .store
+                .lock()
+                .map_err(|_| Failure::Fenced)?
+                .upgrade()
+                .ok_or(Failure::Inactive)?;
+            let crate::store::Store::Raft(client) = &*db else {
+                return Err(Failure::Refused);
+            };
+            return client.admin(command).await;
+        }
         if matches!(cmd, Command::Status) && active.as_ref().is_none_or(|a| a.admin.is_none()) {
             return Ok(json!({
                 "ready": active.is_some(),

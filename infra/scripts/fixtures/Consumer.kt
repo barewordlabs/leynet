@@ -1,0 +1,260 @@
+import labs.bareword.leynet.*
+import java.util.concurrent.CompletableFuture
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeout
+
+// A JCA software slot for interoperability. A token provider can keep
+// a non-exportable PrivateKey and perform the same KeyAgreement operation.
+private class TestSlots : StaticKeys {
+    private val generator = java.security.KeyPairGenerator.getInstance("X25519")
+    private val root = generator.generateKeyPair()
+    private val member = generator.generateKeyPair()
+    private fun slot(salt: ByteArray?) = if (salt == null) root else member
+    override fun publicKey(salt: ByteArray?): ByteArray =
+        (slot(salt).public as java.security.interfaces.XECPublicKey).u.toByteArray().reversedArray().copyOf(32)
+    override fun agree(salt: ByteArray?, publicKey: ByteArray, peer: ByteArray): ByteArray {
+        check(publicKey.contentEquals(publicKey(salt)))
+        val spec = java.security.spec.XECPublicKeySpec(java.security.spec.NamedParameterSpec.X25519,
+            java.math.BigInteger(1, peer.reversedArray()))
+        val exchange = javax.crypto.KeyAgreement.getInstance("X25519")
+        exchange.init(slot(salt).private)
+        exchange.doPhase(java.security.KeyFactory.getInstance("X25519").generatePublic(spec), true)
+        return exchange.generateSecret()
+    }
+}
+
+private class TestStore : ProfileStore {
+    @Volatile private var record: ByteArray? = null
+    override fun load() = record?.clone()
+    override fun commit(profile: ByteArray) { record = profile.clone() }
+}
+
+fun main(args: Array<String>) = runBlocking {
+    Network(ByteArray(32) { 92 }, "org.example.observers").use { net ->
+        val loaded = com.sun.jna.NativeLibrary.getInstance("leynet_ffi",
+            mapOf(com.sun.jna.Library.OPTION_STRING_ENCODING to "UTF-8"))
+        check(Files.isSameFile(loaded.file.toPath(), Path.of(args[2])))
+        check(Files.isSameFile(Path.of(Network::class.java.protectionDomain.codeSource.location.toURI()), Path.of(args[3])))
+        // UNDISPATCHED runs to the first poll, so every cursor is attached before suspension.
+        val cancelled = async(start = CoroutineStart.UNDISPATCHED) { net.networkEvents().take(1).toList() }
+        cancelled.cancelAndJoin()
+        val idle = async(start = CoroutineStart.UNDISPATCHED) { net.nextEvent(30000) }
+        kotlinx.coroutines.delay(25)
+        withTimeout(2000) { idle.cancelAndJoin() }
+        val ready = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val sleeper = async { net.recoveryPasses(86400).onEach { ready.complete(Unit) }.take(2).toList() }
+        withTimeout(2000) { ready.await() }
+        kotlinx.coroutines.delay(50)
+        withTimeout(2000) { sleeper.cancelAndJoin() }
+        val observers = List(2) {
+            async(start = CoroutineStart.UNDISPATCHED) { net.networkEvents().take(2).toList() }
+        }
+        net.lifecycleAsync(Lifecycle.SUSPEND)
+        net.lifecycleAsync(Lifecycle.RESUME)
+        withTimeout(5000) {
+            for (observer in observers) {
+                check(observer.await().map { it.event } == listOf(EventKind.SUSPENDED, EventKind.RESUMED))
+            }
+        }
+    }
+    val store = TestStore()
+    Network(ByteArray(32) { 91 }, "org.example.kotlin",
+            extensions = NetworkExtensions(store) { _, name, _ -> name != "forbidden" }, profile = DeploymentProfile.MOBILE).use { a ->
+        val slots = TestSlots()
+        Network.checkKeyStore(slots, listOf(ByteArray(16) { 1 }))
+        val aliased = runCatching {
+            Network.checkKeyStore(slots, listOf(ByteArray(16) { 1 }, ByteArray(16) { 2 }))
+        }.exceptionOrNull()
+        check((aliased as? LeyNetException)?.status == Status.CONFIGURATION)
+        Network(slots, "org.example.kotlin", extensions = NetworkExtensions(allow = { _, _, _ -> true })).use { b ->
+            b.setOnDemand(true)
+            val link = Network.invitation(a.invite())
+            val accepted = async { a.acceptAsync { it.access == Access.SERVICES && it.card.startsWith("lyn1-") } }
+            val remote = b.pairPeer(link)
+            val owner = remote.id
+            val guest = accepted.await()
+            check(a.pendingEnrollments() == "[]")
+            a.reconcile(guest)
+            check(a.nextEvent().peer == guest && a.pendingDevices().isEmpty())
+            check(store.load() != null)
+            a.setLimits(guest, PeerLimits(254, 32768u))
+            val restricted = a.peer(guest).connectivity()
+            check(restricted.state == ConnectionState.PAUSED && restricted.limits.bytesPerSecond == 32768u)
+            a.setLimits(guest, PeerLimits())
+            val denied = runCatching { a.peer(guest).channel("forbidden", timeoutMs = 500) }.exceptionOrNull()
+            check((denied as? LeyNetException)?.status == Status.DENIED)
+            check(a.discover { emptyList() }.isEmpty())
+            a.stageAsync("automatic", "auto", listOf(guest), byteArrayOf(8))
+            b.listen("auto", listOf(owner)).use { listener ->
+                val waiting = async(start = CoroutineStart.UNDISPATCHED) { listener.accept() }
+                kotlinx.coroutines.delay(25)
+                withTimeout(2000) { waiting.cancelAndJoin() }
+                val open = async { listener.accept() }
+                a.setLimits(guest, PeerLimits(254))
+                val outcomes = withTimeout(10000) {
+                    a.recoveryPasses(86400).onEach { pass ->
+                        if (pass.single().outcome == RecoveryOutcome.DEFERRED) a.setLimits(guest, PeerLimits())
+                    }.take(2).toList().map { it.single().outcome }
+                }
+                check(outcomes == listOf(RecoveryOutcome.DEFERRED, RecoveryOutcome.COMPLETED))
+                open.await().use {
+                    check(it.peerId == owner && it.receiveAsync().second.contentEquals(byteArrayOf(8)))
+                }
+            }
+            a.retireAsync("automatic")
+            check(a.exportTelemetry(0uL) { } > 0uL)
+            a.bindDevice(guest, "editor", true)
+            check(a.devices("editor") == "[\"$guest\"]")
+            check(a.devicesFor("editor") == listOf(guest) && a.accountPeer("editor") == guest)
+            check(a.contactCard().startsWith("lyn1-") && a.diagnosticReport().channelLimit == a.pressure().channelLimit)
+            val policy = PathPreferences(metered = 2, lowPower = true, history = 48, carrier = 500u)
+            a.updatePaths { view ->
+                check(view.running && view.peers.any { it.id == guest })
+                policy
+            }
+            check(a.pressure().preferences == policy)
+            check(runCatching { a.setPathPreferences(PathPreferences(allowed = 0)) }.isFailure)
+            check(a.pressure().preferences == policy)
+            a.setPathPreferences(PathPreferences())
+            a.adapt { _, rows ->
+                check(rows.any { it.resource == ResourceKind.JOBS })
+                NetworkConditions(2uL, lowBattery = true, weights = listOf(1, 2, 8))
+            }
+            check(a.pressure().preferences.lowPower && a.pressure().conditions.weights.last() == 8)
+            a.setConditions(NetworkConditions(3uL))
+            a.setInterests(emptyList())
+            b.setRateLimit(1048576)
+            val topicDir = Files.createTempDirectory("leynet-topic")
+            try {
+                a.broadcastAsync("changes", listOf(guest), topicDir.toString()).use { topic ->
+                    b.subscribeAsync("changes", owner).use { log ->
+                        check(runCatching { topic.advanceAsync(listOf("0000000000000000")) }.isFailure)
+                        check(topic.progress().epoch == 0uL)
+                        val pos = log.sendAsync(byteArrayOf(42), "edits")
+                        val row = checkNotNull(log.nextAsync())
+                        check(row.position == pos && row.sequence == 1uL && row.author == guest && row.bytes.contentEquals(byteArrayOf(42)))
+                        check(topic.progress().lag[guest] == 1uL)
+                        check(runCatching { topic.advance(listOf(guest)) }.isFailure)
+                        log.acknowledgeAsync(pos)
+                        check(log.next() == null && b.unresolved() == "[]")
+                        check(b.pressure().writerStreams == 1 && b.pressure().jobs == 0)
+                        check(b.inventory().writers.single().operation == OperationKind.BROADCAST)
+                        check(topic.advanceAsync(listOf(guest), 4) == 1uL)
+                        topic.evict(guest)
+                        check(topic.progress().lag.isEmpty())
+                    }
+                }
+            } finally { topicDir.toFile().deleteRecursively() }
+            b.setRateLimit(0)
+            val subscriber = CompletableFuture.supplyAsync { b.channel(owner, "updates", passive = true) }
+            a.openGroupAsync("updates", listOf(guest)).use { group ->
+                subscriber.get().use { rx ->
+                    val journal = Files.createTempDirectory("leynet-job")
+                    try {
+                        val dir = journal.toString()
+                        a.stagePublication("updates", listOf(guest), byteArrayOf(7), dir)
+                        check(GroupChannel.receipt(dir).contains("pending"))
+                        check(group.deliver(dir).contains("acknowledged"))
+                        check(rx.receive().second.contentEquals(byteArrayOf(7)))
+                        check(group.deliver(dir).contains("acknowledged"))
+                    } finally { journal.toFile().deleteRecursively() }
+                    a.stageAsync("pending", "updates", listOf(guest), byteArrayOf(9))
+                    check(a.unresolvedOperations().any { it.key == "pending" && it.canAbandon && !it.canRetire && it.retry == RetryStrategy.RESUME })
+                    check(a.deliveryReceipt("pending").recipients[guest] == RecipientState.PENDING)
+                    check(a.unresolved().contains("pending") && a.receipt("pending").contains("pending"))
+                    check(group.deliverAsync(a, "pending").recipients[guest] == RecipientState.ACKNOWLEDGED)
+                    check(rx.receiveAsync().second.contentEquals(byteArrayOf(9)))
+                    check(a.inventory().items.any { it.key == "pending" && it.details.name == "updates" && it.canArchive })
+                    a.setArchiveLimit(4)
+                    a.archive("pending")
+                    check(a.inventory().items.any { it.state == WorkState.ARCHIVED && it.details.recipients[guest] == RecipientState.ACKNOWLEDGED })
+                    a.retireAsync("pending")
+                    a.stageAsync("discard", "updates", listOf(guest), byteArrayOf(11))
+                    a.abandon("discard")
+                    check(a.unresolvedOperations().isEmpty())
+                    check(group.sendAsync(byteArrayOf(8)).recipients[guest] == RecipientState.ACKNOWLEDGED)
+                    check(rx.receive().second.contentEquals(byteArrayOf(8)))
+                }
+            }
+            check(a.revoked() == "[]" && !a.diagnostics().contains(guest) && a.diagnostics().contains("ready"))
+            val passive = async { a.channelAsync(guest, "documents", passive = true) }
+            b.channelAsync(owner, "documents").use { sender ->
+                passive.await().use { receiver ->
+                    val data = ByteArray(65536) { it.toByte() }
+                    sender.send(data, 12)
+                    val (stream, bytes) = receiver.receive()
+                    check(stream == 12 && bytes.contentEquals(data))
+                    check(receiver.channelStatistics().state == ChannelState.READY)
+                    sender.sendWithTimeout(byteArrayOf(), 3000)
+                    check(receiver.receive().second.isEmpty())
+                    try {
+                        sender.sendWithTimeout(data, 0)
+                        error("deadline ignored")
+                    } catch (e: LeyNetException) { check(e.status == Status.EXPIRED) }
+                    val problem = b.diagnosticReport().problems.last()
+                    check(problem.operation == OperationKind.CHANNEL && problem.retry == RetryStrategy.NEVER)
+                }
+            }
+            val listener = async { a.rpcAsync(guest, "pages", listen = true) }
+            b.rpcAsync(owner, "pages").use { client ->
+                listener.await().use { server ->
+                    client.callAsync(byteArrayOf(6)).use { responses ->
+                        server.acceptAsync().use { request ->
+                            check(request.next()!!.contentEquals(byteArrayOf(6)))
+                            repeat(16) { request.chunkAsync(byteArrayOf(it.toByte())) }
+                            request.finishAsync()
+                        }
+                        check(responses.replies().toList().map { it.single().toInt() } == (0..15).toList())
+                    }
+                }
+            }
+            val file = CompletableFuture.supplyAsync { Transfer().use { runBlocking { it.profileJob(a, guest, "archive", args[1], "incoming", 10485760) } } }
+            val sent = Transfer().use { it.job(b, owner, "archive", args[0], args[1] + ".job") }
+            val stored = file.get()
+            Transfer().use {
+                val reopened = it.reopen(a, "incoming", args[1])
+                check(reopened.bytes == stored.bytes && reopened.sha256.contentEquals(stored.sha256))
+                check(runCatching { it.reopen(a, "incoming", args[0]) }.isFailure)
+            }
+            a.archive("incoming")
+            val receipt = a.inventory().items.single { it.key == "incoming" }
+            check(receipt.state == WorkState.ARCHIVED && receipt.operation == OperationKind.TRANSFER)
+            check(receipt.details.peer == guest && receipt.details.receiveLimit == 10485760uL)
+            check(receipt.details.sha256?.length == 64 && receipt.details.bytes == stored.bytes.toULong())
+            a.retireAsync("incoming")
+            val digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(Path.of(args[0])))
+            check(sent.sha256.contentEquals(digest) && stored.sha256.contentEquals(digest))
+            check(Files.mismatch(Path.of(args[0]), Path.of(args[1])) == -1L)
+            b.eventSubscription().use { first ->
+                b.eventSubscription().use { second ->
+                    b.lifecycleAsync(Lifecycle.SUSPEND)
+                    b.lifecycleAsync(Lifecycle.RESUME)
+                    for (expected in listOf(EventKind.SUSPENDED, EventKind.RESUMED)) {
+                        for (cursor in listOf(first, second)) {
+                            var event = cursor.nextAsync()
+                            while (event.event == EventKind.CHANNEL) event = cursor.nextAsync()
+                            check(event.event == expected)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // No sleep or retry between close and the next bind to the saved port.
+    repeat(12) {
+        Network(ByteArray(32) { 91 }, "org.example.kotlin", extensions = NetworkExtensions(store)).use { reopened ->
+            val editor = reopened.devicesFor("editor").single()
+            check(reopened.snapshotAsync().peers.single().id == editor)
+        }
+    }
+    println("Kotlin JVM pairing, adapters, recovery, stream labels, deadlines, file receipt and lifecycle passed")
+}

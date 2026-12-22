@@ -46,6 +46,7 @@ webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+leynet-core = { workspace = true, features = ["simulation"] }
 tempfile = "3"
 
 [[bin]]

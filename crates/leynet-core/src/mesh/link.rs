@@ -6,15 +6,16 @@
 
 use std::time::{Duration, Instant};
 
-use snow::{Builder, HandshakeState, StatelessTransportState};
+use snow::{HandshakeState, StatelessTransportState};
 use zeroize::Zeroizing;
 
-use super::Peer;
-use crate::identity::{Id, Identity};
+use super::{AGREEMENT, Peer};
+use crate::compat::{Offer, Protocol, Selection};
+use crate::identity::{Id, KeyHandle};
 use crate::{Error, Result, random};
 
-const HEADER: usize = 37;
-pub const MAGIC: &[u8; 4] = b"LNM1";
+pub(super) const HEADER: usize = 37;
+pub const MAGIC: &[u8; 4] = crate::compat::Protocol::Mesh.magic();
 const MANAGED_UDP_PROLOGUE: &[u8] = b"leynet/v1/managed-udp";
 const LIFE: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(3);
@@ -33,7 +34,7 @@ pub(super) struct Packet<'a> {
     pub from: Id,
     pub to: Id,
     kind: u8,
-    token: Token,
+    pub(super) token: Token,
     sequence: u64,
     header: &'a [u8],
     body: &'a [u8],
@@ -45,7 +46,8 @@ impl<'a> Packet<'a> {
     }
 
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        if !bytes.starts_with(MAGIC) || !(HEADER + 16..=MAX).contains(&bytes.len()) {
+        if !bytes.starts_with(MAGIC) || !(HEADER + 16..=MAX).contains(&bytes.len()) || bytes[36] > 2
+        {
             return Err(Error::Packet);
         }
         let mut input = &bytes[4..];
@@ -89,6 +91,9 @@ struct Session {
     created: Instant,
     high: u64,
     seen: u128,
+    offer: Option<([u8; 17], Selection)>,
+    rejected: bool,
+    next_offer: Option<Instant>,
     service_grant: Option<Zeroizing<[u8; 16]>>,
     advertisement: Option<(u64, bool, Instant)>,
     next_echo: u64,
@@ -103,6 +108,9 @@ impl Opening {
             created: now,
             high: 0,
             seen: 0,
+            offer: None,
+            rejected: false,
+            next_offer: None,
             service_grant: None,
             advertisement: None,
             next_echo: 0,
@@ -139,6 +147,21 @@ impl Session {
         }
         self.seen |= 1u128 << age;
         out.truncate(n);
+        // Only authenticated, replay-checked plaintext can set the
+        // immutable offer. Never recover from an invalid offer by fallback.
+        if self.rejected {
+            return Err(Error::Denied);
+        }
+        if out.first() == Some(&AGREEMENT) {
+            self.rejected = true;
+            let bytes: [u8; 17] = out[1..].try_into().map_err(|_| Error::Packet)?;
+            let selected = Offer::peer().negotiate(&bytes)?;
+            if self.offer.is_some_and(|(old, _)| old != bytes) {
+                return Err(Error::Denied);
+            }
+            self.offer = Some((bytes, selected));
+            self.rejected = false;
+        }
         let mut echo = None;
         let extended = managed
             && match out.as_slice() {
@@ -185,6 +208,10 @@ pub(super) struct Link {
     last_ping: Option<Instant>,
     last_offer: Option<Instant>,
     handshake_ms: Option<u64>,
+    // A confirmed inbound replacement can mean the peer lost both directions.
+    // Renew the return path without discarding the still-usable outbound key.
+    return_refresh: bool,
+    awaiting_return: Option<Instant>,
 }
 
 pub(super) enum Event {
@@ -194,7 +221,7 @@ pub(super) enum Event {
 }
 
 fn handshake(
-    identity: &Identity,
+    identity: &KeyHandle,
     peer: &Peer,
     token: Token,
     initiator: bool,
@@ -210,8 +237,8 @@ fn handshake(
     if private_direct {
         prologue.extend_from_slice(MANAGED_UDP_PROLOGUE);
     }
-    let builder = Builder::new("Noise_KK_25519_ChaChaPoly_SHA256".parse()?)
-        .local_private_key(identity.secret_bytes())?
+    let builder = identity
+        .handshake()?
         .remote_public_key(&peer.key)?
         .prologue(&prologue)?;
     let state = if initiator {
@@ -267,6 +294,66 @@ impl Link {
         self.last_ping = None;
     }
 
+    pub fn rejected(&self) -> bool {
+        self.inbound.as_ref().is_some_and(|s| s.rejected)
+    }
+
+    pub fn selection(&self, now: Instant) -> Option<Selection> {
+        let s = self.inbound.as_ref()?;
+        if s.rejected || now.duration_since(s.created) >= LIFE {
+            return None;
+        }
+        s.offer.map(|(_, selected)| selected)
+    }
+
+    pub fn v4(&self, now: Instant) -> bool {
+        self.selection(now)
+            .is_some_and(|s| s.version(Protocol::Mesh) == Some(4))
+    }
+    pub fn permits(&self, strict: bool, tag: u8, now: Instant) -> bool {
+        if self.inbound.as_ref().is_some_and(|s| s.rejected) {
+            return false;
+        }
+        if matches!(tag, super::PROBE | super::SAMPLE) {
+            return self.v4(now);
+        }
+        if matches!(
+            tag,
+            super::members::INTEREST | super::members::APPLIED | super::members::DELTA
+        ) {
+            return self
+                .selection(now)
+                .is_some_and(|s| matches!(s.version(Protocol::Mesh), Some(3..=4)));
+        }
+        if tag == super::DIRECTORY_PAGE {
+            return self
+                .selection(now)
+                .is_some_and(|s| matches!(s.version(Protocol::Mesh), Some(2..=4)));
+        }
+        match self.selection(now) {
+            None => !strict && self.inbound.as_ref().is_none_or(|s| s.offer.is_none()),
+            Some(selected) => {
+                tag != 11 || matches!(selected.version(Protocol::Channel), Some(1..=4))
+            }
+        }
+    }
+
+    // A separate encrypted control datagram preserves all existing v1 frames.
+    pub fn offer(&mut self, from: Id, to: Id, now: Instant) -> Option<Vec<u8>> {
+        let session = self.outbound.as_mut()?;
+        if self.last_ping != Some(now) || session.next_offer.is_some_and(|at| at > now) {
+            return None;
+        }
+        session.next_offer = now.checked_add(if now.duration_since(session.created) < PING * 3 {
+            PING
+        } else {
+            PING * 6
+        });
+        let mut plain = [AGREEMENT; 18];
+        plain[1..].copy_from_slice(&Offer::peer().encode());
+        self.seal(from, to, &plain, now).ok()
+    }
+
     pub fn live(&self, now: Instant) -> bool {
         self.last_seen
             .is_some_and(|last| now.duration_since(last) < self.interval() * 3)
@@ -293,15 +380,16 @@ impl Link {
 
     pub fn tick(
         &mut self,
-        identity: &Identity,
+        identity: &KeyHandle,
         peer: &Peer,
         now: Instant,
         advertisement: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        let refresh = self.outbound.as_ref().is_none_or(|s| {
-            now.duration_since(s.created) >= LIFE - PING * 3
-                || (!self.live(now) && now.duration_since(s.created) > self.interval())
-        });
+        let refresh = self.return_refresh
+            || self.outbound.as_ref().is_none_or(|s| {
+                now.duration_since(s.created) >= LIFE - PING * 3
+                    || (!self.live(now) && now.duration_since(s.created) > self.interval())
+            });
         if refresh
             && self
                 .opening
@@ -355,7 +443,7 @@ impl Link {
 
     pub fn receive(
         &mut self,
-        identity: &Identity,
+        identity: &KeyHandle,
         peer: &Peer,
         p: &Packet<'_>,
         now: Instant,
@@ -389,29 +477,47 @@ impl Link {
                 }
                 let requested_at = opening.created;
                 self.handshake_ms = Some(now.duration_since(requested_at).as_millis() as u64);
+                // A locally initiated renewal can itself elicit a return
+                // handshake. Consume that response without starting a loop.
+                self.awaiting_return =
+                    if !self.return_refresh && self.outbound.is_some() && self.inbound.is_some() {
+                        now.checked_add(RETRY)
+                    } else {
+                        None
+                    };
+                self.return_refresh = false;
                 self.outbound = Some(self.opening.take().ok_or(Error::State)?.established(now)?);
                 self.last_ping = None;
                 Ok(Event::Established(requested_at))
             }
             2 => {
-                let (bytes, echo) =
-                    if let Some(active) = self.inbound.as_mut().filter(|s| s.token == p.token) {
-                        active.open(p, now, self.private_direct)?
-                    } else {
-                        let body = self.offered.as_mut().ok_or(Error::Authentication)?.open(
-                            p,
-                            now,
-                            self.private_direct,
-                        )?;
-                        self.inbound = self.offered.take();
-                        if self.private_direct {
-                            self.last_ping = None;
-                            if let Some(outbound) = &mut self.outbound {
-                                outbound.confirmed = None;
-                            }
+                let (bytes, echo) = if let Some(active) =
+                    self.inbound.as_mut().filter(|s| s.token == p.token)
+                {
+                    active.open(p, now, self.private_direct)?
+                } else {
+                    let body = self.offered.as_mut().ok_or(Error::Authentication)?.open(
+                        p,
+                        now,
+                        self.private_direct,
+                    )?;
+                    let reciprocal = self.awaiting_return.take().is_some_and(|until| now < until);
+                    if self.inbound.is_some()
+                        && self.outbound.is_some()
+                        && self.opening.is_none()
+                        && !reciprocal
+                    {
+                        self.return_refresh = true;
+                    }
+                    self.inbound = self.offered.take();
+                    if self.private_direct {
+                        self.last_ping = None;
+                        if let Some(outbound) = &mut self.outbound {
+                            outbound.confirmed = None;
                         }
-                        body
-                    };
+                    }
+                    body
+                };
                 if let (Some(echo), Some(outbound)) = (echo, &mut self.outbound)
                     && outbound.token == echo.token
                     && echo.sequence < outbound.high

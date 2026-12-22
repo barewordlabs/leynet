@@ -75,13 +75,16 @@ impl Mesh {
         if self.hints == [0; 12] || self.next_hints.is_some_and(|t| t > now) {
             return;
         }
-        let seeking = self.peers.values().any(|entry| !entry.use_direct(now));
+        let seeking = self
+            .peers
+            .values()
+            .any(|entry| !entry.dormant && !entry.use_direct(now));
         self.next_hints = Some(now + Duration::from_secs(if seeking { 2 } else { 10 }));
         for id in self.peers.keys().copied().collect::<Vec<_>>() {
             let Some(entry) = self.peers.get_mut(&id) else {
                 continue;
             };
-            if !entry.link.live(now) {
+            if !entry.link.live(now) || !entry.link.permits(self.require_negotiation, PATHS, now) {
                 continue;
             }
             let mut payload = [PATHS; 21];

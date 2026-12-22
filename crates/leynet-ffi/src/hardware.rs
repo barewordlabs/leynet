@@ -1,0 +1,92 @@
+use super::*;
+use leynet_host::{KeyStore, identity::StaticKey};
+use std::sync::Arc;
+
+type Lifetime = unsafe extern "C" fn(*mut c_void);
+type Public = unsafe extern "C" fn(*mut c_void, *const u8, *mut u8) -> bool;
+type Agree = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *const u8, *mut u8) -> bool;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LeyNetKeyStore {
+    context: *mut c_void,
+    retain: Option<Lifetime>,
+    release: Option<Lifetime>,
+    public_key: Option<Public>,
+    agree: Option<Agree>,
+}
+
+struct Retained(LeyNetKeyStore);
+// SAFETY: acquisition requires the C caller to keep the retained context
+// alive and synchronize access from arbitrary threads until release.
+unsafe impl Send for Retained {}
+unsafe impl Sync for Retained {}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.release {
+            unsafe { release(self.0.context) }
+        }
+    }
+}
+
+pub(crate) struct Store(Arc<Retained>);
+
+impl LeyNetKeyStore {
+    pub(crate) unsafe fn acquire(&self) -> Option<Store> {
+        self.release?;
+        self.public_key?;
+        self.agree?;
+        unsafe { (self.retain?)(self.context) }
+        Some(Store(Arc::new(Retained(*self))))
+    }
+}
+
+struct Slot {
+    callbacks: Arc<Retained>,
+    salt: Option<[u8; 16]>,
+    public: [u8; 32],
+}
+
+fn profile(salt: &Option<[u8; 16]>) -> *const u8 {
+    salt.as_ref().map_or(ptr::null(), |x| x.as_ptr())
+}
+
+impl KeyStore for Store {
+    fn slot(&self, salt: Option<[u8; 16]>) -> leynet_host::Result<Arc<dyn StaticKey>> {
+        let table = &self.0.0;
+        let get = table.public_key.ok_or(Error::Configuration)?;
+        let mut public = [0; 32];
+        if !unsafe { get(table.context, profile(&salt), public.as_mut_ptr()) } {
+            return Err(Error::Unavailable);
+        }
+        Ok(Arc::new(Slot {
+            callbacks: self.0.clone(),
+            salt,
+            public,
+        }))
+    }
+}
+
+impl StaticKey for Slot {
+    fn public_key(&self) -> [u8; 32] {
+        self.public
+    }
+    fn agree(&self, peer: &[u8; 32]) -> leynet_host::Result<Zeroizing<[u8; 32]>> {
+        let table = &self.callbacks.0;
+        let agree = table.agree.ok_or(Error::Configuration)?;
+        let mut out = Zeroizing::new([0; 32]);
+        if !unsafe {
+            agree(
+                table.context,
+                profile(&self.salt),
+                self.public.as_ptr(),
+                peer.as_ptr(),
+                out.as_mut_ptr(),
+            )
+        } {
+            return Err(Error::Unavailable);
+        }
+        Ok(out)
+    }
+}

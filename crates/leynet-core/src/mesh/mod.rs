@@ -23,20 +23,24 @@ use zeroize::Zeroizing;
 pub use frame::{Layer, MTU};
 pub use link::MAGIC;
 use link::{Event, Link, Packet};
-use members::{DIRECTORY, Directory};
+pub use members::Interests;
+use members::{DIRECTORY, DIRECTORY_PAGE, Directory};
 use paths::PATHS;
 
 use crate::config::MeshConfig;
-use crate::identity::{Id, Identity, card_id, parse_contact_card, validate_contributory_peer_key};
+use crate::identity::{Id, KeyHandle, card_id, parse_contact_card, validate_contributory_peer_key};
 use crate::{Error, Result};
 
-/// Maximum peers per profile.
-pub const LIMIT: usize = 32;
+/// Distinct virtual IPv4 slots in the address plan, less the local identity.
+/// Real rosters must also pass collision and deployment budget checks.
+pub const LIMIT: usize = 256 * 254 - 1;
 /// Maximum `LNM1` datagram size in bytes.
 pub const DATAGRAM: usize = link::MAX;
 /// Maximum service request/response payload size carried in tags `5`/`6`.
 pub const MAX_SERVICE_DATAGRAM: usize = 1200;
 
+const PROBE: u8 = 17;
+const SAMPLE: u8 = 18;
 const MEET: u8 = 7;
 const ENDPOINT: u8 = 8;
 const RELAY: u8 = 3;
@@ -45,12 +49,29 @@ const IP: u8 = 1;
 const ETHERNET: u8 = 2;
 const REQUEST: u8 = 5;
 const RESPONSE: u8 = 6;
-#[cfg(feature = "channel")]
 const CHANNEL: u8 = 11;
+const AGREEMENT: u8 = 12;
+
+/// Channel data selection. Control traffic always follows the managed mesh.
+#[cfg(feature = "channel")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChannelRoute {
+    Automatic,
+    Primary,
+    Carrier,
+}
 
 /// Verify outer `LNM1` framing without decrypting or authenticating payload.
 pub fn framed(bytes: &[u8]) -> bool {
-    Packet::parse(bytes).is_ok_and(|p| p.from != p.to && bytes[36] <= 2)
+    Packet::parse(bytes).is_ok_and(|p| p.from != p.to)
+}
+
+/// Logical address for managed carriers. Never send this address to an OS socket.
+pub fn carrier_address(peer: Id) -> SocketAddr {
+    let mut ip = [0; 16];
+    ip[..4].copy_from_slice(b"\xfdlyn");
+    ip[8..].copy_from_slice(peer.as_bytes());
+    SocketAddr::from((ip, 0))
 }
 
 /// Extract destination peer [`Id`] from an `LNM1` outer header.
@@ -127,7 +148,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn parse(contact: Contact, identity: &Identity) -> Result<Self> {
+    fn parse(contact: Contact) -> Result<Self> {
         if contact.name.trim().is_empty()
             || contact.name.len() > 64
             || contact.name.chars().any(char::is_control)
@@ -135,7 +156,8 @@ impl Peer {
             return Err(Error::Configuration);
         }
         let key = parse_contact_card(&contact.card)?;
-        validate_contributory_peer_key(identity.secret_bytes(), &key)?;
+        // Reject low-order points without accessing an external key slot.
+        validate_contributory_peer_key(&[0x42; 32], &key)?;
         let id = Id::of_public_key(&key);
         if let Some(endpoint) = contact.endpoint {
             validate_endpoint(endpoint)?;
@@ -164,6 +186,7 @@ impl Peer {
 }
 
 struct Entry {
+    dormant: bool,
     peer: Peer,
     link: Link,
     shortcut: Option<Box<Link>>,
@@ -178,6 +201,7 @@ struct Entry {
 impl Entry {
     fn new(peer: Peer) -> Self {
         Entry {
+            dormant: false,
             shortcut: peer.contact.automatic.then(Box::default),
             peer,
             link: Link::default(),
@@ -191,7 +215,17 @@ impl Entry {
     }
 
     fn use_direct(&self, now: Instant) -> bool {
-        self.learned.is_some() && self.shortcut.as_ref().is_some_and(|l| l.live(now))
+        self.learned.is_some()
+            && self.shortcut.as_ref().is_some_and(|link| {
+                // The authenticated echo can arrive before the separate offer.
+                // Do not move negotiated traffic onto a path that cannot yet
+                // carry the current wire revision. Legacy pairs still work.
+                link.live(now)
+                    && self
+                        .link
+                        .selection(now)
+                        .is_none_or(|primary| link.selection(now) == Some(primary))
+            })
     }
 
     fn selected(&self, now: Instant) -> &Link {
@@ -235,6 +269,23 @@ pub enum DirectCheck {
     Internet,
 }
 
+/// Progress on the selected authenticated path. Application permissions
+/// remain independent of path readiness.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum PeerState {
+    #[default]
+    Connecting,
+    Negotiating,
+    Incompatible,
+    AwaitingDirectory,
+    Online,
+}
+
 /// Non-secret status view of one peer in a [`Mesh`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -248,6 +299,8 @@ pub struct Status {
     pub via: Option<String>,
     pub meet: Option<String>,
     pub online: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub state: PeerState,
     pub gateway: bool,
     pub path_revision: u64,
     pub service_grant: bool,
@@ -257,6 +310,12 @@ pub struct Status {
     pub direct_check: Option<DirectCheck>,
     pub access: Access,
     pub latency_ms: Option<u64>,
+    /// Revisions selected on the active authenticated inbound session.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub negotiated: Option<crate::compat::Selection>,
 }
 
 /// Outbound encrypted `LNM1` datagram destined for a socket or switch marker.
@@ -266,6 +325,10 @@ pub struct Datagram(pub SocketAddr, pub Vec<u8>);
 /// Inbound event produced by [`Mesh::receive`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    PathSample {
+        peer: Id,
+        token: [u8; 16],
+    },
     Send(Datagram),
     Introduce(Datagram, Datagram),
     Frame(Layer, Vec<u8>),
@@ -330,10 +393,15 @@ impl HostPolicy {
 
 /// Pure sans-I/O LeyNet v1 peer mesh state machine.
 pub struct Mesh {
+    interests: Option<std::sync::Arc<Interests>>,
+    on_demand: bool,
+    require_negotiation: bool,
     config: MeshConfig,
     policy: HostPolicy,
     directory: Directory,
-    identity: Identity,
+    pending_roster: Option<members::Assembly>,
+    publication: members::Publication,
+    identity: KeyHandle,
     peers: BTreeMap<Id, Box<Entry>>,
     gateway: bool,
     shared: Option<Id>,
@@ -350,19 +418,26 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    pub fn new(identity: Identity, contacts: Vec<Contact>, config: MeshConfig) -> Result<Self> {
+    pub fn new(
+        identity: impl Into<KeyHandle>,
+        contacts: Vec<Contact>,
+        config: MeshConfig,
+    ) -> Result<Self> {
+        let identity = identity.into();
+        if identity.id != Id::of_public_key(&identity.public_key()) {
+            return Err(Error::Configuration);
+        }
         config.validate()?;
         if contacts.len() > LIMIT {
             return Err(Error::Capacity);
         }
         let plan = &config.address_plan;
         let mut peers = BTreeMap::<Id, Box<Entry>>::new();
+        let mut ips = std::collections::BTreeSet::from([plan.ipv4_of(identity.id)]);
+        let mut macs = std::collections::BTreeSet::from([plan.mac_of(identity.id)]);
         for contact in contacts {
-            let peer = Peer::parse(contact, &identity)?;
-            if peers.keys().chain([&identity.id]).any(|id| {
-                plan.ipv4_of(*id) == plan.ipv4_of(peer.id)
-                    || plan.mac_of(*id) == plan.mac_of(peer.id)
-            }) {
+            let peer = Peer::parse(contact)?;
+            if !ips.insert(plan.ipv4_of(peer.id)) || !macs.insert(plan.mac_of(peer.id)) {
                 return Err(Error::Configuration);
             }
             peers.insert(peer.id, Box::new(Entry::new(peer)));
@@ -379,8 +454,13 @@ impl Mesh {
         Ok(Self {
             config,
             identity,
+            interests: None,
+            on_demand: false,
+            require_negotiation: false,
             policy: HostPolicy::Standard,
             directory: Directory::None,
+            pending_roster: None,
+            publication: members::Publication::default(),
             peers,
             gateway: false,
             shared: None,
@@ -427,11 +507,14 @@ impl Mesh {
         self.policy != HostPolicy::Standard
             && self.policy.permits_ip(true)
             && self.directory.authorized(now)
-            && self
-                .peers
-                .values()
-                .next()
-                .is_some_and(|p| p.use_direct(now))
+            && self.peers.values().next().is_some_and(|p| {
+                p.use_direct(now) && p.selected(now).permits(self.require_negotiation, IP, now)
+            })
+    }
+
+    /// Block application traffic until this peer sends a valid session offer.
+    pub fn require_negotiation(&mut self, required: bool) {
+        self.require_negotiation = required;
     }
 
     pub const fn id(&self) -> Id {
@@ -450,6 +533,22 @@ impl Mesh {
         self.config.local_discovery
     }
 
+    /// Defer new directory-learned sessions until either endpoint requests one.
+    /// Existing sessions are unaffected. Disabling wakes all dormant entries.
+    pub fn set_on_demand(&mut self, enabled: bool) {
+        self.on_demand = enabled;
+        if !enabled {
+            for entry in self.peers.values_mut() {
+                entry.dormant = false;
+            }
+        }
+    }
+    /// Request an authenticated session on the next tick. Never adds a grant.
+    pub fn request_peer(&mut self, id: Id) -> Result<()> {
+        let entry = self.peers.get_mut(&id).ok_or(Error::NoRoute)?;
+        entry.dormant = false;
+        Ok(())
+    }
     pub fn is_managed(&self) -> bool {
         !matches!(self.directory, Directory::None)
     }
@@ -545,7 +644,13 @@ impl Mesh {
     }
 
     pub fn can_reach_service(&self, id: Id, now: Instant) -> bool {
-        self.directory.authorized(now) && self.peers.get(&id).is_some_and(|peer| peer.gateway(now))
+        self.directory.authorized(now)
+            && self.peers.get(&id).is_some_and(|peer| {
+                peer.gateway(now)
+                    && peer
+                        .selected(now)
+                        .permits(self.require_negotiation, REQUEST, now)
+            })
     }
 
     /// Return the ephemeral 16-byte service grant currently advertised by `id`
@@ -556,7 +661,11 @@ impl Mesh {
         }
         self.peers
             .get(&id)
-            .filter(|p| p.gateway(now))
+            .filter(|p| {
+                p.gateway(now)
+                    && p.selected(now)
+                        .permits(self.require_negotiation, REQUEST, now)
+            })
             .and_then(|p| p.selected(now).service_grant(now))
             .cloned()
             .ok_or(Error::ServiceUnavailable)
@@ -606,18 +715,15 @@ impl Mesh {
         if self.policy != HostPolicy::Standard {
             return Err(Error::Denied);
         }
-        let peer = Peer::parse(
-            Contact {
-                name,
-                card: card.trim().to_string(),
-                access: Access::Packets,
-                automatic: false,
-                endpoint: None,
-                via: None,
-                meet: None,
-            },
-            &self.identity,
-        )?;
+        let peer = Peer::parse(Contact {
+            name,
+            card: card.trim().to_string(),
+            access: Access::Packets,
+            automatic: false,
+            endpoint: None,
+            via: None,
+            meet: None,
+        })?;
         let id = peer.id;
         let plan = &self.config.address_plan;
         if !self.peers.contains_key(&id) {
@@ -694,60 +800,133 @@ impl Mesh {
         frame_bytes: &[u8],
         now: Instant,
     ) -> Result<(Datagram, u64)> {
+        self.channel_route(to, scope, frame_bytes, now, ChannelRoute::Automatic)
+    }
+
+    /// Route over an application carrier using the negotiated primary session.
+    /// The returned bytes must be dispatched only to the specified peer.
+    #[cfg(feature = "channel")]
+    pub fn channel_route(
+        &mut self,
+        to: Id,
+        scope: crate::channel::AppScope,
+        frame_bytes: &[u8],
+        now: Instant,
+        route: ChannelRoute,
+    ) -> Result<(Datagram, u64)> {
         if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
             return Err(Error::Denied);
         }
-        if frame_bytes.len() > crate::channel::MAX_ENCODED_FRAME {
+        let selected = self
+            .peers
+            .get(&to)
+            .and_then(|peer| peer.selected(now).selection(now));
+        // A receive rekey replaces the authenticated offer. Treat a valid
+        // routed frame as temporarily unsendable until agreement returns.
+        if selected.is_none()
+            && frame_bytes.starts_with(crate::channel::routed::PREFIX)
+            && crate::channel::routed::Packet::decode(frame_bytes).is_ok()
+        {
+            return Err(Error::Unavailable);
+        }
+        if !Self::valid_channel(frame_bytes, selected) {
             return Err(Error::Packet);
         }
         let rev = self.peer_path_revision(to).ok_or(Error::Denied)?;
-        let mut payload = Vec::with_capacity(1 + frame_bytes.len());
+        let mut payload = Vec::with_capacity(2 + frame_bytes.len());
+        payload.push(CHANNEL);
         payload.push(scope.wire_tag());
         payload.extend_from_slice(frame_bytes);
-        let dgram = self.envelope(to, CHANNEL, &payload, now)?;
+        let dgram = match route {
+            ChannelRoute::Automatic => self.seal_plain(to, CHANNEL, &payload, now)?,
+            ChannelRoute::Carrier => self.carried(to, CHANNEL, &payload, now)?,
+            ChannelRoute::Primary => {
+                let Datagram(_, bytes) = self.carried(to, CHANNEL, &payload, now)?;
+                self.wrap(to, bytes, None, now)?
+            }
+        };
         Ok((dgram, rev))
     }
 
+    #[cfg(feature = "channel")]
+    fn valid_channel(bytes: &[u8], selected: Option<crate::compat::Selection>) -> bool {
+        use crate::channel::routed;
+        if bytes.starts_with(routed::PREFIX) {
+            let rev = selected.and_then(|s| s.version(crate::compat::Protocol::Channel));
+            routed::Packet::decode(bytes)
+                .is_ok_and(|p| matches!(rev, Some(3..=4)) || (rev == Some(2) && !p.datagram()))
+        } else {
+            bytes.len() <= crate::channel::MAX_ENCODED_FRAME
+        }
+    }
+
+    fn readiness(&self, peer: &Entry, now: Instant) -> PeerState {
+        let link = peer.selected(now);
+        if link.rejected() {
+            PeerState::Incompatible
+        } else if !link.live(now) {
+            PeerState::Connecting
+        } else if !link.permits(self.require_negotiation, IP, now) {
+            PeerState::Negotiating
+        } else if !self.directory.authorized(now) {
+            PeerState::AwaitingDirectory
+        } else {
+            PeerState::Online
+        }
+    }
+
     pub fn status(&self, now: Instant) -> Vec<Status> {
+        self.peers
+            .iter()
+            .map(|(&id, peer)| self.describe(id, peer, now))
+            .collect()
+    }
+
+    /// Resolve a single peer without allocating diagnostics for the entire mesh.
+    pub fn peer_status(&self, id: Id, now: Instant) -> Option<Status> {
+        self.peers.get(&id).map(|peer| self.describe(id, peer, now))
+    }
+
+    fn describe(&self, id: Id, peer: &Entry, now: Instant) -> Status {
         let authorized = self.directory.authorized(now);
         let managed = self.is_managed();
         let plan = &self.config.address_plan;
-        self.peers
-            .iter()
-            .map(|(&id, peer)| Status {
-                id: id.text(),
-                name: peer.peer.contact.name.clone(),
-                address: plan.ipv4_of(id).to_string(),
-                ipv6: plan.ipv6_of(id).to_string(),
-                mac: plan.hardware_of(id),
-                online: authorized && peer.selected(now).live(now),
-                automatic: peer.shortcut.is_some(),
-                relayed: (managed || peer.peer.via.is_some()) && !peer.use_direct(now),
-                direct_check: (managed && !peer.use_direct(now) && peer.link.live(now)).then(
-                    || match peer.candidate.map(|(addr, _)| addr.ip()) {
-                        Some(IpAddr::V4(addr)) if addr.is_private() => DirectCheck::Local,
-                        Some(_) => DirectCheck::Internet,
-                        None if peer.remote_epoch.is_none() => DirectCheck::WaitingForPeer,
-                        None => DirectCheck::NoMatch,
-                    },
-                ),
-                service_grant: authorized
-                    && managed
-                    && peer.gateway(now)
-                    && peer.selected(now).service_grant(now).is_some(),
-                gateway: authorized && peer.gateway(now),
-                path_revision: self.peer_path_revision(id).unwrap_or_default(),
-                access: if authorized {
-                    peer.peer.contact.access
-                } else {
-                    Access::Services
-                },
-                latency_ms: peer.selected(now).latency(now),
-                via: peer.peer.contact.via.clone(),
-                meet: peer.peer.contact.meet.clone(),
-                endpoint: peer.direct(),
-            })
-            .collect()
+        let state = self.readiness(peer, now);
+        Status {
+            id: id.text(),
+            name: peer.peer.contact.name.clone(),
+            address: plan.ipv4_of(id).to_string(),
+            ipv6: plan.ipv6_of(id).to_string(),
+            mac: plan.hardware_of(id),
+            online: state == PeerState::Online,
+            state,
+            negotiated: peer.selected(now).selection(now),
+            automatic: peer.shortcut.is_some(),
+            relayed: (managed || peer.peer.via.is_some()) && !peer.use_direct(now),
+            direct_check: (managed && !peer.use_direct(now) && peer.link.live(now)).then(|| {
+                match peer.candidate.map(|(addr, _)| addr.ip()) {
+                    Some(IpAddr::V4(addr)) if addr.is_private() => DirectCheck::Local,
+                    Some(_) => DirectCheck::Internet,
+                    None if peer.remote_epoch.is_none() => DirectCheck::WaitingForPeer,
+                    None => DirectCheck::NoMatch,
+                }
+            }),
+            service_grant: authorized
+                && managed
+                && self.can_reach_service(id, now)
+                && peer.selected(now).service_grant(now).is_some(),
+            gateway: self.can_reach_service(id, now),
+            path_revision: self.peer_path_revision(id).unwrap_or_default(),
+            access: if authorized {
+                peer.peer.contact.access
+            } else {
+                Access::Services
+            },
+            latency_ms: peer.selected(now).latency(now),
+            via: peer.peer.contact.via.clone(),
+            meet: peer.peer.contact.meet.clone(),
+            endpoint: peer.direct(),
+        }
     }
 
     fn wrap(
@@ -786,23 +965,102 @@ impl Mesh {
     }
 
     fn envelope(&mut self, to: Id, tag: u8, data: &[u8], now: Instant) -> Result<Datagram> {
-        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
-        if matches!(tag, RELAY | FORWARD) && peer.peer.via.is_some() {
-            return Err(Error::Denied);
-        }
         let mut plain = Vec::with_capacity(data.len() + 1);
         plain.push(tag);
         plain.extend_from_slice(data);
+        self.seal_plain(to, tag, &plain, now)
+    }
+    fn seal_plain(&mut self, to: Id, tag: u8, plain: &[u8], now: Instant) -> Result<Datagram> {
+        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
+        if !peer
+            .selected(now)
+            .permits(self.require_negotiation, tag, now)
+        {
+            return Err(Error::Unavailable);
+        }
+        if matches!(tag, RELAY | FORWARD) && peer.peer.via.is_some() {
+            return Err(Error::Denied);
+        }
         if peer.use_direct(now)
             && let (Some(link), Some((endpoint, _))) = (&mut peer.shortcut, peer.learned)
         {
             return Ok(Datagram(
                 endpoint,
-                link.seal(self.identity.id, to, &plain, now)?,
+                link.seal(self.identity.id, to, plain, now)?,
             ));
         }
-        let packet = peer.link.seal(self.identity.id, to, &plain, now)?;
+        let packet = peer.link.seal(self.identity.id, to, plain, now)?;
         self.wrap(to, packet, None, now)
+    }
+
+    fn carried(&mut self, to: Id, tag: u8, body: &[u8], now: Instant) -> Result<Datagram> {
+        if !self.is_managed()
+            || !self.directory.authorized(now)
+            || self.policy != HostPolicy::Standard
+        {
+            return Err(Error::Denied);
+        }
+        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
+        if !peer.link.live(now)
+            || !peer.link.v4(now)
+            || !peer.link.permits(true, tag, now)
+            || peer.selected(now).selection(now) != peer.link.selection(now)
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(Datagram(
+            carrier_address(to),
+            peer.link.seal(self.identity.id, to, body, now)?,
+        ))
+    }
+    /// True when the mesh would normally use the negotiated UDP shortcut.
+    pub fn uses_shortcut(&self, to: Id, now: Instant) -> bool {
+        self.peers.get(&to).is_some_and(|p| p.use_direct(now))
+    }
+    /// Probe the primary leg independently of UDP reachability.
+    pub fn primary_probe(&mut self, to: Id, token: [u8; 16], now: Instant) -> Result<Datagram> {
+        let Datagram(_, bytes) = self.carrier_probe(to, token, 96, now)?;
+        self.wrap(to, bytes, None, now)
+    }
+    /// Probe a managed primary session over the embedding application's carrier.
+    pub fn carrier_probe(
+        &mut self,
+        to: Id,
+        token: [u8; 16],
+        size: usize,
+        now: Instant,
+    ) -> Result<Datagram> {
+        if !(96..=DATAGRAM).contains(&size) {
+            return Err(Error::Packet);
+        }
+        let mut body = vec![0; size - link::HEADER - 16];
+        body[0] = PROBE;
+        body[1..17].copy_from_slice(&token);
+        self.carried(to, PROBE, &body, now)
+    }
+
+    /// Make a padded, authenticated echo request on a pinned direct carrier.
+    pub fn path_probe(
+        &mut self,
+        to: Id,
+        token: [u8; 16],
+        size: usize,
+        now: Instant,
+    ) -> Result<Datagram> {
+        if !(96..=DATAGRAM).contains(&size)
+            || !self.directory.authorized(now)
+            || self.policy != HostPolicy::Standard
+            || self.peers.get(&to).is_none_or(|e| {
+                (!self.is_managed() && e.peer.contact.endpoint.is_none())
+                    || !e.selected(now).live(now)
+            })
+        {
+            return Err(Error::Denied);
+        }
+        let mut body = vec![0; size - link::HEADER - 16];
+        body[0] = PROBE;
+        body[1..17].copy_from_slice(&token);
+        self.seal_plain(to, PROBE, &body, now)
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
@@ -820,6 +1078,9 @@ impl Mesh {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
+            if peer.dormant {
+                continue;
+            }
             if peer
                 .learned
                 .is_some_and(|(_, at)| now.saturating_duration_since(at) >= Duration::from_secs(30))
@@ -829,6 +1090,10 @@ impl Mesh {
             let gateway = self.directory.authorized(now)
                 && (self.gateway || self.shared == Some(id))
                 && peer.peer.contact.access.service();
+            let gateway = gateway
+                && peer
+                    .selected(now)
+                    .permits(self.require_negotiation, REQUEST, now);
             let mut ad = Zeroizing::new(vec![0, u8::from(gateway)]);
             if gateway {
                 if self.shared == Some(id)
@@ -874,6 +1139,9 @@ impl Mesh {
                 && (peer.learned.is_some() || Packet::parse(&bytes).is_ok_and(|p| p.is_hello()))
             {
                 result.push(Datagram(address, bytes));
+                if let Some(offer) = link.offer(self.identity.id, id, now) {
+                    result.push(Datagram(address, offer));
+                }
             }
             let main = if peer.direct().is_some()
                 || peer.candidate.is_some()
@@ -888,15 +1156,18 @@ impl Mesh {
             } else {
                 None
             };
+            let offer = main
+                .as_ref()
+                .and_then(|_| peer.link.offer(self.identity.id, id, now));
             if let Some(helper) = introduce
                 && let Ok(request) = self.envelope(helper, MEET, id.as_bytes(), now)
             {
                 result.push(request);
             }
-            if let Some(bytes) = main
-                && let Ok(datagram) = self.wrap(id, bytes, None, now)
-            {
-                result.push(datagram);
+            for bytes in main.into_iter().chain(offer) {
+                if let Ok(datagram) = self.wrap(id, bytes, None, now) {
+                    result.push(datagram);
+                }
             }
         }
         result
@@ -929,7 +1200,30 @@ impl Mesh {
     }
 
     pub fn receive(&mut self, address: SocketAddr, bytes: &[u8], now: Instant) -> Result<Action> {
-        self.process(address, None, Packet::parse(bytes)?, now)
+        self.process(address, None, Packet::parse(bytes)?, now, false)
+    }
+
+    /// Accept encrypted application data only. Enrollment, link establishment
+    /// and membership remain exclusively on the managed network.
+    #[cfg(feature = "channel")]
+    pub fn receive_carried(&mut self, bytes: &[u8], now: Instant) -> Result<Action> {
+        let packet = Packet::parse(bytes)?;
+        let peer = self.peers.get(&packet.from).ok_or(Error::Denied)?;
+        if !self.is_managed()
+            || !self.directory.authorized(now)
+            || self.policy != HostPolicy::Standard
+            || bytes[36] != 2
+            || !peer.link.v4(now)
+        {
+            return Err(Error::Denied);
+        }
+        self.process(
+            self.config.port_plan.switch_marker(),
+            peer.peer.via,
+            packet,
+            now,
+            true,
+        )
     }
 
     fn process(
@@ -938,6 +1232,7 @@ impl Mesh {
         via: Option<Id>,
         packet: Packet<'_>,
         now: Instant,
+        carried: bool,
     ) -> Result<Action> {
         let from = packet.from;
         if packet.to != self.identity.id {
@@ -962,6 +1257,7 @@ impl Mesh {
         };
         let was_live = active.live(now);
         let received = active.receive(&self.identity, &entry.peer, &packet, now)?;
+        entry.dormant = false;
         if managed && !was_live && active.live(now) {
             if let Directory::Owner { next } = &mut self.directory {
                 *next = None;
@@ -970,7 +1266,7 @@ impl Mesh {
                 self.next_hints = None;
             }
         }
-        let data = match received {
+        let (data, newest) = match received {
             Event::Reply(bytes) if direct => return Ok(Action::Send(Datagram(address, bytes))),
             Event::Reply(bytes) => {
                 return self.wrap(from, bytes, Some(address), now).map(Action::Send);
@@ -982,16 +1278,32 @@ impl Mesh {
                 return Ok(Action::None);
             }
             Event::Data { bytes, newest } => {
-                if !newest && matches!(bytes.first(), Some(&DIRECTORY | &PATHS)) {
+                if !newest && matches!(bytes.first(), Some(&DIRECTORY | &PATHS | &members::DELTA)) {
                     return Err(Error::Denied);
                 }
                 if learn && newest {
                     entry.confirmed(address, now);
                 }
-                bytes
+                (bytes, newest)
             }
         };
         let (&kind, body) = data.split_first().ok_or(Error::Packet)?;
+        if carried && !matches!(kind, PROBE | CHANNEL) {
+            return Err(Error::Denied);
+        }
+        if kind == AGREEMENT {
+            return Ok(Action::None);
+        }
+        if kind != 0
+            && !(if direct {
+                entry.shortcut.as_deref().ok_or(Error::Denied)?
+            } else {
+                &entry.link
+            })
+            .permits(self.require_negotiation, kind, now)
+        {
+            return Err(Error::Denied);
+        }
         if matches!(kind, IP | ETHERNET | REQUEST | RESPONSE | FORWARD | RELAY)
             && !self.directory.authorized(now)
         {
@@ -1021,17 +1333,57 @@ impl Mesh {
                 }
                 Ok(Action::Frame(layer, body.to_vec()))
             }
-            DIRECTORY if via.is_none() => self.roster(from, body, now),
+            DIRECTORY if via.is_none() && body.len() <= members::LEGACY_BYTES => {
+                let result = self.roster(from, body, now)?;
+                self.pending_roster = None;
+                self.publication.current = None;
+                Ok(result)
+            }
+            DIRECTORY_PAGE if via.is_none() => {
+                self.roster_page(from, body, packet.token, newest, now)
+            }
+            members::DELTA if via.is_none() => self.receive_delta(from, body, now),
+            PROBE | SAMPLE
+                if self.policy == HostPolicy::Standard
+                    && self.directory.authorized(now)
+                    && (managed || (via.is_none() && entry.peer.contact.endpoint.is_some())) =>
+            {
+                let (token, pad) = body.split_first_chunk::<16>().ok_or(Error::Packet)?;
+                if kind == SAMPLE && pad.is_empty() {
+                    return Ok(Action::PathSample {
+                        peer: from,
+                        token: *token,
+                    });
+                }
+                if kind != PROBE
+                    || data.len() + link::HEADER + 16 < 96
+                    || pad.iter().any(|&b| b != 0)
+                {
+                    return Err(Error::Packet);
+                }
+                self.envelope(from, SAMPLE, token, now).map(Action::Send)
+            }
+            members::INTEREST if via.is_none() => self.receive_interest(from, body, now),
+            members::APPLIED if via.is_none() => self.applied(from, body),
             MEET if !managed && via.is_none() && self.config.relay => {
                 self.introduce(from, body, now)
             }
             ENDPOINT if !managed && via.is_none() => self.candidate(from, body, now),
             RELAY if via.is_none() && self.config.relay => {
                 let inner = Packet::parse(body)?;
-                if inner.from != from || inner.to == from {
+                if inner.from != from
+                    || inner.to == from
+                    || self
+                        .interests
+                        .as_ref()
+                        .is_some_and(|g| !g.contains(from, inner.to))
+                {
                     return Err(Error::Denied);
                 }
                 if !self.reciprocal_relay(from, inner.to, now)? {
+                    if inner.is_hello() {
+                        return self.interest(from, inner.to, now);
+                    }
                     return Ok(Action::None);
                 }
                 let datagram = self.envelope(inner.to, FORWARD, body, now)?;
@@ -1039,7 +1391,7 @@ impl Mesh {
                 Ok(Action::Send(datagram))
             }
             FORWARD if via.is_none() => {
-                self.process(address, Some(from), Packet::parse(body)?, now)
+                self.process(address, Some(from), Packet::parse(body)?, now, false)
             }
             REQUEST | RESPONSE
                 if entry.peer.contact.access.service() && body.len() <= MAX_SERVICE_DATAGRAM =>
@@ -1054,8 +1406,13 @@ impl Mesh {
             CHANNEL if self.directory.authorized(now) => {
                 let (&scope_tag, frame_bytes) = body.split_first().ok_or(Error::Packet)?;
                 let scope = crate::channel::AppScope::from_wire_tag(scope_tag)?;
-                if !self.has_app_scope(from, scope)
-                    || frame_bytes.len() > crate::channel::MAX_ENCODED_FRAME
+                let selected = if direct {
+                    entry.shortcut.as_deref().ok_or(Error::Denied)?
+                } else {
+                    &entry.link
+                };
+                let selection = selected.selection(now);
+                if !self.has_app_scope(from, scope) || !Self::valid_channel(frame_bytes, selection)
                 {
                     return Err(Error::Denied);
                 }

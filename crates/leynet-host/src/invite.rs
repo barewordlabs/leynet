@@ -9,7 +9,7 @@ use crate::network::Network;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread;
+
 use std::time::{Duration, Instant};
 
 use leynet_core::identity::Identity;
@@ -204,10 +204,10 @@ impl Drop for Pending {
 
 /// Active background short-code offerer holding one reserved selector on a
 /// `/v1/meet` switch (at most 3 attempts within `ttl`).
-pub struct Invitation {
+pub struct Invitation<K = Identity> {
     endpoint: String,
     purpose: u8,
-    identity: Identity,
+    identity: K,
     end: Instant,
     pending: Pending,
 }
@@ -226,18 +226,20 @@ impl Invitation {
             app_domain,
             purpose,
             policy,
-            identity,
+            (identity.public_key(), identity),
             ttl,
             Network::default(),
         )
     }
+}
 
+impl<K> Invitation<K> {
     pub(crate) fn start_on(
         endpoint: String,
         app_domain: [u8; 8],
         purpose: u8,
         policy: SelectorPolicy,
-        identity: Identity,
+        (key, identity): ([u8; 32], K),
         ttl: Duration,
         network: Network,
     ) -> Result<(Self, String)> {
@@ -258,36 +260,58 @@ impl Invitation {
         let end = Instant::now() + ttl;
         let (tx, ready) = mpsc::sync_channel(1);
         let flag = stop.clone();
-        let key = identity.public_key();
         let server = endpoint.clone();
-        thread::Builder::new()
-            .name("leynet-invite".into())
-            .spawn(move || {
-                let result = (|| {
-                    for attempt in 0..3 {
-                        wire.matched(end, &flag)?;
-                        if let Ok(pair) = receive_offerer(wire, &code, purpose, key) {
-                            if Instant::now() >= end || flag.load(Ordering::Acquire) {
-                                return Err(Error::CodeExpired);
-                            }
-                            return Ok(pair);
-                        }
-                        if attempt == 2 || Instant::now() >= end || flag.load(Ordering::Acquire) {
+        crate::meeting::data::runtime()?.spawn(async move {
+            let result = async {
+                for attempt in 0..3 {
+                    let mut ping = Instant::now();
+                    loop {
+                        if flag.load(Ordering::Acquire) || Instant::now() >= end {
                             return Err(Error::CodeExpired);
                         }
-                        wire = Wire::register_rendezvous_on(
-                            &server,
-                            app_domain,
-                            purpose,
-                            true,
-                            &code,
-                            network.clone(),
-                        )?;
+                        let (next, matched) = tokio::task::spawn_blocking(move || {
+                            wire.fast()?;
+                            let matched = wire.poll_match(&mut ping)?;
+                            Ok::<_, Error>((wire, (matched, ping)))
+                        })
+                        .await
+                        .map_err(|_| Error::State)??;
+                        wire = next;
+                        ping = matched.1;
+                        if matched.0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
                     }
-                    Err(Error::CodeExpired)
-                })();
-                let _ = tx.send(result);
-            })?;
+                    let secret = code.clone();
+                    if let Ok(pair) = tokio::task::spawn_blocking(move || {
+                        receive_offerer(wire, &secret, purpose, key)
+                    })
+                    .await
+                    .map_err(|_| Error::State)?
+                    {
+                        if Instant::now() >= end || flag.load(Ordering::Acquire) {
+                            return Err(Error::CodeExpired);
+                        }
+                        return Ok(pair);
+                    }
+                    if attempt == 2 || Instant::now() >= end || flag.load(Ordering::Acquire) {
+                        return Err(Error::CodeExpired);
+                    }
+                    let (server, secret, network) = (server.clone(), code.clone(), network.clone());
+                    wire = tokio::task::spawn_blocking(move || {
+                        Wire::register_rendezvous_on(
+                            &server, app_domain, purpose, true, &secret, network,
+                        )
+                    })
+                    .await
+                    .map_err(|_| Error::State)??;
+                }
+                Err(Error::CodeExpired)
+            }
+            .await;
+            let _ = tx.send(result);
+        });
         Ok((
             Self {
                 endpoint,
@@ -311,7 +335,7 @@ impl Invitation {
         self.purpose
     }
 
-    pub fn identity(&self) -> &Identity {
+    pub fn identity(&self) -> &K {
         &self.identity
     }
 

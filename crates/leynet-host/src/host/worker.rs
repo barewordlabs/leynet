@@ -6,13 +6,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+
 use std::time::{Duration, Instant};
 
-use leynet_core::channel::AppScope;
-use leynet_core::identity::{Id, Identity};
+use leynet_core::channel::{
+    AppScope,
+    routed::{self, Route},
+};
+use leynet_core::identity::{Id, KeyHandle};
 use leynet_core::mesh::{
-    Access, Action, Contact, DATAGRAM, Datagram, Layer, Mesh, Status, contact_id,
+    Access, Action, ChannelRoute, Contact, DATAGRAM, Datagram, Layer, Mesh, Status, contact_id,
 };
 #[cfg(feature = "psk-gateway")]
 use leynet_core::psk_rpc;
@@ -29,7 +32,9 @@ use crate::platform::ServiceTransport;
 
 const INTERVAL: Duration = Duration::from_millis(200);
 const MAX_QUEUE: usize = 64;
-const MAX_CHANNEL_INBOXES: usize = 16;
+const MAX_CHANNEL_INBOXES: usize = 128;
+const MAX_PEER_INBOXES: usize = 32;
+type InboxKey = (Id, AppScope, Option<Route>);
 const CHANNEL_INBOX_CAP: usize = 64;
 
 type Packet = (Layer, Vec<u8>);
@@ -47,12 +52,52 @@ pub struct ChannelHandle {
     local_id: Id,
     peer: Id,
     scope: AppScope,
+    route: Option<Route>,
     path_revision: u64,
     rx: mpsc::Receiver<ChannelInbound>,
+    pub(crate) signal: Arc<tokio::sync::Notify>,
     core: std::sync::Weak<Mutex<Core>>,
 }
 
+struct ChannelInbox {
+    revision: u64,
+    tx: mpsc::SyncSender<ChannelInbound>,
+    owner: Option<Arc<tokio::sync::Notify>>,
+    temporary: bool,
+}
+
+impl ChannelInbox {
+    fn push(&self, event: ChannelInbound) -> bool {
+        if self.tx.try_send(event).is_err() {
+            return false;
+        }
+        if let Some(signal) = &self.owner {
+            signal.notify_one();
+        }
+        true
+    }
+}
+
 impl ChannelHandle {
+    fn owns(&self, core: &Core) -> bool {
+        core.channel_inboxes
+            .get(&(self.peer, self.scope, self.route))
+            .and_then(|i| i.owner.as_ref())
+            .is_some_and(|o| Arc::ptr_eq(o, &self.signal))
+    }
+
+    pub(crate) fn current(&self) -> Result<bool> {
+        let handle = self.core.upgrade().ok_or(Error::State)?;
+        let core = handle.lock().map_err(|_| Error::State)?;
+        if !self.owns(&core)
+            || !core.authorized()
+            || !core.node.has_app_scope(self.peer, self.scope)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(core.node.peer_path_revision(self.peer) == Some(self.path_revision))
+    }
+
     pub fn local_id(&self) -> Id {
         self.local_id
     }
@@ -70,16 +115,98 @@ impl ChannelHandle {
     }
 
     pub fn send_frame(&self, frame: &[u8]) -> Result<()> {
+        self.send_prioritized(frame, Some(crate::Priority::Normal))
+    }
+    // The pump can be the last owner of the entire network. Keep it alive
+    // until this peer's final ACK and close have reached the local socket.
+    // Drop the channel inbox before waiting so a new open is independent.
+    pub(crate) fn drain_relay(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        let handle = self.core.upgrade()?;
+        let core = handle.lock().ok()?;
+        let channels = core.channels.as_ref()?;
+        let status = core.node.peer_status(self.peer, core.now())?;
+        let id = match status.via {
+            Some(owner) => Id::parse(&owner).ok()?,
+            None => self.peer,
+        };
+        channels.drain_leg(id)
+    }
+
+    pub(crate) fn send_prioritized(
+        &self,
+        frame: &[u8],
+        priority: Option<crate::Priority>,
+    ) -> Result<()> {
         let handle = self.core.upgrade().ok_or(Error::State)?;
         let mut core = handle.lock().map_err(|_| Error::State)?;
-        if !core.authorized() || core.node.peer_path_revision(self.peer) != Some(self.path_revision)
+        if !self.owns(&core)
+            || !core.authorized()
+            || core.node.peer_path_revision(self.peer) != Some(self.path_revision)
         {
             return Err(Error::State);
         }
-        let (dgram, _) =
-            core.node
-                .send_channel_frame(self.peer, self.scope, frame, Instant::now())?;
-        core.send_traffic(dgram, Traffic::Scope)
+        let now = core.now();
+        let direct = core.node.uses_shortcut(self.peer, now);
+        let choices = match &mut core.paths {
+            Some(paths) => paths.choose(
+                self.peer,
+                frame.len() + 55,
+                priority.unwrap_or(crate::Priority::Interactive),
+                now,
+                direct,
+            ),
+            None => [Some(ChannelRoute::Automatic), None, None],
+        };
+        let mut last = Error::NoRoute;
+        for route in choices.into_iter().flatten() {
+            let datagram = match core
+                .node
+                .channel_route(self.peer, self.scope, frame, now, route)
+            {
+                Ok((d, _)) => d,
+                Err(Error::Unavailable) => continue,
+                Err(e) => return Err(e),
+            };
+            let result = if route == ChannelRoute::Carrier {
+                let port = core
+                    .paths
+                    .as_ref()
+                    .and_then(|p| p.port.as_ref())
+                    .ok_or(Error::State)?;
+                port.try_send(datagram.0, datagram.1)
+            } else {
+                core.send_traffic(datagram, priority.map_or(Traffic::Protocol, Traffic::Scope))
+            };
+            match result {
+                Err(e @ (Error::Capacity | Error::NoRoute | Error::Unavailable)) => {
+                    if route == ChannelRoute::Carrier
+                        && let Some(r) = core
+                            .paths
+                            .as_mut()
+                            .and_then(|p| p.routes.get_mut(&self.peer))
+                    {
+                        r.carrier_retry =
+                            Some(now + Duration::from_millis(250 << r.refusals.min(5)));
+                        r.refusals = r.refusals.saturating_add(1);
+                        r.links[1] = Default::default();
+                    }
+                    last = e;
+                }
+                Ok(()) if route == ChannelRoute::Carrier => {
+                    if let Some(r) = core
+                        .paths
+                        .as_mut()
+                        .and_then(|p| p.routes.get_mut(&self.peer))
+                    {
+                        r.carrier_retry = None;
+                        r.refusals = 0;
+                    }
+                    return Ok(());
+                }
+                done => return done,
+            }
+        }
+        Err(last)
     }
 
     pub fn recv_timeout(
@@ -94,7 +221,8 @@ impl ChannelHandle {
         let core = handle
             .lock()
             .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
-        if !core.authorized()
+        if !self.owns(&core)
+            || !core.authorized()
             || !core.node.has_app_scope(self.peer, self.scope)
             || (matches!(event, ChannelInbound::Frame { .. })
                 && core.node.peer_path_revision(self.peer) != Some(self.path_revision))
@@ -109,8 +237,17 @@ impl Drop for ChannelHandle {
     fn drop(&mut self) {
         if let Some(handle) = self.core.upgrade()
             && let Ok(mut core) = handle.lock()
+            && self.owns(&core)
+            && let Some(inbox) = core
+                .channel_inboxes
+                .remove(&(self.peer, self.scope, self.route))
+            && inbox.temporary
+            && !core
+                .channel_inboxes
+                .keys()
+                .any(|&(id, scope, _)| id == self.peer && scope == self.scope)
         {
-            core.channel_inboxes.remove(&(self.peer, self.scope));
+            core.node.revoke_app_scope(self.peer, self.scope);
         }
     }
 }
@@ -240,6 +377,34 @@ impl Gateway {
     }
 }
 
+/// Application-owned datagram link. The worker calls this under its mesh
+/// lock. Enqueue the complete encrypted datagram without blocking or
+/// re-entering LeyNet. Return Capacity on a full queue. Capacity, NoRoute
+/// and Unavailable guarantee that no bytes were accepted. If acceptance
+/// is ambiguous, return DeliveryUncertain to prevent multipath fallback.
+pub trait DatagramCarrier: Send + Sync {
+    /// Called from drive(None). A multipath transport can request authenticated
+    /// samples for recently active destinations without seeing session keys.
+    fn sample_paths(
+        &self,
+        _now: Instant,
+        _make: &mut dyn FnMut(Id, [u8; 16], usize) -> Result<Datagram>,
+    ) {
+    }
+    /// Only invoked after replay and session authentication.
+    fn path_sample(&self, _peer: Id, _token: [u8; 16], _now: Instant) {}
+    /// Return immediately with one managed ciphertext, or None when idle.
+    fn try_receive(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn try_send(&self, destination: SocketAddr, packet: Vec<u8>) -> Result<()>;
+}
+
+enum Port {
+    Udp(UdpSocket),
+    External(Arc<dyn DatagramCarrier>),
+}
+
 struct Core {
     stop: Arc<AtomicBool>,
     policy: HostPolicy,
@@ -248,7 +413,8 @@ struct Core {
     network: Network,
     bytes: CarrierBytes,
     node: Mesh,
-    socket: UdpSocket,
+    paths: Option<Paths>,
+    socket: Port,
     switch_marker: SocketAddr,
     channels: Option<Channels>,
     inbound: VecDeque<Packet>,
@@ -262,10 +428,298 @@ struct Core {
     shared_service: Option<(Id, Gateway)>,
     #[cfg(feature = "psk-gateway")]
     waiting: Vec<PendingPsk>,
-    channel_inboxes: BTreeMap<(Id, AppScope), (u64, mpsc::SyncSender<ChannelInbound>)>,
+    channel_inboxes: BTreeMap<InboxKey, ChannelInbox>,
 }
 
+struct Paths {
+    port: Option<Arc<dyn DatagramCarrier>>,
+    policy: Arc<dyn crate::PathPolicy>,
+    routes: crate::multipath::PathTable<RouteHistory>,
+}
+struct RouteHistory {
+    active: Instant,
+    sampled: Option<Instant>,
+    selected: usize,
+    links: [crate::multipath::Monitor; 3],
+    carrier_retry: Option<Instant>,
+    refusals: u8,
+}
+impl Paths {
+    fn choose(
+        &mut self,
+        id: Id,
+        size: usize,
+        priority: crate::Priority,
+        now: Instant,
+        direct: bool,
+    ) -> [Option<ChannelRoute>; 3] {
+        let mut result = [None; 3];
+        let to = leynet_core::mesh::carrier_address(id);
+        let history = self
+            .routes
+            .touch(id, self.policy.history_capacity(), || RouteHistory {
+                active: now,
+                sampled: None,
+                selected: if direct { 2 } else { 0 },
+                links: Default::default(),
+                carrier_retry: None,
+                refusals: 0,
+            });
+        history.active = now;
+        let margin = if priority == crate::Priority::Interactive {
+            1000
+        } else {
+            5000
+        };
+        let mut ranks = [(u64::MAX, usize::MAX); 3];
+        let mut count = 0;
+        for (index, path) in history.links.iter().enumerate() {
+            let q = path.quality(Default::default());
+            if index == 2 && !direct
+                || index == 1
+                    && (history.carrier_retry.is_some_and(|t| t > now)
+                        || self.port.is_none()
+                        || path.data.verified_size < size
+                        || q.mtu < size
+                        || q.loss_per_mille >= 250)
+            {
+                continue;
+            }
+            if let Some(mut cost) = self.policy.score(index, to, q) {
+                cost = self.policy.traffic_cost(index, priority, cost);
+                if index != history.selected {
+                    cost = cost.saturating_add(margin);
+                }
+                ranks[count] = (cost, index);
+                count += 1;
+            }
+        }
+        ranks[..count].sort_unstable();
+        for (i, &(_, index)) in ranks[..count].iter().enumerate() {
+            if i == 0 {
+                history.selected = index;
+            }
+            result[i] = Some(match index {
+                0 if direct => ChannelRoute::Primary,
+                1 => ChannelRoute::Carrier,
+                _ => ChannelRoute::Automatic,
+            });
+        }
+        result
+    }
+}
 impl Core {
+    fn probe_routes(&mut self, now: Instant) {
+        let Some(paths) = &mut self.paths else { return };
+        paths
+            .routes
+            .retain(|_, r| now.saturating_duration_since(r.active) < Duration::from_secs(60));
+        let low = paths.policy.low_power();
+        // Cool down idle and persistently lossy paths before spending the
+        // probe budget. An idle peer must not starve active destinations.
+        let mut due = paths
+            .routes
+            .iter_mut()
+            .filter(|(_, r)| {
+                let idle = now.saturating_duration_since(r.active) >= Duration::from_secs(10);
+                let lossy = r.links[r.selected].data.loss_per_mille >= 500;
+                let seconds = match (low, idle, lossy) {
+                    (true, true, _) => 24,
+                    (true, _, true) => 12,
+                    (true, _, _) | (_, true, _) => 8,
+                    (_, _, true) => 3,
+                    _ => 1,
+                };
+                r.sampled.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_secs(seconds)
+                })
+            })
+            .collect::<Vec<_>>();
+        due.sort_by_key(|(_, r)| r.sampled);
+        let mut send = vec![];
+        for (&id, r) in due.into_iter().take(if low { 4 } else { 16 }) {
+            r.sampled = Some(now);
+            let direct = self.node.uses_shortcut(id, now);
+            if !direct && paths.port.is_none() {
+                continue;
+            }
+            let to = leynet_core::mesh::carrier_address(id);
+            if paths
+                .policy
+                .score(0, to, r.links[0].quality(Default::default()))
+                .is_some()
+                && let Some((token, _)) = r.links[0].issue(now, 96)
+                && let Ok(d) = self.node.primary_probe(id, token, now)
+            {
+                send.push(d);
+            }
+            if direct
+                && paths
+                    .policy
+                    .score(2, to, r.links[2].quality(Default::default()))
+                    .is_some()
+                && let Some((token, size)) = r.links[2].issue(now, 96)
+                && let Ok(d) = self.node.path_probe(id, token, size, now)
+            {
+                send.push(d);
+            }
+            if let Some(port) = &paths.port
+                && r.carrier_retry.is_none_or(|t| t <= now)
+                && paths
+                    .policy
+                    .score(1, to, r.links[1].quality(Default::default()))
+                    .is_some()
+                && let Some((token, size)) = r.links[1].issue(now, 1344)
+                && let Ok(Datagram(address, bytes)) = self.node.carrier_probe(id, token, size, now)
+            {
+                let _ = port.try_send(address, bytes);
+            }
+        }
+        if let Some(port) = &paths.port
+            && !low
+        {
+            port.sample_paths(now, &mut |id, token, size| {
+                let to = leynet_core::mesh::carrier_address(id);
+                if paths.routes.get(&id).is_none()
+                    || paths.policy.score(1, to, Default::default()).is_none()
+                {
+                    return Err(Error::Denied);
+                }
+                self.node.carrier_probe(id, token, size, now)
+            });
+        }
+        for d in send {
+            let _ = self.send(d);
+        }
+    }
+    fn reset(&mut self, id: Id, meeting: bool) {
+        if let Some(paths) = &mut self.paths {
+            paths.routes.remove(&id);
+        }
+        if meeting {
+            self.node.reset_meeting_leg(id, self.now());
+        } else {
+            self.node.reset_peer_path_at(id, self.now());
+        }
+        let Core {
+            node,
+            #[cfg(feature = "psk-gateway")]
+            waiting,
+            channel_inboxes,
+            ..
+        } = self;
+        #[cfg(feature = "psk-gateway")]
+        waiting.retain(|p| node.peer_path_revision(p.peer) == Some(p.revision));
+        for (&(peer, _, _), inbox) in channel_inboxes.iter() {
+            let current_rev = node.peer_path_revision(peer);
+            if current_rev != Some(inbox.revision) {
+                inbox.push(ChannelInbound::PathReset {
+                    new_revision: current_rev,
+                });
+            }
+        }
+    }
+    fn register(
+        &mut self,
+        peer: Id,
+        scope: AppScope,
+        route: Option<Route>,
+        owner: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
+        self.check_scope(scope)?;
+        let revision = self
+            .node
+            .peer_path_revision(peer)
+            .ok_or(Error::ServiceUnavailable)?;
+        let key = (peer, scope, route);
+        let previous = self.channel_inboxes.get(&key);
+        if let Some(old) = previous {
+            // Bare inboxes have no ownership token and require explicit closure.
+            if old.revision == revision || old.owner.is_none() || owner.is_none() {
+                return Err(Error::State);
+            }
+        } else if self.channel_inboxes.len() >= MAX_CHANNEL_INBOXES
+            || self
+                .channel_inboxes
+                .keys()
+                .filter(|(p, _, _)| *p == peer)
+                .count()
+                >= MAX_PEER_INBOXES
+        {
+            return Err(Error::Capacity);
+        }
+        let mut temporary = !self.node.has_app_scope(peer, scope);
+        for (&(p, s, r), inbox) in &self.channel_inboxes {
+            if p == peer && s == scope {
+                // A raw consumer owns the entire scope. Routed consumers can share it.
+                if r.is_some() != route.is_some() {
+                    return Err(Error::State);
+                }
+                temporary |= inbox.temporary;
+            }
+        }
+        let temporary = owner.is_some() && temporary;
+        if owner.is_some() {
+            self.node.grant_app_scope(peer, scope)?;
+        }
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_INBOX_CAP);
+        self.channel_inboxes.insert(
+            key,
+            ChannelInbox {
+                revision,
+                tx,
+                owner,
+                temporary,
+            },
+        );
+        Ok((revision, rx))
+    }
+
+    fn new(
+        node: Mesh,
+        socket: Port,
+        channels: Option<Channels>,
+        config: &HostConfig,
+        stop: &Arc<AtomicBool>,
+    ) -> Self {
+        let switch_marker = node.config().port_plan.switch_marker();
+        Self {
+            policy: config.policy,
+            direct_established: false,
+            direct_lost: false,
+            network: Network(config.network.clone()),
+            stop: stop.clone(),
+            bytes: CarrierBytes::default(),
+            paths: (node.is_managed() && config.policy == HostPolicy::Standard).then(|| Paths {
+                port: config.transport.clone(),
+                policy: config.path_policy.clone(),
+                routes: Default::default(),
+            }),
+            node,
+            socket,
+            switch_marker,
+            channels,
+            inbound: VecDeque::new(),
+            ip_sink: None,
+            errors: 0,
+            #[cfg(feature = "psk-gateway")]
+            max_psk_body: config.max_psk_body,
+            #[cfg(feature = "psk-gateway")]
+            max_psk_inflight: config.max_psk_inflight,
+            #[cfg(feature = "psk-gateway")]
+            shared_service: None,
+            #[cfg(feature = "psk-gateway")]
+            waiting: Vec::new(),
+            channel_inboxes: BTreeMap::new(),
+        }
+    }
+    fn now(&self) -> Instant {
+        match self.socket {
+            Port::Udp(_) => Instant::now(),
+            Port::External(_) => tokio::time::Instant::now().into_std(),
+        }
+    }
+
     // Once a direct-only session loses its path, a fresh worker is required.
     // Keep counters available to the caller after the cutoff.
     fn observe_direct(&mut self, now: Instant) -> bool {
@@ -309,9 +763,14 @@ impl Core {
         {
             return channels.send(bytes, traffic);
         }
-        if !matches!(self.socket.send_to(&bytes, to), Ok(n) if n == bytes.len()) {
-            self.errors = self.errors.saturating_add(1);
-            return Err(Error::Unavailable);
+        match &self.socket {
+            Port::Udp(socket) => {
+                if !matches!(socket.send_to(&bytes, to), Ok(n) if n == bytes.len()) {
+                    self.errors = self.errors.saturating_add(1);
+                    return Err(Error::Unavailable);
+                }
+            }
+            Port::External(port) => port.try_send(to, bytes)?,
         }
         if let Traffic::Ip(n) = traffic {
             self.bytes.direct_tx = self.bytes.direct_tx.saturating_add(n);
@@ -325,7 +784,7 @@ impl Core {
         {
             return Err(Error::Denied);
         }
-        let now = Instant::now();
+        let now = self.now();
         if !self.policy.permits_ip(false) && !self.observe_direct(now) {
             return Err(Error::NoRoute);
         }
@@ -355,7 +814,38 @@ impl Core {
         #[cfg(feature = "psk-gateway")] gateway: &mut Option<Gateway>,
         now: Instant,
     ) -> Result<()> {
-        match self.node.receive(from, data, now)? {
+        let action = self.node.receive(from, data, now)?;
+        self.dispatch(
+            action,
+            from,
+            #[cfg(feature = "psk-gateway")]
+            gateway,
+            now,
+        )
+    }
+    fn dispatch(
+        &mut self,
+        action: Action,
+        from: SocketAddr,
+        #[cfg(feature = "psk-gateway")] gateway: &mut Option<Gateway>,
+        now: Instant,
+    ) -> Result<()> {
+        match action {
+            Action::PathSample { peer, token } => {
+                if let Port::External(port) = &self.socket {
+                    port.path_sample(peer, token, now);
+                }
+                if let Some(paths) = &mut self.paths {
+                    if let Some(port) = &paths.port {
+                        port.path_sample(peer, token, now);
+                    }
+                    if let Some(route) = paths.routes.get_mut(&peer) {
+                        for path in &mut route.links {
+                            path.complete(token, now);
+                        }
+                    }
+                }
+            }
             Action::Send(packet) => self.send(packet)?,
             Action::Introduce(a, b) => {
                 self.send(a)?;
@@ -434,13 +924,16 @@ impl Core {
                 path_revision,
                 body,
             } => {
-                if let Some((_, tx)) = self.channel_inboxes.get(&(from, scope))
-                    && tx
-                        .try_send(ChannelInbound::Frame {
-                            path_revision,
-                            body,
-                        })
-                        .is_err()
+                let route = if body.starts_with(routed::PREFIX) {
+                    Some(routed::Packet::decode(&body)?.route)
+                } else {
+                    None
+                };
+                if let Some(inbox) = self.channel_inboxes.get(&(from, scope, route))
+                    && !inbox.push(ChannelInbound::Frame {
+                        path_revision,
+                        body,
+                    })
                 {
                     self.errors = self.errors.saturating_add(1);
                 }
@@ -454,13 +947,74 @@ impl Core {
 pub(super) struct Worker {
     core: Arc<Mutex<Core>>,
     stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
     switched: bool,
     pub interface: Option<String>,
     pub options: Options,
 }
 
 impl Worker {
+    pub(crate) fn external(
+        node: Mesh,
+        port: Arc<dyn DatagramCarrier>,
+        config: &HostConfig,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let core = Arc::new(Mutex::new(Core::new(
+            node,
+            Port::External(port),
+            None,
+            config,
+            &stop,
+        )));
+        Self {
+            core,
+            stop,
+            task: None,
+            switched: false,
+            interface: None,
+            options: Options::default(),
+        }
+    }
+    pub(super) fn switch_carrier(&self, next: Arc<dyn DatagramCarrier>) -> Result<()> {
+        let mut core = self.core()?;
+        let Port::External(port) = &mut core.socket else {
+            return Err(Error::Denied);
+        };
+        *port = next;
+        Ok(())
+    }
+    pub(crate) fn step(&self, incoming: Option<(SocketAddr, Vec<u8>)>) -> Result<()> {
+        let mut core = self.core()?;
+        if !matches!(core.socket, Port::External(_)) {
+            return Err(Error::Denied);
+        }
+        let now = core.now();
+        if let Some((from, bytes)) = incoming {
+            if bytes.len() > DATAGRAM {
+                return Err(Error::Packet);
+            }
+            #[cfg(feature = "psk-gateway")]
+            let result = core.receive(from, &bytes, &mut None, now);
+            #[cfg(not(feature = "psk-gateway"))]
+            let result = core.receive(from, &bytes, now);
+            if result.is_err() {
+                core.errors = core.errors.saturating_add(1);
+            }
+        } else {
+            for datagram in core.node.tick(now) {
+                core.send(datagram)?;
+            }
+            if let Port::External(port) = &core.socket {
+                let port = port.clone();
+                port.sample_paths(now, &mut |peer, token, size| {
+                    core.node.path_probe(peer, token, size, now)
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn switched(&self) -> bool {
         self.switched
     }
@@ -477,7 +1031,7 @@ impl Worker {
             return Err(Error::Denied);
         }
         #[cfg(feature = "psk-gateway")]
-        let (max_psk_body, max_psk_inflight) = (config.max_psk_body, config.max_psk_inflight);
+        let max_psk_body = config.max_psk_body;
 
         if options.ipv6
             && node.status(Instant::now()).iter().any(|p| {
@@ -548,204 +1102,205 @@ impl Worker {
         let io = socket.try_clone()?;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
-        io.set_read_timeout(Some(Duration::from_millis(if interface.is_some() {
+        let runtime = crate::meeting::data::runtime()?;
+        io.set_nonblocking(true)?;
+        let interval = Duration::from_millis(if interface.is_some() {
             5
         } else if has_gateway {
             30
         } else {
             160
-        })))?;
-
+        });
         let switched = transport.is_some();
         let switch_marker = node.config().port_plan.switch_marker();
-        let (channels, inbox) = transport.map_or((None, None), |(c, rx)| (Some(c), Some(rx)));
+        let (mut channels, mut inbox) =
+            transport.map_or((None, None), |(c, rx)| (Some(c), Some(rx)));
         if node.is_managed()
-            && let Some(channels) = &channels
+            && let Some(channels) = &mut channels
         {
             channels.direct(socket.try_clone()?)?;
         }
 
-        let core = Arc::new(Mutex::new(Core {
-            policy: config.policy,
-            direct_established: false,
-            direct_lost: false,
-            network,
-            stop: stop.clone(),
-            bytes: CarrierBytes::default(),
+        let core = Arc::new(Mutex::new(Core::new(
             node,
-            socket,
-            switch_marker,
+            Port::Udp(socket),
             channels,
-            inbound: VecDeque::new(),
-            ip_sink: None,
-            errors: 0,
-            #[cfg(feature = "psk-gateway")]
-            max_psk_body,
-            #[cfg(feature = "psk-gateway")]
-            max_psk_inflight,
-            #[cfg(feature = "psk-gateway")]
-            shared_service: None,
-            #[cfg(feature = "psk-gateway")]
-            waiting: Vec::new(),
-            channel_inboxes: BTreeMap::new(),
-        }));
+            config,
+            &stop,
+        )));
 
         let thread_core = Arc::clone(&core);
         let interface_enabled = interface.is_some();
-        let handle = thread::Builder::new()
-            .name("leynet-worker".into())
-            .spawn(move || {
-                let mut due = Instant::now();
-                let mut buffer = [0u8; DATAGRAM + 1];
-                while !cancel.load(Ordering::Acquire) {
-                    let received = if let Some(inbox) = &inbox {
-                        match inbox.recv_timeout(Duration::from_millis(if interface_enabled {
-                            5
-                        } else {
-                            25
-                        })) {
-                            Ok(Event::Reset(id)) => {
-                                let Ok(mut core) = thread_core.lock() else {
-                                    break;
-                                };
-                                if core.node.peer_path_revision(id).is_some_and(|n| n > 0)
-                                    && matches!(
-                                        core.policy,
-                                        HostPolicy::Setup { .. } | HostPolicy::Verifying { .. }
-                                    )
-                                {
-                                    cancel.store(true, Ordering::Release);
-                                    core.channel_inboxes.clear();
-                                    core.channels = None;
-                                    break;
-                                }
-                                core.node.reset_peer_path(id);
-                                let Core {
-                                    node,
-                                    #[cfg(feature = "psk-gateway")]
-                                    waiting,
-                                    channel_inboxes,
-                                    ..
-                                } = &mut *core;
+        let io = if switched {
+            None
+        } else {
+            let _enter = runtime.enter();
+            Some(tokio::net::UdpSocket::from_std(io)?)
+        };
+        let handle = runtime.spawn(async move {
+            let mut due = Instant::now();
+            let mut buffer = [0u8; DATAGRAM + 1];
+            while !cancel.load(Ordering::Acquire) {
+                let received = if let Some(inbox) = &mut inbox {
+                    let timeout = Duration::from_millis(if interface_enabled { 5 } else { 25 });
+                    let event = match tokio::time::timeout(timeout, inbox.recv()).await {
+                        Ok(Some(event)) => Ok(event),
+                        Ok(None) => break,
+                        Err(_) => Err(()),
+                    };
+                    match event {
+                        Ok(Event::Reset(id)) => {
+                            let Ok(mut core) = thread_core.lock() else {
+                                break;
+                            };
+                            if core.node.peer_path_revision(id).is_some_and(|n| n > 0)
+                                && matches!(
+                                    core.policy,
+                                    HostPolicy::Setup { .. } | HostPolicy::Verifying { .. }
+                                )
+                            {
+                                cancel.store(true, Ordering::Release);
+                                core.channel_inboxes.clear();
+                                core.channels = None;
+                                break;
+                            }
+                            core.reset(id, true);
+                            due = Instant::now();
+                            continue;
+                        }
+                        Ok(Event::Addresses(hints)) => {
+                            let Ok(mut core) = thread_core.lock() else {
+                                break;
+                            };
+                            core.node.set_udp_hints(hints);
+                            core.observe_direct(Instant::now());
+                            due = Instant::now();
+                            continue;
+                        }
+                        Ok(Event::Direct(from, data)) if data.len() <= DATAGRAM => {
+                            buffer[..data.len()].copy_from_slice(&data);
+                            Ok((data.len(), from))
+                        }
+                        Ok(Event::Packet(data)) if data.len() <= buffer.len() => {
+                            buffer[..data.len()].copy_from_slice(&data);
+                            Ok((data.len(), switch_marker))
+                        }
+                        Ok(_) => continue,
+                        Err(()) => Err(std::io::ErrorKind::TimedOut.into()),
+                    }
+                } else if let Some(io) = &io {
+                    tokio::time::timeout(interval, io.recv_from(&mut buffer))
+                        .await
+                        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+                } else {
+                    break;
+                };
+                let Ok(mut core) = thread_core.lock() else {
+                    break;
+                };
+                if !core.authorized() {
+                    break;
+                }
+                let now = Instant::now();
+                core.observe_direct(now);
+                if let Some(port) = core.paths.as_ref().and_then(|p| p.port.clone()) {
+                    for _ in 0..32 {
+                        let Some(bytes) = port.try_receive() else {
+                            break;
+                        };
+                        let result = core.node.receive_carried(&bytes, now).and_then(|action| {
+                            core.dispatch(
+                                action,
+                                switch_marker,
                                 #[cfg(feature = "psk-gateway")]
-                                waiting.retain(|p| {
-                                    node.peer_path_revision(p.peer) == Some(p.revision)
-                                });
-                                for (&(peer, _), (bound_rev, tx)) in channel_inboxes.iter() {
-                                    let current_rev = node.peer_path_revision(peer);
-                                    if peer == id || current_rev != Some(*bound_rev) {
-                                        let _ = tx.try_send(ChannelInbound::PathReset {
-                                            new_revision: current_rev,
-                                        });
-                                    }
-                                }
-                                due = Instant::now();
-                                continue;
-                            }
-                            Ok(Event::Addresses(hints)) => {
-                                let Ok(mut core) = thread_core.lock() else {
-                                    break;
-                                };
-                                core.node.set_udp_hints(hints);
-                                core.observe_direct(Instant::now());
-                                due = Instant::now();
-                                continue;
-                            }
-                            Ok(Event::Direct(from, data)) if data.len() <= DATAGRAM => {
-                                buffer[..data.len()].copy_from_slice(&data);
-                                Ok((data.len(), from))
-                            }
-                            Ok(Event::Packet(data)) if data.len() <= buffer.len() => {
-                                buffer[..data.len()].copy_from_slice(&data);
-                                Ok((data.len(), switch_marker))
-                            }
-                            Ok(_) => continue,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                Err(std::io::ErrorKind::TimedOut.into())
-                            }
-                            Err(_) => break,
-                        }
-                    } else {
-                        io.recv_from(&mut buffer)
-                    };
-                    let Ok(mut core) = thread_core.lock() else {
-                        break;
-                    };
-                    if !core.authorized() {
-                        break;
-                    }
-                    let now = Instant::now();
-                    core.observe_direct(now);
-                    match received {
-                        Ok((n, from)) => {
-                            #[cfg(feature = "psk-gateway")]
-                            let res = core.receive(from, &buffer[..n], &mut gateway, now);
-                            #[cfg(not(feature = "psk-gateway"))]
-                            let res = core.receive(from, &buffer[..n], now);
-                            if res.is_err() {
-                                core.errors = core.errors.saturating_add(1);
-                            }
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::Interrupted
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::ConnectionRefused
-                            ) => {}
-                        Err(_) => break,
-                    }
-                    #[cfg(feature = "psk-gateway")]
-                    {
-                        if let Some(g) = &mut gateway {
-                            g.poll(&mut core, now);
-                        }
-                        if let Some((id, mut local)) = core.shared_service.take() {
-                            local.poll(&mut core, now);
-                            core.shared_service = Some((id, local));
-                        }
-                    }
-                    if now >= due {
-                        for datagram in core.node.tick(now) {
-                            let _ = core.send(datagram);
-                        }
-                        due = now + INTERVAL;
-                    }
-                    if let Some(dev) = device.as_mut() {
-                        for _ in 0..32 {
-                            match dev.read(&mut buffer) {
-                                Ok(Some(n)) => {
-                                    let _ = core.outbound(dev.layer(), &buffer[..n]);
-                                }
-                                Ok(None) => break,
-                                Err(_) => return,
-                            }
-                        }
-                        while let Some((layer, frame)) = core.inbound.pop_front() {
-                            if layer != dev.layer() || dev.write(&frame).is_err() {
-                                core.errors = core.errors.saturating_add(1);
-                            }
+                                &mut gateway,
+                                now,
+                            )
+                        });
+                        if result.is_err() {
+                            core.errors = core.errors.saturating_add(1);
                         }
                     }
                 }
-            })?;
+                if now >= due {
+                    core.probe_routes(now);
+                }
+                match received {
+                    Ok((n, from)) => {
+                        #[cfg(feature = "psk-gateway")]
+                        let res = core.receive(from, &buffer[..n], &mut gateway, now);
+                        #[cfg(not(feature = "psk-gateway"))]
+                        let res = core.receive(from, &buffer[..n], now);
+                        if res.is_err() {
+                            core.errors = core.errors.saturating_add(1);
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(_) => break,
+                }
+                #[cfg(feature = "psk-gateway")]
+                {
+                    if let Some(g) = &mut gateway {
+                        g.poll(&mut core, now);
+                    }
+                    if let Some((id, mut local)) = core.shared_service.take() {
+                        local.poll(&mut core, now);
+                        core.shared_service = Some((id, local));
+                    }
+                }
+                if now >= due {
+                    for datagram in core.node.tick(now) {
+                        let _ = core.send(datagram);
+                    }
+                    due = now + INTERVAL;
+                }
+                if let Some(dev) = device.as_mut() {
+                    for _ in 0..32 {
+                        match dev.read(&mut buffer) {
+                            Ok(Some(n)) => {
+                                let _ = core.outbound(dev.layer(), &buffer[..n]);
+                            }
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+                    while let Some((layer, frame)) = core.inbound.pop_front() {
+                        if layer != dev.layer() || dev.write(&frame).is_err() {
+                            core.errors = core.errors.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             core,
             switched,
-            thread: Some(handle),
+            task: Some(handle),
             stop,
             options,
             interface,
         })
     }
 
+    pub(super) fn drain(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        Some(self.core().ok()?.channels.as_ref()?.drain())
+    }
+
     fn core(&self) -> Result<std::sync::MutexGuard<'_, Core>> {
-        if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+        let core = self.core.lock().map_err(|_| Error::State)?;
+        // External carriers are driven explicitly. A live UDP port always needs its task.
+        if matches!(core.socket, Port::Udp(_)) && self.task.as_ref().is_none_or(|t| t.is_finished())
+        {
             return Err(Error::Unavailable);
         }
-        let core = self.core.lock().map_err(|_| Error::State)?;
         if !core.authorized() {
             return Err(Error::State);
         }
@@ -765,7 +1320,7 @@ impl Worker {
         Ok(bytes)
     }
 
-    pub fn replace_members(&self, identity: Identity, contacts: &[Contact]) -> Result<()> {
+    pub fn replace_members(&self, identity: KeyHandle, contacts: &[Contact]) -> Result<()> {
         let mut core = self.core()?;
         let switch_marker = core.switch_marker;
         let mut mesh_cfg = core.node.config().clone();
@@ -775,11 +1330,7 @@ impl Worker {
         for contact in &mut next {
             contact.endpoint = Some(switch_marker);
         }
-        let roster = Mesh::new(
-            Identity::from_secret(*identity.storage_key())?,
-            next,
-            mesh_cfg,
-        )?;
+        let roster = Mesh::new(identity.clone(), next, mesh_cfg)?;
         core.channels
             .as_mut()
             .ok_or(Error::State)?
@@ -797,24 +1348,78 @@ impl Worker {
         #[cfg(not(feature = "psk-gateway"))]
         let _ = (contact_id, Access::Packets);
 
-        core.node.replace_members(roster)
+        core.node.replace_members(roster)?;
+        if let Some(paths) = &mut core.paths {
+            let authorized = contacts
+                .iter()
+                .filter(|c| c.access.service())
+                .filter_map(contact_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            paths.routes.retain(|id, _| authorized.contains(id));
+        }
+        Ok(())
+    }
+
+    pub(super) fn path_usage(&self) -> Result<crate::PathUsage> {
+        Ok(self
+            .core()?
+            .paths
+            .as_ref()
+            .map(|p| p.routes.usage(p.policy.history_capacity()))
+            .unwrap_or_default())
+    }
+    pub(super) fn set_transport(
+        &self,
+        port: Option<Arc<dyn DatagramCarrier>>,
+        policy: Arc<dyn crate::PathPolicy>,
+    ) -> Result<()> {
+        let mut core = self.core()?;
+        if core.policy != HostPolicy::Standard || !core.node.is_managed() {
+            return Err(Error::Denied);
+        }
+        core.paths = Some(Paths {
+            port,
+            policy,
+            routes: Default::default(),
+        });
+        Ok(())
+    }
+    pub(super) fn set_interests(&self, graph: Arc<crate::mesh::Interests>) -> Result<()> {
+        self.core()?.node.set_interests(Some(graph))
+    }
+    pub(super) fn set_on_demand(&self, enabled: bool) -> Result<()> {
+        self.core()?.node.set_on_demand(enabled);
+        Ok(())
+    }
+    pub fn peer_status(&self, id: Id) -> Result<Status> {
+        let mut core = self.core()?;
+        core.node.request_peer(id)?;
+        let mut peer = core
+            .node
+            .peer_status(id, core.now())
+            .ok_or(Error::NoRoute)?;
+        Self::apply_transport(&core, &mut peer);
+        Ok(peer)
+    }
+
+    fn apply_transport(core: &Core, peer: &mut Status) {
+        if core.channels.is_some() {
+            peer.endpoint = None;
+            if !core.node.is_managed() {
+                peer.relayed = true;
+            }
+        }
+        if core.direct_lost {
+            peer.online = false;
+            peer.state = leynet_core::mesh::PeerState::Connecting;
+        }
     }
 
     pub fn status(&self) -> Result<(Vec<Status>, u64, u64)> {
         let core = self.core()?;
-        let mut peers = core.node.status(Instant::now());
-        if core.channels.is_some() {
-            for peer in &mut peers {
-                peer.endpoint = None;
-                if !core.node.is_managed() {
-                    peer.relayed = true;
-                }
-            }
-        }
-        if core.direct_lost {
-            for peer in &mut peers {
-                peer.online = false;
-            }
+        let mut peers = core.node.status(core.now());
+        for peer in &mut peers {
+            Self::apply_transport(&core, peer);
         }
         Ok((peers, core.node.forwarded, core.errors))
     }
@@ -964,7 +1569,13 @@ impl Worker {
     pub fn grant_app_scope(&self, peer: Id, scope: AppScope) -> Result<()> {
         let mut core = self.core()?;
         core.check_scope(scope)?;
-        core.node.grant_app_scope(peer, scope)
+        core.node.grant_app_scope(peer, scope)?;
+        for (&(p, s, _), inbox) in &mut core.channel_inboxes {
+            if p == peer && s == scope {
+                inbox.temporary = false;
+            }
+        }
+        Ok(())
     }
 
     pub fn revoke_app_scope(&self, peer: Id, scope: AppScope) -> Result<()> {
@@ -975,32 +1586,30 @@ impl Worker {
         {
             channels.scope_closed.store(true, Ordering::Release);
         }
-        core.channel_inboxes.remove(&(peer, scope));
+        core.channel_inboxes
+            .retain(|&(p, s, _), _| p != peer || s != scope);
         core.node.revoke_app_scope(peer, scope);
         Ok(())
     }
 
-    pub fn open_channel(&self, local_id: Id, peer: Id, scope: AppScope) -> Result<ChannelHandle> {
-        let mut core = self.core()?;
-        core.check_scope(scope)?;
-        core.node.grant_app_scope(peer, scope)?;
-        let path_revision = core
-            .node
-            .peer_path_revision(peer)
-            .ok_or(Error::ServiceUnavailable)?;
-        let key = (peer, scope);
-        if core.channel_inboxes.len() >= MAX_CHANNEL_INBOXES
-            && !core.channel_inboxes.contains_key(&key)
-        {
-            return Err(Error::Capacity);
-        }
-        let (tx, rx) = mpsc::sync_channel(CHANNEL_INBOX_CAP);
-        core.channel_inboxes.insert(key, (path_revision, tx));
+    pub fn open_channel(
+        &self,
+        local_id: Id,
+        peer: Id,
+        scope: AppScope,
+        route: Option<Route>,
+    ) -> Result<ChannelHandle> {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let (path_revision, rx) =
+            self.core()?
+                .register(peer, scope, route, Some(signal.clone()))?;
         Ok(ChannelHandle {
             local_id,
             peer,
             scope,
+            route,
             path_revision,
+            signal,
             rx,
             core: Arc::downgrade(&self.core),
         })
@@ -1011,21 +1620,12 @@ impl Worker {
         peer: Id,
         scope: AppScope,
     ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
-        let mut core = self.core()?;
-        core.check_scope(scope)?;
-        let revision = core
-            .node
-            .peer_path_revision(peer)
-            .ok_or(Error::ServiceUnavailable)?;
-        let key = (peer, scope);
-        if core.channel_inboxes.len() >= MAX_CHANNEL_INBOXES
-            && !core.channel_inboxes.contains_key(&key)
-        {
-            return Err(Error::Capacity);
-        }
-        let (tx, rx) = mpsc::sync_channel(CHANNEL_INBOX_CAP);
-        core.channel_inboxes.insert(key, (revision, tx));
-        Ok((revision, rx))
+        self.core()?.register(peer, scope, None, None)
+    }
+    #[cfg(feature = "simulation")]
+    pub(super) fn reset(&self, id: Id) -> Result<()> {
+        self.core()?.reset(id, false);
+        Ok(())
     }
 
     pub fn send_channel_frame(
@@ -1042,12 +1642,17 @@ impl Worker {
         let (dgram, _) = core
             .node
             .send_channel_frame(peer, scope, frame, Instant::now())?;
-        core.send_traffic(dgram, Traffic::Scope)
+        core.send_traffic(dgram, Traffic::Scope(crate::Priority::Normal))
     }
 
     pub fn close_channel_inbox(&self, peer: Id, scope: AppScope) {
-        if let Ok(mut core) = self.core() {
-            core.channel_inboxes.remove(&(peer, scope));
+        if let Ok(mut core) = self.core()
+            && core
+                .channel_inboxes
+                .get(&(peer, scope, None))
+                .is_some_and(|i| i.owner.is_none())
+        {
+            core.channel_inboxes.remove(&(peer, scope, None));
         }
     }
 }
@@ -1055,8 +1660,8 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.task.take() {
+            handle.abort();
         }
         if let Ok(mut core) = self.core.lock() {
             core.channel_inboxes.clear();

@@ -8,6 +8,204 @@ Windows.
 Builds as `rlib`, `staticlib`, and `cdylib` without activating `tun` or
 `resident`.
 
+## Compatibility
+
+Set `{"require_negotiation":true}` in host configuration JSON to require
+authenticated revision agreement. Legacy peers remain supported by default.
+Save the opaque JSON returned by `leynet_host_profiles_json` or Swift
+`profilesJSON()` in protected storage. Restore it with the same root key.
+
+## Managed application API
+
+Use `leynet_network_create` and `leynet_network_invite`, then accept on
+one thread while the other endpoint pairs. Both sides call
+`leynet_messages_open` on the same name. `leynet_messages_send` waits for
+transport acknowledgement and `leynet_messages_receive` returns an owned
+payload and stream ID. See [the C consumer](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/messages.c).
+Do not call blocking C operations from a Tokio runtime thread or free a
+handle while an operation is active. Release code strings with
+`leynet_code_free` and avoid logging them.
+
+For custom address plans, ports, STUN and local discovery, use
+`leynet_network_create_configured` or Swift's `configJSON` parameter.
+The managed API requires authenticated negotiation and checks that any
+configured app namespace matches the builder. Change a member's name
+or access with `leynet_network_set_member` or Swift's `setMember`.
+Use the service flag on both opens for a named service. Message
+statistics include the current state, congestion window, outstanding
+frame counts and retries. Treat a failed in-flight send as potentially
+delivered.
+
+Swift wraps these operations with `LeyNetNetworkHandle` and
+`LeyNetMessagesHandle`. The network retains the profile store and each
+channel retains its network. Use an app-private directory to keep the
+profile across launches. The Swift adapter moves blocking operations to
+a dispatch queue. Cancellation of an admitted write cannot retract it.
+
+```swift
+let network = try LeyNetNetworkHandle(secret32: key, namespace: "com.example.workspace")
+let peer = try await network.pair(code)
+let channel = try await network.open("documents", peer: peer)
+try await channel.send(document)
+```
+
+## Groups, recovery and diagnostics
+
+For sparse rosters call `setOnDemand(true)` before pairing in Swift or
+Kotlin, or `leynet_network_set_on_demand(network, 1)` in C. New directory
+contacts wait for application interest or an authenticated incoming handshake.
+
+Open an ordinary passive channel on each subscriber. On the publisher,
+use `openGroup` with a list of peer IDs. C callers pass a comma-separated
+list to `leynet_group_open`. Each send returns one delivery state per ID.
+Inspect `acknowledged`, `pending` and `uncertain` even on a successful call.
+Swift decodes a `GroupReceipt`. Kotlin and C return JSON.
+
+To deliver later, use `stagePublication` and a separate private directory
+per payload. Read `receipt` before calling the group's `deliver` method.
+The job skips uncertain and acknowledged entries. Verify any ambiguous
+outcome with the recipient before calling `reconcile`. C exposes the
+same transitions through `leynet_publication_*`. Release strings with
+`leynet_string_free` and handles with `leynet_group_free`.
+
+Check the proposed identity in Swift's `replace(_:approving:)` or Kotlin's
+`replaceAsync` before accepting. C uses `leynet_approval_replace` after
+review. Match the previous access grant. All three bindings can revoke,
+list blocked IDs, allow re-enrollment and read the redacted diagnostics
+timeline. Channel counter `observation_id` matches timeline field `channel`.
+See the [application guide](../../specs/application-api.md#replace-or-revoke-a-device).
+
+## Independent streams and files
+
+`leynet_stream_open` returns the same message handle type and takes a
+nonzero 32-bit stream number. Swift exposes `openStream`. Both peers
+open the same name and number. Stream congestion and ordering are
+independent. Ordinary `leynet_messages_send` stream labels share the
+ordering of their handle.
+
+Use `leynet_send_file` and `leynet_receive_file` on separate threads.
+Each returns a `LeyNetTransferReceipt` containing the byte count,
+starting offset and 32-byte SHA-256 digest. The input and output paths
+are local to their callers. Use an application-owned destination
+directory on a filesystem supporting hard links. Both APIs require
+Channel revision 2 or later. The [application guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#transfer-a-file)
+describes the retry and storage contract.
+
+```swift
+let receipt = try await network.sendFile("archive", peer: peer, source: fileURL)
+```
+
+On the receiving endpoint, choose the byte limit explicitly.
+
+```swift
+let receipt = try await network.receiveFile(
+    "archive", peer: peer, destination: outputURL, limit: 512 * 1024 * 1024
+)
+```
+
+## Application bindings
+
+| Operation | C | Swift | Kotlin/JVM |
+|---|---|---|---|
+| Deployment | `leynet_network_create_profile` | `DeploymentProfile` | `DeploymentProfile` |
+| Interactive approval | `leynet_network_review`, `leynet_approval_confirm` | `accept(approving:)` | `acceptAsync` |
+| Recovery | `leynet_network_pending`, `leynet_network_reconcile` | `pendingEnrollments`, `reconcile` | `pendingEnrollments`, `reconcile` |
+| Durable job | `leynet_transfer_job` | `transferJob` | `Transfer.job` |
+| Sequential command | `leynet_service_commit` | `commit` | `commit` |
+| Call cancellation | `leynet_call_cancel` | `cancel()` | `cancel()` |
+| Discovery and approval | `leynet_network_discover`, `leynet_network_pair_verified` | `discover`, `pair(_:verified:)` | `discover`, `pairVerified` |
+| Delivery mode and listener | `leynet_messages_connect` | `connect` | `channel` |
+| Deadline | `leynet_messages_send_with_timeout` | `send(_:timeoutMilliseconds:)` | `sendWithTimeout` |
+| Streaming calls | `leynet_service_open`, `leynet_service_call` | `service`, `call` | `rpc`, `call` |
+| Responses | `leynet_call_next`, `leynet_call_reply` | `next`, `chunk`, `finish` | `next`, `chunk`, `finish` |
+| File controls | `leynet_transfer_command` | `TransferControl` | `Transfer` |
+| Network state | `leynet_network_event`, `leynet_network_lifecycle` | `nextEvent`, `lifecycle` | `event`, `lifecycle` |
+
+Treat code, link and QR outputs as secrets. The Swift and JVM runtimes may
+retain string copies. Verify the full device card independently before
+pinning discovery JSON. Keep the service alive through its calls. Consume
+each call serially. Distinct calls can run concurrently. End of stream
+returns `LEYNET_EMPTY`, Swift `nil` or Kotlin `null`. An empty chunk is data.
+
+For Kotlin use [LeyNet.kt](kotlin/LeyNet.kt) with JNA 5.16.0, kotlinx-coroutines-core-jvm 1.6.4, org.json:json:20250517, a 64-bit JVM
+and the matching native library on `jna.library.path`. Run blocking operations
+on IO threads. Use `use` to close handles in reverse order. See
+[Consumer.kt](../../infra/scripts/fixtures/Consumer.kt). This JVM client
+does not configure an Android VPN or install a platform service.
+
+### Streaming and recovery
+
+Swift `for try await page in call.replies` and Kotlin
+`call.replies().collect { page -> ... }` pull chunks as the consumer
+advances. Keep a single reader per stream. Swift task cancellation during
+a read or reply requests native cancellation. On an early loop exit call
+`cancel()` or release the handle. Kotlin `Flow` collection cancels the
+call on exit. End native operations before freeing their handles. Kotlin
+`pairAsync`, `acceptAsync`, `sendAsync`, `messages()` and `events()` move
+blocking work off the caller's dispatcher. The existing blocking API is
+available for worker threads.
+
+Confirm only a verified enrollment card within the 12-second decision
+window. Free an undecided C approval to decline. On uncertain completion
+check pending IDs. Reconciliation waits for an authenticated peer.
+Kotlin exposes typed `pendingDevices`, `submitReceipt` and `commitReceipt`
+alongside the original JSON methods. Swift decodes
+them into typed values. The Rust `Request::apply` reducer defines the
+[sequential command contract](../../specs/application-api.md#durable-sequential-commands).
+A command sequence starts at one. Retry identical bytes with the same
+sequence until a receipt is known. The native service APIs expose raw
+request bodies for apps that implement their own persistence.
+
+On Apple platforms the optional `wrappedIdentity` initializer uses a
+caller-provisioned Security framework `SecKey` with
+`eciesEncryptionCofactorX963SHA256AESGCM`. Provision and protect that
+wrapping key using platform policy. The networking library still handles
+the 32-byte plaintext identity in process. Test the exact key type and
+user presence policy on each target device.
+
+### Prepare a local SDK
+
+Build the current debug library and compile the JVM consumer against the
+standalone JAR. Use a new output directory.
+
+```sh
+cargo build --locked -p leynet-ffi --lib
+python3 infra/scripts/check-kotlin.py --sdk "$HOME/Documents/Developer/leynet/local-sdk"
+```
+
+The output includes the local debug dynamic library, public C headers,
+Swift package sources, `leynet.jar`, MIT license and `SHA256SUMS`. Supply
+the SDK root as the library search path and runtime loader path. Select
+the `swift` subdirectory in SwiftPM. The JAR requires JNA, org.json, Kotlin stdlib and
+coroutines on the application's classpath. Build separately for each
+target. The command does not publish, sign or cross-compile anything.
+On macOS the library uses `@rpath/libleynet_ffi.dylib`. Link with
+`-L "$SDK" -lleynet_ffi -Wl,-rpath,"$SDK"` for a local client. For an
+app bundle, copy the library into Frameworks and set the runtime search
+path to match its location relative to the executable.
+
+### Build an iOS Swift package
+
+On Apple silicon with Xcode, Python 3.11 or newer and an installed iOS
+18 or newer simulator runtime, run these commands from the repository
+root. Use a fresh output directory.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+python3 infra/scripts/package-ios.py "$HOME/Documents/Developer/leynet/LeyNet-iOS"
+```
+
+Add the resulting local package in Xcode and select the `LeyNet` product.
+Use `import LeyNet`. The package includes the Swift sources, static
+`CLeyNet.xcframework` with arm64 device and simulator slices, license and
+SHA-256 manifest. It targets iOS 16 and later. The build uses the debug
+profile. It requires no manual linker paths, registry, credentials or
+signing identity. The script tests a separate SwiftPM client on a
+temporary simulator before placing the package at the requested path.
+For application lifecycle integration see the
+[client](../../infra/scripts/fixtures/Mobile.swift) and
+[qualification guide](../../specs/qualification.md#ios-simulator).
+
 ## Feature Flags
 
 - `psk-gateway` — Enables optional `leynet-host/psk-gateway` support.
@@ -15,3 +213,290 @@ Builds as `rlib`, `staticlib`, and `cdylib` without activating `tun` or
 ## License
 
 MIT — see [LICENSE](https://github.com/barewordlabs/leynet/blob/main/LICENSE).
+
+## Hardware identities
+
+Use `leynet_network_create_hardware` with the table in
+[`leynet.h`](include/leynet.h). The C library retains the context once
+and releases it when the last slot is dropped. The caller owns its original
+reference. Callbacks can run on different threads after the network handle
+has been freed. Keep the context and callback code alive through release.
+
+- Swift applications implement `LeyNetStaticKeys` and call
+  `LeyNetNetworkHandle(keyStore: device, namespace: namespace)`. The output
+  buffer is borrowed for the duration of the agreement call.
+- Kotlin/JVM applications implement `StaticKeys` and call
+  `Network(keyStore = device, namespace = namespace)`. Return a fresh array
+  for each agreement. The adapter overwrites it after copying the result.
+- The existing `wrappedIdentity` Swift constructor still decrypts a software
+  root. Use the slot API when the static key must stay on the device.
+
+See [key storage and recovery](../../specs/application-api.md#non-exportable-identities)
+for the salt mapping, key checks and data that still reaches process memory.
+
+### PKCS #11
+
+Include the vendor's PKCS #11 v3 header before
+[`leynet_pkcs11.h`](include/leynet_pkcs11.h). No vendor library is linked
+into LeyNet. The application supplies a trusted module and authenticated
+session pool. Put `LeyNetPkcs11` first in the reference-counted context
+so its address also identifies the context.
+
+```c
+LeyNetStatus open_workspace(LeyNetPkcs11 *device, const char *directory,
+                            LeyNetNetwork **network) {
+    LeyNetKeyStore keys = leynet_pkcs11_store(device);
+    return leynet_network_create_hardware(&keys, "com.example.workspace",
+        directory, NULL, NULL, LEYNET_DESKTOP, network);
+}
+```
+
+Implement `resolve` to lease an exclusive session and return the module
+function table, session, static private object handle and raw 32-byte
+public key for the supplied salt. Provision X25519 keys on the token with
+derive enabled. The adapter requires a hardware derive mechanism, a
+locally generated Montgomery private key, sensitive and always-sensitive
+attributes, and both non-extractability and never-extractable history.
+The callback must check the slot still maps to the expected object.
+Use `finish` to return the session or close it when discard is true.
+
+Use persistent private token objects. The adapter verifies the reported
+length of each attribute and rejects session-only keys. Before enrollment,
+call `leynet_key_store_check`, Swift `LeyNetNetworkHandle.checkKeyStore`
+or Kotlin `Network.checkKeyStore`. Pass zero to seven distinct existing
+16-byte profile salts. For C, concatenate the salts in a single buffer.
+Use only known salts because a provider may provision missing slots.
+The check resolves each slot twice in reverse order on the second pass,
+verifies agreement and rejects aliasing. It never opens a network or
+reports key material. It cannot attest a token's origin or persistence
+across resets. Test those properties on the target device separately.
+
+The device must support `CKM_ECDH1_DERIVE` with `CKD_NULL`, raw X25519
+peer input and a readable 32-byte agreement result in an ephemeral session
+object. The adapter reads only this result and destroys the temporary
+object before returning success. Failure to destroy it invalidates the
+operation and requires session disposal. A device restricted to signing,
+P-256 or sealed derived secrets cannot implement this interface. There
+is no automatic curve change or key export. The module reports its own
+attributes. Validate the module and hardware independently.
+
+The [test double](../../infra/scripts/fixtures/pkcs11.c) implements the
+token operations with OpenSSL. The [Swift](../../infra/scripts/fixtures/main.swift)
+and [Kotlin](../../infra/scripts/fixtures/Consumer.kt) fixtures each use
+one disposable profile slot. Production implementations need distinct
+slots for distinct salts.
+
+## Managed application extensions
+
+| Workflow | C | Swift | Kotlin |
+|---|---|---|---|
+| Attach a bounded carrier | `leynet_transport`, `leynet_path`, `leynet_egress`, `leynet_ingest` | `transport(links:)` | `transport(links)` |
+| Control traffic | `leynet_messages_connect`, `leynet_rate_limit` | `realtime`, `background`, `setRateLimit` | `realtime`, `background`, `setRateLimit` |
+| Select discovery edges | `leynet_interests` | `setInterests` | `setInterests` |
+| List confirmed devices | `leynet_devices` | `devices` | `devices` |
+| Auto-sequence a command | `leynet_service_submit` | `submit` | `submit` |
+| Delegate enrollment | `leynet_bind_device`, `leynet_vote`, `leynet_approval_delegated` | `bindDevice`, `vote`, `delegated` | `bindDevice`, `vote`, `delegated` |
+| Serve an ordered log | `leynet_topic_start` | `broadcast` | `broadcast` |
+| Read or write the log | `leynet_subscribe`, `leynet_publish`, `leynet_publication_next`, `leynet_acknowledge` | `subscribe`, `send`, `next`, `acknowledge` | Same as Swift |
+| Inspect or change a drained topic | `leynet_topic_lag`, `leynet_topic_advance` | `lag()`, `advance(peers:)` | `lag()`, `advance(peers)` |
+| Stage and deliver from the profile | `leynet_recovery_stage`, `leynet_recovery_deliver` | `stagePublication(..., key:)`, `receipt(key:)`, `deliver(key:)` | `stage`, `receipt`, `deliver(network, key)` |
+| Resume a file from the profile | `leynet_recovery_transfer` | `transferJob(..., key:)` | `Transfer.profileJob` |
+| Record a confirmed outcome or retire a completed job | `leynet_recovery_reconcile`, `leynet_recovery_retire` | `reconcile(key:peer:received:)`, `retire(key:)` | `reconcile`, `retire` |
+| Inspect profile operations | `leynet_unresolved` | `unresolved()` | `unresolvedOperations()` |
+| Inspect pressure and failures | `leynet_pressure`, `leynet_network_diagnostics` | `pressure()`, `diagnostics()` | `pressure()`, `diagnosticReport()` |
+| Choose an account device | `leynet_account_peer` | `accountPeer` | `accountPeer`, `devicesFor` |
+| Withdraw a reader | `leynet_topic_evict` | `evict` | `evict` |
+| Transfer ownership | `leynet_contact_card`, `leynet_retire_owner`, `leynet_assume_ownership`, `leynet_follow_owner` | `contactCard`, `retireOwner`, `assumeOwnership`, `followOwner` | Same as Swift |
+
+Follow the [administrator handoff procedure](../../specs/application-api.md#transfer-workspace-ownership).
+Retirement permanently closes the source network. Use a trusted directory
+and verify the successor card independently. Kotlin also provides typed
+`networkEvents`, `nextEvent`, `channelStatistics`, `transferProgress`,
+`deliveryReceipt` and topic `progress`, plus suspending `sendAsync`,
+`nextAsync`, `acknowledgeAsync` and `advanceAsync`. Existing JSON accessors
+remain available. For owner changes, command writes and topic mutations the
+SDK checks cancellation before dispatch. Once admitted these calls wait for
+the native result. Cancellation after submission cannot roll back a commit.
+Check the durable receipt, epoch or recovery inventory before resubmitting.
+
+Use an opaque, stable key for each profile job. Reopen with the same key
+and arguments after a restart. A recovery delivery with a null group
+reads the receipt without submitting work. Directory-backed jobs stay
+independent of the profile inventory.
+
+Retain the topic handle until service shutdown. Check lag for the
+current epoch, position and outstanding count per peer. Stop writers and
+acknowledge through the final position before changing membership.
+Advancing a drained topic returns the new epoch and restarts service.
+Reconnect clients at that epoch using stable or fresh writer keys.
+A rejected roster leaves the old service running. An explicitly evicted
+reader relinquishes outstanding rows without an ACK. If an advance fails,
+recheck lag. A stopped service returns a state error and requires
+reopening the authoritative log. Never create a replacement log to
+recover from an uncertain write.
+
+Free the subscriber and
+topic handles after their last call. Supply a stable writer ID unique to
+each stream and keep the payload until the receipt arrives. Empty reads
+leave C outputs untouched. Each transport link has two 64-packet queues.
+Poll egress for the destination ID and ciphertext, deliver over a carrier
+of your choice and feed inbound bytes to ingest. Zero-based link indices
+are scoped to this transport. Keep the handle while in use. Freeing it
+discards queued ciphertext and causes new sends on those links to refuse
+immediately so the host can fall back. A replacement remains attached.
+
+Trustees must independently verify the full candidate card, access and
+optional previous ID before voting. Only an exact match approves a request.
+Kotlin blocking calls belong on an IO dispatcher. The Rust API also
+offers arbitrary scheduler and path-policy callbacks, and per-recipient
+review closures.
+
+## Recovery and policy across languages
+
+| Intent | C | Swift | Kotlin |
+|---|---|---|---|
+| Check the current roster | `leynet_network_snapshot` | `try await network.snapshot()` | `network.snapshotAsync()` |
+| Update managed path costs | `leynet_path_preferences` | `setPathPreferences` or `updatePaths` | `setPathPreferences` or `updatePaths` |
+| Check a predecessor write | `leynet_reconcile_previous` | `reconcilePrevious(writer:)` | `reconcilePrevious(writer)` |
+| Discard local recovery | `leynet_recovery_abandon` | `abandon(key:)` | `abandon(key)` |
+
+Use the same topic and authority. The previous operation checks just
+the immediate predecessor. For other retained epochs pass the original
+epoch to `leynet_reconcile_epoch`, `reconcileEpoch(writer:epoch:)` or
+`reconcileEpoch(writer, epoch)`. Choose 1–32 epochs per advance with
+`leynet_topic_advance_with_history`, `advance(peers:history:)` or
+`advanceAsync(peers, history)`. The default retains eight. Success returns a confirmed prior position or
+a definitive non-commit (C zero, Swift nil, Kotlin null). An error
+does not authorize replay. After an uncertain local write, reopen the
+profile before deciding. Use the unresolved operation's `epoch`,
+`canRetire` and `canAbandon` to present choices. Abandon permanently
+seals a pending writer's generation. Never infer non-delivery from discard.
+
+For file-backed profiles, copy the whole private directory while the
+writer is closed. Large publications are stored in separate immutable
+objects referenced from the v9 or v10 manifest.
+
+Swift's `messages` sequence and Kotlin's `messages()` flow pull on demand.
+Use one receiver per channel. Idle reads check cancellation between
+native waits of at most 100 ms. Kotlin's `channelAsync`, `streamAsync`, `serviceAsync`,
+`rpcAsync`, `openGroupAsync`, `broadcastAsync`, `subscribeAsync` and
+service `callAsync` and `acceptAsync` move blocking opens off the caller
+and close unclaimed handles after cancellation. Wrap returned handles
+in `use`. Native opens can still take their configured timeout. Durable
+mutations check cancellation at admission and finish a started operation.
+Cancellation cannot roll back remote delivery. RPC reply streams and file
+transfers also have explicit native cancellation.
+
+Both SDKs can compute a policy from a typed snapshot with `updatePaths`.
+The closure runs outside native locks. Only copied values reach the
+worker. A failed closure or invalid policy leaves the old policy installed.
+Use route bits 1 for primary, 2 for custom carrier and 4 for direct. Supply
+additive microsecond costs and a history bound of 16 to 4,096. See
+[transport extension contracts](../../specs/architecture-and-boundaries.md#transport-extensions).
+
+### Independent observers and local administration
+
+| Intent | C | Swift | Kotlin |
+|---|---|---|---|
+| Attach before starting work | `leynet_events_open/next/free` | `eventSubscription().next()` | `eventSubscription().use { it.nextAsync() }` |
+| Inspect all work and writer fences | `leynet_inventory` | `inventory()` | `inventory()` |
+| Compact a completed job | `leynet_recovery_archive` | `archive(key:)` | `archive(key)` |
+| Set receipt retention | `leynet_archive_limit` | `setArchiveLimit(_:)` | `setArchiveLimit(count)` |
+| Identify pressure by peer or topic | `leynet_resources` | `resources()` | `resources()` |
+| Apply platform policy | `leynet_conditions` | `setConditions` or `adapt` | `setConditions` or `adapt` |
+
+Each Swift `events` access and each Kotlin `networkEvents()` collection
+has a new cursor. The old network-level pull call keeps its shared cursor.
+Open an explicit subscription for deterministic attachment before a mutation.
+After lag, refresh the network snapshot and resume the explicit cursor.
+Shutdown is the last event. C must finish reads before freeing a cursor.
+Swift releases on deinit and Kotlin closes the cursor when collection ends.
+Swift and Kotlin async message and event reads check cancellation between
+native waits of at most 100 ms against one monotonic deadline. A successful
+dequeue wins the race. Direct blocking calls can take the full timeout. Cancellation before admission skips the call. After
+admission a mutation can commit, so check its receipt before retrying.
+
+The [recovery guide](../../specs/application-api.md#find-and-reconcile-outstanding-work)
+covers sensitive metadata, eviction and key reuse. The [platform policy
+guide](../../specs/application-api.md#platform-signals) defines generation,
+weights and channel masks. The platform adaptation closures run outside Rust locks.
+
+## Application adapters
+
+| Operation | C | Swift and Kotlin |
+|---|---|---|
+| Explain readiness for a channel kind | `leynet_connectivity` | `connectivity` |
+| Narrow admission and cap a live peer | `leynet_peer_limits` | `setLimits` with `PeerLimits` |
+| Run one bounded recovery pass | `leynet_resume_safe` | `resumeSafe` |
+| Install storage and admission callbacks | `leynet_network_create_extended` | `NetworkExtensions` |
+| Validate an app scan against lifecycle changes | `leynet_discovery_generation`, `leynet_validate_discovery` | `discover` with a scan closure |
+| Read observations after a sequence | Filter the diagnostics snapshot | `exportTelemetry` |
+
+A custom store replaces directory storage. Give it exclusive ownership of
+one profile, protect its contents and atomically replace the full record.
+Return nil or null only when absent. Throw on errors. For C, see the
+two-call load and retain/release contract in the header. Storage and
+admission callbacks can run on native worker threads. Keep them synchronous,
+thread-safe and non-reentrant. Kotlin callbacks require a 64-bit JVM.
+Both identity constructors support adapters. A scan validates candidate
+format and generation. Verify the selected card during pairing.
+Telemetry uses a bounded local history. Track the returned cursor per
+network instance and refresh the snapshot if sequence numbers skip.
+
+Recovery only retries eligible pending destinations and confirms negotiated
+enrollments. Inspect the returned actions and receipts before further retries.
+No files are opened implicitly. Swift `maintain` and Kotlin `recoveryPasses`
+subscribe before the initial pass. They wake on queued work, re-enabled
+message admission and lifecycle signals. The interval covers missed
+opportunities such as a remote listener becoming available. Own one task
+or collector per network. Cancellation interrupts an idle wait. A started
+pass can finish its bounded work.
+
+C consumers call `leynet_recovery_watch` before the first pass, then
+`leynet_recovery_wait` between passes. `LEYNET_OK` means check again,
+including on timer expiry. `LEYNET_EMPTY` ends the loop on shutdown.
+Call `leynet_recovery_cancel` to interrupt a waiter, join that thread,
+then call `leynet_recovery_watch_free`. Cancellation is permanent.
+Each watch is independent. A staged publication accepts up to 128
+recipients even when the profile has fewer live channels.
+
+Reopen a transfer with the original
+path using `leynet_recovery_reopen_transfer`, Swift `reopenTransfer` or
+Kotlin `Transfer.reopen`. A completed job returns the saved receipt by
+default. Use reconciliation only after checking the remote outcome.
+Keep the language bindings and library from the same SDK.
+
+### Peer and listener handles
+
+For reliable ordered documents, Swift applications can use the following
+within an async function.
+
+```swift
+let peer = try await network.pairPeer(code)
+let channel = try await peer.channel("documents")
+try await channel.send(document)
+```
+
+Kotlin uses the same peer reference and a scoped channel.
+
+```kotlin
+val peer = network.pairPeer(code)
+peer.channel("documents").use { it.sendAsync(document) }
+```
+
+The original pairing methods still return strings. Use `network.peer(id)`
+to bind a known ID. Obtaining a reference never grants access.
+
+On the receiving side call Swift `network.listen("documents", allow: [id])`
+or Kotlin `network.listen("documents", listOf(id))`. Call `accept()` on
+that listener, then read `peerID` in Swift or `peerId` in Kotlin from the
+returned channel. Kotlin callers close both channel and listener with
+`use`. One caller can await the listener at a time. Cancellation or timeout
+leaves it armed. The default waits through temporary policy and capacity
+limits. Set `whenReady` to false to surface an immediate refusal. Close
+the channel before expecting another one from the same peer.
+
+C exposes `leynet_listener_open`, `leynet_listener_accept`,
+`leynet_messages_peer` and `leynet_listener_free`. Keep the network alive
+while using its listener. Release the returned peer string and channel
+independently. Use finite accept timeouts for cooperative cancellation.

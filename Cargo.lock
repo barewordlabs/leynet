@@ -1210,6 +1210,7 @@ dependencies = [
  "sha2 0.10.9",
  "snow",
  "spake2",
+ "subtle",
  "thiserror 2.0.21",
  "x25519-dalek",
  "zeroize",
@@ -1254,6 +1255,7 @@ dependencies = [
  "leynet-host",
  "serde",
  "serde_json",
+ "tokio",
  "zeroize",
 ]
 
@@ -1261,20 +1263,24 @@ dependencies = [
 name = "leynet-host"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305 0.10.1",
  "futures-util",
  "getrandom 0.4.4",
  "hex",
  "leynet-core",
+ "qrcode",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
  "tun",
  "tungstenite",
  "webpki-roots 1.0.12",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -1796,6 +1802,12 @@ name = "protoc-bin-vendored-win32"
 version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quote"

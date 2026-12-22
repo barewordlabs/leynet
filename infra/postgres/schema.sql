@@ -4,6 +4,7 @@ CREATE SCHEMA IF NOT EXISTS leynet;
 REVOKE ALL ON SCHEMA leynet FROM PUBLIC;
 
 CREATE TABLE IF NOT EXISTS leynet.instances (
+    format_version smallint NOT NULL DEFAULT 1 CHECK (format_version = 1),
     cluster text NOT NULL CHECK (cluster ~ '^[a-z0-9][a-z0-9-]{0,62}$'),
     role text NOT NULL CHECK (role IN ('owner', 'relay')),
     enabled boolean NOT NULL,

@@ -279,3 +279,408 @@ fn windows_check_rejects_a_shared_run_directory() {
     windows::public_read(temp.path());
     assert!(!node.command("check").status().unwrap().success());
 }
+
+#[cfg(feature = "raft")]
+mod operations {
+    use super::*;
+    use serde_json::Value;
+
+    fn raft(node: &Replica, args: &[&str]) -> Option<Value> {
+        let out = node
+            .command("raft")
+            .args(args)
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return None;
+        }
+        Some(serde_json::from_slice(&out.stdout).unwrap())
+    }
+
+    fn progress(node: &Replica, id: usize) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(view) = raft(node, &["status"])
+                && view["members"].as_array().unwrap().iter().any(|m| {
+                    m["id"] == id && m["matched"] == view["last_index"] && m["active"] == true
+                })
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "member failed to catch up");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    #[test]
+    fn replace_lost_voter_transfer_and_recover() {
+        #[cfg(unix)]
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        private(root);
+        let key = root.join("group.key");
+        let rotated = root.join("new.key");
+        for (file, byte) in [(&key, 34u8), (&rotated, 28)] {
+            fs::write(file, [byte; 32]).unwrap();
+            private(file);
+        }
+        let ports = (0..14)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect::<Vec<_>>();
+        let addrs = ports
+            .iter()
+            .map(|p| p.local_addr().unwrap())
+            .collect::<Vec<_>>();
+        let mut nodes = vec![];
+        for i in 0..5 {
+            let dir = root.join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            private(&dir);
+            let config = dir.join("node.json");
+            let health = addrs[4 + i];
+            let id = if i == 4 { 1 } else { i + 1 };
+            let group = if i == 4 { &rotated } else { &key };
+            let value = json!({"cluster":"ops","run_dir":dir,"health":health,
+                "raft":{"peers":&addrs[..3],"id":id,"key_file":group},
+                "service":{"role":"relay","listen":addrs[9+i]}});
+            fs::write(&config, value.to_string()).unwrap();
+            nodes.push(Replica {
+                config,
+                health,
+                child: None,
+            });
+        }
+        drop(ports);
+        assert!(nodes[0].command("init").status().unwrap().success());
+        for i in 1..3 {
+            fs::copy(
+                nodes[0].config.with_extension("sac"),
+                nodes[i].config.with_extension("sac"),
+            )
+            .unwrap();
+        }
+        for node in &mut nodes[..3] {
+            node.start();
+        }
+        let leader = wait_for(&mut nodes, 1).unwrap();
+        let lost = (leader + 1) % 3;
+        let dead_id = (lost + 1).to_string();
+        assert!(raft(&nodes[leader], &["remove", "--id", &dead_id]).is_none());
+        nodes[lost].stop();
+        // Readiness confirms a lease, potentially with the voter just lost.
+        // A membership proposal also needs the remaining voter to have
+        // acknowledged the latest index and be active in the current term.
+        progress(&nodes[leader], (leader + 2) % 3 + 1);
+        let add = ["add", "--id", "4", "--address", &addrs[3].to_string()];
+        assert!(raft(&nodes[leader], &add).is_some());
+        assert!(raft(&nodes[leader], &["promote", "--id", "4"]).is_none());
+        let image = root.join("join.bin");
+        let export = [
+            "export",
+            "--learner",
+            "4",
+            "--output",
+            image.to_str().unwrap(),
+        ];
+        assert!(raft(&nodes[leader], &export).is_some());
+        assert!(raft(&nodes[leader], &export).is_none());
+        let install = || {
+            nodes[3]
+                .command("raft-install")
+                .arg("--input")
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(install());
+        assert!(!install());
+        nodes[3].start();
+        progress(&nodes[leader], 4);
+        assert!(raft(&nodes[leader], &["promote", "--id", "4"]).is_some());
+        progress(&nodes[leader], 4);
+        progress(&nodes[leader], (leader + 2) % 3 + 1);
+        let mut tcp = TcpStream::connect(nodes[leader].health).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").unwrap();
+        let mut text = String::new();
+        tcp.read_to_string(&mut text).unwrap();
+        assert!(text.contains("leynet_raft_replication_lag{member=\"4\"} 0"));
+        assert!(raft(&nodes[leader], &["transfer", "--id", "4"]).is_some());
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !nodes[3].ready().unwrap_or(false) {
+            assert!(Instant::now() < deadline, "transfer did not complete");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(wait_for(&mut nodes, 1), Some(3));
+        // The offline voter has never seen ID 4 or its endpoint. It must
+        // respond to this new leader and learn the committed configuration.
+        nodes[lost].start();
+        progress(&nodes[3], lost + 1);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(view) = raft(&nodes[lost], &["status"])
+                && view["next_id"] == 5
+                && view["members"].as_array().unwrap().len() == 4
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stale voter did not learn membership"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        nodes[lost].stop();
+        progress(&nodes[3], leader + 1);
+        assert!(raft(&nodes[3], &["remove", "--id", &dead_id]).is_some());
+        assert!(raft(&nodes[3], &add).is_none());
+        progress(&nodes[3], leader + 1);
+        let view = raft(&nodes[3], &["status"]).unwrap();
+        assert_eq!(view["members"].as_array().unwrap().len(), 3);
+        assert_eq!(view["next_id"], 5);
+        let backup = root.join("backup.bin");
+        assert!(raft(&nodes[3], &["export", "--output", backup.to_str().unwrap()]).is_some());
+        for n in &mut nodes {
+            n.stop();
+        }
+        assert!(nodes[3].command("check").status().unwrap().success());
+        for (i, n) in nodes[..4].iter_mut().enumerate() {
+            if i != lost {
+                n.start();
+            }
+        }
+        let restarted = wait_for(&mut nodes, 1).unwrap();
+        assert_eq!(raft(&nodes[restarted], &["status"]).unwrap()["next_id"], 5);
+        for n in &mut nodes {
+            n.stop();
+        }
+        let recover = |input: &Path, revision: &str, confirm: bool| {
+            let mut cmd = nodes[4].command("raft-recover");
+            cmd.arg("--input")
+                .arg(input)
+                .arg("--previous-key-file")
+                .arg(&key)
+                .args(["--revision", revision]);
+            if confirm {
+                cmd.arg("--confirm-fenced");
+            }
+            cmd.status().unwrap().success()
+        };
+        assert!(!recover(&backup, "0", false));
+        assert!(!recover(&backup, "1", true));
+        assert!(!recover(&image, "0", true));
+        let corrupt = root.join("corrupt.bin");
+        let mut bytes = fs::read(&backup).unwrap();
+        bytes[30] ^= 1;
+        fs::write(&corrupt, bytes).unwrap();
+        private(&corrupt);
+        assert!(!recover(&corrupt, "0", true));
+        assert!(recover(&backup, "0", true));
+        assert!(!recover(&backup, "0", true));
+        assert!(nodes[4].command("check").status().unwrap().success());
+
+        let mut restored = vec![nodes.pop().unwrap()];
+        for id in 2..=3 {
+            let dir = root.join(format!("restored-{id}"));
+            fs::create_dir(&dir).unwrap();
+            private(&dir);
+            let config = dir.join("node.json");
+            let health = addrs[4 + id - 1];
+            let mut cfg: Value =
+                serde_json::from_slice(&fs::read(&restored[0].config).unwrap()).unwrap();
+            cfg["run_dir"] = json!(dir);
+            cfg["raft"]["id"] = json!(id);
+            cfg["health"] = json!(health);
+            cfg["service"]["listen"] = json!(addrs[9 + id - 1]);
+            fs::write(&config, cfg.to_string()).unwrap();
+            fs::copy(
+                restored[0].config.with_extension("sac"),
+                config.with_extension("sac"),
+            )
+            .unwrap();
+            restored.push(Replica {
+                config,
+                health,
+                child: None,
+            });
+        }
+        for node in &mut restored {
+            node.start();
+        }
+        let active = wait_for(&mut restored, 1).unwrap();
+        let fresh = raft(&restored[active], &["status"]).unwrap();
+        assert_eq!(fresh["members"].as_array().unwrap().len(), 3);
+        assert_eq!(fresh["next_id"], 4);
+        assert!(fresh["term"].as_u64().unwrap() > view["term"].as_u64().unwrap());
+    }
+}
+
+/// Provision a paired workspace, move it offline, then kill the elected
+/// sequencer between publication and receipt. No client-side fixture journal.
+#[cfg(all(unix, feature = "raft"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::Error>> {
+    use leynet_host::{Error, FileStorage, LeyNet, Storage, identity::Identity, meeting::Server};
+    // The sequencer has committed the row when the writer tries to replace
+    // its pending reservation with a compact checkpoint. Lose just this write.
+    struct FailConfirmation(FileStorage);
+    impl Storage for FailConfirmation {
+        fn load(&mut self) -> leynet_host::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.0.load()
+        }
+        fn commit(&mut self, bytes: &[u8]) -> leynet_host::Result<()> {
+            let record: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|_| Error::Configuration)?;
+            if record["lifecycle"]["streams"].is_object() {
+                return Err(Error::Unavailable);
+            }
+            self.0.commit(bytes)
+        }
+    }
+    let temp = tempfile::tempdir_in("/tmp")?;
+    private(temp.path());
+    let station = Server::bind("127.0.0.1:0".parse()?)?;
+    let endpoint = station.address().to_string();
+    let ns = "org.example.topic";
+    let root = Identity::generate()?;
+    let key = root.storage_key();
+    let dir = temp.path().join("workspace");
+    let owner = LeyNet::builder()
+        .identity(root)
+        .namespace(ns)
+        .meeting(&endpoint)
+        .storage(FileStorage::open(&dir)?)
+        .build()
+        .await?;
+    let writer_dir = temp.path().join("writer");
+    let identity = Identity::generate()?;
+    let writer_key = identity.storage_key();
+    let member = LeyNet::builder()
+        .identity(identity)
+        .namespace(ns)
+        .meeting(&endpoint)
+        .storage(FailConfirmation(FileStorage::open(&writer_dir)?))
+        .build()
+        .await?;
+    let code = owner.invite().await?;
+    let (_, peer) = tokio::try_join!(owner.accept(), member.pair(code))?;
+    owner.shutdown().await?;
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("network.json"))?)?;
+    for (file, bytes) in [
+        ("identity", key.to_vec()),
+        ("peers.json", serde_json::to_vec(&record["profiles"])?),
+    ] {
+        let path = dir.join(file);
+        fs::write(&path, bytes)?;
+        private(&path);
+    }
+    let group = temp.path().join("raft.key");
+    let wrapping = temp.path().join("owner.key");
+    for (path, byte) in [(&group, 37), (&wrapping, 38)] {
+        fs::write(path, [byte; 32])?;
+        private(path);
+    }
+    let ports = (0..6)
+        .map(|_| TcpListener::bind("127.0.0.1:0"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let addrs = ports
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut nodes = vec![];
+    for i in 0..3 {
+        let home = temp.path().join(i.to_string());
+        fs::create_dir(&home)?;
+        private(&home);
+        let config = home.join("topic.json");
+        let health = addrs[3 + i];
+        let settings = json!({
+            "cluster": "topic",
+            "health": health,
+            "run_dir": home,
+            "service": {
+                "role": "owner",
+                "key_file": wrapping,
+                "require_negotiation": true,
+                "app_namespace": ns,
+                "broadcast": "changes"
+            },
+            "raft": { "id": i + 1, "peers": &addrs[..3], "key_file": group }
+        });
+        fs::write(&config, settings.to_string())?;
+        nodes.push(Replica {
+            config,
+            health,
+            child: None,
+        });
+    }
+    drop(ports);
+    assert!(
+        nodes[0]
+            .command("move-owner")
+            .arg("--directory")
+            .arg(&dir)
+            .args(["--profile", "Workspace"])
+            .status()?
+            .success()
+    );
+    for n in &nodes[1..] {
+        fs::copy(
+            nodes[0].config.with_extension("sac"),
+            n.config.with_extension("sac"),
+        )?;
+    }
+    for node in &mut nodes {
+        node.start();
+    }
+    let leader = wait_for(&mut nodes, 1).unwrap();
+    let first =
+        tokio::time::timeout(Duration::from_secs(30), peer.broadcast_client("changes")).await??;
+    assert!(matches!(
+        first.send("writer", b"committed").await,
+        Err(Error::DeliveryUncertain)
+    ));
+    assert!(matches!(
+        member.recovery().unresolved().await,
+        Err(Error::DeliveryUncertain)
+    ));
+    let owner_id = peer.id();
+    drop(first);
+    member.shutdown().await?;
+    nodes[leader].stop();
+    assert_ne!(wait_for(&mut nodes, 1), Some(leader));
+    let member = LeyNet::builder()
+        .identity(Identity::from_secret(*writer_key)?)
+        .namespace(ns)
+        .meeting(&endpoint)
+        .storage(FileStorage::open(&writer_dir)?)
+        .build()
+        .await?;
+    let pending = member.recovery().unresolved().await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].retry, leynet_host::Retry::SameRequest);
+    let peer = member.peer(owner_id)?;
+    let second =
+        tokio::time::timeout(Duration::from_secs(30), peer.broadcast_client("changes")).await??;
+    assert!(matches!(
+        second.send("writer", b"conflict").await,
+        Err(Error::DeliveryUncertain)
+    ));
+    assert_eq!(second.send("writer", b"committed").await?, 1);
+    assert!(member.recovery().unresolved().await?.is_empty());
+    let row = second.next().await?.unwrap();
+    assert_eq!(row.position, 1);
+    assert_eq!(row.payload, b"committed");
+    second.acknowledge(1).await?;
+    assert!(second.next().await?.is_none());
+    member.recovery().retire("writer").await?;
+    assert_eq!(second.send("rotated", b"continued").await?, 2);
+    assert_eq!(member.pressure()?.writer_streams, 1);
+    assert_eq!(second.next().await?.unwrap().sequence, 2);
+    second.acknowledge(2).await?;
+    Ok(())
+}

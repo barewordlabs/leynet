@@ -14,11 +14,11 @@ use crate::{Error, Result};
 /// Exact WebSocket upgrade path on meeting-point switches.
 pub const PATH: &str = "/v1/meet";
 /// 4-byte `LNR1` registration magic.
-pub const MAGIC: &[u8; 4] = b"LNR1";
+pub const MAGIC: &[u8; 4] = crate::compat::Protocol::Rendezvous.magic();
 /// Current `LNR1` wire version.
 pub const VERSION: u8 = 1;
 /// 4-byte `LNJ1` short-code exchange opening magic.
-pub const JOIN_MAGIC: &[u8; 4] = b"LNJ1";
+pub const JOIN_MAGIC: &[u8; 4] = crate::compat::Protocol::Join.magic();
 
 /// Registration kinds.
 pub const KIND_DATA: u8 = 0;

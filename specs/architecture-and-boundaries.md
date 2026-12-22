@@ -20,6 +20,8 @@ leynet/
 ├── rust-toolchain.toml
 ├── specs/
 │   ├── leynet-v1.md                   # Wire & daemon protocol spec
+│   ├── application-api.md             # Pairing, storage and delivery contract
+│   ├── compatibility.md               # Wire and persistence upgrades
 │   └── architecture-and-boundaries.md # This document
 ├── crates/
 │   ├── leynet-core/                   # Pure sans-I/O protocol crate
@@ -110,7 +112,7 @@ control interface.
 |---|---|---|
 | Default | SAC `NativeStore` with one `LiveMap` record | Local writer lock and persisted epoch |
 | `postgres` | PostgreSQL row | Conditional SQL lease and revision updates |
-| `raft` | SAC per voter with committed state, hard state and log tail | Fixed-voter Raft with quorum reads and replicated writes |
+| `raft` | SAC per voter with committed state, hard state and log tail | Raft with quorum reads, committed learner promotion, removal and leader transfer |
 
 The optional features add capabilities. The config selects one of the
 compiled backends. The default dependency graph excludes both the PostgreSQL
@@ -191,6 +193,86 @@ Its public fields are `peer` and `app_secret`.
 
 ### 4.3 Packets, channels and services
 
+The [application API](application-api.md) owns a managed `Host`, storage
+and an optional loopback switch. C, Swift and Kotlin/JVM use those Rust handles.
+The host worker owns the authenticated mesh and keys registrations by
+peer, scope and optional LNC2 route. A raw registration reserves its
+scope. Routed registrations share an implicit scope grant until the last
+one closes. The core owns the routed exchange and LNC1 session. The
+host owns bounded queues and file I/O. A path revision fences the transport. An independent
+registration identity fences handle replacement even on the same path.
+Dropping a handle removes only its own registration and implicit grant.
+Explicit grants remain until revoked or the peer leaves the directory. Duplicate live opens return `State`.
+The raw inbox API requires its matching close.
+
+The application message task owns one LNC1 session, drains at most 16
+events per wake and processes bounded write and delivery queues. Both
+retransmission and incoming ACK handling use the core session state
+machine. Named channels enable `ChannelSession::with_congestion_control`.
+This bounds new transmissions by local congestion state as well as
+remote frame credit. The host runtime shares a paced byte budget among
+all named channels to the same peer. A permit remains outstanding through
+cumulative acknowledgment or local datagram submission. The core validates
+LND1 bounds. The host enforces delivery policy and expiration. The RPC
+router and file transfer protocol use dedicated bindings on the same pump.
+A network generation also fences socket replacement across suspend or
+migration, where a fresh worker could reuse an old path revision.
+Raw callers can retain their own pacing policy.
+External carriers and the simulation lab use the same public
+`DatagramCarrier` and `LeyNet::drive` path in the host worker. Only
+the simulator substitutes a paused clock for expiry and delivery.
+The pump reserves one paced fragment at a time on a shared per-peer clock.
+Control traffic bypasses the data clock. The pump continues reading while
+waiting and records actual transmission time in the core for RTT estimation.
+The message scheduler ages pending writes, bounds admitted bytes using
+delivery rate and RTT, and reduces admission on loss. Deployment profiles
+bound live pumps, outstanding calls and queue capacity. A revision 3 or 4 receiver can
+coalesce acknowledgments within a single bounded drain before message
+completion. The daemon
+and FFI builds have no runtime dependency on the simulator.
+
+The scheduler bounds admission before waiting for an outgoing slot.
+Interactive sends have reserved waiting capacity. The managed worker
+and nested multipath carriers share the same bounded history algorithm.
+Only data sends refresh recency. Path eviction never evicts a durable
+receipt or roster grant. Pressure snapshots aggregate these counters
+without exposing peer identifiers.
+
+The owner polls the host for a verified pairing, then releases its lock
+while the app reviews it. The host rechecks the network and invitation
+generations before persistence. A pending record survives restart until
+the application observes a negotiated peer and commits confirmation.
+Transfer and publication journals may use independent directories or the
+profile recovery book. A profile slot holds an exclusive lease across
+network clones. Job mutations share the same serialized profile commit
+as membership changes. Revocation blocks affected slots and invalidates
+service eligibility before background topic cleanup. A serving request
+locks its topic and then rechecks the profile. Membership updates release
+the profile before locking any log.
+
+Recovery inventory is a local administrative view. It projects the same
+profile jobs, leases and writer fences used during admission. Compaction
+keeps displaced records until the replacement manifest commits. Eviction
+can drop compact receipts but cannot release a pending reservation or
+reset a writer sequence. A topic checkpoint retains prior receipts only
+across continuous membership with unchanged pins. Evidence is queried
+by the authenticated writer on the current service.
+
+Aggregate pressure is suitable for diagnostics without peer IDs. Detailed
+resources attribute limits to the relevant peer or topic. A report drops
+the profile lock before sampling flow and topic locks. The platform feeds
+conditions into the managed host and scheduler. SDK policy closures run
+outside these locks. Each native event subscription owns a broadcast
+receiver and can outlive its network handle through the shutdown event.
+
+On planned ownership transfer the old store commits a terminal record.
+The successor validates the administrator-provided record against the
+selected member identity and its pinned owner. Only the selected role,
+roster, account bindings and directory policy move. The host retains
+its own key slot. Each remaining device verifies the new owner separately.
+
+The lower-level `Host` exposes these operations directly.
+
 - Send and receive packets with `inject(layer, bytes)` and `read()`.
   `attach_ip(sink)` installs a nonblocking IP callback. Report a LAN hint
   with `nearby(peer, address)`.
@@ -228,12 +310,16 @@ Its public fields are `peer` and `app_secret`.
      Rust `leynet-host::meeting::Switch` and `infra/cloudflare/src/switch.mjs`
      (Node test runner).
 4. **Daemon tests** exercise the default local writer, failed publication,
-   service restart and, with `raft`, quorum loss, snapshot catch-up and
-   leader replacement over authenticated TCP. The Unix script checks the
+   migrations, service restart and, with `raft`, quorum loss, snapshot
+   catch-up, voter replacement, leadership transfer and recovery over
+   authenticated TCP. A separate virtual network test checks that a
+   partitioned leader's uncommitted suffix disappears on convergence.
+   The Unix script checks the
    default and individual HA feature builds as well as the combined build.
 5. **Live PostgreSQL tests** run via [`test-postgres.sh`](../infra/scripts/test-postgres.sh)
    on Unix, including the Linux CI job. They exercise relay takeover after
-   lease expiry, stale owner fencing and interrupted `move-owner` recovery
+   lease expiry, upgrading a legacy table twice, stale owner fencing and
+   interrupted `move-owner` recovery
    with the deployed schema and restricted service logins. Plain Cargo test
    runs leave these tests ignored until the script provisions the database.
 
@@ -248,6 +334,11 @@ invalidate the generation on interface change, stop its host and discard
 callbacks from that generation. No system resolver, unbound socket or
 implicit local server substitutes for a failed scoped operation. TLS still
 verifies the original hostname. The switch address syntax is unchanged.
+The client considers up to eight addresses from the scoped resolver.
+It tries the alternate address family second when available, with a
+seven-second shared connect budget. Each candidate needs a local route
+probe through the same provider. A denied TCP connection stops attempts.
+The client never retries a failed TLS handshake on a different address.
 
 `HostConfig.policy` defaults to `HostPolicy::Standard`. Restricted hosts
 use an isolated managed profile with one `Access::Packets` contact and no
@@ -267,3 +358,146 @@ Open a scoped handle after authentication. Revocation closes the restricted
 grant for this worker. Drop outstanding inboxes and handles on revocation,
 session loss or shutdown. A meeting reset after pairing ends a temporary
 worker. The permanent packet host can reconnect without acquiring new grants.
+
+## Protocol and storage evolution
+
+The [compatibility contract](compatibility.md) separates the public
+protocol revisions from the storage and crate versions. The core
+`compat` module owns the magic values and revision selection.
+Mesh binds selection to authenticated directional sessions. Host passes
+the stopped-host policy to each mesh it creates, including managed meshes.
+`leynet-host` re-exports it. The core `simulation` feature supplies a sans-I/O scheduler.
+The host feature of the same name adds the virtual port and paused Tokio
+clock used by `simulation::Lab`. Both features are off by default.
+
+The Raft actor owns the durable journal and serializes membership changes.
+Before membership activation every original voter must advertise support
+and catch up. A bounded worker writes a captured committed image outside
+the actor. A timed-out export retains the worker permit until I/O finishes.
+The network adapter resolves destinations against committed membership.
+An immutable bootstrap list binds the original transport domain. Operator
+commands travel over the private control endpoint. Monitoring reads a local
+snapshot without exposing voter addresses on the HTTP endpoint. The
+[operations guide](../infra/README.md) covers upgrades, replacement and
+disaster recovery.
+
+### Device keys and roster publication
+
+The core accepts `identity::KeyHandle` in `Mesh::new`. A software
+`Identity` converts into a handle. For an external slot the Snow resolver
+uses the public card bytes as a selector and delegates static agreement
+to `StaticKey`. Snow still owns ephemeral keys, ciphers, transcript and
+handshake state. The same slot computes the shared secret for bilateral
+meeting rooms. Core imports no token or OS library. The host resolves
+profile salts through `KeyStore` and the application store pins public
+cards. Native lifetime management lives in `leynet-ffi`.
+
+Meeting legs, managed UDP, host packet workers, the embedded switch,
+reservation lifetimes and native async calls share one process-wide Tokio
+reactor. It uses two to eight async workers and at most 48 blocking workers. A semaphore bounds concurrent blocking DNS and
+network-bound connects to 16, including canceled calls until they return.
+Each leg retains its own bounded send queue, policy fence and backoff.
+A full host event queue can drop datagrams. Reset notifications wait
+asynchronously for space. An authenticated independent UDP path can
+survive a meeting leg reset. Explicit resets still fence the route.
+Blocking adapters, including synchronous reservation polling, use the
+blocking pool. Rust callers retain their application runtime and its clock.
+The core still sees explicit datagrams and instants. Custom packet devices
+must remain nonblocking. The optional Windows TUN adapter keeps a
+dedicated blocking read thread for the device. The simulation lab has its own 1,024-node bound
+because it materializes a full topology.
+
+Optional on-demand operation defers handshakes for newly learned member
+pairs. The owner link remains active. The v3 or v4 owner may notify the other
+member of interest in a handshake. Both relay requests are still necessary
+before forwarding. Earlier owners use eager handshakes. A directory lease
+governs dormant and active peers equally. A snapshot has no side effects.
+
+Mesh v2 authenticates individual directory pages and applies a complete
+publication through the same validator as a short roster. Validation uses
+sets for virtual address uniqueness. Point status requests use the peer
+map directly. The message pump transfers validated frame ownership into
+the session and drains up to four already-due data frames before yielding.
+Each write retains its own rate reservation and path check.
+
+### Shared application paths
+
+The managed worker owns probing and data path selection. A carrier
+receives only encrypted datagrams. The core enforces directory leases,
+negotiation and channel authorization for every ingress and egress.
+Switch framing and Cloudflare behavior are unchanged. Membership
+projections are computed in the core from the owner's persisted edges.
+
+The application recovery book adapts the profile store to the existing
+transfer and fanout journals. Command and publication writers reserve one
+sequence before dispatch. Confirmation replaces the reservation with a
+high-water mark scoped to both public cards and the logical stream. A
+topic change validates the roster and publishes its replacement under the
+same lock that fences existing writers. The broadcast reducer is shared by application
+and daemon hosts. The daemon supplies a fenced Storage implementation
+that seals checkpoints with the resident profile. Raft remains isolated
+in the daemon. Native bindings reuse these same application handles.
+
+### Profile storage extensions
+
+`Storage::payloads` opts into immutable publication objects. Implement
+`PayloadStore` on the same exclusive writer and return the same object
+namespace on every open. The host serializes these calls on blocking
+threads while holding the profile lock. Do not re-enter the network,
+wait for another operation on that profile or send traffic from a callback.
+Keep inline storage by returning the default `None`.
+
+* `put(id, bytes)` must durably publish exact bytes before returning and
+  allow an identical repeated put. Never overwrite conflicting bytes.
+* `get(id)` must check the 256 KiB limit before allocating and return a
+  zeroizing buffer. The host verifies the content digest before parsing.
+* The profile replacement is the commit point. After an ambiguous failure
+  preserve both generations and reopen authoritative storage. No cleanup
+  is safe based only on the failed caller's in-memory state.
+* `retain(live)` can remove unreferenced objects only in this profile's
+  namespace. It must be idempotent. Failed cleanup is retried on another
+  successful save. It cannot invalidate the successful profile commit.
+
+### Transport extensions
+
+`PathPolicy` and `DatagramCarrier` can run on worker threads under a mesh
+lock. Keep callbacks bounded, nonblocking and free of host re-entry. A
+carrier owns a complete ciphertext on success. Only `Capacity`, `NoRoute`
+and `Unavailable` permit another path to try the datagram. Ambiguous
+acceptance must return `DeliveryUncertain`. Hooks may still be referenced
+by workers after an application releases a network handle.
+
+Rust, C, Swift and Kotlin can replace a managed policy with a copied
+`PathPreferences` value. Validation precedes installation. Updates are
+serialized with the worker, discard prior managed measurements and survive
+suspend and resume on that network. Concurrent replacements use the last
+successful installation. A native policy closure runs once on the caller's
+side with a snapshot. It can suspend or fail without blocking a network
+worker. Serialize updates in the application when snapshot order matters.
+
+### Admission and recovery ownership
+
+The application runtime owns a shared lifecycle notification, global and
+per-peer masks and live flow limits. A notification carries no authority.
+Waiters subscribe before inspecting current state and recheck after wake.
+An in-progress open checks the effective masks and builder hook again
+before reporting a bound channel. The runtime signals permit release
+separately from lifecycle changes, so an idle listener can sleep while
+the network remains paused. The C listener owns the Rust listener across
+timeouts. Swift and Kotlin use the same handle across cancellation polls.
+Native extensions retain the application's storage and admission contexts
+through the last worker. They cannot re-enter LeyNet. Platform discovery
+captures the generation before leaving the host and validates the result
+on return. Telemetry sinks consume copied observations outside host locks.
+
+Recovery uses the same profile slots, pin checks and delivery code as
+manual operations. A pass holds a reference to the immutable metadata
+it read and compares that reference under the acquired job lease. A
+replacement with identical name and destinations still requires fresh
+authorization. Up to eight concurrent opens share the existing group
+delivery journal, with one write before fanout and one after. Receipts
+remain individual. A bounded pass owns no detached retry task. Each
+immutable job record caches its retry decision and decoded metadata in
+memory. Changing the record invalidates both caches. Neither is serialized.
+The application supplies file paths and decides how to resolve uncertain
+delivery. Ordinary startup performs no automatic sends of queued work.

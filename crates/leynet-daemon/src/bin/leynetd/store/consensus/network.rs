@@ -18,15 +18,27 @@ const MAX: usize = 1024 * 1024;
 const CHUNK: usize = 60 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+// Extension of the Raft Message protobuf, inside the authenticated frame.
+// Only used for a direct reply when the sender joined while we were offline.
+#[derive(prost::Message)]
+struct Extensions {
+    #[prost(uint32, tag = "50002")]
+    features: u32,
+    #[prost(string, tag = "50001")]
+    address: String,
+}
+
+pub const MEMBERSHIP: u32 = 1;
+
 pub struct Network {
     pub id: u64,
-    pub peers: Vec<SocketAddr>,
+    pub return_address: Option<SocketAddr>,
     pub key: Zeroizing<[u8; 32]>,
     pub domain: [u8; 32],
 }
 
 pub enum Event {
-    Incoming(Box<Message>),
+    Incoming(Box<Message>, Option<SocketAddr>, u32),
     Sent { to: u64, snapshot: bool, ok: bool },
     Rejected,
 }
@@ -64,7 +76,7 @@ impl Network {
         hs.into_transport_mode().or_else(protocol)
     }
 
-    async fn receive(&self, mut stream: TcpStream) -> Result<Message> {
+    async fn receive(&self, mut stream: TcpStream) -> Result<(Message, Option<SocketAddr>, u32)> {
         let mut session = self.session(&mut stream, false).await?;
         // Authenticate the total length before allocating or accepting any chunks.
         let mut header = [0; 20];
@@ -85,7 +97,7 @@ impl Network {
         let msg = Message::decode(bytes.as_slice()).or_else(protocol)?;
         if msg.to != self.id
             || msg.from == self.id
-            || !(1..=self.peers.len() as u64).contains(&msg.from)
+            || !(1..=u64::from(u32::MAX)).contains(&msg.from)
             || !matches!(
                 msg.get_msg_type(),
                 MsgAppend
@@ -96,24 +108,41 @@ impl Network {
                     | MsgHeartbeat
                     | MsgHeartbeatResponse
                     | MsgRequestPreVote
+                    | MsgTimeoutNow
                     | MsgRequestPreVoteResponse
             )
         {
             return Err(Failure::Consensus);
         }
+        let hint = Extensions::decode(bytes.as_slice()).or_else(protocol)?;
+        let mut route = None;
+        if matches!(msg.get_msg_type(), MsgHeartbeat | MsgAppend | MsgSnapshot)
+            && !hint.address.is_empty()
+        {
+            let addr: SocketAddr = hint.address.parse().or_else(protocol)?;
+            if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+                return Err(Failure::Consensus);
+            }
+            route = Some(addr);
+        }
         let n = session.write_message(&[], &mut buf).or_else(protocol)?;
         stream.write_all(&buf[..n]).await?;
-        Ok(msg)
+        Ok((msg, route, hint.features))
     }
 
-    async fn send(&self, msg: Message) -> Result<()> {
-        let target = self
-            .peers
-            .get(msg.to.wrapping_sub(1) as usize)
-            .ok_or(Failure::Consensus)?;
+    async fn send(&self, msg: Message, target: SocketAddr) -> Result<()> {
         let mut stream = TcpStream::connect(target).await?;
         let mut session = self.session(&mut stream, true).await?;
-        let bytes = msg.encode_to_vec();
+        let mut bytes = msg.encode_to_vec();
+        let address = self
+            .return_address
+            .filter(|_| matches!(msg.get_msg_type(), MsgHeartbeat | MsgAppend | MsgSnapshot));
+        Extensions {
+            address: address.map(|a| a.to_string()).unwrap_or_default(),
+            features: MEMBERSHIP,
+        }
+        .encode(&mut bytes)
+        .or_else(protocol)?;
         if bytes.len() > MAX {
             return Err(Failure::Consensus);
         }
@@ -135,15 +164,15 @@ impl Network {
 
     pub async fn incoming(self: Arc<Self>, stream: TcpStream) -> Event {
         match timeout(TIMEOUT, self.receive(stream)).await {
-            Ok(Ok(msg)) => Event::Incoming(Box::new(msg)),
+            Ok(Ok((msg, route, features))) => Event::Incoming(Box::new(msg), route, features),
             _ => Event::Rejected,
         }
     }
-    pub async fn outgoing(self: Arc<Self>, msg: Message) -> Event {
+    pub async fn outgoing(self: Arc<Self>, msg: Message, target: SocketAddr) -> Event {
         Event::Sent {
             to: msg.to,
             snapshot: msg.has_snapshot(),
-            ok: matches!(timeout(TIMEOUT, self.send(msg)).await, Ok(Ok(()))),
+            ok: matches!(timeout(TIMEOUT, self.send(msg, target)).await, Ok(Ok(()))),
         }
     }
 }

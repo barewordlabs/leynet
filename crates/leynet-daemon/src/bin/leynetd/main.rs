@@ -44,9 +44,18 @@ enum Failure {
         "Cannot verify or publish the local SAC state. Check the file and storage permissions."
     )]
     Storage,
+    #[error(
+        "SAC requires recovery. Stop the service, preserve the store and verify its last durable state before restart."
+    )]
+    Recovery,
     #[cfg(feature = "raft")]
     #[error("Raft state or replication failed. Check the voter configuration and local state.")]
     Consensus,
+    #[cfg(feature = "raft")]
+    #[error(
+        "Membership changes are disabled until every voter upgrades and the cluster commits activation."
+    )]
+    Upgrade,
     #[error("The stored network could not be authenticated. Check the owner key and cluster.")]
     Seal,
     #[error("This cluster is missing or awaiting completion of an offline move.")]
@@ -121,6 +130,32 @@ enum Command {
     },
     /// Validate the configuration and stored state without taking the lease.
     Check,
+    /// Upgrade an offline standalone or Raft SAC record in one publication.
+    Migrate,
+    /// Inspect or administer a running Raft service over its private endpoint.
+    #[cfg(feature = "raft")]
+    Raft {
+        #[command(subcommand)]
+        command: store::consensus::Admin,
+    },
+    /// Provision a new learner from its encrypted export into an unused path.
+    #[cfg(feature = "raft")]
+    RaftInstall {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Create one new cluster seed after permanently fencing the previous deployment.
+    #[cfg(feature = "raft")]
+    RaftRecover {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        previous_key_file: PathBuf,
+        #[arg(long)]
+        revision: i64,
+        #[arg(long)]
+        confirm_fenced: bool,
+    },
     /// Serve continuously, taking over automatically when eligible.
     Serve,
     /// Print local readiness and active owner membership.
@@ -194,6 +229,20 @@ async fn run() -> Result<()> {
     let cfg = Arc::new(Config::read(&opts.config)?);
     match opts.command {
         Command::Serve => serve(cfg).await,
+        #[cfg(feature = "raft")]
+        Command::RaftInstall { input } => store::consensus::install(&cfg, &input, None),
+        #[cfg(feature = "raft")]
+        Command::RaftRecover {
+            input,
+            previous_key_file,
+            revision,
+            confirm_fenced,
+        } => store::consensus::install(
+            &cfg,
+            &input,
+            Some((&previous_key_file, revision, confirm_fenced)),
+        ),
+        Command::Migrate => store::Store::migrate(&cfg),
         Command::Check => supervisor::check(&cfg).await,
         Command::Init { name, meeting } => {
             identity::initialize(&cfg, &store::Store::connect(&cfg).await?, name, meeting).await

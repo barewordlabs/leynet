@@ -3,6 +3,11 @@
 //! Designed for Swift (macOS/iOS `NEPacketTunnelProvider`), Kotlin/JNI
 //! (Android `VpnService`), C/C++, and other native host runtimes.
 
+mod application;
+mod hardware;
+pub use application::*;
+pub use hardware::LeyNetKeyStore;
+
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::net::SocketAddr;
 use std::ptr;
@@ -36,11 +41,19 @@ pub enum LeyNetStatus {
     Empty = 11,
     Io = 12,
     Internal = 13,
+    DeliveryUncertain = 14,
+    Expired = 15,
+    Cancelled = 16,
+    Superseded = 17,
 }
 
 impl From<Error> for LeyNetStatus {
     fn from(err: Error) -> Self {
         match err {
+            Error::DeliveryUncertain => Self::DeliveryUncertain,
+            Error::Expired => Self::Expired,
+            Error::Cancelled => Self::Cancelled,
+            Error::Superseded => Self::Superseded,
             Error::Configuration | Error::CodeUnavailable | Error::CodeExpired => {
                 Self::Configuration
             }
@@ -78,6 +91,8 @@ pub struct LeyNetChannel {
 #[serde(deny_unknown_fields)]
 struct FfiHostConfig {
     #[serde(default)]
+    require_negotiation: bool,
+    #[serde(default)]
     app_namespace: Option<String>,
     #[serde(default)]
     address_plan: Option<AddressPlan>,
@@ -87,6 +102,34 @@ struct FfiHostConfig {
     stun: Option<String>,
     #[serde(default)]
     local_discovery: bool,
+}
+
+unsafe fn parse_host_config(
+    json: *const c_char,
+    namespace: Option<&str>,
+) -> Result<HostConfig, LeyNetStatus> {
+    let mut cfg = HostConfig::default();
+    if !json.is_null() {
+        let raw = unsafe { read_c_str(json) }?;
+        let parsed: FfiHostConfig =
+            serde_json::from_str(raw).map_err(|_| LeyNetStatus::Configuration)?;
+        if let Some(ns) = parsed.app_namespace {
+            if namespace.is_some_and(|expected| expected != ns) {
+                return Err(LeyNetStatus::Configuration);
+            }
+            cfg.app_domain = app_domain_from_namespace(&ns);
+        }
+        if let Some(plan) = parsed.address_plan {
+            cfg.address_plan = plan;
+        }
+        if let Some(ports) = parsed.port_plan {
+            cfg.port_plan = ports;
+        }
+        cfg.stun = parsed.stun.filter(|s| !s.is_empty());
+        cfg.local_discovery = parsed.local_discovery;
+        cfg.require_negotiation = parsed.require_negotiation;
+    }
+    Ok(cfg)
 }
 
 struct SendCallback {
@@ -197,27 +240,10 @@ pub unsafe extern "C" fn leynet_host_create(
     let mut secret = Zeroizing::new([0u8; 32]);
     secret.copy_from_slice(unsafe { slice::from_raw_parts(secret_32, 32) });
 
-    let mut cfg = HostConfig::default();
-    if !config_json.is_null() {
-        // SAFETY: non-null NUL-terminated JSON string from caller.
-        let Ok(raw) = (unsafe { read_c_str(config_json) }) else {
-            return LeyNetStatus::InvalidArgument;
-        };
-        let Ok(parsed) = serde_json::from_str::<FfiHostConfig>(raw) else {
-            return LeyNetStatus::Configuration;
-        };
-        if let Some(ns) = parsed.app_namespace {
-            cfg.app_domain = app_domain_from_namespace(&ns);
-        }
-        if let Some(plan) = parsed.address_plan {
-            cfg.address_plan = plan;
-        }
-        if let Some(ports) = parsed.port_plan {
-            cfg.port_plan = ports;
-        }
-        cfg.stun = parsed.stun.filter(|s| !s.is_empty());
-        cfg.local_discovery = parsed.local_discovery;
-    }
+    let cfg = match unsafe { parse_host_config(config_json, None) } {
+        Ok(cfg) => cfg,
+        Err(e) => return e,
+    };
 
     let profiles = if profiles_json.is_null() {
         Profiles::personal(Vec::new())

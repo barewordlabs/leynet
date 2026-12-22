@@ -1,0 +1,457 @@
+//! Receiver-selected file destinations, bounded streaming, and explicit retry.
+//! The final receipt is sent only after publication. No remote path is accepted.
+use crate::{Error, MAX_MESSAGE, MessageChannel, Peer, Result};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{ErrorKind, SeekFrom},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    fs::{self, File, OpenOptions},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+};
+
+mod jobs;
+pub use jobs::TransferJob;
+pub(crate) use jobs::{details, targets, unfinished};
+use tokio::sync::watch;
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct TransferProgress {
+    pub bytes: u64,
+    pub total: u64,
+    pub resumed_from: u64,
+    pub published: bool,
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Command {
+    Run,
+    Pause,
+    Cancel,
+}
+/// One control per transfer. Pause at chunk boundaries. Cancellation is terminal.
+#[derive(Clone)]
+pub struct TransferControl {
+    command: watch::Sender<Command>,
+    progress: watch::Sender<TransferProgress>,
+}
+impl Default for TransferControl {
+    fn default() -> Self {
+        Self {
+            command: watch::channel(Command::Run).0,
+            progress: watch::channel(TransferProgress::default()).0,
+        }
+    }
+}
+impl TransferControl {
+    fn set(&self, next: Command) {
+        self.command.send_if_modified(|v| {
+            if *v == Command::Cancel {
+                return false;
+            }
+            *v = next;
+            true
+        });
+    }
+    pub fn pause(&self) {
+        self.set(Command::Pause)
+    }
+    pub fn resume(&self) {
+        self.set(Command::Run)
+    }
+    pub fn cancel(&self) {
+        self.set(Command::Cancel)
+    }
+    pub fn progress(&self) -> watch::Receiver<TransferProgress> {
+        self.progress.subscribe()
+    }
+    async fn checkpoint(&self, total: u64, left: u64, resumed_from: u64) -> Result<()> {
+        self.progress.send_replace(TransferProgress {
+            bytes: total - left,
+            total,
+            resumed_from,
+            published: false,
+        });
+        let mut rx = self.command.subscribe();
+        let command = *rx
+            .wait_for(|v| *v != Command::Pause)
+            .await
+            .map_err(|_| Error::State)?;
+        if command == Command::Cancel {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+    async fn drive(
+        &self,
+        transfer: impl Future<Output = Result<TransferReceipt>>,
+    ) -> Result<TransferReceipt> {
+        let mut rx = self.command.subscribe();
+        tokio::select! {biased;
+            _=rx.wait_for(|v|*v==Command::Cancel)=>Err(Error::Cancelled),
+            result=transfer=>{
+                let receipt=result?;
+                self.progress.send_replace(TransferProgress{bytes:receipt.bytes,total:receipt.bytes,resumed_from:receipt.resumed_from,published:true});
+                Ok(receipt)
+            }
+        }
+    }
+}
+
+const IDLE: Duration = Duration::from_secs(120);
+
+/// Both endpoints return the same receipt. Only the suffix after
+/// `resumed_from` was transferred on this attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferReceipt {
+    pub bytes: u64,
+    pub resumed_from: u64,
+    pub sha256: [u8; 32],
+}
+
+async fn next(ch: &MessageChannel) -> Result<Vec<u8>> {
+    let m = tokio::time::timeout(IDLE, ch.receive_message())
+        .await
+        .map_err(|_| Error::Unavailable)??;
+    if m.stream_id != 1 {
+        return Err(Error::Packet);
+    }
+    Ok(m.payload)
+}
+
+fn number(bytes: &[u8]) -> Result<u64> {
+    Ok(u64::from_be_bytes(
+        bytes.try_into().map_err(|_| Error::Packet)?,
+    ))
+}
+
+async fn hash_prefix(file: &mut File, mut length: u64) -> Result<Sha256> {
+    file.seek(SeekFrom::Start(0)).await?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; MAX_MESSAGE];
+    while length > 0 {
+        let n = length.min(MAX_MESSAGE as u64) as usize;
+        file.read_exact(&mut buf[..n]).await?;
+        hash.update(&buf[..n]);
+        length -= n as u64;
+    }
+    Ok(hash)
+}
+
+fn record(op: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    [op.as_slice(), value].concat()
+}
+
+async fn expect(ch: &MessageChannel, op: &[u8; 4], size: usize) -> Result<Vec<u8>> {
+    let mut msg = next(ch).await?;
+    if msg.len() != size + 4 || !msg.starts_with(op) {
+        return Err(Error::Packet);
+    }
+    Ok(msg.split_off(4))
+}
+
+impl Peer {
+    /// Send a regular file in bounded chunks and await the receiver's
+    /// verified publication receipt. Retry with the same name and contents.
+    pub async fn send_file(&self, name: &str, source: impl AsRef<Path>) -> Result<TransferReceipt> {
+        self.send_file_with(name, source, &TransferControl::default())
+            .await
+    }
+    pub async fn send_file_with(
+        &self,
+        name: &str,
+        source: impl AsRef<Path>,
+        control: &TransferControl,
+    ) -> Result<TransferReceipt> {
+        control
+            .drive(self.send_inner(name, source.as_ref(), control, None))
+            .await
+    }
+    async fn send_inner(
+        &self,
+        name: &str,
+        path: &Path,
+        control: &TransferControl,
+        job: Option<&TransferJob>,
+    ) -> Result<TransferReceipt> {
+        if !fs::symlink_metadata(path).await?.is_file() {
+            return Err(Error::Configuration);
+        }
+        let mut file = File::open(path).await?;
+        let bytes = file.metadata().await?.len();
+        let ch = MessageChannel::configured(
+            self.clone(),
+            crate::ChannelKind::File,
+            name,
+            None,
+            crate::application::Settings {
+                priority: crate::Priority::Background,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let sha256: [u8; 32] = hash_prefix(&mut file, bytes).await?.finalize().into();
+        if let Some(job) = job {
+            job.bind(bytes, sha256).await?;
+        }
+        let mut offer = record(b"LFT1", &bytes.to_be_bytes());
+        offer.extend(sha256);
+        ch.send(offer).await?;
+        let resumed_from = number(&expect(&ch, b"LFO1", 8).await?)?;
+        if resumed_from > bytes {
+            return Err(Error::Packet);
+        }
+        let prefix = hash_prefix(&mut file, resumed_from).await?.finalize();
+        ch.send(record(b"LFP1", &prefix)).await?;
+        expect(&ch, b"LFA1", 0).await?;
+        let mut left = bytes - resumed_from;
+        let mut buf = vec![0; MAX_MESSAGE];
+        control.checkpoint(bytes, left, resumed_from).await?;
+        while left > 0 {
+            let n = left.min(MAX_MESSAGE as u64) as usize;
+            file.read_exact(&mut buf[..n]).await?;
+            ch.send(&buf[..n]).await?;
+            left -= n as u64;
+            control.checkpoint(bytes, left, resumed_from).await?;
+        }
+        if file.metadata().await?.len() != bytes {
+            return Err(Error::State);
+        }
+        ch.send(record(b"LFE1", &sha256)).await?;
+        if expect(&ch, b"LFR1", 32).await? != sha256 {
+            return Err(Error::Packet);
+        }
+        // The receiver closes after its receipt is acknowledged. Keep our
+        // pump alive for that ACK and possible receipt retransmissions,
+        // even when the caller will shut down immediately on return. Only
+        // the verified LFR1 above establishes publication, never CLOSE.
+        let _ = tokio::time::timeout(Duration::from_secs(2), ch.termination()).await;
+        ch.close().await;
+        Ok(TransferReceipt {
+            bytes,
+            resumed_from,
+            sha256,
+        })
+    }
+
+    /// Receive into an application-controlled directory. The limit is
+    /// checked before opening a staging file. An existing target is accepted
+    /// only if the size and digest already match this exact transfer.
+    pub async fn receive_file(
+        &self,
+        name: &str,
+        destination: impl AsRef<Path>,
+        limit: u64,
+    ) -> Result<TransferReceipt> {
+        self.receive_file_with(name, destination, limit, &TransferControl::default())
+            .await
+    }
+    pub async fn receive_file_with(
+        &self,
+        name: &str,
+        destination: impl AsRef<Path>,
+        limit: u64,
+        control: &TransferControl,
+    ) -> Result<TransferReceipt> {
+        control
+            .drive(self.receive_inner(name, destination.as_ref(), limit, control, None))
+            .await
+    }
+    async fn receive_inner(
+        &self,
+        name: &str,
+        destination: &Path,
+        limit: u64,
+        control: &TransferControl,
+        job: Option<&TransferJob>,
+    ) -> Result<TransferReceipt> {
+        let ch = MessageChannel::configured(
+            self.clone(),
+            crate::ChannelKind::File,
+            name,
+            None,
+            crate::application::Settings {
+                priority: crate::Priority::Background,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let offer = expect(&ch, b"LFT1", 40).await?;
+        let bytes = number(&offer[..8])?;
+        if bytes > limit {
+            return Err(Error::Capacity);
+        }
+        let sha256: [u8; 32] = offer[8..].try_into().map_err(|_| Error::Packet)?;
+        if let Some(job) = job {
+            job.bind(bytes, sha256).await?;
+        }
+        let (mut file, stage) = self.destination(destination, &sha256, bytes).await?;
+        let resumed_from = file.metadata().await?.len();
+        if resumed_from > bytes {
+            return Err(Error::State);
+        }
+        ch.send(record(b"LFO1", &resumed_from.to_be_bytes()))
+            .await?;
+        let mut hash = hash_prefix(&mut file, resumed_from).await?;
+        let prefix = expect(&ch, b"LFP1", 32).await?;
+        if prefix != <[u8; 32]>::from(hash.clone().finalize()) {
+            return Err(Error::State);
+        }
+        ch.send(b"LFA1").await?;
+        let mut left = bytes - resumed_from;
+        control.checkpoint(bytes, left, resumed_from).await?;
+        while left > 0 {
+            let data = next(&ch).await?;
+            if data.len() != left.min(MAX_MESSAGE as u64) as usize {
+                return Err(Error::Packet);
+            }
+            file.write_all(&data).await?;
+            hash.update(&data);
+            left -= data.len() as u64;
+            control.checkpoint(bytes, left, resumed_from).await?;
+        }
+        if expect(&ch, b"LFE1", 32).await? != sha256 || <[u8; 32]>::from(hash.finalize()) != sha256
+        {
+            return Err(Error::Packet);
+        }
+        if let Some(stage) = stage {
+            file.flush().await?;
+            file.sync_all().await?;
+            if file.metadata().await?.len() != bytes {
+                return Err(Error::State);
+            }
+            // Creating a hard link is atomic and cannot clobber a raced target.
+            fs::hard_link(&stage, destination).await?;
+            fs::remove_file(&stage).await?;
+            #[cfg(unix)]
+            File::open(stage.parent().ok_or(Error::Configuration)?)
+                .await?
+                .sync_all()
+                .await?;
+        }
+        ch.send(record(b"LFR1", &sha256)).await?;
+        ch.close().await;
+        Ok(TransferReceipt {
+            bytes,
+            resumed_from,
+            sha256,
+        })
+    }
+
+    async fn destination(
+        &self,
+        path: &Path,
+        digest: &[u8; 32],
+        size: u64,
+    ) -> Result<(File, Option<PathBuf>)> {
+        let name = path.file_name().ok_or(Error::Configuration)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut key = Sha256::new();
+        key.update(b"leynet/partial/v1");
+        key.update(self.id().as_bytes());
+        key.update(digest);
+        key.update(name.as_encoded_bytes());
+        let stage = parent.join(format!(".leynet-{}.part", hex::encode(key.finalize())));
+        match fs::symlink_metadata(path).await {
+            Ok(m) if m.is_file() && m.len() == size => return Ok((File::open(path).await?, None)),
+            Ok(_) => return Err(Error::State),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = match options.open(&stage).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&stage).await?;
+                if !meta.is_file() || meta.len() > size {
+                    return Err(Error::State);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                        return Err(Error::Denied);
+                    }
+                }
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&stage)
+                    .await?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let file = file.into_std().await;
+        file.try_lock().map_err(|_| Error::State)?;
+        Ok((File::from_std(file), Some(stage)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChannelKind, LeyNet, MemoryStorage, identity::Identity};
+
+    #[tokio::test]
+    async fn sender_keeps_receipt_route_live_until_receiver_finishes() -> Result<()> {
+        let endpoint = || -> Result<_> {
+            Ok(LeyNet::builder()
+                .identity(Identity::generate()?)
+                .namespace("org.example.receipt")
+                .storage(MemoryStorage::default())
+                .build())
+        };
+        let (a, b) = tokio::try_join!(endpoint()?, endpoint()?)?;
+        let code = a.invite().await?;
+        let (sender, receiver) = tokio::try_join!(a.accept(), b.pair(code))?;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("empty");
+        fs::write(&source, []).await?;
+        let digest: [u8; 32] = Sha256::digest([]).into();
+        let mut transfer = Box::pin(sender.send_file("file", &source));
+        let publish = async {
+            let channel = MessageChannel::configured(
+                receiver,
+                ChannelKind::File,
+                "file",
+                None,
+                Default::default(),
+            )
+            .await?;
+            let offer = expect(&channel, b"LFT1", 40).await?;
+            assert_eq!(number(&offer[..8])?, 0);
+            assert_eq!(offer[8..], digest);
+            channel.send(record(b"LFO1", &0u64.to_be_bytes())).await?;
+            assert_eq!(expect(&channel, b"LFP1", 32).await?, digest);
+            channel.send(b"LFA1").await?;
+            assert_eq!(expect(&channel, b"LFE1", 32).await?, digest);
+            channel.send(record(b"LFR1", &digest)).await?;
+            Ok::<_, Error>(channel)
+        };
+        let channel = tokio::select! {
+            result = &mut transfer => panic!("sender tore down before peer close: {result:?}"),
+            result = publish => result?,
+            _ = tokio::time::sleep(Duration::from_secs(10)) => return Err(Error::Expired),
+        };
+        // Deliberately delay receiver shutdown after transport acknowledgment.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut transfer)
+                .await
+                .is_err()
+        );
+        channel.close().await;
+        let receipt = tokio::time::timeout(Duration::from_secs(1), transfer)
+            .await
+            .map_err(|_| Error::Expired)??;
+        assert_eq!(receipt.sha256, digest);
+        assert_eq!(receipt.bytes, 0);
+        Ok(())
+    }
+}

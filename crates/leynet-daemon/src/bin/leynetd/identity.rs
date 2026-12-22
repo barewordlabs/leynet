@@ -10,7 +10,7 @@ use std::path::Path;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use leynet_core::identity::Identity;
-use leynet_host::{Profiles, STORE_BYTES, lock_profiles};
+use leynet_host::{PROFILE_BYTES, Profiles, lock_profiles};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -24,6 +24,7 @@ pub struct Vault {
 }
 
 pub struct Owner {
+    pub topic: Option<Zeroizing<Vec<u8>>>,
     pub key: Zeroizing<[u8; 32]>,
     pub profiles: Profiles,
     moved: [u8; 32],
@@ -65,11 +66,20 @@ impl Vault {
 
     pub fn seal(&self, revision: i64, owner: &Owner, profiles: &Profiles) -> Result<Vec<u8>> {
         let nonce = random::<24>()?;
-        let profile = profiles.encode()?;
+        // Resident v1 is shared with older PostgreSQL and Raft voters.
+        let profile = profiles.encode_legacy()?;
         let mut body = Zeroizing::new(Vec::with_capacity(profile.len() + 64));
         body.extend_from_slice(owner.key.as_slice());
         body.extend_from_slice(&owner.moved);
+        if let Some(topic) = &owner.topic {
+            body.extend_from_slice(b"LNO2");
+            body.extend_from_slice(&(topic.len() as u32).to_be_bytes());
+            body.extend_from_slice(topic);
+        }
         body.extend_from_slice(&profile);
+        if body.len() > leynet_host::STORE_BYTES + 64 {
+            return Err(Failure::Storage);
+        }
         let encrypted = XChaCha20Poly1305::new((&*self.key).into())
             .encrypt(
                 XNonce::from_slice(&nonce),
@@ -99,7 +109,17 @@ impl Vault {
                 .map_err(|_| Failure::Seal)?,
         );
         let (header, profile) = body.split_first_chunk::<64>().ok_or(Failure::Seal)?;
+        let (topic, profile) = if let Some(rest) = profile.strip_prefix(b"LNO2") {
+            let (len, rest) = rest.split_first_chunk::<4>().ok_or(Failure::Seal)?;
+            let (log, profile) = rest
+                .split_at_checked(u32::from_be_bytes(*len) as usize)
+                .ok_or(Failure::Seal)?;
+            (Some(Zeroizing::new(log.to_vec())), profile)
+        } else {
+            (None, profile)
+        };
         Ok(Owner {
+            topic,
             key: exact(&header[..32])?,
             moved: header[32..].try_into().map_err(|_| Failure::Seal)?,
             profiles: Profiles::decode(profile)?,
@@ -120,6 +140,7 @@ pub async fn initialize(
                 meeting.ok_or(Failure::Config)?,
             )?;
             let owner = Owner {
+                topic: None,
                 key: Identity::generate()?.storage_key(),
                 profiles,
                 moved: [0; 32],
@@ -146,7 +167,7 @@ fn replace(directory: &Path, previous: &[u8], remaining: &[u8]) -> Result<()> {
         file.write_all(remaining)?;
         file.sync_all()?;
         drop(file);
-        if private_file(&target, STORE_BYTES)?.as_slice() != previous {
+        if private_file(&target, PROFILE_BYTES)?.as_slice() != previous {
             return Err(Failure::Conflict);
         }
         fs::rename(&temp, &target)?;
@@ -178,7 +199,7 @@ pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> R
     let mesh_cfg = cfg.service.owner_host_config()?.mesh_config(false);
     let _lock = lock_profiles(dir, true).map_err(|_| Failure::Busy)?;
     let root = exact(&private_file(&dir.join("identity"), 32)?)?;
-    let before = private_file(&dir.join("peers.json"), STORE_BYTES)?;
+    let before = private_file(&dir.join("peers.json"), PROFILE_BYTES)?;
     let mut profiles = Profiles::decode(&before)?;
     let state = match db.load().await {
         Ok(s) if !s.enabled && s.revision == 0 => s,
@@ -187,6 +208,7 @@ pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> R
             let (key, selected) = profiles.take_owner(name.clone(), &root, &mesh_cfg)?;
             let moved = fingerprint(&root, &name, &profiles.encode()?)?;
             let owner = Owner {
+                topic: None,
                 key,
                 profiles: selected,
                 moved,
@@ -204,9 +226,13 @@ pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> R
     if owner.moved != fingerprint(&root, &name, &before)? {
         let mut source = Profiles::decode(&before)?;
         let (key, selected) = source.take_owner(name.clone(), &root, &mesh_cfg)?;
-        let remaining = source.encode()?;
+        let mut remaining = source.encode()?;
+        // Resume a staged pre-upgrade move using its original byte identity.
+        if owner.moved != fingerprint(&root, &name, &remaining)? {
+            remaining = source.encode_legacy()?;
+        }
         if key != owner.key
-            || selected.encode()? != owner.profiles.encode()?
+            || selected.encode_legacy()? != owner.profiles.encode_legacy()?
             || owner.moved != fingerprint(&root, &name, &remaining)?
         {
             return Err(Failure::Conflict);
@@ -227,6 +253,7 @@ mod tests {
             cluster: "one".into(),
         };
         let owner = Owner {
+            topic: None,
             key: Identity::generate()?.storage_key(),
             profiles: Profiles::resident("Private".into(), "127.0.0.1:4321".into())?,
             moved: [0; 32],

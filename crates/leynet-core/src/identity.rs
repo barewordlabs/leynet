@@ -127,17 +127,29 @@ impl Identity {
         if !shared.was_contributory() {
             return Err(Error::Authentication);
         }
-        let mut label = [0u8; 32];
-        let (a, b) = if self.public < pk {
-            (self.public, pk)
-        } else {
-            (pk, self.public)
-        };
-        Hkdf::<Sha256>::new(Some(MEETING_CHANNEL_SALT), shared.as_bytes())
-            .expand_multi_info(&[&app_domain, &a, &b], &mut label)
-            .map_err(|_| Error::State)?;
-        Ok(label)
+        room(self.public, pk, app_domain, shared.as_bytes())
     }
+}
+
+mod handle;
+pub use handle::{KeyHandle, StaticKey};
+
+fn room(
+    public: [u8; 32],
+    pk: [u8; 32],
+    app_domain: [u8; 8],
+    shared: &[u8; 32],
+) -> Result<[u8; 32]> {
+    let mut label = [0u8; 32];
+    let (a, b) = if public < pk {
+        (public, pk)
+    } else {
+        (pk, public)
+    };
+    Hkdf::<Sha256>::new(Some(MEETING_CHANNEL_SALT), shared)
+        .expand_multi_info(&[&app_domain, &a, &b], &mut label)
+        .map_err(|_| Error::State)?;
+    Ok(label)
 }
 
 /// Format a raw 32-byte X25519 public key as a `lyn1-<64hex>` contact card.

@@ -19,6 +19,7 @@ impl From<sac::Error> for Failure {
     fn from(error: sac::Error) -> Self {
         match error {
             sac::Error::Busy => Self::Busy,
+            sac::Error::RecoveryRequired => Self::Recovery,
             _ => Self::Storage,
         }
     }
@@ -27,6 +28,8 @@ impl From<sac::Error> for Failure {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    #[serde(default)]
+    format_version: u16,
     cluster: String,
     role: String,
     state: State,
@@ -38,8 +41,8 @@ struct Record {
 pub(super) struct Disk {
     store: NativeStore,
     map: LiveMap,
-    cluster: String,
-    role: &'static str,
+    pub(super) cluster: String,
+    pub(super) role: &'static str,
     pub state: Option<State>,
     #[cfg(feature = "raft")]
     pub journal: Option<super::consensus::Journal>,
@@ -107,6 +110,9 @@ impl Disk {
                     (None, None) => (),
                     _ => return Err(Failure::Config),
                 }
+                if let Some(log) = &record.raft {
+                    log.restore()?;
+                }
                 disk.journal = record.raft;
             }
             disk.state = Some(record.state);
@@ -121,11 +127,36 @@ impl Disk {
             .get(KEY)?
             .ok_or(Failure::Storage)?;
         let record: Record = serde_json::from_slice(&data).map_err(|_| Failure::Storage)?;
-        if record.cluster != self.cluster || record.role != self.role {
+        if record.format_version > 1 || record.cluster != self.cluster || record.role != self.role {
             return Err(Failure::Config);
         }
         record.state.validate(self.role)?;
         Ok(record)
+    }
+
+    pub fn migrate(cfg: &Config) -> Result<()> {
+        if !cfg.state_file.try_exists()? {
+            return Err(Failure::Missing);
+        }
+        let mut disk = Self::open(cfg)?;
+        let state = disk.current()?.clone();
+        let legacy = disk.read()?.format_version == 0;
+        #[cfg(feature = "raft")]
+        let legacy = legacy
+            || disk
+                .journal
+                .as_ref()
+                .is_some_and(|log| log.format_version == 0);
+        if legacy {
+            disk.publish(state)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "raft"))]
+    pub(super) fn interrupt_snapshot(&mut self) {
+        self.store
+            .inject_publication_fault_once(sac::PublicationFault::ChunksBarrier);
     }
 
     pub fn verify(&self) -> Result<()> {
@@ -139,7 +170,12 @@ impl Disk {
     pub fn publish(&mut self, state: State) -> Result<()> {
         self.verify()?;
         state.validate(self.role)?;
+        #[cfg(feature = "raft")]
+        if let Some(log) = &mut self.journal {
+            log.format_version = 1;
+        }
         let record = Record {
+            format_version: 1,
             cluster: self.cluster.clone(),
             role: self.role.into(),
             state,
@@ -156,7 +192,11 @@ impl Disk {
             self.map = self.store.live_map()?;
         }
         let saved = self.read()?;
-        if saved.state != record.state {
+        if saved.format_version != 1 || saved.state != record.state {
+            return Err(Failure::Storage);
+        }
+        #[cfg(feature = "raft")]
+        if saved.raft != record.raft {
             return Err(Failure::Storage);
         }
         self.state = Some(saved.state);
@@ -180,6 +220,15 @@ impl Drop for Disk {
 pub struct Local(Mutex<Box<Disk>>);
 impl Local {
     pub fn open(cfg: &Config) -> Result<Self> {
+        #[cfg(feature = "raft")]
+        if cfg
+            .raft
+            .as_ref()
+            .is_some_and(|r| r.id > r.peers.len() as u64)
+            && !cfg.state_file.try_exists()?
+        {
+            return Err(Failure::Missing);
+        }
         Ok(Self(Mutex::new(Box::new(Disk::open(cfg)?))))
     }
     fn lock(&self) -> Result<MutexGuard<'_, Box<Disk>>> {
@@ -264,5 +313,86 @@ impl Local {
         }
         let next = disk.current()?.updated(epoch, revision, sealed)?;
         disk.publish(next)
+    }
+}
+
+#[cfg(test)]
+mod migrations {
+    use super::*;
+    #[test]
+    fn upgrade_is_atomic_retryable_and_rejects_future_records() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let file = tmp.path().join("relay.json");
+        std::fs::write(&file,serde_json::json!({"cluster":"old","run_dir":tmp.path(),"health":"127.0.0.1:9111","service":{"role":"relay","listen":"127.0.0.1:9100"}}).to_string())?;
+        let cfg = Config::read(&file)?;
+        assert!(Disk::migrate(&cfg).is_err());
+        assert!(!cfg.state_file.exists());
+        let legacy=br#"{"cluster":"old","role":"relay","state":{"epoch":23,"revision":0,"enabled":true,"sealed":""}}"#;
+        let mut refused = 0;
+        for (case, fault) in [
+            sac::PublicationFault::ChunksBarrier,
+            sac::PublicationFault::SlotWrite { bytes: 87 },
+            sac::PublicationFault::SlotWrite { bytes: 1 },
+            sac::PublicationFault::SlotWrite { bytes: 4095 },
+            sac::PublicationFault::SlotSync,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cfg = Config::read(&file)?;
+            cfg.state_file = tmp.path().join(format!("migration-{case}.sac"));
+            let mut disk = Disk::open(&cfg)?;
+            disk.map.set(&mut disk.store, KEY, legacy)?;
+            disk.map.publish(&mut disk.store)?;
+            drop(disk);
+            let backup = tmp.path().join(format!("closed-{case}.sac"));
+            std::fs::copy(&cfg.state_file, &backup)?;
+            let mut disk = Disk::open(&cfg)?;
+            assert_eq!(disk.read()?.format_version, 0);
+            let original = disk.current()?.clone();
+            disk.store.inject_publication_fault_once(fault);
+            assert!(disk.publish(original.clone()).is_err());
+            drop(disk);
+            // A torn slot cannot prove the latest durable epoch. Never
+            // automatically roll a voter back to an older generation.
+            let damaged = std::fs::read(&cfg.state_file)?;
+            match Disk::migrate(&cfg) {
+                Err(Failure::Recovery) => {
+                    refused += 1;
+                    assert_eq!(std::fs::read(&cfg.state_file)?, damaged);
+                    std::fs::rename(
+                        &cfg.state_file,
+                        tmp.path().join(format!("preserved-{case}.sac")),
+                    )?;
+                    // This copy was closed immediately before the offline
+                    // operation. No serving or vote could intervene.
+                    std::fs::copy(backup, &cfg.state_file)?;
+                    Disk::migrate(&cfg)?;
+                }
+                other => other?,
+            }
+            Disk::migrate(&cfg)?;
+            let disk = Disk::open(&cfg)?;
+            let record = disk.read()?;
+            assert!(record.state == original);
+            assert_eq!(record.format_version, 1);
+        }
+        assert!(refused > 0);
+        let mut cfg = cfg;
+        cfg.state_file = tmp.path().join("migration-0.sac");
+        let mut disk = Disk::open(&cfg)?;
+        let mut record = disk.read()?;
+        record.format_version = 2;
+        disk.map
+            .set(&mut disk.store, KEY, &serde_json::to_vec(&record).unwrap())?;
+        disk.map.publish(&mut disk.store)?;
+        drop(disk);
+        assert!(Disk::migrate(&cfg).is_err());
+        Ok(())
     }
 }

@@ -1,7 +1,8 @@
 //! Multi-peer NAT topology and dual-path failover tests exercising real
 //! `LNM1` Noise KK cryptography under port-restricted and symmetric NATs.
 
-use std::collections::{BTreeSet, VecDeque};
+use leynet_core::simulation::{Link, Network};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,7 @@ fn ipv4_packet(plan: &AddressPlan, from: Id, to: Id) -> Vec<u8> {
 
 struct Topology {
     now: Instant,
+    wire: Network<(SocketAddr, Vec<u8>)>,
     plan: AddressPlan,
     peers: [Mesh; 3],
     addresses: [SocketAddr; 3],
@@ -121,6 +123,7 @@ impl Topology {
         let peers = [node(1, 2, left), node(2, 1, right), helper];
         Self {
             now: Instant::now(),
+            wire: Network::new(3, 2048, 0x1e7).unwrap(),
             plan,
             peers,
             addresses,
@@ -135,21 +138,19 @@ impl Topology {
     }
 
     fn send(&mut self, list: Vec<(usize, Datagram)>) {
-        let mut queue = VecDeque::from(list);
+        for (from, d) in list {
+            self.schedule(from, d);
+        }
         let mut steps = 0;
-        while let Some((from, Datagram(destination, bytes))) = queue.pop_front() {
+        while let Some(event) = self.wire.pop() {
             steps += 1;
-            assert!(steps < 100, "a record caused an unbounded forwarding cycle");
-            if self.expired.contains(&destination) {
-                continue;
-            }
-            let to = self
-                .addresses
-                .iter()
-                .position(|a| *a == destination)
-                .expect("undeclared external destination");
-            assert_ne!(from, to);
-            if self.helper_down && (from == HELPER || to == HELPER) {
+            assert!(steps < 2048);
+            let (from, to) = (event.from, event.to);
+            let (destination, bytes) = event.payload;
+            if self.expired.contains(&destination)
+                || self.addresses[to] != destination
+                || (self.helper_down && (from == HELPER || to == HELPER))
+            {
                 continue;
             }
             self.opened.insert((from, to));
@@ -163,18 +164,32 @@ impl Topology {
                 }
             }
             match self.peers[to].receive(self.addresses[from], &bytes, self.now) {
-                Ok(Action::Send(packet)) => queue.push_back((to, packet)),
+                Ok(Action::Send(packet)) => self.schedule(to, packet),
                 Ok(Action::Introduce(a, b)) => {
                     self.introductions += 1;
                     assert_eq!(to, HELPER);
-                    queue.extend([(to, a), (to, b)]);
+                    self.schedule(to, a);
+                    self.schedule(to, b);
                 }
                 Ok(Action::Frame(layer, packet)) => self.delivered.push((to, layer, packet)),
                 Ok(Action::Service { .. }) => panic!("unexpected service payload"),
                 Ok(Action::Channel { .. }) => panic!("unexpected channel payload"),
-                Ok(Action::None) | Err(_) => {}
+                Ok(Action::None | Action::PathSample { .. }) | Err(_) => {}
             }
         }
+    }
+
+    fn schedule(&mut self, from: usize, Datagram(destination, bytes): Datagram) {
+        if self.expired.contains(&destination) {
+            return;
+        }
+        let to = self
+            .addresses
+            .iter()
+            .position(|a| *a == destination)
+            .expect("declared destination");
+        assert_ne!(from, to);
+        self.wire.send(from, to, (destination, bytes)).unwrap();
     }
 
     fn tick(&mut self, seconds: u64) {
@@ -185,6 +200,7 @@ impl Topology {
             }
             self.send(outgoing);
             self.now += Duration::from_secs(1);
+            self.wire.advance(Duration::from_secs(1)).unwrap();
         }
     }
 
@@ -295,4 +311,45 @@ fn one_sided_introduction_or_disabled_helper_never_discloses_endpoints() {
         assert!(!net.online());
         assert_eq!(net.peers[HELPER].forwarded, 0);
     }
+}
+
+#[test]
+fn delayed_duplicate_delivery_partition_sleep_and_rebind() {
+    let mut net = Topology::new(Path::Automatic, Path::Automatic, true, false);
+    net.tick(35);
+    net.roundtrip();
+    net.wire
+        .link(
+            LEFT,
+            RIGHT,
+            Link {
+                delay: Duration::from_millis(5),
+                jitter_ms: 500,
+                duplicate_per_mille: 1000,
+                loss_per_mille: 0,
+            },
+        )
+        .unwrap();
+    let packet = ipv4_packet(&net.plan, net.peers[LEFT].id(), net.peers[RIGHT].id());
+    let data = net.peers[LEFT].transmit(Layer::Ip, &packet, net.now);
+    net.send(data.into_iter().map(|p| (LEFT, p)).collect());
+    assert!(net.delivered.is_empty());
+    net.tick(2);
+    assert_eq!(net.delivered, vec![(RIGHT, Layer::Ip, packet)]);
+    assert!(net.wire.stats().duplicated > 0);
+    net.delivered.clear();
+    net.wire.partition(&[LEFT], &[RIGHT, HELPER]).unwrap();
+    net.tick(180);
+    assert!(!net.online());
+    let suspend = Duration::from_secs(3600);
+    net.now += suspend;
+    net.wire.advance(suspend).unwrap();
+    net.wire.disconnect(LEFT);
+    net.expired.insert(net.addresses[LEFT]);
+    net.addresses[LEFT].set_port(55001);
+    net.opened.clear();
+    net.wire.reset_links();
+    net.tick(70);
+    net.roundtrip();
+    assert!(net.wire.stats().dropped > 0);
 }

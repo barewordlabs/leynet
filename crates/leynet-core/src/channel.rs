@@ -11,6 +11,8 @@
 //!   drops all retransmission queues, and reports in-flight mutating streams so
 //!   callers map them to outcome-unknown without replaying them.
 
+pub mod routed;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU8;
 use std::time::{Duration, Instant};
@@ -22,7 +24,7 @@ use crate::identity::Id;
 use crate::{Error, Result, random};
 
 /// Fixed 4-byte `LNC1` protocol magic.
-pub const MAGIC: &[u8; 4] = b"LNC1";
+pub const MAGIC: &[u8; 4] = crate::compat::Protocol::Channel.magic();
 /// Current `LNC1` wire protocol version.
 pub const VERSION: u8 = 1;
 /// Fixed 26-byte big-endian `LNC1` frame header length.
@@ -127,11 +129,25 @@ pub struct ChannelFrame {
 }
 
 impl ChannelFrame {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.version != VERSION || self.payload.len() > MAX_FRAME_PAYLOAD {
+    fn check_flags(kind: FrameKind, flags: u16) -> Result<()> {
+        let allowed = if kind == FrameKind::Data {
+            FLAG_FIN_MESSAGE | FLAG_IS_MUTATION
+        } else {
+            0
+        };
+        if flags & !allowed != 0 {
             return Err(Error::Packet);
         }
-        let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len());
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_payload(&self.payload)
+    }
+
+    fn encode_payload(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        self.validate(payload.len())?;
+        let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
         out.extend_from_slice(MAGIC);
         out.push(self.version);
         out.push(self.kind as u8);
@@ -141,11 +157,19 @@ impl ChannelFrame {
         out.extend_from_slice(&self.seq.to_be_bytes());
         out.extend_from_slice(&self.ack_seq.to_be_bytes());
         out.extend_from_slice(&self.credit.to_be_bytes());
-        out.extend_from_slice(&self.payload);
+        out.extend_from_slice(payload);
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    fn validate(&self, len: usize) -> Result<()> {
+        Self::check_flags(self.kind, self.flags)?;
+        if self.version != VERSION || len > MAX_FRAME_PAYLOAD {
+            return Err(Error::Packet);
+        }
+        Ok(())
+    }
+
+    fn validate_header(bytes: &[u8]) -> Result<FrameKind> {
         if bytes.len() < HEADER_LEN
             || bytes.len() > MAX_ENCODED_FRAME
             || &bytes[..4] != MAGIC
@@ -154,6 +178,12 @@ impl ChannelFrame {
             return Err(Error::Packet);
         }
         let kind = FrameKind::from_u8(bytes[5])?;
+        Self::check_flags(kind, u16::from_be_bytes([bytes[6], bytes[7]]))?;
+        Ok(kind)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let kind = Self::validate_header(bytes)?;
         let u16_at = |i: usize| -> Result<u16> {
             Ok(u16::from_be_bytes(
                 bytes[i..i + 2].try_into().map_err(|_| Error::Packet)?,
@@ -237,7 +267,8 @@ pub enum ChannelEvent {
 
 #[derive(Debug, Clone)]
 struct PendingOutbound {
-    frame: ChannelFrame,
+    seq: u32,
+    stream_id: u32,
     encoded: Vec<u8>,
     is_mutation: bool,
 }
@@ -271,6 +302,67 @@ enum SessionState {
     Reset,
 }
 
+/// Additive increase and multiplicative decrease on top of receiver credit.
+/// One loss response covers all frames outstanding at the time of a timeout.
+#[derive(Debug)]
+struct Congestion {
+    slow_start: bool,
+    window: usize,
+    limit: usize,
+    progress: usize,
+    recovering_through: Option<u32>,
+    srtt: Option<Duration>,
+    variation: Duration,
+    timeout: Duration,
+}
+
+impl Congestion {
+    const MIN: Duration = Duration::from_millis(100);
+    const MAX: Duration = Duration::from_secs(3);
+    fn sample(&mut self, elapsed: Duration) {
+        let sample = elapsed.clamp(Duration::from_micros(1), Self::MAX);
+        let srtt = if let Some(prev) = self.srtt {
+            self.variation = (self.variation * 3 + prev.abs_diff(sample)) / 4;
+            (prev * 7 + sample) / 8
+        } else {
+            self.variation = sample / 2;
+            sample
+        };
+        self.srtt = Some(srtt);
+        self.timeout = (srtt + (self.variation * 4).max(Duration::from_millis(50)))
+            .clamp(Self::MIN, Self::MAX);
+    }
+    fn loss(&mut self, last_sent: u32) {
+        self.timeout = (self.timeout * 2).min(Self::MAX);
+        self.reduce(last_sent);
+    }
+    fn reduce(&mut self, last_sent: u32) {
+        if self.recovering_through.is_none() {
+            self.slow_start = false;
+            self.window = (self.window / 2).max(1);
+            self.progress = 0;
+            self.recovering_through = Some(last_sent);
+        }
+    }
+    fn acknowledged(&mut self, count: usize, cumulative: u32) {
+        if let Some(end) = self.recovering_through {
+            if cumulative >= end {
+                self.recovering_through = None;
+            }
+            return;
+        }
+        if self.slow_start {
+            self.window = (self.window + count).min(self.limit);
+            return;
+        }
+        self.progress += count;
+        if self.progress >= self.window {
+            self.window = (self.window + 1).min(self.limit);
+            self.progress = 0;
+        }
+    }
+}
+
 /// Reliable ordered credit-flow-controlled `LNC1` session bound to one
 /// `(peer_id, scope, path_revision, channel_nonce)`.
 #[derive(Debug)]
@@ -288,7 +380,9 @@ pub struct ChannelSession {
     // Outbound state
     next_send_seq: u32,
     highest_sent_seq: u32,
+    fast_repairs: u64,
     peer_credit_limit: u32,
+    congestion: Option<Congestion>,
     inflight: BTreeMap<u32, InflightFrame>,
     queued: VecDeque<PendingOutbound>,
 
@@ -323,7 +417,9 @@ impl ChannelSession {
             opened: false,
             next_send_seq: 1,
             highest_sent_seq: 0,
+            fast_repairs: 0,
             peer_credit_limit: u32::from(profile.initial_credit),
+            congestion: None,
             inflight: BTreeMap::new(),
             queued: VecDeque::new(),
             expected_recv_seq: 1,
@@ -363,6 +459,67 @@ impl ChannelSession {
 
     pub const fn effective_max_send_message_bytes(&self) -> usize {
         self.effective_max_send_message_bytes
+    }
+
+    /// Layer a local congestion window over the remote credit limit. The
+    /// default leaves pacing to the caller for compatibility with raw sessions.
+    pub fn with_congestion_control(mut self) -> Self {
+        let limit = usize::from(self.profile.initial_credit);
+        self.congestion = Some(Congestion {
+            slow_start: limit >= 64,
+            window: limit.min(4),
+            limit,
+            progress: 0,
+            recovering_through: None,
+            srtt: None,
+            variation: Duration::ZERO,
+            timeout: self
+                .profile
+                .retransmit_interval
+                .clamp(Congestion::MIN, Congestion::MAX),
+        });
+        self
+    }
+
+    /// Last fragment assigned, including data waiting for credit.
+    pub fn last_sequence(&self) -> u32 {
+        self.next_send_seq - 1
+    }
+    /// A buffered FIN can release one message for every missing predecessor.
+    /// Reserve that many slots before selectively acknowledging it. Non-final
+    /// fragments can use the full receive window without reserving a slot each.
+    pub fn can_receive(&self, frame: &ChannelFrame, slots: usize) -> bool {
+        let seq = frame.seq;
+        seq < self.expected_recv_seq
+            || self.recv_window.contains_key(&seq)
+            || slots > 0
+                && (frame.flags & FLAG_FIN_MESSAGE == 0
+                    || ((seq - self.expected_recv_seq) as usize) < slots)
+    }
+
+    pub fn fast_retransmits(&self) -> u64 {
+        self.fast_repairs
+    }
+
+    pub fn congestion_window(&self) -> Option<usize> {
+        self.congestion.as_ref().map(|c| c.window)
+    }
+
+    /// Smoothed time from submission to acknowledgement of an original frame.
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        self.congestion.as_ref().and_then(|c| c.srtt)
+    }
+
+    pub fn retransmit_timeout(&self) -> Duration {
+        self.congestion
+            .as_ref()
+            .map_or(self.profile.retransmit_interval, |c| c.timeout)
+    }
+
+    /// Whether a data sequence was already delivered in order. A full
+    /// application queue must still acknowledge these retransmissions.
+    pub fn already_delivered(&self, seq: u32) -> bool {
+        seq != 0 && seq < self.expected_recv_seq
     }
 
     pub fn inflight_count(&self) -> usize {
@@ -406,7 +563,7 @@ impl ChannelSession {
         if !self.is_active() {
             return Err(Error::State);
         }
-        self.queued.retain(|item| item.frame.stream_id != stream_id);
+        self.queued.retain(|item| item.stream_id != stream_id);
         if let Some(removed) = self.stream_assemblies.remove(&stream_id) {
             self.total_assembly_bytes = self
                 .total_assembly_bytes
@@ -463,20 +620,21 @@ impl ChannelSession {
         if stream_id == 0 || payload.len() > self.effective_max_send_message_bytes {
             return Err(Error::Packet);
         }
-        let chunks: Vec<&[u8]> = if payload.is_empty() {
-            vec![&[][..]]
-        } else {
-            payload.chunks(MAX_FRAME_PAYLOAD).collect()
-        };
-        if self.queued.len().saturating_add(chunks.len()) > self.profile.max_outbound_queue {
+        let count = payload.len().div_ceil(MAX_FRAME_PAYLOAD).max(1);
+        if self.queued.len().saturating_add(count) > self.profile.max_outbound_queue {
             return Err(Error::Capacity);
         }
-        let last_idx = chunks.len().saturating_sub(1);
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        // Validate the entire sequence range before modifying the queue.
+        self.next_send_seq
+            .checked_add(u32::try_from(count).map_err(|_| Error::State)?)
+            .ok_or(Error::State)?;
+        for idx in 0..count {
+            let offset = idx * MAX_FRAME_PAYLOAD;
+            let chunk = &payload[offset..(offset + MAX_FRAME_PAYLOAD).min(payload.len())];
             let seq = self.next_send_seq;
             self.next_send_seq = self.next_send_seq.checked_add(1).ok_or(Error::State)?;
             let mut flags = 0u16;
-            if idx == last_idx {
+            if idx + 1 == count {
                 flags |= FLAG_FIN_MESSAGE;
             }
             if is_mutation {
@@ -491,11 +649,12 @@ impl ChannelSession {
                 seq,
                 ack_seq: self.expected_recv_seq.saturating_sub(1),
                 credit: self.advertised_credit(),
-                payload: chunk.to_vec(),
+                payload: Vec::new(),
             };
-            let encoded = frame.encode()?;
+            let encoded = frame.encode_payload(chunk)?;
             self.queued.push_back(PendingOutbound {
-                frame,
+                seq,
+                stream_id,
                 encoded,
                 is_mutation,
             });
@@ -516,7 +675,28 @@ impl ChannelSession {
         if !self.is_active() {
             return Err(Error::State);
         }
-        let frame = ChannelFrame::decode(bytes)?;
+        self.process(ChannelFrame::decode(bytes)?, now)
+    }
+
+    /// Transfer ownership after application routing and capacity checks.
+    /// Check the same invariants as the wire decoder, including caller edits.
+    pub fn receive_decoded(
+        &mut self,
+        frame: ChannelFrame,
+        path_revision: u64,
+        now: Instant,
+    ) -> Result<ChannelEvent> {
+        if let Some(reset) = self.on_path_revision(path_revision) {
+            return Ok(ChannelEvent::ChannelReset(reset));
+        }
+        if !self.is_active() {
+            return Err(Error::State);
+        }
+        frame.validate(frame.payload.len())?;
+        self.process(frame, now)
+    }
+
+    fn process(&mut self, frame: ChannelFrame, now: Instant) -> Result<ChannelEvent> {
         if frame.channel_id != self.channel_id {
             return Err(Error::Denied);
         }
@@ -567,8 +747,7 @@ impl ChannelSession {
                         .total_assembly_bytes
                         .saturating_sub(removed.bytes.len());
                 }
-                self.queued
-                    .retain(|item| item.frame.stream_id != frame.stream_id);
+                self.queued.retain(|item| item.stream_id != frame.stream_id);
                 Ok(ChannelEvent::StreamCancelled {
                     stream_id: frame.stream_id,
                 })
@@ -631,16 +810,27 @@ impl ChannelSession {
         })
     }
 
-    /// Returns any unacknowledged in-flight frames past `retransmit_interval`.
+    /// Correct the RTT origin when a paced transport actually emits this fragment.
+    /// A queued retry can have been acknowledged before it reached the wire.
+    pub fn mark_transmitted(&mut self, sequence: u32, now: Instant) -> bool {
+        if let Some(item) = self.inflight.get_mut(&sequence) {
+            item.last_sent = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns outstanding frames past the current retransmission timeout.
     /// Fails with [`Error::Unavailable`] and closes the channel on stall.
     pub fn poll_retransmits(&mut self, now: Instant) -> Result<Vec<Vec<u8>>> {
         if !self.is_active() {
             return Err(Error::State);
         }
         let mut resend = Vec::new();
+        let timeout = self.retransmit_timeout();
         for inflight in self.inflight.values_mut() {
-            if now.saturating_duration_since(inflight.last_sent) >= self.profile.retransmit_interval
-            {
+            if now.saturating_duration_since(inflight.last_sent) >= timeout {
                 if inflight.retransmits >= self.profile.max_retransmits {
                     self.state = SessionState::Closed;
                     self.inflight.clear();
@@ -652,22 +842,32 @@ impl ChannelSession {
                 resend.push(inflight.encoded.clone());
             }
         }
+        if !resend.is_empty()
+            && let Some(c) = &mut self.congestion
+        {
+            c.loss(self.highest_sent_seq);
+        }
         Ok(resend)
     }
 
     fn flush_credited(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut ready = Vec::new();
         while let Some(front) = self.queued.front() {
-            if front.frame.seq > self.peer_credit_limit {
+            if front.seq > self.peer_credit_limit
+                || self
+                    .congestion
+                    .as_ref()
+                    .is_some_and(|c| self.inflight.len() >= c.window)
+            {
                 break;
             }
             if let Some(item) = self.queued.pop_front() {
-                self.highest_sent_seq = self.highest_sent_seq.max(item.frame.seq);
+                self.highest_sent_seq = self.highest_sent_seq.max(item.seq);
                 ready.push(item.encoded.clone());
                 self.inflight.insert(
-                    item.frame.seq,
+                    item.seq,
                     InflightFrame {
-                        stream_id: item.frame.stream_id,
+                        stream_id: item.stream_id,
                         is_mutation: item.is_mutation,
                         encoded: item.encoded,
                         last_sent: now,
@@ -815,23 +1015,58 @@ impl ChannelSession {
         } else {
             return Err(Error::Packet);
         };
-        self.inflight.retain(|&seq, _| {
-            if seq <= frame.ack_seq {
-                return false;
+        let hole = frame.ack_seq.saturating_add(1);
+        if sack_bitmap
+            .checked_shr(self.highest_sent_seq.saturating_sub(hole))
+            .is_some_and(|v| v != 0)
+        {
+            return Err(Error::Packet);
+        }
+        let mut repair = None;
+        let before = self.inflight.len();
+        // At most one sample per ACK. A retransmitted frame has an
+        // ambiguous send time and duplicate ACKs provide no new evidence.
+        let mut sample = None;
+        self.inflight.retain(|&seq, item| {
+            let acknowledged = seq <= frame.ack_seq
+                || seq
+                    .checked_sub(frame.ack_seq.saturating_add(1))
+                    .is_some_and(|delta| {
+                        (1..=64).contains(&delta) && sack_bitmap & (1u64 << (delta - 1)) != 0
+                    });
+            if acknowledged && item.retransmits == 0 {
+                sample = Some(now.saturating_duration_since(item.last_sent));
             }
-            if let Some(delta) = seq.checked_sub(frame.ack_seq.saturating_add(1))
-                && (1..=64).contains(&delta)
-                && (sack_bitmap & (1u64 << (delta - 1)) != 0)
-            {
-                return false;
-            }
-            true
+            !acknowledged
         });
+        if let Some(c) = &mut self.congestion {
+            if let Some(elapsed) = sample {
+                c.sample(elapsed);
+            }
+            // Three distinct later frames reached the receiver. Repair once,
+            // without backing off the timeout or sampling the ambiguous ACK.
+            if sack_bitmap.count_ones() >= 3
+                && before > self.inflight.len()
+                && self.profile.max_retransmits > 0
+                && let Some(item) = self.inflight.get_mut(&hole)
+                && item.retransmits == 0
+            {
+                item.retransmits = 1;
+                item.last_sent = now;
+                repair = Some(item.encoded.clone());
+                self.fast_repairs = self.fast_repairs.saturating_add(1);
+                c.reduce(self.highest_sent_seq);
+            }
+            c.acknowledged(before - self.inflight.len(), frame.ack_seq);
+        }
         let advertised_limit = frame.ack_seq.saturating_add(u32::from(frame.credit));
         if advertised_limit > self.peer_credit_limit {
             self.peer_credit_limit = advertised_limit;
         }
-        let frames = self.flush_credited(now);
+        let mut frames = self.flush_credited(now);
+        if let Some(frame) = repair {
+            frames.insert(0, frame);
+        }
         Ok(ChannelEvent::OutboundReady { frames })
     }
 }
@@ -940,6 +1175,135 @@ mod tests {
         sender.receive_frame(&ack3, 0, later).unwrap();
         assert_eq!(sender.inflight_count(), 0);
         assert_eq!(sender.queued_count(), 0);
+    }
+
+    #[test]
+    fn selective_ack_does_not_overcommit_remaining_delivery_slots() -> Result<()> {
+        let now = Instant::now();
+        let mut tx = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile())?;
+        let mut rx = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, default_test_profile())?;
+        rx.receive_frame(&tx.open_frame()?, 0, now)?;
+        let mut frames = vec![];
+        for id in 0..3 {
+            frames.push(tx.send_message(1, &[id], true, now)?.remove(0));
+        }
+        let last = ChannelFrame::decode(&frames[2])?;
+        assert!(!rx.can_receive(&last, 2));
+        assert!(rx.can_receive(&last, 3));
+        rx.receive_frame(&frames[2], 0, now)?;
+        rx.receive_frame(&frames[0], 0, now)?;
+        assert!(rx.can_receive(&ChannelFrame::decode(&frames[1])?, 2));
+        let ChannelEvent::Messages { messages, .. } = rx.receive_frame(&frames[1], 0, now)? else {
+            return Err(Error::State);
+        };
+        assert_eq!(messages.len(), 2);
+        assert!(rx.can_receive(&last, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn sack_repairs_one_hole_before_timeout() -> Result<()> {
+        let now = Instant::now();
+        let mut a = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile())?
+            .with_congestion_control();
+        let mut b = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, default_test_profile())?;
+        b.receive_frame(&a.open_frame()?, 0, now)?;
+        let packets = a.send_message(1, &[42; 4096], true, now)?;
+        assert_eq!(packets.len(), 4);
+        for (index, packet) in packets.iter().enumerate().skip(1) {
+            let ack = match b.receive_frame(packet, 0, now)? {
+                ChannelEvent::Messages { ack_frame, .. } | ChannelEvent::AckOnly { ack_frame } => {
+                    ack_frame
+                }
+                _ => panic!(),
+            };
+            for attempt in 0..2 {
+                let ChannelEvent::OutboundReady { frames } = a.receive_frame(&ack, 0, now)? else {
+                    panic!()
+                };
+                if index == 3 && attempt == 0 {
+                    assert_eq!(frames, packets[..1]);
+                } else {
+                    assert!(frames.is_empty());
+                }
+            }
+        }
+        assert_eq!(a.fast_retransmits(), 1);
+        assert!(
+            matches!(b.receive_frame(&packets[0],0,now)?,ChannelEvent::Messages{messages,..} if messages.len()==1)
+        );
+        Ok(())
+    }
+    #[test]
+    fn adaptive_timer_excludes_ambiguous_and_duplicate_acks() -> Result<()> {
+        let now = Instant::now();
+        let mut a = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile())?
+            .with_congestion_control();
+        let mut b = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, default_test_profile())?;
+        b.receive_frame(&a.open_frame()?, 0, now)?;
+        let send = a.send_message(1, b"first", true, now)?;
+        let ChannelEvent::Messages { ack_frame, .. } = b.receive_frame(&send[0], 0, now)? else {
+            panic!()
+        };
+        a.receive_frame(&ack_frame, 0, now + Duration::from_millis(80))?;
+        assert_eq!(a.smoothed_rtt(), Some(Duration::from_millis(80)));
+        assert_eq!(a.retransmit_timeout(), Duration::from_millis(240));
+        let t = now + Duration::from_secs(1);
+        a.send_message(1, b"second", true, t)?;
+        assert!(
+            a.poll_retransmits(t + Duration::from_millis(239))?
+                .is_empty()
+        );
+        let later = t + Duration::from_millis(240);
+        let retry = a.poll_retransmits(later)?;
+        assert_eq!(a.retransmit_timeout(), Duration::from_millis(480));
+        let ChannelEvent::Messages { ack_frame, .. } = b.receive_frame(&retry[0], 0, later)? else {
+            panic!()
+        };
+        a.receive_frame(&ack_frame, 0, later)?;
+        a.receive_frame(&ack_frame, 0, later + Duration::from_secs(2))?;
+        assert_eq!(a.smoothed_rtt(), Some(Duration::from_millis(80)));
+        assert_eq!(a.retransmit_timeout(), Duration::from_millis(480));
+        Ok(())
+    }
+
+    #[test]
+    fn congestion_reduces_once_per_loss_window_and_recovers_on_new_acks() {
+        let now = Instant::now();
+        let mut sender = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile())
+            .unwrap()
+            .with_congestion_control();
+        sender.open_frame().unwrap();
+        let data = vec![1; 12 * MAX_FRAME_PAYLOAD];
+        let batch = sender.send_message(1, &data, false, now).unwrap();
+        assert_eq!(batch.len(), 4);
+        for attempt in 1..=2 {
+            assert_eq!(
+                sender
+                    .poll_retransmits(now + Duration::from_secs(attempt))
+                    .unwrap()
+                    .len(),
+                4
+            );
+            assert_eq!(sender.congestion_window(), Some(2));
+        }
+        let mut ack = ChannelFrame::decode(&batch[0]).unwrap();
+        ack.kind = FrameKind::Ack;
+        ack.stream_id = 0;
+        ack.seq = 0;
+        ack.flags = 0;
+        ack.payload.clear();
+        for (seq, count) in [(4, 2), (4, 0), (6, 3)] {
+            ack.ack_seq = seq;
+            let ChannelEvent::OutboundReady { frames } = sender
+                .receive_frame(&ack.encode().unwrap(), 0, now + Duration::from_secs(3))
+                .unwrap()
+            else {
+                panic!("expected ACK")
+            };
+            assert_eq!(frames.len(), count);
+        }
+        assert_eq!(sender.congestion_window(), Some(3));
     }
 
     #[test]

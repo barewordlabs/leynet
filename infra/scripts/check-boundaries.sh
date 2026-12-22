@@ -49,7 +49,7 @@ if printf '%s\n' "$ffi_tree" | grep -E '^tun '; then
 fi
 
 echo "==> 5. Feature combination matrix"
-for f in "" "channel" "psk-rpc" "serde" "channel,serde" "channel,psk-rpc,serde"; do
+for f in "" "simulation" "channel" "psk-rpc" "serde" "channel,serde" "channel,psk-rpc,serde"; do
     if [[ -n "$f" ]]; then
         cargo check --locked -p leynet-core --no-default-features --features "$f"
     else

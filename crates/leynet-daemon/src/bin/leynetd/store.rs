@@ -1,6 +1,6 @@
 //! Storage selection is explicit. Never fall back to local state on HA failure.
 #[cfg(feature = "raft")]
-mod consensus;
+pub(crate) mod consensus;
 mod local;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -72,6 +72,14 @@ impl State {
 }
 
 impl Store {
+    pub fn migrate(cfg: &Config) -> Result<()> {
+        #[cfg(feature = "postgres")]
+        if cfg.database.is_some() {
+            return Err(Failure::Config);
+        }
+        local::Disk::migrate(cfg)
+    }
+
     pub async fn connect(cfg: &Config) -> Result<Self> {
         #[cfg(feature = "postgres")]
         if cfg.database.is_some() {

@@ -3,10 +3,95 @@
 //! Each additional profile receives a random 16-byte salt and a domain-separated
 //! identity derived via `HKDF-SHA256(salt, root, "leynet/v1/profile")`. Profile
 //! `0` (`Personal`, or the sole profile of a dedicated resident owner) uses the
-//! root secret directly unless salted.
+//! root secret directly unless salted. External devices use separate slots
+//! indexed by the same salts instead of deriving software secrets.
 
 use leynet_core::config::MeshConfig;
-use leynet_core::identity::Identity;
+use leynet_core::identity::{Identity, KeyHandle, StaticKey};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// Resolve an existing root (None) or an independent key for a profile salt.
+/// Provision a new slot on first use of a new salt. Never replace a lost
+/// key or return the root for a profile.
+pub trait KeyStore: Send + Sync {
+    fn slot(&self, salt: Option<[u8; 16]>) -> Result<Arc<dyn StaticKey>>;
+}
+
+/// Exercise an application's actual root and profile slots without opening
+/// a network. Supply existing salts only, since a provider may provision
+/// unknown salts. Success verifies agreement and stable independent mapping,
+/// not hardware provenance or lifetime persistence.
+pub fn check_key_store(store: &dyn KeyStore, salts: &[[u8; 16]]) -> Result<()> {
+    if salts.len() >= MAX_NETWORKS {
+        return Err(Error::Capacity);
+    }
+    if salts
+        .iter()
+        .enumerate()
+        .any(|(i, s)| salts[..i].contains(s))
+    {
+        return Err(Error::Configuration);
+    }
+    let mut seen = Vec::with_capacity(salts.len() + 1);
+    for salt in std::iter::once(None).chain(salts.iter().copied().map(Some)) {
+        let handle = KeyHandle::external(store.slot(salt)?)?;
+        if seen
+            .iter()
+            .any(|(_, public)| *public == handle.public_key())
+        {
+            return Err(Error::Configuration);
+        }
+        seen.push((salt, handle.public_key()));
+    }
+    // Reacquire independently. Do not let the runtime's slot cache hide
+    // unstable mappings or failed session release.
+    for (salt, expected) in seen.into_iter().rev() {
+        if KeyHandle::external(store.slot(salt)?)?.public_key() != expected {
+            return Err(Error::Authentication);
+        }
+    }
+    Ok(())
+}
+
+type Slots = BTreeMap<Option<[u8; 16]>, KeyHandle>;
+
+pub(crate) enum Root {
+    Software(Zeroizing<[u8; 32]>),
+    External(Arc<dyn KeyStore>, Mutex<Slots>),
+}
+
+impl Root {
+    pub(crate) fn external(store: Arc<dyn KeyStore>) -> Self {
+        Self::External(store, Mutex::new(Slots::new()))
+    }
+
+    pub(crate) fn resolve(&self, salt: Option<[u8; 16]>) -> Result<KeyHandle> {
+        match self {
+            Self::Software(root) => Ok(match salt {
+                None => Identity::from_secret(**root)?,
+                Some(salt) => Identity::derive_profile(root, &salt)?,
+            }
+            .into()),
+            Self::External(store, cache) => {
+                let mut slots = cache.lock().map_err(|_| Error::State)?;
+                if let Some(slot) = slots.get(&salt) {
+                    return Ok(slot.clone());
+                }
+                let slot = KeyHandle::external(store.slot(salt)?)?;
+                if slots.values().any(|other| other.id == slot.id) {
+                    return Err(Error::Configuration);
+                }
+                if slots.len() >= MAX_NETWORKS {
+                    return Err(Error::Capacity);
+                }
+                slots.insert(salt, slot.clone());
+                Ok(slot)
+            }
+        }
+    }
+}
+
 use leynet_core::mesh::{Contact, Mesh};
 use leynet_core::rendezvous;
 use leynet_core::{Error, Result};
@@ -16,6 +101,8 @@ use zeroize::Zeroizing;
 pub const PERSONAL: &str = "Personal";
 pub const MAX_NETWORKS: usize = 8;
 pub const STORE_BYTES: usize = 256 * 1024;
+/// Application profiles have a separate budget from sealed resident and Raft payloads.
+pub const PROFILE_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,15 +122,47 @@ struct Profile {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "StoredProfiles")]
 pub struct Profiles {
+    format_version: u16,
     selected: usize,
     networks: Vec<Profile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredProfiles {
+    #[serde(default)]
+    format_version: u16,
+    selected: usize,
+    networks: Vec<Profile>,
+}
+
+impl TryFrom<StoredProfiles> for Profiles {
+    type Error = Error;
+    fn try_from(store: StoredProfiles) -> Result<Self> {
+        if store.format_version > 1
+            || store.selected >= store.networks.len()
+            || store.networks.len() > MAX_NETWORKS
+            || store
+                .networks
+                .iter()
+                .any(|p| p.peers.len() > leynet_core::mesh::LIMIT)
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            format_version: 1,
+            selected: store.selected,
+            networks: store.networks,
+        })
+    }
 }
 
 impl Profiles {
     pub fn personal(peers: Vec<Contact>) -> Self {
         Self {
+            format_version: 1,
             selected: 0,
             networks: vec![Profile {
                 group: None,
@@ -55,7 +174,7 @@ impl Profiles {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > STORE_BYTES {
+        if bytes.len() > PROFILE_BYTES {
             return Err(Error::Capacity);
         }
         #[derive(Deserialize)]
@@ -66,12 +185,36 @@ impl Profiles {
         }
         match serde_json::from_slice(bytes).map_err(|_| Error::Configuration)? {
             Stored::Profiles(store) => Ok(store),
-            Stored::Original(peers) => Ok(Self::personal(peers)),
+            Stored::Original(peers) if peers.len() <= leynet_core::mesh::LIMIT => {
+                Ok(Self::personal(peers))
+            }
+            Stored::Original(_) => Err(Error::Capacity),
         }
     }
 
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|_| Error::Configuration)?);
+        if bytes.len() > PROFILE_BYTES {
+            return Err(Error::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    /// Original object form for v1 resident payloads during rolling upgrades.
+    #[cfg(feature = "resident")]
+    pub fn encode_legacy(&self) -> Result<Zeroizing<Vec<u8>>> {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            selected: usize,
+            networks: &'a [Profile],
+        }
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&Legacy {
+                selected: self.selected,
+                networks: &self.networks,
+            })
+            .map_err(|_| Error::Configuration)?,
+        );
         if bytes.len() > STORE_BYTES {
             return Err(Error::Capacity);
         }
@@ -130,6 +273,39 @@ impl Profiles {
     }
 
     pub fn validate(&self, root: &[u8; 32], config: &MeshConfig) -> Result<()> {
+        self.validate_with(&Root::Software(Zeroizing::new(*root)), config)
+    }
+
+    // Failed enrollment can allocate a provisional slot. Drop references
+    // to uncommitted slots before another attempt. The device controls
+    // physical retirement, so this never deletes a provisioned key.
+    pub(crate) fn retain_slots(&self, root: &Root) -> Result<()> {
+        if let Root::External(_, cache) = root {
+            cache
+                .lock()
+                .map_err(|_| Error::State)?
+                .retain(|salt, _| self.networks.iter().any(|p| p.salt == *salt));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cards(&self, root: &Root) -> Result<Vec<String>> {
+        self.networks
+            .iter()
+            .map(|p| Ok(root.resolve(p.salt)?.contact()))
+            .collect()
+    }
+
+    pub(crate) fn handle(&self, root: &Root) -> Result<KeyHandle> {
+        root.resolve(
+            self.networks
+                .get(self.selected)
+                .ok_or(Error::Configuration)?
+                .salt,
+        )
+    }
+
+    pub(crate) fn validate_with(&self, root: &Root, config: &MeshConfig) -> Result<()> {
         config.validate()?;
         if self.selected >= self.networks.len() || self.networks.len() > MAX_NETWORKS {
             return Err(Error::Configuration);
@@ -161,7 +337,7 @@ impl Profiles {
                 }
             }
             Mesh::new(
-                network.identity(root)?,
+                root.resolve(network.salt)?,
                 network.peers.clone(),
                 check_cfg.clone(),
             )?;
@@ -284,6 +460,32 @@ mod tests {
         profiles.select("Other".into(), false)?;
         assert_eq!(profiles.identity(&root)?.contact(), other);
         assert!(profiles.take_owner("Other".into(), &root, &cfg).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+    #[test]
+    fn migrate_original_and_unversioned_stores() -> Result<()> {
+        let old = br#"{"selected":0,"networks":[{"name":"Personal","salt":null,"peers":[]}]}"#;
+        for input in [b"[]".as_slice(), old] {
+            let profiles = Profiles::decode(input)?;
+            let bytes = profiles.encode()?;
+            assert_eq!(&**bytes, br#"{"format_version":1,"selected":0,"networks":[{"name":"Personal","salt":null,"peers":[]}]}"#);
+            assert_eq!(Profiles::decode(&bytes)?.encode()?, bytes);
+            #[cfg(feature = "resident")]
+            assert_eq!(&**profiles.encode_legacy()?, old);
+        }
+        for invalid in [
+            r#"{"selected":0,"networks":[]}"#,
+            r#"{"format_version":2,"selected":0,"networks":[{"name":"Personal","peers":[]}]}"#,
+            r#"{"selected":1,"networks":[{"name":"Personal","peers":[]}]}"#,
+        ] {
+            assert!(Profiles::decode(invalid.as_bytes()).is_err());
+            assert!(serde_json::from_str::<Profiles>(invalid).is_err());
+        }
         Ok(())
     }
 }

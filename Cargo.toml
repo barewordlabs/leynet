@@ -31,6 +31,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = { version = "2.6", default-features = false }
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 # Pin the upstream prerelease that supports the patched Dalek 5.x line.
 spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }

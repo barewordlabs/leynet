@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -46,12 +48,35 @@ jobs:
             sudo apt-get install -y postgresql libpq-dev
           fi
 
+      - name: Install the alert rule tester for the boundary suite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libp11-kit-dev libssl-dev
+          if apt-cache show promtool >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends promtool
+          else
+            sudo apt-get install -y --no-install-recommends prometheus
+          fi
+          command -v promtool
+
       - name: Run full boundary, purity, feature matrix, and test gate
         run: ./infra/scripts/check-boundaries.sh
 
-      - name: Run the three loopback examples
+      - name: Exercise rolling Raft and wire compatibility against the v1 baseline
+        run: python3 infra/scripts/check-compatibility.py --pkcs11
+
+      - name: Verify Kotlin JVM against the current C library
+        run: python3 infra/scripts/check-kotlin.py
+
+      - name: Run the loopback examples
         run: |
-          cargo build --locked -p leynet-host --features psk-gateway --examples
+          cargo build --locked -p leynet-host --features psk-gateway,simulation --examples
+          ./target/debug/examples/documents
+          ./target/debug/examples/recovery
+          python3 infra/scripts/check-qualification.py --seconds 15 --min-mib 0.10 --p99-ms 1500
+          destination="$(mktemp -d)/copy"
+          ./target/debug/examples/file_transfer Cargo.lock "$destination"
+          cmp Cargo.lock "$destination"
           ./target/debug/examples/basic_mesh
           ./target/debug/examples/reliable_channel
           ./target/debug/examples/managed_group
@@ -95,6 +120,18 @@ jobs:
 
       - name: Check synthetic probe syntax
         run: python -B -m py_compile infra/monitoring/probe.py
+
+      - name: Verify Swift and C consumers across releases
+        if: runner.os == 'macOS'
+        run: |
+          git fetch --no-tags --depth=1 origin 751db8b29ca7f6d15f34a0a645fec134d5c54cb7
+          python3 infra/scripts/check-compatibility.py --consumers-only
+
+      - name: Verify iOS package across client restarts in Simulator
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          python3 infra/scripts/package-ios.py "$RUNNER_TEMP/LeyNet-iOS"
 
       - name: Verify macOS release architecture and checksum
         if: runner.os == 'macOS'

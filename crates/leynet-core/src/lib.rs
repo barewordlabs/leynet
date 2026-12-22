@@ -38,6 +38,7 @@
 
 #[cfg(feature = "channel")]
 pub mod channel;
+pub mod compat;
 pub mod config;
 pub mod identity;
 pub mod join;
@@ -45,11 +46,21 @@ pub mod mesh;
 #[cfg(feature = "psk-rpc")]
 pub mod psk_rpc;
 pub mod rendezvous;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 pub mod stream_carrier;
 pub mod stun;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Delivery is uncertain. Check peer state before retrying.")]
+    DeliveryUncertain,
+    #[error("Operation expired before submission.")]
+    Expired,
+    #[error("Operation cancelled.")]
+    Cancelled,
+    #[error("Replaced by a newer update.")]
+    Superseded,
     #[error("The code is unavailable. Verify the digits and meeting point.")]
     CodeUnavailable,
     #[error("The invitation expired. Issue a new code.")]

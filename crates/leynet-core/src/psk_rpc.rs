@@ -16,7 +16,7 @@ use crate::{Error, Result, random};
 /// Maximum `LNS1` wire record size in bytes.
 pub const MAX: usize = 1200;
 /// Fixed 4-byte `LNS1` magic prefix.
-pub const MAGIC: &[u8; 4] = b"LNS1";
+pub const MAGIC: &[u8; 4] = crate::compat::Protocol::Rpc.magic();
 /// Fixed 13-byte header (`LNS1 || exchange_id[8] || kind`).
 pub const HEADER: usize = 13;
 /// Maximum plaintext request/reply payload length (`MAX - HEADER - 16`).
@@ -72,7 +72,8 @@ fn frame(id: ExchangeId, kind: u8) -> Vec<u8> {
 
 /// Parse an `LNS1` outer envelope without decrypting its payload.
 pub fn parse(packet: &[u8]) -> Result<(ExchangeId, u8, &[u8])> {
-    if !(HEADER + 16..=MAX).contains(&packet.len()) || !packet.starts_with(MAGIC) {
+    if !(HEADER + 16..=MAX).contains(&packet.len()) || !packet.starts_with(MAGIC) || packet[12] > 3
+    {
         return Err(Error::Packet);
     }
     Ok((

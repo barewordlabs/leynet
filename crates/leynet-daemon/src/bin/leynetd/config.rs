@@ -73,7 +73,12 @@ pub enum Service {
     Owner {
         key_file: PathBuf,
         gateway: Option<SocketAddr>,
+        /// Freeze the confirmed roster as one ordered topic.
+        #[serde(default)]
+        broadcast: Option<String>,
         stun: Option<String>,
+        #[serde(default)]
+        require_negotiation: bool,
         /// Optional application namespace hashed via `SHA-256(ns)[..8]` into `app_domain`.
         #[serde(default)]
         app_namespace: Option<String>,
@@ -106,6 +111,7 @@ impl Service {
     pub fn owner_host_config(&self) -> Result<HostConfig> {
         let Service::Owner {
             stun,
+            require_negotiation,
             app_namespace,
             address_plan,
             port_plan,
@@ -114,7 +120,10 @@ impl Service {
         else {
             return Err(Failure::Config);
         };
-        let mut cfg = HostConfig::default();
+        let mut cfg = HostConfig {
+            require_negotiation: *require_negotiation,
+            ..HostConfig::default()
+        };
         if let Some(plan) = address_plan {
             cfg.address_plan = plan.clone();
         }
@@ -257,10 +266,13 @@ impl Config {
         if let Some(r) = &config.raft
             && (postgres
                 || !matches!(r.peers.len(), 3 | 5)
-                || !(1..=r.peers.len() as u64).contains(&r.id)
+                || !(1..=u64::from(u32::MAX)).contains(&r.id)
                 || !r.key_file.is_absolute()
                 || r.peers.iter().enumerate().any(|(i, p)| {
-                    p.port() == 0 || p.ip().is_unspecified() || r.peers[..i].contains(p)
+                    p.port() == 0
+                        || p.ip().is_unspecified()
+                        || p.ip().is_multicast()
+                        || r.peers[..i].contains(p)
                 }))
         {
             return Err(Failure::Config);
@@ -286,7 +298,20 @@ impl Config {
             return Err(Failure::Config);
         }
         match &config.service {
-            Service::Owner { .. } => {
+            Service::Owner {
+                broadcast,
+                app_namespace,
+                require_negotiation,
+                ..
+            } => {
+                if let Some(name) = broadcast
+                    && (!*require_negotiation
+                        || app_namespace.is_none()
+                        || !(1..=96).contains(&name.len())
+                        || !name.bytes().all(|b| b.is_ascii_graphic()))
+                {
+                    return Err(Failure::Config);
+                }
                 config.service.owner_host_config()?;
             }
             Service::Relay { listen, tls, .. } => {

@@ -214,6 +214,48 @@ mod raft_cluster {
         }
         let committed = db.load().await?;
         assert_eq!(committed.revision, 20);
+        let backup = tmp.path().join("owner.bin");
+        let Store::Raft(client) = db else {
+            panic!("missing Raft client")
+        };
+        let result = client
+            .admin(consensus::Admin::Export {
+                output: backup.clone(),
+                learner: None,
+            })
+            .await?;
+        assert_eq!(result["revision"], 20);
+        let slow = tmp.path().join("delayed-backup.bin");
+        // Longer than election and client deadlines. Heartbeats and quorum
+        // reads must continue and a second export cannot pile up.
+        db.renew(&grant).await?;
+        assert!(matches!(
+            client
+                .admin(consensus::Admin::Export {
+                    output: slow.clone(),
+                    learner: None
+                })
+                .await,
+            Err(Failure::Fenced)
+        ));
+        db.renew(&grant).await?;
+        assert!(matches!(
+            client
+                .admin(consensus::Admin::Export {
+                    output: tmp.path().join("busy.bin"),
+                    learner: None
+                })
+                .await,
+            Err(Failure::Busy)
+        ));
+        timeout(Duration::from_secs(6), async {
+            while !slow.exists() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        db.renew(&grant).await?;
+        assert_eq!(db.load().await?.epoch, grant.epoch);
         nodes[late] = Some(Store::serving(&configs[late]).await?);
         timeout(Duration::from_secs(15), async {
             loop {
@@ -261,6 +303,26 @@ mod raft_cluster {
             }
         })
         .await?;
+
+        // Recovery must retain the actual sealed owner and roster. A wrong
+        // wrapping key must fail before a destination is created.
+        let rotated = tmp.path().join("rotated.key");
+        fs::write(&rotated, [51; 32])?;
+        private(&rotated);
+        v["raft"]["key_file"] = json!(rotated);
+        v["state_file"] = json!(tmp.path().join("recovered.sac"));
+        let recovered = config(&tmp, &v)?;
+        v["service"]["key_file"] = json!(key);
+        let wrong = config(&tmp, &v)?;
+        assert!(consensus::install(&wrong, &backup, Some((&key, 20, true))).is_err());
+        assert!(!recovered.state_file.exists());
+        consensus::install(&recovered, &backup, Some((&key, 20, true)))?;
+        let restored = Store::connect(&recovered).await?.load().await?;
+        assert_eq!(restored.revision, 20);
+        assert!(restored.sealed == committed.sealed);
+        let identity = Vault::open(&recovered)?.unseal(&restored)?;
+        assert!(identity.key == owner.key);
+        assert!(identity.profiles.encode()? == owner.profiles.encode()?);
         Ok(())
     }
 }

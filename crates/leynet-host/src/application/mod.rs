@@ -1,0 +1,1138 @@
+//! Application-owned networks using the same managed host as the low-level API.
+mod broadcast;
+mod channels;
+mod connectivity;
+pub use connectivity::*;
+mod group;
+pub(crate) mod recovery;
+pub use broadcast::*;
+pub use recovery::{
+    Inventory, Operation, Problem, RecoveryBook, RecoveryOutcome, RecoveryResult, RecoveryWatch,
+    Retry, Unresolved, WorkDetails, WorkItem, WorkState, WriterStatus,
+};
+mod trust;
+pub use group::*;
+pub use trust::{Recovery, TrustRequest, Trustees};
+mod discovery;
+mod payloads;
+mod resources;
+#[cfg(feature = "simulation")]
+pub mod simulation;
+mod storage;
+pub use discovery::{DiscoveryProvider, Nearby, NearbyDevice};
+pub use payloads::PayloadStore;
+pub use resources::{NetworkConditions, ResourceKind, ResourceUse};
+pub(crate) mod runtime;
+use crate::{
+    Error, Host, HostConfig, MessageChannel, Options, Result, Snapshot,
+    config::app_domain_from_namespace,
+    identity::{Id, Identity},
+    meeting::Server,
+    mesh::{Access, Layer, Status},
+    rendezvous::{SelectorPolicy, validate_endpoint},
+};
+pub use channels::*;
+use runtime::Runtime;
+pub use runtime::{
+    ChannelKind, DeploymentProfile, Diagnostics, FlowLimits, FlowSample, IdentityProvider,
+    NetworkEvent, Observation, Policy, Pressure, Priority, ResourceBudget, Scheduler,
+};
+use std::sync::atomic::Ordering;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use storage::Store;
+pub use storage::{FileStorage, MemoryStorage, Storage};
+use zeroize::Zeroizing;
+
+const PURPOSE: u8 = 2;
+
+#[derive(Default)]
+pub struct Builder {
+    on_demand: bool,
+    profile: DeploymentProfile,
+    identity: Option<Identity>,
+    carrier: Option<(Vec<crate::mesh::Contact>, Arc<dyn crate::DatagramCarrier>)>,
+    provider: Option<Arc<dyn IdentityProvider>>,
+    keys: Option<Arc<dyn crate::KeyStore>>,
+    policy: Option<Arc<dyn Policy>>,
+    scheduler: Option<Arc<dyn Scheduler>>,
+    namespace: String,
+    storage: Option<Box<dyn Storage>>,
+    meeting: Option<String>,
+    config: HostConfig,
+    interests: Option<Arc<crate::mesh::Interests>>,
+    transport: Option<Arc<dyn crate::DatagramCarrier>>,
+    path_policy: Option<Arc<dyn crate::PathPolicy>>,
+}
+
+impl Builder {
+    /// Defer handshakes with directory peers until requested locally or remotely.
+    pub fn on_demand(mut self) -> Self {
+        self.on_demand = true;
+        self
+    }
+    /// Initialize the owner's persistent symmetric directory projection.
+    pub fn interests(mut self, graph: crate::mesh::Interests) -> Self {
+        self.interests = Some(Arc::new(graph));
+        self
+    }
+    pub fn profile(mut self, profile: DeploymentProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+    pub fn identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+    /// Use non-exportable root and profile X25519 slots for Noise and meeting rooms.
+    pub fn key_store(mut self, store: impl crate::KeyStore + 'static) -> Self {
+        self.keys = Some(Arc::new(store));
+        self
+    }
+    pub fn identity_provider(mut self, provider: impl IdentityProvider + 'static) -> Self {
+        self.provider = Some(Arc::new(provider));
+        self
+    }
+    pub fn policy(mut self, policy: impl Policy + 'static) -> Self {
+        self.policy = Some(Arc::new(policy));
+        self
+    }
+    pub fn scheduler(mut self, scheduler: impl Scheduler + 'static) -> Self {
+        self.scheduler = Some(Arc::new(scheduler));
+        self
+    }
+    /// Add an authenticated alternative to managed channel traffic.
+    pub fn transport(mut self, port: Arc<dyn crate::DatagramCarrier>) -> Self {
+        self.transport = Some(port);
+        self
+    }
+    /// Index 0 is the managed relay, 1 the application carrier, 2 direct UDP.
+    pub fn path_policy(mut self, policy: impl crate::PathPolicy + 'static) -> Self {
+        self.path_policy = Some(Arc::new(policy));
+        self
+    }
+    /// Use an externally driven transport and a caller-owned, pre-authorized
+    /// direct roster. Mutually exclusive with managed enrollment and storage.
+    pub fn carrier(
+        mut self,
+        contacts: Vec<crate::mesh::Contact>,
+        port: Arc<dyn crate::DatagramCarrier>,
+    ) -> Self {
+        self.carrier = Some((contacts, port));
+        self
+    }
+    pub fn network_io(mut self, io: Arc<dyn crate::NetworkIo>) -> Self {
+        self.config.network = Some(io);
+        self
+    }
+    pub fn namespace(mut self, name: impl Into<String>) -> Self {
+        self.namespace = name.into();
+        self
+    }
+    pub fn storage(mut self, storage: impl Storage) -> Self {
+        self.storage = Some(Box::new(storage));
+        self
+    }
+    /// Pin an external meeting point for both invitations and joins.
+    pub fn meeting(mut self, meeting: impl Into<String>) -> Self {
+        self.meeting = Some(meeting.into());
+        self
+    }
+    /// Configure transport policy and platform adapters. Named channels always require negotiation.
+    pub fn config(mut self, config: HostConfig) -> Self {
+        self.config = config;
+        self
+    }
+    pub async fn build(self) -> Result<LeyNet> {
+        blocking(move || self.restore()).await
+    }
+    fn restore(mut self) -> Result<LeyNet> {
+        if self.namespace.is_empty()
+            || self.namespace.len() > 160
+            || self.namespace.bytes().any(|c| !c.is_ascii_graphic())
+        {
+            return Err(Error::Configuration);
+        }
+        if let Some(m) = &self.meeting {
+            validate_endpoint(m)?;
+        }
+        use crate::profiles::Root;
+        let keys = Arc::new(match (self.identity, self.provider, self.keys) {
+            (Some(key), None, None) => Root::Software(key.storage_key()),
+            (None, Some(provider), None) => {
+                Root::Software(provider.load(&self.namespace)?.storage_key())
+            }
+            (None, None, Some(store)) => Root::external(store),
+            _ => return Err(Error::Configuration),
+        });
+        self.config.app_domain = app_domain_from_namespace(&self.namespace);
+        self.config.require_negotiation = true;
+        if let Some(port) = self.transport {
+            self.config.transport = Some(port);
+        }
+        if let Some(policy) = self.path_policy {
+            self.config.path_policy = policy;
+        }
+        if self.config.transport.is_some()
+            && (self.carrier.is_some() || self.config.policy != crate::HostPolicy::Standard)
+        {
+            return Err(Error::Configuration);
+        }
+        if let Some(graph) = self.interests {
+            if self
+                .config
+                .interests
+                .as_ref()
+                .is_some_and(|other| other != &graph)
+            {
+                return Err(Error::Configuration);
+            }
+            self.config.interests = Some(graph);
+        }
+        let initialize_interests = self.config.interests.is_some();
+        let mut store = Store {
+            interests: self.config.interests.clone(),
+            poisoned: false,
+            references: None,
+            logical_bytes: 0,
+            jobs: Default::default(),
+            lifecycle: Default::default(),
+            devices: Default::default(),
+            revoked: Default::default(),
+            pending: vec![],
+            namespace: self.namespace,
+            root: keys.resolve(None)?.contact(),
+            slots: matches!(*keys, Root::External(..)).then(|| keys.clone()),
+            local: false,
+            storage: Some(match (self.storage, self.carrier.is_some()) {
+                (Some(storage), false) => storage,
+                (None, true) => Box::<MemoryStorage>::default(),
+                _ => return Err(Error::Configuration),
+            }),
+        };
+        let (profiles, carrier) = if let Some((contacts, port)) = self.carrier {
+            if self.meeting.is_some()
+                || self.config.network.is_some()
+                || self.config.stun.is_some()
+                || self.config.local_discovery
+                || contacts.is_empty()
+                || contacts.len() > crate::mesh::LIMIT
+                || contacts.iter().any(|c| {
+                    c.endpoint.is_none() || c.meet.is_some() || c.via.is_some() || c.automatic
+                })
+            {
+                return Err(Error::Configuration);
+            }
+            for contact in &contacts {
+                let public = crate::identity::parse_contact_card(&contact.card)?;
+                if self
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| !p.approve(&public, contact.access))
+                {
+                    return Err(Error::Denied);
+                }
+            }
+            (crate::Profiles::personal(contacts), Some(port))
+        } else {
+            (store.restore()?, None)
+        };
+        if store.interests.is_some() {
+            if carrier.is_some() || profiles.group().is_some_and(|g| !g.owner) {
+                return Err(Error::Denied);
+            }
+            self.config.interests = store.interests.clone();
+            if profiles.group().is_some() && initialize_interests {
+                store.save(&profiles)?;
+            }
+        }
+        let mut station = None;
+        if let Some(group) = profiles.group() {
+            if self.meeting.as_ref().is_some_and(|m| m != &group.meeting) {
+                return Err(Error::Configuration);
+            }
+            if store.local {
+                let addr: SocketAddr = group.meeting.parse().map_err(|_| Error::Configuration)?;
+                if !addr.ip().is_loopback() || self.config.network.is_some() {
+                    return Err(Error::Denied);
+                }
+                station = Some(Server::bind(addr)?);
+            }
+        }
+        let mut host = Host::restore_with(keys, profiles, self.config)?;
+        host.set_on_demand(self.on_demand)?;
+        if let Some(port) = &carrier {
+            host.start_carrier(port.clone())?;
+        } else if host.profiles().group().is_some() {
+            host.start(Options::default())?;
+        }
+        Ok(LeyNet {
+            runtime: Runtime::new(self.policy, self.scheduler, self.profile),
+            inner: Arc::new(Mutex::new(State {
+                host,
+                carrier,
+                store,
+                meeting: self.meeting,
+                station,
+                closed: false,
+                invite_generation: 0,
+                conditions: Default::default(),
+                preferences: Default::default(),
+                manual_rate: 0,
+                busy: Default::default(),
+                broadcasts: Default::default(),
+            })),
+        })
+    }
+}
+
+/// Transfer only via a trusted out-of-band channel. Deliberately has no Debug or Display.
+pub struct PairCode(Zeroizing<String>);
+impl PairCode {
+    pub fn parse(value: String) -> Result<Self> {
+        let code = Self(Zeroizing::new(value));
+        code.parts()?;
+        Ok(code)
+    }
+    pub fn deep_link(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("leynet://pair/{}", hex::encode(self.expose())))
+    }
+    pub fn from_link(value: &str) -> Result<Self> {
+        if value.len() > 4096 {
+            return Err(Error::WrongCode);
+        }
+        let bytes = hex::decode(
+            value
+                .strip_prefix("leynet://pair/")
+                .ok_or(Error::WrongCode)?,
+        )
+        .map_err(|_| Error::WrongCode)?;
+        Self::parse(String::from_utf8(bytes).map_err(|_| Error::WrongCode)?)
+    }
+    /// The SVG contains the one-time code. Treat it like an invitation.
+    pub fn qr_svg(&self) -> Result<Zeroizing<String>> {
+        let code = qrcode::QrCode::new(self.deep_link().as_bytes()).map_err(|_| Error::Capacity)?;
+        Ok(Zeroizing::new(
+            code.render::<qrcode::render::svg::Color>().build(),
+        ))
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    fn parts(&self) -> Result<(&str, &str)> {
+        let (endpoint, digits) = self
+            .0
+            .strip_prefix("lyn1/")
+            .and_then(|v| v.split_once('/'))
+            .ok_or(Error::WrongCode)?;
+        validate_endpoint(endpoint)?;
+        if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::WrongCode);
+        }
+        Ok((endpoint, digits))
+    }
+}
+/// Authenticated public identity presented for a local decision.
+pub struct Enrollment {
+    pub peer: Id,
+    pub public_key: [u8; 32],
+    pub access: Access,
+}
+/// Single-use approval, bound to the active invitation and network epoch.
+/// Dropping it declines the invitation.
+pub struct PendingApproval {
+    network: LeyNet,
+    epoch: u64,
+    token: u64,
+    pair: crate::Pairing,
+    access: Access,
+    expires: tokio::time::Instant,
+}
+impl PendingApproval {
+    pub fn enrollment(&self) -> Enrollment {
+        Enrollment {
+            peer: Id::of_public_key(&self.pair.peer),
+            public_key: self.pair.peer,
+            access: self.access,
+        }
+    }
+    pub async fn approve(self) -> Result<Peer> {
+        self.commit(None, vec![], false).await
+    }
+    /// Owner-authorized replacement. Verify the enrollment with the device
+    /// owner first. The old grant and the invitation must have equal access.
+    pub async fn replace(self, old: Id) -> Result<Peer> {
+        self.commit(Some(old), vec![], false).await
+    }
+    async fn commit(self, replace: Option<Id>, voters: Vec<Id>, delegated: bool) -> Result<Peer> {
+        let id = self.enrollment().peer;
+        let rt = self.network.runtime.clone();
+        self.network
+            .change_membership(replace, move |s| {
+                if tokio::time::Instant::now() >= self.expires {
+                    return Err(Error::CodeExpired);
+                }
+                if self.epoch != rt.generation() || self.token != s.invite_generation {
+                    return Err(Error::Cancelled);
+                }
+                trust::validate(s, &voters, delegated, replace)?;
+                if s.store.revoked.contains(&id)
+                    || replace.is_some_and(|old| {
+                        s.store.pending.contains(&old)
+                            || !rt
+                                .policy
+                                .approve_replacement(old, &self.pair.peer, self.access)
+                    })
+                {
+                    return Err(Error::Denied);
+                }
+                let previous = replace.map(|id| s.card(id)).transpose()?;
+                let approved = s
+                    .host
+                    .commit_approval(self.pair, self.access, replace, |p| match replace {
+                        Some(old) => {
+                            s.store
+                                .retire(p, old, previous.ok_or(Error::State)?, Some(id), true)
+                        }
+                        None => s.store.stage(p, id),
+                    });
+                if replace.is_some() {
+                    s.refresh_interests()?;
+                }
+                approved
+            })
+            .await?;
+        if let Some(old) = replace {
+            self.network
+                .runtime
+                .signal(NetworkEvent::Forgotten { peer: old.text() });
+            self.network.runtime.record(
+                "device_replaced",
+                "The previous identity is revoked. Reconcile the new enrollment.",
+            );
+        }
+        self.network.reconcile(id, Duration::from_secs(15)).await
+    }
+}
+struct State {
+    conditions: NetworkConditions,
+    preferences: crate::PathPreferences,
+    manual_rate: u32,
+    carrier: Option<Arc<dyn crate::DatagramCarrier>>,
+    host: Host,
+    store: Store,
+    meeting: Option<String>,
+    station: Option<Server>,
+    closed: bool,
+    invite_generation: u64,
+    // Per-open-job withdrawals survive an immediate re-enrollment.
+    busy: std::collections::BTreeMap<String, std::collections::BTreeSet<Id>>,
+    broadcasts: std::collections::BTreeMap<String, std::sync::Weak<Mutex<broadcast::Log>>>,
+}
+
+impl State {
+    fn card(&self, id: Id) -> Result<String> {
+        self.host
+            .profiles()
+            .peers()
+            .iter()
+            .find(|c| crate::mesh::contact_id(c) == Some(id))
+            .map(|c| c.card.clone())
+            .ok_or(Error::NoRoute)
+    }
+    fn refresh_interests(&mut self) -> Result<()> {
+        if let Some(graph) = self.store.interests.clone()
+            && let Err(e) = self.host.set_interests(graph)
+        {
+            self.host.stop();
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| Error::State)?
+}
+
+/// One shared host. Peer and channel handles keep it alive until explicitly shut down.
+#[derive(Clone)]
+pub struct LeyNet {
+    pub(crate) runtime: Arc<Runtime>,
+    inner: Arc<Mutex<State>>,
+}
+
+impl LeyNet {
+    /// Adopt a live, fenced resident host for application services. Roster
+    /// writes require the daemon's separate administration mode.
+    #[cfg(feature = "resident")]
+    pub fn resident(host: Host, namespace: String) -> Result<Self> {
+        if !host.profiles().dedicated()
+            || !host.is_running()
+            || namespace.is_empty()
+            || namespace.len() > 160
+            || !namespace.bytes().all(|b| b.is_ascii_graphic())
+            || host.config().app_domain != app_domain_from_namespace(&namespace)
+            || !host.config().require_negotiation
+        {
+            return Err(Error::Configuration);
+        }
+        let store = Store {
+            interests: None,
+            poisoned: false,
+            references: None,
+            logical_bytes: 0,
+            jobs: Default::default(),
+            lifecycle: Default::default(),
+            devices: Default::default(),
+            revoked: Default::default(),
+            pending: vec![],
+            namespace,
+            local: false,
+            root: host.key_handle()?.contact(),
+            slots: None,
+            storage: None,
+        };
+        Ok(Self {
+            runtime: Runtime::new(None, None, DeploymentProfile::Server),
+            inner: Arc::new(Mutex::new(State {
+                host,
+                carrier: None,
+                store,
+                meeting: None,
+                station: None,
+                closed: false,
+                invite_generation: 0,
+                conditions: Default::default(),
+                preferences: Default::default(),
+                manual_rate: 0,
+                busy: Default::default(),
+                broadcasts: Default::default(),
+            })),
+        })
+    }
+    pub fn builder() -> Builder {
+        Builder::default()
+    }
+    pub(crate) fn last_handle(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+    fn lock(&self) -> Result<MutexGuard<'_, State>> {
+        let state = self.inner.lock().map_err(|_| Error::State)?;
+        if state.closed {
+            return Err(Error::State);
+        }
+        Ok(state)
+    }
+    async fn update<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let network = self.clone();
+        blocking(move || {
+            let mut state = network.lock()?;
+            f(&mut state)
+        })
+        .await
+    }
+    /// A bounded timeline with no peer identifiers, addresses, labels or payloads.
+    pub fn diagnostics(&self) -> Result<Diagnostics> {
+        self.runtime.diagnostics()
+    }
+    /// Persist a symmetric projection and refresh the running owner.
+    pub async fn set_interests(&self, graph: crate::mesh::Interests) -> Result<()> {
+        self.update(move |s| {
+            let graph = Arc::new(graph);
+            let old = s.store.interests.replace(graph.clone());
+            if let Err(e) = s.store.save(s.host.profiles()) {
+                s.store.interests = old;
+                return Err(e);
+            }
+            if let Err(e) = s.host.set_interests(graph) {
+                s.host.stop();
+                return Err(e);
+            }
+            Ok(())
+        })
+        .await
+    }
+    /// Controls future directory admissions. Existing sessions stay open.
+    pub fn set_on_demand(&self, enabled: bool) -> Result<()> {
+        self.lock()?.host.set_on_demand(enabled)
+    }
+    pub fn resource_budget(&self) -> ResourceBudget {
+        self.runtime.budget
+    }
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<NetworkEvent> {
+        self.runtime.events.subscribe()
+    }
+    /// Release sockets and invalidate outstanding sends. Unclaimed invitations are cancelled.
+    pub async fn suspend(&self) -> Result<()> {
+        let rt = self.runtime.clone();
+        self.update(move |s| {
+            if !rt.suspended.swap(true, Ordering::AcqRel) {
+                rt.epoch.fetch_add(1, Ordering::Release);
+                s.host.stop();
+                rt.signal(NetworkEvent::Suspended);
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub async fn resume(&self) -> Result<()> {
+        self.restart(None, false).await
+    }
+    pub async fn rebind(&self) -> Result<()> {
+        self.restart(None, true).await
+    }
+    /// Replace a platform network generation without falling back to the default network.
+    pub async fn migrate(&self, io: Arc<dyn crate::NetworkIo>) -> Result<()> {
+        self.restart(Some(io), true).await
+    }
+    async fn restart(&self, io: Option<Arc<dyn crate::NetworkIo>>, force: bool) -> Result<()> {
+        let rt = self.runtime.clone();
+        self.update(move |s| {
+            if !force && !rt.suspended.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if io.is_some() && (s.station.is_some() || s.carrier.is_some()) {
+                return Err(Error::Denied);
+            }
+            rt.suspended.store(true, Ordering::Release);
+            rt.epoch.fetch_add(1, Ordering::Release);
+            s.host.stop();
+            if let Some(io) = io {
+                s.host.replace_network(io);
+            }
+            if let Some(port) = &s.carrier {
+                s.host.start_carrier(port.clone())?;
+            } else if s.host.profiles().group().is_some() {
+                s.host.start(Options::default())?;
+            }
+            rt.suspended.store(false, Ordering::Release);
+            rt.signal(NetworkEvent::Resumed);
+            Ok(())
+        })
+        .await
+    }
+    pub async fn invite(&self) -> Result<PairCode> {
+        self.invite_with_access(Access::Services).await
+    }
+    pub async fn invite_with_access(&self, access: Access) -> Result<PairCode> {
+        let rt = self.runtime.clone();
+        self.update(move |s| {
+            if s.carrier.is_some() {
+                return Err(Error::Denied);
+            }
+            if rt.suspended.load(Ordering::Acquire) {
+                return Err(Error::State);
+            }
+            let (endpoint, digits) = if let Some(group) = s.host.profiles().group() {
+                let endpoint = group.meeting.clone();
+                let (_, digits) =
+                    s.host
+                        .issue_member_invite(access, PURPOSE, SelectorPolicy::unrestricted())?;
+                (endpoint, digits)
+            } else {
+                let endpoint = if let Some(m) = &s.meeting {
+                    m.clone()
+                } else {
+                    if s.host.config().network.is_some() {
+                        return Err(Error::Denied);
+                    }
+                    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+                    let endpoint = server.address().to_string();
+                    s.station = Some(server);
+                    s.store.local = true;
+                    endpoint
+                };
+                let (_, digits) = s.host.create_managed_network(
+                    "Workspace".into(),
+                    endpoint.clone(),
+                    access,
+                    PURPOSE,
+                    SelectorPolicy::unrestricted(),
+                    |p| s.store.save(p),
+                )?;
+                (endpoint, digits)
+            };
+            s.invite_generation = s.invite_generation.wrapping_add(1);
+            let digits = Zeroizing::new(digits);
+            if !s.host.is_running() {
+                s.host.start(Options::default())?;
+            }
+            PairCode::parse(format!("lyn1/{endpoint}/{}", digits.as_str()))
+        })
+        .await
+    }
+    pub async fn cancel_invite(&self) -> Result<()> {
+        self.update(|s| {
+            s.invite_generation = s.invite_generation.wrapping_add(1);
+            s.host.cancel_invite();
+            Ok(())
+        })
+        .await
+    }
+    /// Drive the owner's half of a one-use enrollment. Call concurrently with pair.
+    pub async fn accept(&self) -> Result<Peer> {
+        self.accept_with(|_| async { true }).await
+    }
+    /// The decision runs outside the host lock. Cancellation or a superseding
+    /// invitation invalidates the decision. The joiner waits 15s for proof.
+    pub async fn accept_with<F, Fut>(&self, approve: F) -> Result<Peer>
+    where
+        F: FnOnce(Enrollment) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let pending = self.review().await?;
+        if !tokio::time::timeout_at(pending.expires, approve(pending.enrollment()))
+            .await
+            .map_err(|_| Error::CodeExpired)?
+        {
+            return Err(Error::Denied);
+        }
+        pending.approve().await
+    }
+    pub async fn review(&self) -> Result<PendingApproval> {
+        let rt = self.runtime.clone();
+        let epoch = rt.generation();
+        let (pair, access, token) = loop {
+            if let Some(pending) = self
+                .update(|s| {
+                    Ok(s.host
+                        .poll_approval()?
+                        .map(|(pair, access)| (pair, access, s.invite_generation)))
+                })
+                .await?
+            {
+                break pending;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        if self
+            .lock()?
+            .store
+            .revoked
+            .contains(&Id::of_public_key(&pair.peer))
+            || !rt.policy.approve(&pair.peer, access)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(PendingApproval {
+            pair,
+            token,
+            epoch,
+            network: self.clone(),
+            access,
+            expires: tokio::time::Instant::now() + Duration::from_secs(12),
+        })
+    }
+    /// Saved peers whose authenticated connection has not yet been observed.
+    pub fn pending_enrollments(&self) -> Result<Vec<Id>> {
+        Ok(self.lock()?.store.pending.clone())
+    }
+    pub async fn reconcile(&self, id: Id, timeout: Duration) -> Result<Peer> {
+        let peer = self.peer(id)?;
+        if !self.pending_enrollments()?.contains(&id) {
+            return Ok(peer);
+        }
+        let end = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::Configuration)?;
+        loop {
+            let status = peer.status()?;
+            if status.online && status.negotiated.is_some() {
+                self.update(move |s| {
+                    if !s.host.peer_status(id)?.online {
+                        return Err(Error::DeliveryUncertain);
+                    }
+                    s.store.confirm(s.host.profiles(), id)
+                })
+                .await?;
+                self.runtime
+                    .signal(NetworkEvent::Paired { peer: id.text() });
+                return Ok(peer);
+            }
+            if tokio::time::Instant::now() >= end {
+                self.runtime
+                    .signal(NetworkEvent::EnrollmentPending { peer: id.text() });
+                return Err(Error::DeliveryUncertain);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    pub async fn pair(&self, code: PairCode) -> Result<Peer> {
+        self.pair_pinned(code, None).await
+    }
+    async fn pair_pinned(&self, code: PairCode, expected: Option<String>) -> Result<Peer> {
+        let rt = self.runtime.clone();
+        let id = self
+            .update(move |s| {
+                if s.carrier.is_some() {
+                    return Err(Error::Denied);
+                }
+                if rt.suspended.load(Ordering::Acquire) {
+                    return Err(Error::State);
+                }
+                let (endpoint, digits) = code.parts()?;
+                if s.meeting.as_ref().is_some_and(|m| m != endpoint) {
+                    return Err(Error::Denied);
+                }
+                if s.host.profiles().group().is_some() {
+                    return Err(Error::State);
+                }
+                s.store.local = false;
+                s.host.join_managed_network(
+                    endpoint.into(),
+                    digits.into(),
+                    PURPOSE,
+                    "Workspace",
+                    |p| {
+                        let owner = p.peers().first().ok_or(Error::State)?;
+                        if expected.as_ref().is_some_and(|key| key != &owner.card)
+                            || !rt.policy.approve(
+                                &crate::identity::parse_contact_card(&owner.card)?,
+                                owner.access,
+                            )
+                        {
+                            return Err(Error::Denied);
+                        }
+                        s.store
+                            .stage(p, crate::mesh::contact_id(owner).ok_or(Error::State)?)
+                    },
+                )?;
+                s.host.start(Options::default())?;
+                s.host
+                    .profiles()
+                    .peers()
+                    .first()
+                    .and_then(crate::mesh::contact_id)
+                    .ok_or(Error::State)
+            })
+            .await?;
+        self.reconcile(id, Duration::from_secs(15)).await
+    }
+    pub fn peer(&self, id: Id) -> Result<Peer> {
+        let p = Peer {
+            network: self.clone(),
+            id,
+        };
+        p.status()?;
+        Ok(p)
+    }
+    /// Attach, replace or detach a managed channel carrier without interrupting pairing.
+    pub fn set_transport(&self, port: Option<Arc<dyn crate::DatagramCarrier>>) -> Result<()> {
+        let mut s = self.lock()?;
+        if s.carrier.is_some() || s.host.config().policy != crate::HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
+        s.host.set_transport(port)
+    }
+    /// Replace live route preferences and discard pre-change path evidence.
+    /// Reapply on an interface change even if the preferences are identical.
+    pub fn set_path_preferences(&self, preferences: crate::PathPreferences) -> Result<()> {
+        let mut s = self.lock()?;
+        if s.carrier.is_some() || s.host.config().policy != crate::HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
+        preferences.validate()?;
+        let effective = s.conditions.paths(preferences);
+        s.host.set_path_preferences(effective)?;
+        s.preferences = preferences;
+        drop(s);
+        self.runtime.record(
+            "paths_changed",
+            "Revalidating active routes with the new path policy.",
+        );
+        Ok(())
+    }
+    /// Cap pacing for each peer. Zero restores the deployment and scheduler limit.
+    pub fn set_rate_limit(&self, bytes_per_second: u32) -> Result<()> {
+        let mut s = self.lock()?;
+        self.runtime
+            .apply_conditions(s.conditions, bytes_per_second, false)?;
+        s.manual_rate = bytes_per_second;
+        Ok(())
+    }
+    /// Replace a pinned direct transport without falling back to OS sockets.
+    pub async fn replace_carrier(&self, carrier: Arc<dyn crate::DatagramCarrier>) -> Result<()> {
+        let rt = self.runtime.clone();
+        self.update(move |s| {
+            if s.carrier.is_none() {
+                return Err(Error::Denied);
+            }
+            if s.host.is_running() {
+                s.host.switch_carrier(carrier.clone())?;
+            } else if !rt.suspended.load(Ordering::Acquire) {
+                return Err(Error::State);
+            }
+            Ok(s.carrier.replace(carrier))
+        })
+        .await?;
+        self.runtime.record(
+            "carrier_changed",
+            "Use the same logical addresses on the replacement link.",
+        );
+        Ok(())
+    }
+    /// Feed one encrypted datagram from an external carrier. Pass None
+    /// at least every 200 ms to drive mesh timers, including while idle.
+    pub fn drive(&self, incoming: Option<(SocketAddr, Vec<u8>)>) -> Result<()> {
+        let state = self.lock()?;
+        if state.carrier.is_none() {
+            return Err(Error::Denied);
+        }
+        state.host.step(incoming)
+    }
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        self.lock()?.host.snapshot()
+    }
+    pub fn inject(&self, layer: Layer, packet: &[u8]) -> Result<()> {
+        self.lock()?.host.inject(layer, packet)
+    }
+    pub fn read(&self) -> Result<Option<(Layer, Vec<u8>)>> {
+        self.lock()?.host.read()
+    }
+    /// Update a managed member and commit the roster through the same store as pairing.
+    pub async fn set_member(&self, id: Id, name: impl Into<String>, access: Access) -> Result<()> {
+        let name = name.into();
+        self.change_membership((!access.service()).then_some(id), move |s| {
+            s.host
+                .set_member(id, name, access, |p| {
+                    if access.service() {
+                        s.store.save(p)
+                    } else {
+                        s.store.withdraw_services(p, id)
+                    }
+                })
+                .map(|_| ())
+        })
+        .await?;
+        self.runtime
+            .signal(NetworkEvent::MemberUpdated { peer: id.text() });
+        Ok(())
+    }
+    pub fn revoked(&self) -> Result<Vec<Id>> {
+        Ok(self.lock()?.store.revoked.iter().copied().collect())
+    }
+    /// Remove the block. A new invitation is still required.
+    pub async fn allow_reenrollment(&self, id: Id) -> Result<()> {
+        self.update(move |s| s.store.allow(s.host.profiles(), id))
+            .await
+    }
+    /// Remove the grant and reject future invitations for this identity.
+    pub async fn revoke(&self, id: Id) -> Result<()> {
+        self.remove(id, true).await
+    }
+    pub async fn forget(&self, id: Id) -> Result<()> {
+        self.remove(id, false).await
+    }
+    // Both steps run in one blocking task even if the caller cancels.
+    // Release the profile before locking a topic. Requests take those locks
+    // in the opposite order when they recheck permission at execution time.
+    async fn change_membership<T: Send + 'static>(
+        &self,
+        removed: Option<Id>,
+        update: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let network = self.clone();
+        blocking(move || {
+            let mut state = network.lock()?;
+            let result = update(&mut state);
+            let Some(id) = removed else { return result };
+            if state
+                .host
+                .profiles()
+                .peers()
+                .iter()
+                .any(|c| crate::mesh::contact_id(c) == Some(id) && c.access.service())
+            {
+                return result;
+            }
+            // Admission overrides belong to a service grant, not the next
+            // enrollment that happens to use the same identity.
+            network.runtime.restrict(id, PeerLimits::default())?;
+            for revoked in state.busy.values_mut() {
+                if revoked.len() < storage::MAX_REVOKED {
+                    revoked.insert(id);
+                }
+            }
+            let logs = state
+                .broadcasts
+                .values()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect::<Vec<_>>();
+            drop(state);
+            let mut failure = None;
+            for log in logs {
+                if let Err(e) = log.lock().map_err(|_| Error::State)?.evict(id) {
+                    failure = Some(e);
+                }
+            }
+            if let Some(e) = failure {
+                network.runtime.record(
+                    "reader_withdrawal",
+                    "The member has lost access. Reopen the topic store to complete withdrawal.",
+                );
+                return Err(e);
+            }
+            result
+        })
+        .await
+    }
+    async fn remove(&self, id: Id, retire: bool) -> Result<()> {
+        self.change_membership(Some(id), move |s| {
+            if s.carrier.is_some() {
+                return Err(Error::Denied);
+            }
+            let card = s.card(id)?;
+            s.host
+                .forget_peer(id, |p| s.store.retire(p, id, card, None, retire))?;
+            s.refresh_interests()
+        })
+        .await?;
+        self.runtime
+            .signal(NetworkEvent::Forgotten { peer: id.text() });
+        Ok(())
+    }
+    /// Give queued relay records up to two seconds to reach the local socket.
+    /// Await outstanding application operations first. A flush cannot prove delivery.
+    pub async fn shutdown(&self) -> Result<()> {
+        let drain = self.lock()?.host.drain();
+        if let Some(drain) = drain {
+            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        }
+        let rt = self.runtime.clone();
+        let (station, storage) = self
+            .update(move |s| {
+                rt.epoch.fetch_add(1, Ordering::Release);
+                rt.suspended.store(false, Ordering::Release);
+                rt.signal(NetworkEvent::Shutdown);
+                s.closed = true;
+                s.host.stop();
+                Ok((s.station.take(), s.store.storage.take()))
+            })
+            .await?;
+        Self::finish_shutdown(station, storage).await
+    }
+
+    // Keep the profile exclusive until the embedded listener has actually
+    // returned its port. Neither wait holds the application state lock.
+    async fn finish_shutdown(
+        station: Option<Server>,
+        storage: Option<Box<dyn Storage>>,
+    ) -> Result<()> {
+        let stopped = match station {
+            Some(server) => server.shutdown().await,
+            None => Ok(()),
+        };
+        blocking(move || {
+            drop(storage);
+            stopped
+        })
+        .await
+    }
+    pub(crate) fn channel(
+        &self,
+        peer: Id,
+        scope: crate::channel::AppScope,
+        route: Option<crate::channel::routed::Route>,
+    ) -> Result<crate::ChannelHandle> {
+        self.lock()?.host.open_route(peer, scope, route)
+    }
+}
+
+/// A peer selected from this network's authenticated roster.
+#[derive(Clone)]
+pub struct Peer {
+    pub(crate) network: LeyNet,
+    pub(crate) id: Id,
+}
+impl Peer {
+    pub(crate) fn job_scope(&self) -> Result<(String, String, String)> {
+        let state = self.network.lock()?;
+        if state.store.pending.contains(&self.id) {
+            return Err(Error::Denied);
+        }
+        let card = state
+            .host
+            .profiles()
+            .peers()
+            .iter()
+            .find(|c| c.access.service() && crate::mesh::contact_id(c) == Some(self.id))
+            .ok_or(Error::Denied)?
+            .card
+            .clone();
+        Ok((
+            state.store.namespace.clone(),
+            state.host.key_handle()?.contact(),
+            card,
+        ))
+    }
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn status(&self) -> Result<Status> {
+        self.network.lock()?.host.peer_status(self.id)
+    }
+    pub fn channel(&self, name: &str) -> ChannelBuilder {
+        ChannelBuilder {
+            peer: self.clone(),
+            name: name.into(),
+            kind: ChannelKind::Messages,
+            settings: Settings::default(),
+        }
+    }
+    /// Open an independently ordered and flow-controlled stream. Both peers
+    /// must select the same name and nonzero stream number.
+    pub async fn open_stream(&self, name: &str, stream: u32) -> Result<MessageChannel> {
+        MessageChannel::open_stream(self.clone(), name, stream).await
+    }
+    pub fn service(&self, name: &str) -> ChannelBuilder {
+        ChannelBuilder {
+            kind: ChannelKind::Service,
+            ..self.channel(name)
+        }
+    }
+}
+
+impl Peer {
+    /// A single request and response on an independently authorized service channel.
+    /// Concurrent calls to the same service are rejected. A failed request is never replayed.
+    pub async fn request(
+        &self,
+        name: &str,
+        request: impl AsRef<[u8]>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let end = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::Configuration)?;
+        let channel = tokio::time::timeout_at(end, self.service(name).reliable().ordered().open())
+            .await
+            .map_err(|_| Error::Expired)??;
+        channel.send_with_deadline(request, end).await?;
+        let response = tokio::time::timeout_at(end, channel.receive())
+            .await
+            .map_err(|_| Error::DeliveryUncertain)?
+            .map_err(|_| Error::DeliveryUncertain)?;
+        channel.close().await;
+        Ok(response)
+    }
+    pub async fn serve_once<F, Fut>(&self, name: &str, f: F) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
+        let channel = self.service(name).reliable().ordered().open().await?;
+        let reply = f(channel.receive().await?).await?;
+        channel.send(reply).await?;
+        channel.close().await;
+        Ok(())
+    }
+}

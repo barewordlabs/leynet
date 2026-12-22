@@ -197,6 +197,10 @@ async fn compete(
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let db = Arc::new(Store::serving(cfg).await?);
+    #[cfg(feature = "raft")]
+    {
+        *monitor.store.lock().map_err(|_| Failure::Fenced)? = Arc::downgrade(&db);
+    }
     let mut state = db.load().await?;
     let mut prepared = prepare(cfg, &state)?;
     tracing::info!(event = "standby", role = cfg.role());

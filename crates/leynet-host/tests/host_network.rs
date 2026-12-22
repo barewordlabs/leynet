@@ -372,6 +372,8 @@ fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device
 
     let mut host_a = Host::new([51; 32], vec![contact_b])?;
     let mut host_b = Host::new([52; 32], vec![contact_a])?;
+    host_a.require_negotiation(true)?;
+    host_b.require_negotiation(true)?;
     host_a.start(Options {
         port: port_a,
         ..Default::default()
@@ -392,6 +394,16 @@ fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device
         )
     })?;
 
+    assert!(host_a.require_negotiation(false).is_err());
+    for host in [&host_a, &host_b] {
+        let agreed = host.snapshot()?.peers[0]
+            .negotiated
+            .ok_or(Error::Unavailable)?;
+        assert_eq!(
+            agreed.version(leynet_host::compat::Protocol::Channel),
+            Some(4)
+        );
+    }
     // Verify PacketDevice delivery on B.
     let pkt = ip_packet(&host_a, &host_b)?;
     host_a.inject(Layer::Ip, &pkt)?;
@@ -407,7 +419,15 @@ fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device
 
     // Verify LNC1 ChannelHandle roundtrip with custom open AppScope(77).
     let scope = AppScope::from_wire_tag(77)?;
+    let stale = host_a.open_channel(id_b.id, scope)?;
+    assert!(matches!(
+        host_a.open_channel(id_b.id, scope),
+        Err(Error::State)
+    ));
+    host_a.revoke_app_scope(id_b.id, scope)?;
     let handle_a = host_a.open_channel(id_b.id, scope)?;
+    assert!(stale.send_frame(b"stale").is_err());
+    drop(stale);
     let handle_b = host_b.open_channel(id_a.id, scope)?;
 
     let profile = ChannelProfile {
@@ -573,6 +593,13 @@ impl leynet_host::NetworkIo for ScopedNetwork {
     }
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
         self.calls.lock().unwrap().push(format!("resolve {host}"));
+        if host == "alternate.invalid" {
+            return Ok(vec![
+                ([127, 0, 0, 2], port).into(),
+                ([127, 0, 0, 1], port).into(),
+                ([127, 0, 0, 3], port).into(),
+            ]);
+        }
         Ok(vec![([127, 0, 0, 1], port).into()])
     }
     fn bind_udp(&self, local: std::net::SocketAddr) -> std::io::Result<UdpSocket> {
@@ -585,6 +612,9 @@ impl leynet_host::NetworkIo for ScopedNetwork {
         timeout: Duration,
     ) -> std::io::Result<std::net::TcpStream> {
         self.calls.lock().unwrap().push("tcp".into());
+        if addr.ip() == Ipv4Addr::new(127, 0, 0, 2) {
+            return Err(std::io::ErrorKind::ConnectionRefused.into());
+        }
         if addr.port() == 443 {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
@@ -625,6 +655,13 @@ fn managed_pair_isolates_setup_verification_and_packet_carriers() -> Result<()> 
     assert_eq!(
         network.calls.lock().unwrap().as_slice(),
         ["resolve switch.invalid", "udp", "tcp"]
+    );
+    network.calls.lock().unwrap().clear();
+    assert!(offer(&mut owner, "alternate.invalid".into()).is_err());
+    // Refusal advances to another route. A platform denial stops all attempts.
+    assert_eq!(
+        network.calls.lock().unwrap().as_slice(),
+        ["resolve alternate.invalid", "udp", "tcp", "udp", "tcp"]
     );
     let (_, code) = offer(&mut owner, ep.clone())?;
     let (mut member, member_profiles) = enroll_member(&mut owner, &ep, code, 142, cfg.clone())?;
@@ -764,5 +801,60 @@ fn managed_pair_isolates_setup_verification_and_packet_carriers() -> Result<()> 
         .store(true, std::sync::atomic::Ordering::Release);
     assert!(member.inject(Layer::Ip, &packet).is_err());
     assert!(owner.direct_ready().is_err());
+    Ok(())
+}
+
+#[test]
+fn full_profile_round_trips_and_checks_the_resource_boundary() -> Result<()> {
+    use leynet_host::mesh::{LIMIT, Mesh};
+    use std::collections::BTreeSet;
+
+    let root = Identity::from_secret([41; 32])?;
+    let plan = AddressPlan::default();
+    let mut ips = BTreeSet::from([root.id.ipv4(&plan)]);
+    let mut peers = vec![];
+    const SIZE: usize = 4096;
+    for n in 1..=8192u128 {
+        let id = Identity::derive_profile(&[83; 32], &n.to_be_bytes())?;
+        if !ips.insert(id.id.ipv4(&plan)) {
+            continue;
+        }
+        peers.push(Contact {
+            name: format!("peer-{n}"),
+            card: id.contact(),
+            access: Access::Full,
+            automatic: false,
+            endpoint: None,
+            via: None,
+            meet: None,
+        });
+        if peers.len() == SIZE {
+            break;
+        }
+    }
+    assert_eq!(peers.len(), SIZE);
+    assert!(matches!(
+        Mesh::new(
+            Identity::from_secret([41; 32])?,
+            vec![peers[0].clone(); LIMIT + 1],
+            Default::default()
+        ),
+        Err(Error::Capacity)
+    ));
+    let profiles = Profiles::personal(peers);
+    let bytes = profiles.encode()?;
+    let restored = Profiles::decode(&bytes)?;
+    assert_eq!(restored.peers(), profiles.peers());
+    let mesh = Mesh::new(root, restored.peers().to_vec(), Default::default())?;
+    let now = Instant::now();
+    let peers = mesh.status(now);
+    assert_eq!(peers.len(), SIZE);
+    for peer in peers {
+        let id = leynet_host::identity::Id::parse(&peer.id)?;
+        let one = mesh.peer_status(id, now).ok_or(Error::NoRoute)?;
+        assert_eq!(peer.id, one.id);
+        assert_eq!(peer.address, one.address);
+        assert_eq!(peer.state, one.state);
+    }
     Ok(())
 }

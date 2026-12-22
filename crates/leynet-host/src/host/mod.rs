@@ -6,14 +6,17 @@
 mod channels;
 mod paths;
 mod worker;
+pub use worker::DatagramCarrier;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
+use crate::profiles::Root;
 use leynet_core::channel::AppScope;
 use leynet_core::config::{AddressPlan, DEFAULT_MESH_UDP_PORT, MeshConfig, PortPlan};
-use leynet_core::identity::{Id, Identity, format_contact_card};
+use leynet_core::identity::{Id, Identity, KeyHandle, format_contact_card};
+
 use leynet_core::mesh::{Access, Contact, LIMIT, Layer, Mesh, Status, contact_id};
 #[cfg(feature = "psk-gateway")]
 use leynet_core::psk_rpc;
@@ -55,12 +58,19 @@ pub const DEFAULT_MAX_PSK_INFLIGHT: usize = 16;
 /// Application-supplied runtime configuration for [`Host`].
 #[derive(Clone)]
 pub struct HostConfig {
+    /// Require authenticated wire agreement before application traffic.
+    pub require_negotiation: bool,
     pub policy: HostPolicy,
     pub network: Option<Arc<dyn crate::NetworkIo>>,
+    pub interests: Option<Arc<crate::mesh::Interests>>,
+    pub transport: Option<Arc<dyn crate::DatagramCarrier>>,
+    pub path_policy: Arc<dyn crate::PathPolicy>,
     pub address_plan: AddressPlan,
     pub port_plan: PortPlan,
     pub app_domain: [u8; 8],
     pub stun: Option<String>,
+    /// Match the meeting switch's per-leg wire budget. Direct UDP is unaffected.
+    pub relay_bytes_per_second: u32,
     pub local_discovery: bool,
     pub local_ip_provider: Arc<dyn LocalIpProvider>,
     pub max_psk_body: usize,
@@ -70,12 +80,17 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
+            require_negotiation: false,
             policy: HostPolicy::Standard,
             network: None,
+            interests: None,
+            transport: None,
+            path_policy: Arc::new(crate::PreferResponsive),
             address_plan: AddressPlan::default(),
             port_plan: PortPlan::default(),
             app_domain: [0u8; 8],
             stun: None,
+            relay_bytes_per_second: crate::meeting::Limits::default().bytes_per_second,
             local_discovery: false,
             local_ip_provider: Arc::new(RouteTableIpProvider),
             max_psk_body: DEFAULT_MAX_PSK_BODY,
@@ -91,7 +106,8 @@ impl HostConfig {
         if let Some(stun) = self.stun.as_deref() {
             validate_stun_endpoint(stun)?;
         }
-        if self.max_psk_body == 0
+        if !(16384..=268_435_456).contains(&self.relay_bytes_per_second)
+            || self.max_psk_body == 0
             || self.max_psk_body > DEFAULT_MAX_PSK_BODY
             || !(1..=64).contains(&self.max_psk_inflight)
         {
@@ -167,14 +183,17 @@ pub struct Snapshot {
 }
 
 struct ActiveMemberInvite {
-    invitation: Invitation,
+    invitation: Invitation<KeyHandle>,
     access: Access,
 }
 
 pub struct Host {
+    initial_paths: Arc<dyn crate::PathPolicy>,
+    pub(crate) preferences: crate::PathPreferences,
+    on_demand: bool,
     config: HostConfig,
     fence: Fence,
-    key: Zeroizing<[u8; 32]>,
+    key: Arc<Root>,
     profiles: Profiles,
     running: Option<Worker>,
     invitation: Option<ActiveMemberInvite>,
@@ -194,6 +213,18 @@ impl Host {
 
     /// Restore a multi-profile host from a persisted [`Profiles`] store.
     pub fn restore(key: [u8; 32], profiles: Profiles, config: HostConfig) -> Result<Self> {
+        Self::restore_with(
+            Arc::new(Root::Software(Zeroizing::new(key))),
+            profiles,
+            config,
+        )
+    }
+
+    pub(crate) fn restore_with(
+        key: Arc<Root>,
+        profiles: Profiles,
+        config: HostConfig,
+    ) -> Result<Self> {
         if profiles.dedicated() {
             return Err(Error::Denied);
         }
@@ -211,25 +242,50 @@ impl Host {
         if !profiles.dedicated() || !fence.valid() {
             return Err(Error::Denied);
         }
-        Self::open(key, profiles, config, fence)
-    }
-
-    fn open(key: [u8; 32], profiles: Profiles, config: HostConfig, fence: Fence) -> Result<Self> {
-        config.validate()?;
-        profiles.validate(&key, &config.mesh_config(false))?;
-        Ok(Self {
+        Self::open(
+            Arc::new(Root::Software(Zeroizing::new(key))),
+            profiles,
             config,
             fence,
-            key: Zeroizing::new(key),
+        )
+    }
+
+    fn open(key: Arc<Root>, profiles: Profiles, config: HostConfig, fence: Fence) -> Result<Self> {
+        config.validate()?;
+        profiles.validate_with(&key, &config.mesh_config(false))?;
+        Ok(Self {
+            initial_paths: config.path_policy.clone(),
+            preferences: Default::default(),
+            config,
+            fence,
+            key,
             profiles,
+            on_demand: false,
             running: None,
             invitation: None,
             station: None,
         })
     }
 
+    /// Require authenticated mesh agreement before carrying application traffic.
+    pub fn require_negotiation(&mut self, required: bool) -> Result<()> {
+        if self.running.is_some() {
+            return Err(Error::State);
+        }
+        self.config.require_negotiation = required;
+        Ok(())
+    }
+
     pub fn config(&self) -> &HostConfig {
         &self.config
+    }
+
+    pub fn path_usage(&self) -> Result<crate::PathUsage> {
+        self.running
+            .as_ref()
+            .map(|w| w.path_usage())
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     pub fn profiles(&self) -> &Profiles {
@@ -237,11 +293,19 @@ impl Host {
     }
 
     pub fn identity(&self) -> Result<Identity> {
-        self.profiles.identity(&self.key)
+        match self.key.as_ref() {
+            Root::Software(root) => self.profiles.identity(root),
+            Root::External(..) => Err(Error::Denied),
+        }
+    }
+
+    /// Resolve the active identity without exporting key material.
+    pub fn key_handle(&self) -> Result<KeyHandle> {
+        self.profiles.handle(&self.key)
     }
 
     pub fn local_id(&self) -> Result<Id> {
-        Ok(self.identity()?.id)
+        Ok(self.key_handle()?.id)
     }
 
     pub fn is_running(&self) -> bool {
@@ -321,15 +385,60 @@ impl Host {
         }
     }
 
+    pub(crate) fn set_path_preferences(
+        &mut self,
+        preferences: crate::PathPreferences,
+    ) -> Result<()> {
+        let policy = preferences.compose(self.initial_paths.clone())?;
+        if let Some(worker) = &self.running {
+            worker.set_transport(self.config.transport.clone(), policy.clone())?;
+        }
+        self.config.path_policy = policy;
+        self.preferences = preferences;
+        Ok(())
+    }
+    pub(crate) fn set_transport(&mut self, port: Option<Arc<dyn DatagramCarrier>>) -> Result<()> {
+        if let Some(worker) = &self.running {
+            worker.set_transport(port.clone(), self.config.path_policy.clone())?;
+        }
+        self.config.transport = port;
+        Ok(())
+    }
+    pub(crate) fn set_interests(&mut self, graph: Arc<crate::mesh::Interests>) -> Result<()> {
+        if !self.profiles.group().is_some_and(|g| g.owner) {
+            return Err(Error::Denied);
+        }
+        if let Some(worker) = &self.running {
+            worker.set_interests(graph.clone())?;
+        }
+        self.config.interests = Some(graph);
+        Ok(())
+    }
+    pub(crate) fn set_on_demand(&mut self, enabled: bool) -> Result<()> {
+        if let Some(worker) = &self.running {
+            worker.set_on_demand(enabled)?;
+        }
+        self.on_demand = enabled;
+        Ok(())
+    }
+    pub(crate) fn peer_status(&self, peer: Id) -> Result<leynet_core::mesh::Status> {
+        if let Some(worker) = &self.running {
+            return worker.peer_status(peer);
+        }
+        let id = peer.text();
+        let peers = self.snapshot()?.peers;
+        peers.into_iter().find(|p| p.id == id).ok_or(Error::NoRoute)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let me = self.identity()?;
+        let me = self.key_handle()?;
         let id = me.id;
         let plan = &self.config.address_plan;
         let (peers, forwarded, dropped) = match &self.running {
             Some(worker) => worker.status()?,
             None => (
                 Mesh::new(
-                    self.identity()?,
+                    self.key_handle()?,
                     self.profiles.peers().to_vec(),
                     self.config.mesh_config(false),
                 )?
@@ -361,6 +470,41 @@ impl Host {
             options: self.running.as_ref().map(|w| w.options),
             interface: self.running.as_ref().and_then(|w| w.interface.clone()),
         })
+    }
+
+    pub(crate) fn switch_carrier(&mut self, next: Arc<dyn DatagramCarrier>) -> Result<()> {
+        self.check_fence()?;
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .switch_carrier(next)
+    }
+    pub(crate) fn start_carrier(&mut self, port: Arc<dyn DatagramCarrier>) -> Result<()> {
+        self.check_fence()?;
+        if self.running.is_some()
+            || self.config.policy != HostPolicy::Standard
+            || self.profiles.group().is_some()
+            || self.config.network.is_some()
+        {
+            return Err(Error::Denied);
+        }
+        let mut node = Mesh::new(
+            self.key_handle()?,
+            self.profiles.peers().to_vec(),
+            self.config.mesh_config(false),
+        )?;
+        node.require_negotiation(self.config.require_negotiation);
+        self.running = Some(Worker::external(node, port, &self.config));
+        Ok(())
+    }
+
+    pub(crate) fn step(&self, incoming: Option<(SocketAddr, Vec<u8>)>) -> Result<()> {
+        self.running.as_ref().ok_or(Error::State)?.step(incoming)
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn simulated_reset(&self, id: Id) -> Result<()> {
+        self.running.as_ref().ok_or(Error::State)?.reset(id)
     }
 
     pub fn start(&mut self, options: Options) -> Result<()> {
@@ -397,11 +541,12 @@ impl Host {
         if self.config.policy != HostPolicy::Standard {
             return Err(Error::Denied);
         }
-        let node = Mesh::new(
-            self.identity()?,
+        let mut node = Mesh::new(
+            self.key_handle()?,
             self.profiles.peers().to_vec(),
             self.config.mesh_config(options.relay),
         )?;
+        node.require_negotiation(self.config.require_negotiation);
         self.running = Some(Worker::start(node, options, None, device, &self.config)?);
         Ok(())
     }
@@ -442,7 +587,7 @@ impl Host {
             return Err(Error::State);
         }
         validate_endpoint(endpoint)?;
-        let identity = self.identity()?;
+        let identity = self.key_handle()?;
         let mut contacts = self.profiles.peers().to_vec();
         if contacts
             .iter()
@@ -471,11 +616,18 @@ impl Host {
         options.relay = is_owner && self.config.policy == HostPolicy::Standard;
         options.port = 0;
         let mut node = Mesh::new(identity, contacts, self.config.mesh_config(options.relay))?;
+        node.require_negotiation(self.config.require_negotiation);
         match role {
-            Some(ManagedRole::Owner) => node.set_managed_owner()?,
+            Some(ManagedRole::Owner) => {
+                node.set_managed_owner()?;
+                if let Some(graph) = &self.config.interests {
+                    node.set_interests(Some(graph.clone()))?;
+                }
+            }
             Some(ManagedRole::Member) => {
                 let owner_id = contact_id(&self.profiles.peers()[0]).ok_or(Error::Denied)?;
                 node.set_managed_member(owner_id)?;
+                node.set_on_demand(self.on_demand);
             }
             None => {}
         }
@@ -483,7 +635,7 @@ impl Host {
             node.restrict_pair(self.config.policy)?;
         }
         let channels = channels::Channels::start(
-            &self.identity()?,
+            &self.key_handle()?,
             self.profiles.peers(),
             endpoint,
             &self.config,
@@ -509,6 +661,13 @@ impl Host {
         self.running.as_ref().ok_or(Error::State)?.direct_ready()
     }
 
+    pub(crate) fn replace_network(&mut self, io: Arc<dyn crate::NetworkIo>) {
+        self.config.network = Some(io);
+    }
+    pub(crate) fn drain(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
+        self.running.as_ref()?.drain()
+    }
+
     pub fn stop(&mut self) {
         self.running = None;
         self.invitation = None;
@@ -528,9 +687,10 @@ impl Host {
         if self.running.is_some() || self.invitation.is_some() {
             return Err(Error::State);
         }
+        self.profiles.retain_slots(&self.key)?;
         let mut profiles = self.profiles.clone();
         profiles.select(name, create)?;
-        profiles.validate(&self.key, &self.config.mesh_config(false))?;
+        profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
         persist(&profiles)?;
         self.station = None;
         self.profiles = profiles;
@@ -556,16 +716,37 @@ impl Host {
         self.snapshot()
     }
 
+    // Change the selected role without moving or resolving a different key slot.
+    pub(crate) fn change_role(
+        &mut self,
+        owner: bool,
+        peers: Vec<Contact>,
+        interests: Option<Arc<crate::Interests>>,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<()> {
+        self.check_fence()?;
+        let mut profiles = self.profiles.clone();
+        let meeting = profiles.group().ok_or(Error::Denied)?.meeting.clone();
+        profiles.set_peers(peers);
+        profiles.manage(owner, meeting);
+        profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
+        persist(&profiles)?;
+        self.stop();
+        self.config.interests = interests;
+        self.profiles = profiles;
+        Ok(())
+    }
+
     fn save_peers(
         &mut self,
         next: Vec<Contact>,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<()> {
         let cfg = self.config.mesh_config(false);
-        Mesh::new(self.identity()?, next.clone(), cfg.clone())?;
+        Mesh::new(self.key_handle()?, next.clone(), cfg.clone())?;
         let mut profiles = self.profiles.clone();
         profiles.set_peers(next);
-        profiles.validate(&self.key, &cfg)?;
+        profiles.validate_with(&self.key, &cfg)?;
         if let Err(error) = persist(&profiles) {
             // Fail closed when removing or tightening a permission could not be persisted.
             if self.profiles.peers().iter().any(|old| {
@@ -581,7 +762,7 @@ impl Host {
         self.profiles = profiles;
         if let Some(worker) = &self.running
             && self.profiles.group().is_some_and(|g| g.owner)
-            && let Err(error) = worker.replace_members(self.identity()?, self.profiles.peers())
+            && let Err(error) = worker.replace_members(self.key_handle()?, self.profiles.peers())
         {
             self.stop();
             return Err(error);
@@ -696,17 +877,19 @@ impl Host {
         if self.running.is_some() || self.invitation.is_some() {
             return Err(Error::State);
         }
+        self.profiles.retain_slots(&self.key)?;
         let mut profiles = self.profiles.clone();
         profiles.select(name, true)?;
         profiles.manage(true, meeting.clone());
-        profiles.validate(&self.key, &self.config.mesh_config(false))?;
+        profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
         let endpoint = self.ensure_meeting(&meeting)?;
+        let slot = profiles.handle(&self.key)?;
         let (invitation, code) = Invitation::start_on(
             endpoint,
             self.config.app_domain,
             purpose,
             policy,
-            profiles.identity(&self.key)?,
+            (slot.public_key(), slot),
             DEFAULT_INVITE_TTL,
             Network(self.config.network.clone()),
         )?;
@@ -747,12 +930,13 @@ impl Host {
         }
         let meeting = group.meeting.clone();
         let endpoint = self.ensure_meeting(&meeting)?;
+        let slot = self.key_handle()?;
         let (invitation, code) = Invitation::start_on(
             endpoint,
             self.config.app_domain,
             purpose,
             policy,
-            self.identity()?,
+            (slot.public_key(), slot),
             DEFAULT_INVITE_TTL,
             Network(self.config.network.clone()),
         )?;
@@ -767,20 +951,64 @@ impl Host {
         &mut self,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<(Snapshot, bool)> {
+        let peer = self.complete_invite(|_, _| true, persist)?;
+        Ok((self.snapshot()?, peer.is_some()))
+    }
+
+    pub(crate) fn complete_invite(
+        &mut self,
+        approve: impl FnOnce(&[u8; 32], Access) -> bool,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Option<Id>> {
+        let Some((pair, access)) = self.poll_approval()? else {
+            return Ok(None);
+        };
+        if !approve(&pair.peer, access) {
+            return Err(Error::Denied);
+        }
+        self.commit_approval(pair, access, None, persist).map(Some)
+    }
+    pub(crate) fn poll_approval(&mut self) -> Result<Option<(crate::Pairing, Access)>> {
         self.check_fence()?;
         let active = self.invitation.take().ok_or(Error::CodeExpired)?;
-        let Some(mut pair) = active.invitation.poll()? else {
+        let Some(pair) = active.invitation.poll()? else {
             self.invitation = Some(active);
-            return Ok((self.snapshot()?, false));
+            return Ok(None);
         };
-        if self.identity()?.contact() != active.invitation.identity().contact() {
+        if self.key_handle()?.contact() != active.invitation.identity().contact() {
             self.maybe_release_station();
             return Err(Error::State);
         }
+        Ok(Some((pair, active.access)))
+    }
+    pub(crate) fn commit_approval(
+        &mut self,
+        mut pair: crate::Pairing,
+        access: Access,
+        replace: Option<Id>,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Id> {
+        self.check_fence()?;
+        if self.invitation.is_some() || !self.profiles.group().is_some_and(|g| g.owner) {
+            return Err(Error::State);
+        }
         let mut next = self.profiles.peers().to_vec();
-        let fresh = default_contact(pair.peer, "Device", active.access);
-        if let Some(existing) = next.iter_mut().find(|c| c.card == fresh.card) {
-            existing.access = active.access;
+        let mut fresh = default_contact(pair.peer, "Device", access);
+        if let Some(old) = replace {
+            if next.iter().any(|c| contact_id(c) == contact_id(&fresh)) {
+                return Err(Error::Denied);
+            }
+            let existing = next
+                .iter_mut()
+                .find(|c| contact_id(c) == Some(old))
+                .ok_or(Error::Denied)?;
+            if existing.access != access {
+                return Err(Error::Denied);
+            }
+            fresh.name.clone_from(&existing.name);
+            *existing = fresh;
+        } else if let Some(existing) = next.iter_mut().find(|c| c.card == fresh.card) {
+            existing.access = access;
         } else {
             next.push(fresh);
         }
@@ -791,7 +1019,7 @@ impl Host {
         }
         pair.confirm()?;
         self.maybe_release_station();
-        Ok((self.snapshot()?, true))
+        Ok(Id::of_public_key(&pair.peer))
     }
 
     pub fn cancel_invite(&mut self) {
@@ -822,6 +1050,7 @@ impl Host {
         }
         validate_endpoint(&meeting)?;
         let mut profiles = self.profiles.clone();
+        self.profiles.retain_slots(&self.key)?;
         let prefix = if profile_name_prefix.trim().is_empty() {
             "Shared network"
         } else {
@@ -843,7 +1072,7 @@ impl Host {
             })
             .ok_or(Error::Capacity)?;
         profiles.select(name, true)?;
-        let identity = profiles.identity(&self.key)?;
+        let identity = profiles.handle(&self.key)?;
         let pair = claim_invite_on(
             &meeting,
             self.config.app_domain,
@@ -862,7 +1091,7 @@ impl Host {
             },
         )]);
         profiles.manage(false, meeting);
-        profiles.validate(&self.key, &self.config.mesh_config(false))?;
+        profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
         persist(&profiles)?;
         self.profiles = profiles;
         self.station = None;
@@ -918,11 +1147,20 @@ impl Host {
     }
 
     pub fn open_channel(&self, peer: Id, scope: AppScope) -> Result<ChannelHandle> {
-        let local_id = self.identity()?.id;
+        self.open_route(peer, scope, None)
+    }
+
+    pub(crate) fn open_route(
+        &self,
+        peer: Id,
+        scope: AppScope,
+        route: Option<crate::channel::routed::Route>,
+    ) -> Result<ChannelHandle> {
+        let local_id = self.key_handle()?.id;
         self.running
             .as_ref()
             .ok_or(Error::State)?
-            .open_channel(local_id, peer, scope)
+            .open_channel(local_id, peer, scope, route)
     }
 
     pub fn open_channel_inbox(

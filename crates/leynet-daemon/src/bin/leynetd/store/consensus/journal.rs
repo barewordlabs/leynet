@@ -4,24 +4,30 @@
 use std::net::SocketAddr;
 
 use prost::Message as _;
-use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Message, Snapshot};
+#[cfg(test)]
+use raft::eraftpb::ConfState;
+use raft::eraftpb::{ConfChange, Entry, EntryType, HardState, Message, Snapshot};
 use raft::{GetEntriesContext, Storage, storage::MemStorage};
 use serde::{Deserialize, Serialize};
 
-use super::{Disk, State};
+use super::{Disk, State, membership::Members};
 use crate::{Failure, Result, config::Raft};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Journal {
+    #[serde(default)]
+    pub format_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) membership: Option<Members>,
     pub seed: [u8; 16],
-    peers: Vec<SocketAddr>,
+    pub(super) peers: Vec<SocketAddr>,
     pub id: u64,
-    term: u64,
-    vote: u64,
+    pub(super) term: u64,
+    pub(super) vote: u64,
     pub commit: u64,
     applied_term: u64,
-    tail: Vec<String>,
+    pub(super) tail: Vec<String>,
 }
 
 impl From<raft::Error> for Failure {
@@ -30,15 +36,36 @@ impl From<raft::Error> for Failure {
     }
 }
 
+#[cfg(test)]
 fn voters(n: usize) -> ConfState {
     ConfState::from(((1..=n as u64).collect::<Vec<_>>(), vec![]))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Image {
+    format_version: u16,
+    membership: Members,
+    state: State,
+}
+
+// A normal no-op with a distinct context commits the compatibility floor
+// without consuming an owner revision. Snapshots carry the same floor.
+pub(super) const ACTIVATE: &[u8] = b"leynet/raft/membership/1";
+
 impl Journal {
+    pub(super) fn members(&self) -> Members {
+        self.membership
+            .clone()
+            .unwrap_or_else(|| Members::initial(&self.peers))
+    }
+
     pub fn seed(cfg: &Raft) -> Result<Self> {
         let mut seed = [0; 16];
         getrandom::fill(&mut seed).map_err(|_| Failure::Consensus)?;
         Ok(Self {
+            format_version: 1,
+            membership: Some(Members::initial(&cfg.peers)),
             seed,
             peers: cfg.peers.clone(),
             id: 0,
@@ -51,14 +78,18 @@ impl Journal {
     }
 
     pub fn check(&self, cfg: &Raft) -> Result<()> {
-        if self.peers != cfg.peers
+        let members = self.members();
+        members.check()?;
+        if self.format_version > 1
+            || self.peers != cfg.peers
+            || !members.nodes.contains_key(&cfg.id)
             || (self.id != 0 && self.id != cfg.id)
-            || self.vote > self.peers.len() as u64
+            || self.vote > members.last_id
             || self.term < self.applied_term
             || self.term >= i64::MAX as u64
             || self.commit >= i64::MAX as u64
             || (self.commit == 0) != (self.applied_term == 0)
-            || (self.id == 0 && (self.term != 0 || self.vote != 0 || !self.tail.is_empty()))
+            || (self.id == 0 && (self.commit != 0 || self.vote != 0 || !self.tail.is_empty()))
         {
             return Err(Failure::Config);
         }
@@ -66,7 +97,7 @@ impl Journal {
     }
 
     pub fn restore(&self) -> Result<MemStorage> {
-        let conf = voters(self.peers.len());
+        let conf = self.members().conf();
         let mem = MemStorage::new_with_conf_state(conf.clone());
         let mut w = mem.wl();
         if self.commit != 0 {
@@ -89,7 +120,7 @@ impl Journal {
             if entry.index != self.commit + 1 + i as u64
                 || entry.term < term
                 || entry.term > self.term
-                || entry.get_entry_type() != EntryType::EntryNormal
+                || !matches!(entry.entry_type, 0 | 1)
             {
                 return Err(Failure::Consensus);
             }
@@ -123,22 +154,53 @@ impl Disk {
             if msg.get_snapshot().get_metadata().index != self.log()?.commit {
                 return Err(Failure::Consensus);
             }
-            msg.mut_snapshot().data =
-                serde_json::to_vec(self.applied()?).map_err(|_| Failure::Consensus)?;
+            // Preserve the original wire image until the first configuration change.
+            msg.mut_snapshot().data = match &self.log()?.membership {
+                None => serde_json::to_vec(self.applied()?),
+                Some(membership) => serde_json::to_vec(&Image {
+                    format_version: 1,
+                    membership: membership.clone(),
+                    state: self.applied()?.clone(),
+                }),
+            }
+            .map_err(|_| Failure::Consensus)?;
         }
         Ok(())
     }
 
-    pub fn persist(&mut self, mem: &MemStorage, snapshot: Option<&Snapshot>) -> Result<()> {
+    pub fn persist(
+        &mut self,
+        mem: &MemStorage,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<Vec<ConfChange>> {
+        let mut changes = Vec::new();
         let hs = mem.initial_state()?.hard_state;
         let mut log = self.log()?.clone();
         let mut state = self.applied()?.clone();
         if let Some(s) = snapshot {
             let meta = s.get_metadata();
-            if meta.get_conf_state() != &voters(log.peers.len()) || meta.index <= log.commit {
+            if meta.index <= log.commit {
                 return Err(Failure::Consensus);
             }
-            state = serde_json::from_slice(&s.data).map_err(|_| Failure::Consensus)?;
+            if let Ok(image) = serde_json::from_slice::<Image>(&s.data) {
+                image.membership.check()?;
+                if image.format_version != 1 || image.membership.last_id < log.members().last_id {
+                    return Err(Failure::Consensus);
+                }
+                log.membership = Some(image.membership);
+                state = image.state;
+            } else {
+                if log.membership.is_some() {
+                    return Err(Failure::Consensus);
+                }
+                state = serde_json::from_slice(&s.data).map_err(|_| Failure::Consensus)?;
+            }
+            if !log.members().matches(meta.get_conf_state())
+                || state.revision < self.applied()?.revision
+                || !state.enabled
+            {
+                return Err(Failure::Consensus);
+            }
             log.commit = meta.index;
             log.applied_term = meta.term;
         }
@@ -146,10 +208,19 @@ impl Disk {
             return Err(Failure::Consensus);
         }
         for entry in entries(mem, log.commit + 1, hs.commit + 1)? {
-            if entry.get_entry_type() != EntryType::EntryNormal {
+            if entry.entry_type == EntryType::EntryConfChange as i32 {
+                let change =
+                    ConfChange::decode(entry.data.as_slice()).map_err(|_| Failure::Consensus)?;
+                log.membership = Some(log.members().changed(&change)?);
+                changes.push(change);
+            } else if entry.entry_type != EntryType::EntryNormal as i32 {
                 return Err(Failure::Consensus);
-            }
-            if !entry.data.is_empty() {
+            } else if entry.context == ACTIVATE {
+                if !entry.data.is_empty() || log.membership.is_some() {
+                    return Err(Failure::Consensus);
+                }
+                log.membership = Some(log.members());
+            } else if !entry.data.is_empty() {
                 let next: State =
                     serde_json::from_slice(&entry.data).map_err(|_| Failure::Consensus)?;
                 if next.revision != state.revision.checked_add(1).ok_or(Failure::Consensus)?
@@ -170,7 +241,8 @@ impl Disk {
             .map(|e| hex::encode(e.encode_to_vec()))
             .collect();
         self.journal = Some(log);
-        self.publish(state)
+        self.publish(state)?;
+        Ok(changes)
     }
 }
 
@@ -190,6 +262,8 @@ mod tests {
         );
 
         let log = Journal {
+            format_version: 1,
+            membership: None,
             seed: [1; 16],
             peers: (1..=3)
                 .map(|i| SocketAddr::from(([127, 0, 0, 1], i)))

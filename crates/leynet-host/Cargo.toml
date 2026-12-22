@@ -22,8 +22,11 @@ default = []
 tun = ["dep:tun"]
 psk-gateway = ["leynet-core/psk-rpc"]
 resident = []
+simulation = ["leynet-core/simulation", "tokio/test-util"]
 
 [dependencies]
+chacha20poly1305.workspace = true
+qrcode = {version = "0.14",default-features=false,features=["svg"]}
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
@@ -32,7 +35,8 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread"] }
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tun = { workspace = true, optional = true }
@@ -43,3 +47,11 @@ zeroize.workspace = true
 [[example]]
 name = "managed_group"
 required-features = ["psk-gateway"]
+
+[dev-dependencies]
+x25519-dalek.workspace = true
+leynet-core = { workspace = true, features = ["simulation"] }
+
+[[example]]
+name = "trace"
+required-features = ["simulation"]

@@ -93,14 +93,167 @@ field to each standalone template, using your own private TCP addresses.
    each copy permanently to its voter ID. A majority must communicate before
    a leader can serve. Each election includes a seven-second handoff delay.
    Route clients only to the node returning HTTP 200 from `/readyz`.
-4. Restart with the same ID and durable local file. A lagging voter can
-   catch up via log entries or a snapshot. Never clone a running voter,
-   reset a voter from the original seed, roll back its term or vote, or
-   reorder the peers. Membership changes and lost-disk voter replacement
-   are unsupported. Preserve all voter files if quorum is lost.
+4. Restart an existing member with its own current file. A lagging voter
+   catches up through log replication or a snapshot. Never clone a running
+   voter, reset a voter from the original seed or reuse a retired ID.
+   Keep the original ordered `peers` list on all hosts, including replacements.
+   It identifies the deployment. Committed membership determines routing.
+
+#### Upgrade a cluster
+
+Set `cfg` to the local config path on each host, for example
+`cfg=/etc/leynet/owner/config.json`. Run commands as the service user.
+Set `state` to the directory containing this instance's SAC file. Use
+`state=/var/lib/leynet-owner` or `state=/var/lib/leynet-relay` for the
+shipped systemd unit. These private directories are writable under
+`ProtectSystem=strict`. On macOS use `state=/usr/local/var/lib/leynet-owner`.
+Export runs on the leader. Copy the completed image off that host promptly.
+The unit creates its runtime directory on start and removes it on stop.
+For an offline `check` create the matching private runtime directory again
+or let the unit's pre-start check do it.
+
+1. Confirm a healthy majority. Back up the stopped state and credentials
+   separately. For a rolling upgrade stop only one process at a time.
+2. Upgrade followers first. Stop the process, install the new binary, run
+   `leynetd --config "$cfg" migrate` and then `leynetd --config "$cfg" check`.
+   Start the service. Confirm it has caught up before continuing.
+   The same offline migration works for standalone SAC. Retry a failed
+   migration only when SAC admits the store. If SAC requires recovery,
+   preserve the damaged file. An immediate closed pre-migration copy
+   can be restored only if the service has remained offline throughout
+   and no intervening vote, grant or mutation was possible. Otherwise
+   use voter replacement or fenced group recovery.
+3. Upgrade the leader last. Expect a handoff delay. Where supported, first
+   transfer leadership to an upgraded voter using the command below.
+   Verify one ready leader and matching committed indexes.
+4. Wait for `membership_enabled: true` in every member's `raft status`.
+   New clusters start enabled. During an upgrade the leader first needs
+   authenticated heartbeats from all original voters at the current index.
+   The leader then commits activation. Until then, membership commands
+   return an upgrade error. Bring missing original members back with
+   their current stores. A permanently lost voter before activation requires
+   recovery into a fresh group if it cannot be brought back.
+   Do not change membership until **all** members run the new version.
+   Old voters only understand the original snapshot and fixed roster.
+   The new on-disk version is a forward migration. Do not downgrade by
+   restoring a stale voter. Stop the rollout if a member cannot catch up.
+
+#### Observe and transfer leadership
+
+```sh
+leynetd --config "$cfg" raft status
+leynetd --config "$cfg" raft transfer --id 2
+```
+
+Status is a local observation on any running member. Inspect `leader`, `term`,
+`commit`, `applied`, `last_index`, `next_id` and `members`. On the leader
+check each member's `active` and `matched` values. Transfer is a request.
+Verify the target actually becomes ready before maintenance. Other commands
+below require the current active leader unless designated offline. A timeout
+has an ambiguous outcome. Inspect committed membership before retrying.
+
+Scrape `leynet_raft_membership_enabled`, `leynet_raft_term`, `leynet_raft_has_leader`,
+`leynet_raft_commit_index` and `leynet_raft_applied_index` on each member.
+The leader also exposes `leynet_raft_replication_lag` in entries and
+`leynet_raft_recent_active` per member ID. Recent activity is a sampling
+signal. The packaged `LeyNetRaftMemberBehind` alert fires after two
+minutes of continuous lag or inactivity. Check the member's listener,
+disk and applied index before scheduling another membership change.
+Route clients by readiness, never by the largest term alone.
+
+#### Replace a lost voter or resize
+
+Keep a live quorum. Fence the failed machine and its network identity.
+This example replaces voter 2 with a new machine using the next unused ID 4.
+If retiring the leader, transfer leadership first. Use a private directory
+owned by the service account with mode 0700 for every export. Output paths
+are absolute, refer to the leader and must not already exist.
+
+```sh
+leynetd --config "$cfg" raft add --id 4 --address 10.0.0.4:9403
+leynetd --config "$cfg" raft export --learner 4 --output "$state/learner4.bin"
+```
+
+Copy the encrypted learner image once to the new host over a private
+channel. Use the same bootstrap list, group key, owner wrapping key where
+applicable, service and cluster. Set `raft.id` to 4 and use an unused local
+state path. On that host, offline, run the following and start the service.
+
+```sh
+leynetd --config "$cfg" raft-install --input "$state/learner4.bin"
+leynetd --config "$cfg" check
+```
+
+Wait for the learner to be active and matched through the leader's last
+index. Promote it, wait for the new commit to replicate, then remove the
+retired member on the leader. Verify the new roster after each command.
+
+```sh
+leynetd --config "$cfg" raft promote --id 4
+leynetd --config "$cfg" raft status
+leynetd --config "$cfg" raft remove --id 2
+```
+
+Only one learner and one membership change may be pending. Abort an
+unpromoted addition with `raft remove --id 4`. Never reinstall a previously
+started ID. Use a new ID even at the same address. Three and five voters
+are the intended steady states. Four and six allow one-at-a-time transitions.
+To expand from three to five, repeat add, install, catch up and promote
+twice. To shrink remove one nonleader at a time, verifying catch-up between
+changes. Keep a majority of both the old and new voters online. Stop and
+decommission removed services. Removal does not revoke knowledge of the
+shared group key. If that key is exposed, fence the old deployment and
+recover into a new group with fresh credentials.
+
+#### Back up and recover after quorum loss
+
+```sh
+leynetd --config "$cfg" raft export --output "$state/field.bin"
+```
+
+Exports take an immutable copy of the committed state after a quorum
+barrier. One worker writes it separately from the consensus loop.
+A second simultaneous export returns busy. A timeout leaves the outcome
+uncertain. Use a fresh destination and wait for successful completion
+before archiving an image. Never trust an incomplete file by its name.
+Record the returned revision, term and index. Store the authenticated
+encrypted backup separately from the group key and owner wrapping key.
+It contains committed state only. Backups exclude pending writes and cannot
+be used to join an existing cluster. If quorum survives, replace the lost
+voter using a learner instead. If quorum is lost, preserve all disks and
+first try restarting existing members with their original files.
+
+For irreversible quorum loss, **permanently isolate every old member**
+and withdraw client routes before confirming fencing. Select the most recent
+verified backup. Use the same cluster, role and owner wrapping key, a new
+random group key, a new three- or five-host bootstrap list and an unused
+state path. On one offline bootstrap host, substitute the recorded revision.
+Set `previous_key` to the private absolute path of the previous group key.
+Place a protected copy of the backup in the new state directory first.
+
+```sh
+leynetd --config "$cfg" raft-recover --input "$state/field.bin" --previous-key-file "$previous_key" --revision 42 --confirm-fenced
+leynetd --config "$cfg" check
+```
+
+Distribute this single new seed as in the original installation. Start the
+new quorum in isolation. Check the owner identity and reconcile all roster
+changes and revocations since the backup before restoring connectivity.
+The confirmation is an operator assertion. A disconnected backup cannot
+prove that the old authority is dead or that no newer revision exists.
 
 ### PostgreSQL (optional)
 
+For an existing unversioned database, run this once as table owner from the
+archive root or `infra/postgres/` before upgrading any replicas. It adds the
+version column with a default for older writers and preserves deployed grants
+and policies. Re-running the migration is safe.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f migrate-001.sql
+```
+
+For a new database use the schema and access scripts below.
 Build with `--features postgres`. Replace `state_file` in the template with
 a top-level `database` object. For example, an owner can use
 
@@ -195,15 +348,20 @@ Install `leynet@.service` in `/etc/systemd/system/`. Copy
 `/etc/leynet/<role>/config.json`. Credentials live in those same directories.
 The unit manages private state and runtime directories and runs `check`
 before serving. Create the persistent directories before the first manual
-initialization. The example below starts two independent standalone services.
+initialization. SAC uses a private `.sac-native` directory under `HOME` for
+native file leases. The unit sets `HOME` to the role's persistent state
+directory so that `ProtectHome` can stay enabled. Use the same service
+account and `HOME` for every offline operation including migration, check,
+installation and recovery. Copy only closed SAC files between machines.
+The example below starts two independent standalone services.
 
 ```sh
 sudo systemctl daemon-reload
 sudo install -d -m 0700 -o leynet-relay -g leynet-relay /var/lib/leynet-relay
 sudo install -d -m 0700 -o leynet-owner -g leynet-owner /var/lib/leynet-owner
-sudo -u leynet-relay /usr/local/libexec/leynetd --config /etc/leynet/relay/config.json init
+sudo -u leynet-relay env HOME=/var/lib/leynet-relay /usr/local/libexec/leynetd --config /etc/leynet/relay/config.json init
 sudo systemctl enable --now leynet@relay
-sudo -u leynet-owner /usr/local/libexec/leynetd --config /etc/leynet/owner/config.json init --name "Field lab" --meeting meet.example.org
+sudo -u leynet-owner env HOME=/var/lib/leynet-owner /usr/local/libexec/leynetd --config /etc/leynet/owner/config.json init --name "Field lab" --meeting meet.example.org
 sudo systemctl enable --now leynet@owner
 ```
 
@@ -220,10 +378,17 @@ Install `dev.leynet.owner.plist` in `/Library/LaunchDaemons/` as
 meeting switch separately.
 
 ```sh
-sudo -u _leynetowner /usr/local/libexec/leynetd --config /usr/local/etc/leynet/owner.json init --name "Field lab" --meeting meet.example.org
-sudo -u _leynetowner /usr/local/libexec/leynetd --config /usr/local/etc/leynet/owner.json check
+sudo -u _leynetowner env HOME=/usr/local/var/lib/leynet-owner /usr/local/libexec/leynetd --config /usr/local/etc/leynet/owner.json init --name "Field lab" --meeting meet.example.org
+sudo -u _leynetowner env HOME=/usr/local/var/lib/leynet-owner /usr/local/libexec/leynetd --config /usr/local/etc/leynet/owner.json check
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.leynet.owner.plist
 ```
+
+## Peer compatibility
+
+Set `"require_negotiation": true` inside an owner service object to require
+authenticated revision offers. Configure both ends after upgrading all
+peers. Older profiles and templates default to legacy-compatible mode.
+Relay services forward the end-to-end encrypted records unchanged.
 
 ## Membership & Synthetic Monitoring
 
@@ -231,7 +396,10 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.leynet.owner.plist
   `leynetd --config /etc/leynet/owner/config.json status|invite|cancel|member|remove`.
   On macOS use `--config /usr/local/etc/leynet/owner.json`.
 - Scrape `/metrics` on the loopback health port with `job="leynet"` and evaluate
-  `alerts.yml`. Run `promtool test rules alerts.test.yml` to test the rules.
+  `alerts.yml`. Set distinct `cluster` and `role` labels. Set `ha="true"` on
+  HA targets so redundancy alerts still fire when discovery drops to one
+  target. Single standalone deployments need no HA label. Raft upgrades
+  pending for 30 minutes raise a warning. Run `promtool test rules alerts.test.yml` to test the rules.
 - For the alert tests and probe, use the archive root or `infra/monitoring/`
   in a checkout. Replace the example hostname to probe your switch without
   enrolling a device.
@@ -239,3 +407,12 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/dev.leynet.owner.plist
 ```sh
 python3 -I probe.py meet.example.org
 ```
+
+For a controlled load check against your staging relay use
+`python3 -I probe.py meet.example.org --pairs 4 --rounds 128 --timeout 60`.
+Each independent pair registers two TLS WebSockets and verifies every
+1,690-byte frame in both directions. The report includes duplex latency
+percentiles and aggregate payload Mbit/s over the whole run, including
+setup and Python client work. This measures the end-to-end path. Use a
+separate load generator and record its CPU utilization before sizing
+a deployment. The default single round retains the monitoring JSON format.

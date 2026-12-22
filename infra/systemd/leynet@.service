@@ -12,6 +12,7 @@ Group=leynet-%i
 UMask=0077
 StateDirectory=leynet-%i
 StateDirectoryMode=0700
+Environment=HOME=/var/lib/leynet-%i
 RuntimeDirectory=leynet-%i
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/local/libexec/leynetd --config /etc/leynet/%i/config.json check

@@ -19,7 +19,7 @@ use crate::mesh::DATAGRAM;
 use crate::{Error, Result};
 
 /// Fixed 4-byte `LNF1` stream-record framing magic.
-pub const STREAM_RECORD_MAGIC: &[u8; 4] = b"LNF1";
+pub const STREAM_RECORD_MAGIC: &[u8; 4] = crate::compat::Protocol::Carrier.magic();
 /// Fixed 6-byte big-endian record header (`LNF1 || u16_be(len)`).
 pub const STREAM_RECORD_HEADER_LEN: usize = 6;
 /// Hard per-record payload ceiling matching `LNM1` (`1,690` bytes).

@@ -1,33 +1,54 @@
-//! Embeddable, platform-neutral LeyNet v1 peer runtime, local profile store,
-//! short-code SPAKE2 rendezvous, and `/v1/meet` WebSocket switch.
+//! LeyNet application networking.
 //!
-//! # Quickstart
+//! Pair once and exchange reliable, ordered messages. The owner issues a
+//! code with [LeyNet::invite] and runs [LeyNet::accept] concurrently.
 //!
-//! ```rust
-//! use leynet_host::config::{AddressPlan, PortPlan, app_domain_from_namespace};
-//! use leynet_host::identity::Identity;
-//! use leynet_host::{Host, HostConfig, Options};
-//!
-//! let cfg = HostConfig {
-//!     address_plan: AddressPlan::default(),
-//!     port_plan: PortPlan::default(),
-//!     app_domain: app_domain_from_namespace("example.org/demo/v1"),
-//!     ..Default::default()
-//! };
-//!
-//! // This demo is ephemeral. Store the key securely and reload it for a persistent peer.
-//! let key = Identity::generate()?.storage_key();
-//! let mut host = Host::with_config(*key, vec![], cfg)?;
-//! let snap = host.snapshot()?;
-//! assert!(snap.card.starts_with("lyn1-"));
-//! assert!(!snap.running);
-//!
-//! host.start(Options { port: 0, ..Options::default() })?;
-//! assert!(host.snapshot()?.running);
-//! host.stop();
-//! # Ok::<(), leynet_host::Error>(())
+//! ```no_run
+//! use leynet_host::{LeyNet, PairCode, Storage, identity::Identity, Result};
+//! # async fn send(identity:Identity, storage:impl Storage, code:PairCode, document:Vec<u8>)->Result<()>{
+//! let network = LeyNet::builder()
+//!     .identity(identity)
+//!     .namespace("com.example.workspace")
+//!     .storage(storage)
+//!     .build()
+//!     .await?;
+//! let peer = network.pair(code).await?;
+//! let channel = peer.channel("documents").reliable().ordered().open().await?;
+//! channel.send(document).await?;
+//! # Ok(()) }
 //! ```
+//!
+//! Use [LeyNet::recovery] for durable jobs and [Builder::transport] to
+//! augment managed routes. [Host] exposes the lower-level packet runtime.
 
+pub use application::{
+    ConnectionState, Connectivity, Inventory, NetworkConditions, Operation, PeerLimits, Problem,
+    RecoveryBook, RecoveryOutcome, RecoveryResult, RecoveryWatch, ResourceKind, ResourceUse, Retry,
+    Unresolved, WorkDetails, WorkItem, WorkState, WriterStatus,
+};
+pub use leynet_core::mesh::Interests;
+mod application;
+#[cfg(feature = "simulation")]
+pub use application::simulation;
+mod multipath;
+pub use multipath::{
+    Measurement, Multipath, PathPolicy, PathPreferences, PathQuality, PathStats, PathUsage,
+    PreferResponsive,
+};
+mod messages;
+mod rpc;
+mod transfer;
+pub use application::{
+    Broadcast, BroadcastClient, Builder, ChannelBuilder, ChannelKind, DEFAULT_RECEIPT_DEPTH,
+    Delivery, DeploymentProfile, Diagnostics, DiscoveryProvider, Enrollment, FileStorage,
+    FlowLimits, FlowSample, GroupChannel, GroupJob, GroupReceipt, IdentityProvider, LeyNet,
+    Listener, MemoryStorage, Nearby, NearbyDevice, NetworkEvent, Observation, Ordered, PairCode,
+    PayloadStore, Peer, PendingApproval, Policy, Pressure, Priority, Publication, Recovery,
+    Reliable, ResourceBudget, Scheduler, Storage, TrustRequest, Trustees, Unreliable,
+};
+pub use messages::{ChannelState, ChannelStats, MAX_MESSAGE, Message, MessageChannel};
+pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener};
+pub use transfer::{TransferControl, TransferJob, TransferProgress, TransferReceipt};
 pub mod fence;
 pub mod host;
 pub mod invite;
@@ -36,26 +57,27 @@ mod network;
 pub use network::NetworkIo;
 pub mod platform;
 pub mod profiles;
+pub use profiles::{KeyStore, MAX_NETWORKS, check_key_store};
 
 pub use fence::{Fence, LeaseStart};
 #[cfg(feature = "psk-gateway")]
 pub use host::direct_psk_exchange;
 pub use host::{
-    CarrierBytes, ChannelHandle, ChannelInbound, Host, HostConfig, HostPolicy, ManagedRole,
-    Options, Snapshot,
+    CarrierBytes, ChannelHandle, ChannelInbound, DatagramCarrier, Host, HostConfig, HostPolicy,
+    ManagedRole, Options, Snapshot,
 };
 pub use invite::{DEFAULT_INVITE_TTL, Invitation, InviteSpec, Pairing, claim_invite};
 #[cfg(feature = "psk-gateway")]
 pub use leynet_core::psk_rpc;
 pub use leynet_core::{
-    Error, Result, channel, config, identity, join, mesh, rendezvous, stream_carrier, stun,
+    Error, Result, channel, compat, config, identity, join, mesh, rendezvous, stream_carrier, stun,
 };
 #[cfg(feature = "tun")]
 pub use platform::TunPacketDevice;
 pub use platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
 pub use platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
-pub use profiles::{Group, Profiles, STORE_BYTES, lock_profiles};
+pub use profiles::{Group, PROFILE_BYTES, Profiles, STORE_BYTES, lock_profiles};
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];

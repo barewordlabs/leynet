@@ -27,6 +27,7 @@ psk-gateway = ["leynet-host/psk-gateway"]
 [dependencies]
 leynet-core = { workspace = true, features = ["channel", "serde"] }
 leynet-host.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true

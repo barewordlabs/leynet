@@ -48,7 +48,7 @@ struct User {
     storage: [u8; SECURITY_MAX_SID_SIZE as usize],
 }
 
-fn private(file: &File) -> Result<()> {
+pub(crate) fn private(file: &File) -> Result<()> {
     if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(Failure::Permissions);
     }

@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import re
@@ -127,18 +128,45 @@ def probe(args, report, deadline):
         matched = time.monotonic()
         report["match_ms"] = round((matched - started) * 1000, 2)
         report["stage"] = "forward"
-        for i in (0, 1):
-            packet = b"LNM1" + secrets.token_bytes(32) + b"\x02" + secrets.token_bytes(1653)
-            legs[i].settimeout(remaining_timeout(deadline))
-            send(legs[i], packet)
-            legs[1 - i].settimeout(remaining_timeout(deadline))
-            if frame(legs[1 - i]) != packet:
-                raise ProtocolError()
-        report["duplex_ms"] = round((time.monotonic() - matched) * 1000, 2)
+        samples = []
+        for _ in range(args.rounds):
+            start = time.monotonic()
+            for i in (0, 1):
+                packet = b"LNM1" + secrets.token_bytes(32) + b"\x02" + secrets.token_bytes(1653)
+                legs[i].settimeout(remaining_timeout(deadline))
+                send(legs[i], packet)
+                legs[1 - i].settimeout(remaining_timeout(deadline))
+                if frame(legs[1 - i]) != packet:
+                    raise ProtocolError()
+            samples.append((time.monotonic() - start) * 1000)
+        report["duplex_ms"] = round(samples[0], 2)
         report["stage"] = "certificate_lifetime"
         if report["certificate_seconds"] < args.min_valid_days * 86400:
             return
         report.update(stage="complete", ok=True)
+        return samples
+
+
+def measure(args, report, deadline):
+    if args.pairs == args.rounds == 1:
+        probe(args, report, deadline)
+        return
+    started = time.monotonic()
+    reports = [{"stage": "trust"} for _ in range(args.pairs)]
+    report.update(stage="load", pairs=args.pairs, rounds_per_pair=args.rounds)
+    with ThreadPoolExecutor(max_workers=args.pairs) as pool:
+        futures = [pool.submit(probe, args, leg, deadline) for leg in reports]
+        samples = sorted(t for job in futures for t in (job.result() or []))
+    elapsed = time.monotonic() - started
+    report["certificate_seconds"] = min(leg["certificate_seconds"] for leg in reports)
+    if len(samples) != args.pairs * args.rounds:
+        report["stage"] = "certificate_lifetime"
+        return
+    report.update(ok=True, stage="complete", verified_bytes=len(samples)*3380,
+                  elapsed_s=round(elapsed, 4), mbps=round(len(samples)*3380*8/elapsed/1e6, 3),
+                  duplex_p50_ms=round(samples[len(samples)//2], 3),
+                  duplex_p99_ms=round(samples[int(len(samples)*.99)], 3),
+                  duplex_max_ms=round(samples[-1], 3))
 
 
 def main():
@@ -151,7 +179,11 @@ def main():
                         help="Application namespace hashed into the 8-byte LNR1 app_domain")
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Overall probe deadline in seconds (cross-platform)")
+    parser.add_argument("--pairs", type=int, default=1, help="Concurrent independent pairs (1-16)")
+    parser.add_argument("--rounds", type=int, default=1, help="Verified duplex rounds per pair (1-4096)")
     args = parser.parse_args()
+    if not 1 <= args.pairs <= 16 or not 1 <= args.rounds <= 4096:
+        parser.error("Choose 1-16 pairs and 1-4096 rounds")
     if (not 0 < args.port < 65536 or not 0 <= args.min_valid_days <= 365
             or not 1.0 <= args.timeout <= 120.0
             or len(args.hostname) > 253 or any(not re.fullmatch(r"[a-zA-Z0-9-]{1,63}", part)
@@ -161,7 +193,7 @@ def main():
     report = {"ok": False, "stage": "trust"}
     deadline = time.monotonic() + args.timeout
     try:
-        probe(args, report, deadline)
+        measure(args, report, deadline)
     except (OSError, TimeoutError, ProtocolError, EOFError, ValueError) as error:
         report["error"] = type(error).__name__
     print(json.dumps(report, separators=(",", ":")))

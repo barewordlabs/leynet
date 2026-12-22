@@ -15,6 +15,11 @@
     <string>_leynetowner</string>
     <key>GroupName</key>
     <string>_leynetowner</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/usr/local/var/lib/leynet-owner</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

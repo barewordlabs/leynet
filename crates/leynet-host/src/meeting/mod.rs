@@ -12,7 +12,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+
 use std::time::{Duration, Instant};
 
 use leynet_core::config::DEFAULT_SWITCH_WS_PORT;
@@ -63,6 +63,89 @@ fn frame<S: Read + Write>(s: &mut WebSocket<S>) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn dial(endpoint: &str, network: &Network) -> Result<(TcpStream, &'static str)> {
+    validate_endpoint(endpoint)?;
+    let (addresses, scheme) = if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        (vec![addr], "ws")
+    } else {
+        let mut addresses: Vec<_> = network
+            .resolve(endpoint, 443)
+            .map_err(|_| Error::Meeting)?
+            .into_iter()
+            .take(8)
+            .collect();
+        if let Some(first) = addresses.first()
+            && let Some(other) = addresses
+                .iter()
+                .position(|addr| addr.is_ipv4() != first.is_ipv4())
+        {
+            addresses.swap(1, other);
+        }
+        (addresses, "wss")
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    let mut connected = None;
+    for (i, addr) in addresses.iter().enumerate() {
+        network.check()?;
+        if scheme == "wss" {
+            // Probe routing through the same generation-bound provider. A
+            // connected UDP socket checks the interface without sending data.
+            let any = if addr.is_ipv4() {
+                SocketAddr::from(([0; 4], 0))
+            } else {
+                SocketAddr::from(([0; 8], 0))
+            };
+            match network.udp(any) {
+                Ok(socket) if socket.connect(addr).is_ok() => {}
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(Error::Meeting);
+                }
+                _ => continue,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = if i + 1 == addresses.len() {
+            remaining
+        } else {
+            remaining.min(Duration::from_millis(1500))
+        };
+        match network.tcp(*addr, timeout) {
+            Ok(tcp) => {
+                connected = Some(tcp);
+                break;
+            }
+            Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::PermissionDenied => continue,
+            Err(_) => return Err(Error::Meeting),
+        }
+    }
+    network.check()?;
+    let tcp = connected.ok_or(Error::Meeting)?;
+    tcp.set_nodelay(true)?;
+    tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
+    Ok((tcp, scheme))
+}
+
+fn tls_config() -> Result<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| Error::Meeting)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tls)
+}
+
+pub(crate) mod data;
+/// Process-wide reactor used by the host and blocking native bindings.
+pub fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+    data::runtime()
+}
 pub struct Wire(WebSocket<MaybeTlsStream<TcpStream>>, Network);
 
 impl Wire {
@@ -204,44 +287,8 @@ impl Wire {
         initial_frame: &[u8],
         network: Network,
     ) -> Result<Self> {
-        validate_endpoint(endpoint)?;
-        let (addr, scheme) = if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-            (addr, "ws")
-        } else {
-            let addr = network
-                .resolve(endpoint, 443)
-                .map_err(|_| Error::Meeting)?
-                .into_iter()
-                // Select a single routable address in resolver order. A UDP
-                // connect checks the local route without sending any bytes.
-                .find(|addr| {
-                    let any = if addr.is_ipv4() {
-                        SocketAddr::from(([0; 4], 0))
-                    } else {
-                        SocketAddr::from(([0; 8], 0))
-                    };
-                    network
-                        .udp(any)
-                        .is_ok_and(|s| network.valid() && s.connect(addr).is_ok())
-                })
-                .ok_or(Error::Meeting)?;
-            (addr, "wss")
-        };
-        let tcp = network
-            .tcp(addr, Duration::from_secs(7))
-            .map_err(|_| Error::Meeting)?;
-        tcp.set_nodelay(true)?;
-        tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
-        tcp.set_read_timeout(Some(Duration::from_secs(8)))?;
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::Meeting)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let (tcp, scheme) = dial(endpoint, &network)?;
+        let tls = tls_config()?;
         let (ws, _) = tungstenite::client_tls_with_config(
             format!("{scheme}://{endpoint}{PATH}"),
             tcp,
@@ -294,22 +341,29 @@ impl Wire {
             .set_read_timeout(Some(Duration::from_millis(300)))?;
         let mut ping = Instant::now();
         while !stop.load(Ordering::Acquire) && Instant::now() < end {
-            if let Some(bytes) = self.read_data()? {
-                return if bytes == [2] {
-                    Ok(())
-                } else {
-                    Err(Error::Packet)
-                };
-            }
-            if ping.elapsed() >= Duration::from_secs(20) {
-                self.1.check()?;
-                self.0
-                    .send(Message::Ping(Default::default()))
-                    .map_err(|_| Error::Meeting)?;
-                ping = Instant::now();
+            if self.poll_match(&mut ping)? {
+                return Ok(());
             }
         }
         Err(Error::CodeExpired)
+    }
+
+    pub(crate) fn poll_match(&mut self, ping: &mut Instant) -> Result<bool> {
+        if let Some(bytes) = self.read_data()? {
+            return if bytes == [2] {
+                Ok(true)
+            } else {
+                Err(Error::Packet)
+            };
+        }
+        if ping.elapsed() >= Duration::from_secs(20) {
+            self.1.check()?;
+            self.0
+                .send(Message::Ping(Default::default()))
+                .map_err(|_| Error::Meeting)?;
+            *ping = Instant::now();
+        }
+        Ok(false)
     }
 
     pub fn read_data(&mut self) -> Result<Option<Vec<u8>>> {
@@ -347,20 +401,20 @@ impl Callback for MeetingUpgrade {
 
 /// Serve a local or self-hosted `/v1/meet` switch with the specified `Limits`.
 pub fn serve_with_limits(listener: TcpListener, limits: Limits, stop: &AtomicBool) -> Result<()> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let switch = Switch::new(limits)?;
-            tokio::select! {
-                result = switch.serve(listener, None, crate::Fence::default()) => result,
-                () = async {
-                    while !stop.load(Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                } => Ok(()),
-            }
-        })
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err(Error::State);
+    }
+    data::runtime()?.block_on(async {
+        let switch = Switch::new(limits)?;
+        tokio::select! {
+            result = switch.serve(listener, None, crate::Fence::default()) => result,
+            () = async {
+                while !stop.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => Ok(()),
+        }
+    })
 }
 
 /// LAN and managed listeners share registration, pairing, and limits.
@@ -370,8 +424,7 @@ pub fn serve(listener: TcpListener, stop: &AtomicBool) -> Result<()> {
 
 pub struct Server {
     address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<Result<()>>>,
+    task: tokio::task::JoinHandle<Result<()>>,
 }
 
 impl Server {
@@ -383,28 +436,42 @@ impl Server {
         limits.check()?;
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = thread::Builder::new()
-            .name("leynet-meet".into())
-            .spawn(move || serve_with_limits(listener, limits, &flag))?;
-        Ok(Self {
-            address,
-            stop,
-            thread: Some(thread),
-        })
+        let switch = Switch::new(limits)?;
+        let task = data::runtime()?
+            .spawn(async move { switch.serve(listener, None, crate::Fence::default()).await });
+        Ok(Self { address, task })
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+
+    /// Await the actual listener drop, including on the shared native runtime.
+    /// Aborting alone only schedules cancellation on a reactor worker.
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.task.abort();
+        match (&mut self.task).await {
+            Ok(result) => result,
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(_) => Err(Error::State),
+        }
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        self.task.abort();
+        // A profile may immediately bind the same listener after shutdown.
+        // Wait only outside the shared reactor.
+        if let Ok(rt) = data::runtime()
+            && tokio::runtime::Handle::try_current()
+                .ok()
+                .is_none_or(|h| h.id() != rt.handle().id())
+        {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !self.task.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }

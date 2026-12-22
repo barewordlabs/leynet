@@ -95,7 +95,7 @@ impl Store {
 
     pub async fn insert(&self, sealed: &[u8], enabled: bool) -> Result<()> {
         let changed = bounded(self.client.execute(
-            "INSERT INTO leynet.instances (cluster,role,sealed,enabled) VALUES ($1,$2,$3,$4)
+            "INSERT INTO leynet.instances (cluster,role,sealed,enabled,format_version) VALUES ($1,$2,$3,$4,1)
              ON CONFLICT (cluster,role) DO NOTHING",
             &[&self.cluster, &self.role, &sealed, &enabled],
         ))
@@ -108,22 +108,27 @@ impl Store {
 
     pub async fn load(&self) -> Result<State> {
         let row: Row = bounded(self.client.query_opt(
-            "SELECT epoch,revision,sealed,enabled FROM leynet.instances WHERE cluster=$1 AND role=$2",
+            "SELECT epoch,revision,sealed,enabled,format_version FROM leynet.instances WHERE cluster=$1 AND role=$2",
             &[&self.cluster, &self.role],
         ))
         .await?
         .ok_or(Failure::Missing)?;
-        Ok(State {
+        if row.try_get::<_, i16>(4).map_err(|_| Failure::Database)? != 1 {
+            return Err(Failure::Database);
+        }
+        let state = State {
             epoch: row.try_get(0).map_err(|_| Failure::Database)?,
             revision: row.try_get(1).map_err(|_| Failure::Database)?,
             sealed: row.try_get(2).map_err(|_| Failure::Database)?,
             enabled: row.try_get(3).map_err(|_| Failure::Database)?,
-        })
+        };
+        state.validate(self.role)?;
+        Ok(state)
     }
 
     pub async fn activate(&self, state: &State) -> Result<()> {
         let changed = bounded(self.client.execute(
-            "UPDATE leynet.instances SET enabled=true WHERE cluster=$1 AND role=$2 AND NOT enabled
+            "UPDATE leynet.instances SET enabled=true WHERE cluster=$1 AND role=$2 AND format_version=1 AND NOT enabled
              AND sealed=$3 AND epoch=0 AND revision=0",
             &[&self.cluster, &self.role, &state.sealed],
         ))
@@ -138,7 +143,7 @@ impl Store {
         let start = LeaseStart::now();
         let row = bounded(self.client.query_opt(
             "UPDATE leynet.instances SET epoch=epoch+1,expires=clock_timestamp()+interval '8 seconds'
-             WHERE cluster=$1 AND role=$2 AND epoch=$3 AND revision=$4 AND enabled
+             WHERE cluster=$1 AND role=$2 AND format_version=1 AND epoch=$3 AND revision=$4 AND enabled
              AND expires<=clock_timestamp() RETURNING epoch",
             &[&self.cluster, &self.role, &state.epoch, &state.revision],
         ))
@@ -161,7 +166,7 @@ impl Store {
         let start = LeaseStart::now();
         let changed = bounded(self.client.execute(
             "UPDATE leynet.instances SET expires=clock_timestamp()+interval '8 seconds'
-             WHERE cluster=$1 AND role=$2 AND epoch=$3 AND enabled AND expires>clock_timestamp()",
+             WHERE cluster=$1 AND role=$2 AND format_version=1 AND epoch=$3 AND enabled AND expires>clock_timestamp()",
             &[&self.cluster, &self.role, &grant.epoch],
         ))
         .await?;
@@ -174,7 +179,7 @@ impl Store {
     pub async fn save(&self, epoch: i64, revision: i64, sealed: &[u8]) -> Result<()> {
         let changed = bounded(self.client.execute(
             "UPDATE leynet.instances SET revision=revision+1,sealed=$5
-             WHERE cluster=$1 AND role=$2 AND epoch=$3 AND revision=$4 AND enabled AND expires>clock_timestamp()",
+             WHERE cluster=$1 AND role=$2 AND format_version=1 AND epoch=$3 AND revision=$4 AND enabled AND expires>clock_timestamp()",
             &[&self.cluster, &self.role, &epoch, &revision, &sealed],
         ))
         .await?;
@@ -187,7 +192,7 @@ impl Store {
     pub async fn release(&self, grant: &Grant) -> Result<()> {
         grant.fence.revoke();
         bounded(self.client.execute(
-            "UPDATE leynet.instances SET expires='-infinity' WHERE cluster=$1 AND role=$2 AND epoch=$3",
+            "UPDATE leynet.instances SET expires='-infinity' WHERE cluster=$1 AND role=$2 AND format_version=1 AND epoch=$3",
             &[&self.cluster, &self.role, &grant.epoch],
         ))
         .await?;
