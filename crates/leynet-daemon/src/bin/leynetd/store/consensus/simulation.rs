@@ -60,7 +60,7 @@ impl Lab {
                         self.fault = None;
                         self.nodes[event.to].disk.interrupt_snapshot();
                     }
-                    self.nodes[event.to].receive(event.payload, network::MEMBERSHIP)?;
+                    self.nodes[event.to].receive(event.payload)?;
                 }
             }
         }

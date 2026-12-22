@@ -29,6 +29,12 @@ enum Failure {
         "Invalid service configuration. Check the service role, paths, cluster, network name and ports."
     )]
     Config,
+    #[error("Invalid configuration file: {0}.")]
+    Parse(serde_json::Error),
+    #[error(
+        "The roster no longer fits this deployment's store. Remove members, or use standalone or PostgreSQL storage instead of Raft."
+    )]
+    Full,
     #[error("Use a private, non-symlink file or directory accessible only by the service account.")]
     Permissions,
     #[error(
@@ -51,11 +57,6 @@ enum Failure {
     #[cfg(feature = "raft")]
     #[error("Raft state or replication failed. Check the voter configuration and local state.")]
     Consensus,
-    #[cfg(feature = "raft")]
-    #[error(
-        "Membership changes are disabled until every voter upgrades and the cluster commits activation."
-    )]
-    Upgrade,
     #[error("The stored network could not be authenticated. Check the owner key and cluster.")]
     Seal,
     #[error("This cluster is missing or awaiting completion of an offline move.")]
@@ -130,8 +131,6 @@ enum Command {
     },
     /// Validate the configuration and stored state without taking the lease.
     Check,
-    /// Upgrade an offline standalone or Raft SAC record in one publication.
-    Migrate,
     /// Inspect or administer a running Raft service over its private endpoint.
     #[cfg(feature = "raft")]
     Raft {
@@ -242,7 +241,6 @@ async fn run() -> Result<()> {
             &input,
             Some((&previous_key_file, revision, confirm_fenced)),
         ),
-        Command::Migrate => store::Store::migrate(&cfg),
         Command::Check => supervisor::check(&cfg).await,
         Command::Init { name, meeting } => {
             identity::initialize(&cfg, &store::Store::connect(&cfg).await?, name, meeting).await

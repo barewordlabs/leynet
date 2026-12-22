@@ -175,12 +175,6 @@ impl Monitor {
                 "Whether this member knows a leader.",
                 u8::from(s.leader != 0)
             );
-            metric_line!(
-                "leynet_raft_membership_enabled",
-                "gauge",
-                "Whether this member has committed dynamic membership support.",
-                u8::from(s.membership_enabled)
-            );
             if s.id == s.leader {
                 for m in s.members {
                     if let Some(index) = m.matched {
@@ -512,21 +506,24 @@ impl Listeners {
     }
 }
 
-#[cfg(unix)]
-pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
-    let mut stream = UnixStream::connect(cfg.socket()?).await?;
-    stream
-        .write_all(&serde_json::to_vec(&cmd).map_err(|_| Failure::Config)?)
-        .await?;
-    stream.shutdown().await?;
+// Room for the status of a full roster.
+const REPLY: u64 = 64 * 1024 * 1024;
+
+async fn reply(stream: impl tokio::io::AsyncRead + Unpin) -> Result<Value> {
     let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65536));
     timeout(
         Duration::from_secs(31),
-        stream.take(65536).read_to_end(&mut bytes),
+        stream.take(REPLY + 1).read_to_end(&mut bytes),
     )
     .await
     .map_err(|_| Failure::Busy)??;
-    let response: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Inactive)?;
+    if bytes.len() as u64 > REPLY {
+        return Err(Failure::Full);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Failure::Inactive)
+}
+
+fn print(response: Value) -> Result<()> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &response).map_err(|_| Failure::Config)?;
     writeln!(stdout)?;
@@ -534,6 +531,16 @@ pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
         return Err(Failure::Refused);
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
+    let mut stream = UnixStream::connect(cfg.socket()?).await?;
+    stream
+        .write_all(&serde_json::to_vec(&cmd).map_err(|_| Failure::Config)?)
+        .await?;
+    stream.shutdown().await?;
+    print(reply(stream).await?)
 }
 
 #[cfg(not(unix))]
@@ -560,19 +567,5 @@ pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
         .write_all(protected_json(&envelope)?.as_slice())
         .await?;
     stream.shutdown().await?;
-    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65536));
-    timeout(
-        Duration::from_secs(31),
-        stream.take(65536).read_to_end(&mut bytes),
-    )
-    .await
-    .map_err(|_| Failure::Busy)??;
-    let response: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Inactive)?;
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer(&mut stdout, &response).map_err(|_| Failure::Config)?;
-    writeln!(stdout)?;
-    if response.get("error").is_some() {
-        return Err(Failure::Refused);
-    }
-    Ok(())
+    print(reply(stream).await?)
 }

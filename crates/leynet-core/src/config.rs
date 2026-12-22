@@ -229,12 +229,25 @@ pub struct MeshConfig {
     pub app_domain: [u8; 8],
     pub relay: bool,
     pub local_discovery: bool,
+    /// How long members may keep using the last published directory after they
+    /// lose a managed owner. The owner publishes this value to its members.
+    /// Zero requires a live owner. Longer windows keep members connected
+    /// through an outage, and delay a removal for members that cannot reach
+    /// the owner by at most the same time.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub offline_window: std::time::Duration,
 }
+
+/// Longest directory lifetime an owner can publish without renewal.
+pub const MAX_OFFLINE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
 impl MeshConfig {
     pub fn validate(&self) -> Result<()> {
         self.address_plan.validate()?;
         self.port_plan.validate()?;
+        if self.offline_window > MAX_OFFLINE_WINDOW {
+            return Err(Error::Configuration);
+        }
         Ok(())
     }
 }

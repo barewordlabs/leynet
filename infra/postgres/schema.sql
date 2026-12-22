@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS leynet.instances (
     sealed bytea NOT NULL,
     PRIMARY KEY (cluster, role),
     CHECK ((role = 'relay' AND length(sealed) = 0 AND revision = 0)
-        OR (role = 'owner' AND length(sealed) BETWEEN 104 AND 262248))
+        OR (role = 'owner' AND length(sealed) BETWEEN 104 AND 12583016))
 );
 REVOKE ALL ON leynet.instances FROM PUBLIC;
 ALTER TABLE leynet.instances ENABLE ROW LEVEL SECURITY;

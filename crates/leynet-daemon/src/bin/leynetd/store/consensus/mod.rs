@@ -179,7 +179,7 @@ pub async fn start(cfg: &Config, r: &Raft) -> Result<Client> {
         domain,
     });
     let listener = TcpListener::bind(address).await?;
-    if disk.log()?.id == 0 || disk.log()?.format_version == 0 {
+    if disk.log()?.id == 0 {
         disk.journal.as_mut().ok_or(Failure::Consensus)?.id = r.id;
         disk.publish(state)?;
     }
@@ -206,8 +206,6 @@ pub async fn start(cfg: &Config, r: &Raft) -> Result<Client> {
 }
 
 struct Node {
-    // Only authenticated responses in this leadership term count.
-    capable: std::collections::BTreeSet<u64>,
     export_slot: Arc<tokio::sync::Semaphore>,
     pending: Option<admin::Pending>,
     raw: RawNode<MemStorage>,
@@ -236,7 +234,6 @@ impl Node {
         };
         let raw = RawNode::new(&params, mem, &slog::Logger::root(slog::Discard, slog::o!()))?;
         Ok(Self {
-            capable: Default::default(),
             export_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             raw,
             disk,
@@ -268,7 +265,7 @@ impl Node {
         Ok(())
     }
 
-    fn receive(&mut self, msg: raft::eraftpb::Message, features: u32) -> Result<()> {
+    fn receive(&mut self, msg: raft::eraftpb::Message) -> Result<()> {
         let book = self.disk.log()?.members();
         if !book.nodes.contains_key(&msg.from) {
             // Ignore removed voters and delayed responses. A newer leader can
@@ -280,34 +277,7 @@ impl Node {
                 return Ok(());
             }
         }
-        let from = msg.from;
-        let response = msg.get_msg_type() == raft::eraftpb::MessageType::MsgHeartbeatResponse
-            && msg.term == self.raw.raft.term;
         self.raw.step(msg)?;
-        if response
-            && self.raw.raft.state == StateRole::Leader
-            && self.disk.log()?.membership.is_none()
-        {
-            if features & network::MEMBERSHIP != 0 {
-                self.capable.insert(from);
-            } else {
-                self.capable.remove(&from);
-            }
-            let r = &self.raw.raft;
-            if r.lead_transferee.is_none()
-                && r.apply_to_current_term()
-                && r.raft_log.last_index() == self.disk.log()?.commit
-                && book.nodes.keys().all(|id| {
-                    *id == r.id
-                        || (self.capable.contains(id)
-                            && r.prs()
-                                .get(*id)
-                                .is_some_and(|p| p.matched == r.raft_log.last_index()))
-                })
-            {
-                self.raw.propose(journal::ACTIVATE.to_vec(), vec![])?;
-            }
-        }
         Ok(())
     }
 
@@ -415,7 +385,6 @@ impl Node {
             if self.raw.raft.state != StateRole::Leader
                 || self.leader.is_none_or(|(t, _)| t != term)
             {
-                self.capable.clear();
                 self.leader = (self.raw.raft.state == StateRole::Leader).then_some((term, now));
                 if let Some(pending) = self.pending.take() {
                     let _ = pending.reply.send(Err(Failure::Fenced));
@@ -511,11 +480,11 @@ impl Node {
                     self.io.spawn(self.network.clone().incoming(stream));
                 }
                 Some(event)=self.io.join_next()=>match event.map_err(|_|Failure::Consensus)?{
-                    Event::Incoming(msg,route,features)=>{
+                    Event::Incoming(msg,route)=>{
                         if msg.from > book.last_id && msg.term >= self.raw.raft.term {
                             reply_route = route.map(|addr| (msg.from, addr));
                         }
-                        self.receive(*msg,features)?;
+                        self.receive(*msg)?;
                     },
                     Event::Sent{to,snapshot,ok}=>self.sent(to,snapshot,ok),
                     Event::Rejected=>(),

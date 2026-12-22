@@ -160,7 +160,7 @@ async fn endpoint(peer: Peer, seconds: u64, send: bool) -> Result<()> {
         serde_json::json!({
             "sender":send,"seconds":elapsed,"messages":count,"verified_bytes":count*MAX_MESSAGE as u64,
             "mib_per_second":count as f64/16.0/elapsed,"p99_echo_ms":p99,
-            "revision":stats.channel_revision,"retransmitted_frames":stats.retransmitted_frames,
+            "retransmitted_frames":stats.retransmitted_frames,
             "relayed":relayed,"reconnects":stats.reconnects,"confirmed_messages":count
         })
     );

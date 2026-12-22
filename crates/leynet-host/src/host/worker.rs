@@ -7,7 +7,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use leynet_core::channel::{
     AppScope,
@@ -15,7 +15,8 @@ use leynet_core::channel::{
 };
 use leynet_core::identity::{Id, KeyHandle};
 use leynet_core::mesh::{
-    Access, Action, ChannelRoute, Contact, DATAGRAM, Datagram, Layer, Mesh, Status, contact_id,
+    Access, Action, ChannelRoute, Contact, DATAGRAM, Datagram, DirectoryState, Layer, Mesh, Status,
+    contact_id,
 };
 #[cfg(feature = "psk-gateway")]
 use leynet_core::psk_rpc;
@@ -31,6 +32,7 @@ use crate::platform::PacketDevice;
 use crate::platform::ServiceTransport;
 
 const INTERVAL: Duration = Duration::from_millis(200);
+const BATCH: usize = 64;
 const MAX_QUEUE: usize = 64;
 const MAX_CHANNEL_INBOXES: usize = 128;
 const MAX_PEER_INBOXES: usize = 32;
@@ -56,6 +58,7 @@ pub struct ChannelHandle {
     path_revision: u64,
     rx: mpsc::Receiver<ChannelInbound>,
     pub(crate) signal: Arc<tokio::sync::Notify>,
+    moved: Arc<AtomicBool>,
     core: std::sync::Weak<Mutex<Core>>,
 }
 
@@ -63,6 +66,10 @@ struct ChannelInbox {
     revision: u64,
     tx: mpsc::SyncSender<ChannelInbound>,
     owner: Option<Arc<tokio::sync::Notify>>,
+    // The route to this peer changed without ending the session.
+    moved: Arc<AtomicBool>,
+    // A path reset was already announced to this consumer.
+    fenced: bool,
     temporary: bool,
 }
 
@@ -96,6 +103,11 @@ impl ChannelHandle {
             return Err(Error::Denied);
         }
         Ok(core.node.peer_path_revision(self.peer) == Some(self.path_revision))
+    }
+
+    /// Whether the route changed since the last call.
+    pub(crate) fn take_moved(&self) -> bool {
+        self.moved.swap(false, Ordering::AcqRel)
     }
 
     pub fn local_id(&self) -> Id {
@@ -601,6 +613,10 @@ impl Core {
         } else {
             self.node.reset_peer_path_at(id, self.now());
         }
+        self.announce_fences();
+    }
+    // Peers can also end their own sessions, so every tick looks again.
+    fn announce_fences(&mut self) {
         let Core {
             node,
             #[cfg(feature = "psk-gateway")]
@@ -610,23 +626,44 @@ impl Core {
         } = self;
         #[cfg(feature = "psk-gateway")]
         waiting.retain(|p| node.peer_path_revision(p.peer) == Some(p.revision));
-        for (&(peer, _, _), inbox) in channel_inboxes.iter() {
+        for (&(peer, _, _), inbox) in channel_inboxes.iter_mut() {
             let current_rev = node.peer_path_revision(peer);
-            if current_rev != Some(inbox.revision) {
-                inbox.push(ChannelInbound::PathReset {
+            if current_rev != Some(inbox.revision) && !inbox.fenced {
+                inbox.fenced = inbox.push(ChannelInbound::PathReset {
                     new_revision: current_rev,
                 });
             }
+        }
+    }
+    // Repair at once over a new route. Raw consumers keep their own timers.
+    fn announce_route(&self, peer: Option<Id>) {
+        for (&(id, _, route), inbox) in &self.channel_inboxes {
+            if route.is_some()
+                && peer.is_none_or(|peer| peer == id)
+                && let Some(signal) = &inbox.owner
+            {
+                inbox.moved.store(true, Ordering::Release);
+                signal.notify_one();
+            }
+        }
+    }
+    fn farewell(&mut self) {
+        let now = self.now();
+        for datagram in self.node.farewell(now) {
+            let _ = self.send(datagram);
         }
     }
     fn register(
         &mut self,
         peer: Id,
         scope: AppScope,
-        route: Option<Route>,
+        // With the number of frames to hold for a slow consumer.
+        route: Option<(Route, usize)>,
         owner: Option<Arc<tokio::sync::Notify>>,
-    ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
+    ) -> Result<(u64, mpsc::Receiver<ChannelInbound>, Arc<AtomicBool>)> {
         self.check_scope(scope)?;
+        let depth = route.map_or(CHANNEL_INBOX_CAP, |(_, depth)| depth);
+        let route = route.map(|(route, _)| route);
         let revision = self
             .node
             .peer_path_revision(peer)
@@ -662,17 +699,20 @@ impl Core {
         if owner.is_some() {
             self.node.grant_app_scope(peer, scope)?;
         }
-        let (tx, rx) = mpsc::sync_channel(CHANNEL_INBOX_CAP);
+        let (tx, rx) = mpsc::sync_channel(depth);
+        let moved = Arc::new(AtomicBool::new(false));
         self.channel_inboxes.insert(
             key,
             ChannelInbox {
                 revision,
                 tx,
                 owner,
+                moved: moved.clone(),
+                fenced: false,
                 temporary,
             },
         );
-        Ok((revision, rx))
+        Ok((revision, rx, moved))
     }
 
     fn new(
@@ -1140,13 +1180,22 @@ impl Worker {
         let handle = runtime.spawn(async move {
             let mut due = Instant::now();
             let mut buffer = [0u8; DATAGRAM + 1];
+            // Handle everything that already arrived under one lock. Resets stay
+            // ordered with the packets around them.
+            let mut batch: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(BATCH);
+            let mut held = None;
+            let mut alone = false;
+            let (mut ticked, mut wall) = (Instant::now(), SystemTime::now());
             while !cancel.load(Ordering::Acquire) {
-                let received = if let Some(inbox) = &mut inbox {
+                if let Some(inbox) = &mut inbox {
                     let timeout = Duration::from_millis(if interface_enabled { 5 } else { 25 });
-                    let event = match tokio::time::timeout(timeout, inbox.recv()).await {
-                        Ok(Some(event)) => Ok(event),
-                        Ok(None) => break,
-                        Err(_) => Err(()),
+                    let event = match held.take() {
+                        Some(event) => Ok(event),
+                        None => match tokio::time::timeout(timeout, inbox.recv()).await {
+                            Ok(Some(event)) => Ok(event),
+                            Ok(None) => break,
+                            Err(_) => Err(()),
+                        },
                     };
                     match event {
                         Ok(Event::Reset(id)) => {
@@ -1168,6 +1217,13 @@ impl Worker {
                             due = Instant::now();
                             continue;
                         }
+                        Ok(Event::Paired(id)) => {
+                            let Ok(core) = thread_core.lock() else {
+                                break;
+                            };
+                            core.announce_route(Some(id));
+                            continue;
+                        }
                         Ok(Event::Addresses(hints)) => {
                             let Ok(mut core) = thread_core.lock() else {
                                 break;
@@ -1177,24 +1233,51 @@ impl Worker {
                             due = Instant::now();
                             continue;
                         }
-                        Ok(Event::Direct(from, data)) if data.len() <= DATAGRAM => {
-                            buffer[..data.len()].copy_from_slice(&data);
-                            Ok((data.len(), from))
+                        Ok(event) => {
+                            let mut next = Some(event);
+                            while let Some(event) = next.take() {
+                                match event {
+                                    Event::Direct(from, data) => batch.push((data, from)),
+                                    Event::Packet(data) => batch.push((data.into(), switch_marker)),
+                                    other => {
+                                        held = Some(other);
+                                        break;
+                                    }
+                                }
+                                if batch.len() < BATCH {
+                                    next = inbox.try_recv().ok();
+                                }
+                            }
                         }
-                        Ok(Event::Packet(data)) if data.len() <= buffer.len() => {
-                            buffer[..data.len()].copy_from_slice(&data);
-                            Ok((data.len(), switch_marker))
-                        }
-                        Ok(_) => continue,
-                        Err(()) => Err(std::io::ErrorKind::TimedOut.into()),
+                        Err(()) => {}
                     }
                 } else if let Some(io) = &io {
-                    tokio::time::timeout(interval, io.recv_from(&mut buffer))
-                        .await
-                        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+                    match tokio::time::timeout(interval, io.recv_from(&mut buffer)).await {
+                        Ok(Ok((n, from))) => {
+                            batch.push((buffer[..n].to_vec(), from));
+                            while batch.len() < BATCH
+                                && let Ok((n, from)) = io.try_recv_from(&mut buffer)
+                            {
+                                batch.push((buffer[..n].to_vec(), from));
+                            }
+                        }
+                        Ok(Err(e))
+                            if !matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
                 } else {
                     break;
-                };
+                }
                 let Ok(mut core) = thread_core.lock() else {
                     break;
                 };
@@ -1225,25 +1308,14 @@ impl Worker {
                 if now >= due {
                     core.probe_routes(now);
                 }
-                match received {
-                    Ok((n, from)) => {
-                        #[cfg(feature = "psk-gateway")]
-                        let res = core.receive(from, &buffer[..n], &mut gateway, now);
-                        #[cfg(not(feature = "psk-gateway"))]
-                        let res = core.receive(from, &buffer[..n], now);
-                        if res.is_err() {
-                            core.errors = core.errors.saturating_add(1);
-                        }
+                for (data, from) in batch.drain(..) {
+                    #[cfg(feature = "psk-gateway")]
+                    let res = core.receive(from, &data, &mut gateway, now);
+                    #[cfg(not(feature = "psk-gateway"))]
+                    let res = core.receive(from, &data, now);
+                    if res.is_err() {
+                        core.errors = core.errors.saturating_add(1);
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::ConnectionRefused
-                        ) => {}
-                    Err(_) => break,
                 }
                 #[cfg(feature = "psk-gateway")]
                 {
@@ -1256,8 +1328,29 @@ impl Worker {
                     }
                 }
                 if now >= due {
+                    // Monotonic clocks stop while the system sleeps.
+                    let slept = wall
+                        .elapsed()
+                        .unwrap_or_default()
+                        .saturating_sub(ticked.elapsed());
+                    (ticked, wall) = (Instant::now(), SystemTime::now());
+                    if slept > Duration::from_secs(5) {
+                        core.node.age_directory(slept, now);
+                    }
+                    let Core { node, channels, .. } = &mut *core;
+                    if let Some(channels) = channels {
+                        let _ = channels.meet(node, now);
+                    }
                     for datagram in core.node.tick(now) {
                         let _ = core.send(datagram);
+                    }
+                    core.announce_fences();
+                    let away = matches!(
+                        core.node.directory_state(now),
+                        DirectoryState::Offline { .. }
+                    );
+                    if std::mem::replace(&mut alone, away) != away {
+                        core.announce_route(None);
                     }
                     due = now + INTERVAL;
                 }
@@ -1288,6 +1381,13 @@ impl Worker {
             options,
             interface,
         })
+    }
+
+    /// Announce a deliberate stop to every connected peer.
+    pub(super) fn farewell(&self) {
+        if let Ok(mut core) = self.core() {
+            core.farewell();
+        }
     }
 
     pub(super) fn drain(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
@@ -1422,6 +1522,24 @@ impl Worker {
             Self::apply_transport(&core, peer);
         }
         Ok((peers, core.node.forwarded, core.errors))
+    }
+
+    pub fn directory(&self) -> Result<(DirectoryState, Option<Vec<u8>>)> {
+        let core = self.core()?;
+        let now = core.now();
+        Ok((
+            core.node.directory_state(now),
+            core.node.directory_snapshot(now),
+        ))
+    }
+
+    pub fn directory_window(&self) -> Result<Duration> {
+        Ok(self.core()?.node.directory_window())
+    }
+
+    pub fn directory_state(&self) -> Result<DirectoryState> {
+        let core = self.core()?;
+        Ok(core.node.directory_state(core.now()))
     }
 
     pub fn nearby(&self, peer: Id, address: Option<SocketAddr>) -> Result<()> {
@@ -1597,19 +1715,20 @@ impl Worker {
         local_id: Id,
         peer: Id,
         scope: AppScope,
-        route: Option<Route>,
+        route: Option<(Route, usize)>,
     ) -> Result<ChannelHandle> {
         let signal = Arc::new(tokio::sync::Notify::new());
-        let (path_revision, rx) =
+        let (path_revision, rx, moved) =
             self.core()?
                 .register(peer, scope, route, Some(signal.clone()))?;
         Ok(ChannelHandle {
             local_id,
             peer,
             scope,
-            route,
+            route: route.map(|(route, _)| route),
             path_revision,
             signal,
+            moved,
             rx,
             core: Arc::downgrade(&self.core),
         })
@@ -1620,7 +1739,8 @@ impl Worker {
         peer: Id,
         scope: AppScope,
     ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
-        self.core()?.register(peer, scope, None, None)
+        let (revision, rx, _) = self.core()?.register(peer, scope, None, None)?;
+        Ok((revision, rx))
     }
     #[cfg(feature = "simulation")]
     pub(super) fn reset(&self, id: Id) -> Result<()> {
@@ -1659,6 +1779,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.farewell();
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.task.take() {
             handle.abort();

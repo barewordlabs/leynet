@@ -132,9 +132,11 @@ pub(super) unsafe fn construct(
     };
     unsafe {
         let namespace = read_c_str(ns)?;
+        let config = parse_host_config(config_json, Some(namespace))?;
         let mut b = builder
             .profile(budget)
-            .config(parse_host_config(config_json, Some(namespace))?)
+            .offline_window(config.offline_window)
+            .config(config)
             .namespace(namespace);
         if !meeting.is_null() {
             b = b.meeting(read_c_str(meeting)?);

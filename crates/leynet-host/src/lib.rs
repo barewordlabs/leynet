@@ -46,7 +46,7 @@ pub use application::{
     PayloadStore, Peer, PendingApproval, Policy, Pressure, Priority, Publication, Recovery,
     Reliable, ResourceBudget, Scheduler, Storage, TrustRequest, Trustees, Unreliable,
 };
-pub use messages::{ChannelState, ChannelStats, MAX_MESSAGE, Message, MessageChannel};
+pub use messages::{ChannelState, ChannelStats, MAX_MESSAGE, Message, MessageChannel, Receipt};
 pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener};
 pub use transfer::{TransferControl, TransferJob, TransferProgress, TransferReceipt};
 pub mod fence;
@@ -63,8 +63,9 @@ pub use fence::{Fence, LeaseStart};
 #[cfg(feature = "psk-gateway")]
 pub use host::direct_psk_exchange;
 pub use host::{
-    CarrierBytes, ChannelHandle, ChannelInbound, DatagramCarrier, Host, HostConfig, HostPolicy,
-    ManagedRole, Options, Snapshot,
+    CarrierBytes, ChannelHandle, ChannelInbound, DEFAULT_OFFLINE_WINDOW, DIRECTORY_BYTES,
+    DatagramCarrier, DirectoryStatus, Host, HostConfig, HostPolicy, ManagedRole, Options,
+    SavedDirectory, Snapshot,
 };
 pub use invite::{DEFAULT_INVITE_TTL, Invitation, InviteSpec, Pairing, claim_invite};
 #[cfg(feature = "psk-gateway")]
@@ -77,7 +78,7 @@ pub use platform::TunPacketDevice;
 pub use platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
 pub use platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
-pub use profiles::{Group, PROFILE_BYTES, Profiles, STORE_BYTES, lock_profiles};
+pub use profiles::{Group, PROFILE_BYTES, Profiles, RESIDENT_BYTES, STORE_BYTES, lock_profiles};
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];

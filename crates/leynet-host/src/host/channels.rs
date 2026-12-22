@@ -19,7 +19,7 @@ use tungstenite::Message;
 use zeroize::Zeroizing;
 
 use leynet_core::identity::{Id, KeyHandle};
-use leynet_core::mesh::{Contact, contact_id, packet_addressed_to, packet_destination};
+use leynet_core::mesh::{Contact, Mesh, contact_id, packet_addressed_to, packet_destination};
 use leynet_core::{Error, Result};
 
 use crate::Fence;
@@ -41,8 +41,15 @@ pub(super) struct Channels {
     pub(super) stop: Arc<AtomicBool>,
     pub(super) direct_task: Option<tokio::task::JoinHandle<()>>,
     outgoing: BTreeMap<Id, Channel>,
+    // Legs to other members while the owner relay is away, with the last time
+    // the mesh asked for each. They linger so a flapping owner costs nothing.
+    rooms: BTreeMap<Id, (Channel, Instant)>,
     relay_budget: u32,
 }
+
+// Packets waiting for one relay leg. About 90 ms at the default relay budget.
+const LEG: usize = 256;
+const ROOM_LINGER: Duration = Duration::from_secs(30);
 
 pub(super) enum Traffic {
     Control,
@@ -57,10 +64,10 @@ impl Traffic {
     fn reserve(&self) -> usize {
         match self {
             Self::Control => 0,
-            Self::Protocol => 4,
-            Self::Scope(crate::Priority::Interactive) => 8,
-            Self::Scope(crate::Priority::Normal) | Self::Ip(_) => 16,
-            Self::Scope(crate::Priority::Background) => 24,
+            Self::Protocol => 8,
+            Self::Scope(crate::Priority::Interactive) => 16,
+            Self::Scope(crate::Priority::Normal) | Self::Ip(_) => 48,
+            Self::Scope(crate::Priority::Background) => 80,
         }
     }
     fn enqueue(self, queue: &queue::Sender<Outgoing>, packet: Vec<u8>) -> Result<()> {
@@ -100,6 +107,9 @@ impl Drop for Channel {
 struct Leg {
     local: Id,
     peer: Id,
+    // A pinned first hop fences its path on every reconnect. A member room
+    // only replaces the relay under a pair that keeps its own session.
+    fenced: bool,
     online: Arc<AtomicBool>,
     fence: Fence,
     network: Network,
@@ -150,8 +160,15 @@ impl Leg {
         if !self.valid() {
             return Err(Error::State);
         }
+        let event = if self.fenced {
+            Event::Reset(self.peer)
+        } else if self.online.load(Ordering::Acquire) {
+            Event::Paired(self.peer)
+        } else {
+            return Ok(());
+        };
         self.to_host
-            .send(Event::Reset(self.peer))
+            .send(event)
             .await
             .map_err(|_| Error::Unavailable)
     }
@@ -232,6 +249,8 @@ impl Leg {
 
 pub(super) enum Event {
     Reset(Id),
+    /// A member room opened under a session that keeps its state.
+    Paired(Id),
     Direct(SocketAddr, Vec<u8>),
     Addresses([u8; 12]),
     Packet(tungstenite::Bytes),
@@ -247,12 +266,14 @@ impl Channels {
         config: &HostConfig,
         fence: Fence,
     ) -> Result<(Self, Inbox)> {
-        let (tx, rx) = queue::channel(128);
+        // Shared by every leg and the direct socket. An overflow is packet loss.
+        let (tx, rx) = queue::channel(1024);
         let mut channels = Self {
             fence,
             stop: Arc::new(AtomicBool::new(false)),
             direct_task: None,
             outgoing: BTreeMap::new(),
+            rooms: BTreeMap::new(),
             relay_budget: config.relay_bytes_per_second,
             tx,
             meeting: meeting.to_owned(),
@@ -284,27 +305,68 @@ impl Channels {
                 continue;
             }
             let label = Zeroizing::new(id.channel_room(&contact.card, self.app_domain)?);
-            let (send, receive) = queue::channel(64);
-            let online = Arc::new(AtomicBool::new(false));
-            let leg = Leg {
-                local: id.id,
-                peer,
-                online: online.clone(),
-                receive,
-                relay_budget: self.relay_budget,
-                fence: self.fence.clone(),
-                network: self.network.clone(),
-                policy: self.policy,
-                scope_closed: self.scope_closed.clone(),
-                relay_tx: self.relay_tx.clone(),
-                to_host: self.tx.clone(),
-            };
-            let task = runtime.spawn(leg.run(self.meeting.clone(), self.app_domain, label));
-            added.insert(peer, Channel { send, online, task });
+            added.insert(peer, self.leg(id.id, peer, label, true, runtime));
         }
         self.outgoing.retain(|peer, _| keep.contains(peer));
         self.outgoing.append(&mut added);
         Ok(())
+    }
+
+    fn leg(
+        &self,
+        local: Id,
+        peer: Id,
+        label: Zeroizing<[u8; 32]>,
+        fenced: bool,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Channel {
+        let (send, receive) = queue::channel(LEG);
+        let online = Arc::new(AtomicBool::new(false));
+        let leg = Leg {
+            local,
+            peer,
+            fenced,
+            online: online.clone(),
+            receive,
+            relay_budget: self.relay_budget,
+            fence: self.fence.clone(),
+            network: self.network.clone(),
+            policy: self.policy,
+            scope_closed: self.scope_closed.clone(),
+            relay_tx: self.relay_tx.clone(),
+            to_host: self.tx.clone(),
+        };
+        let task = runtime.spawn(leg.run(self.meeting.clone(), self.app_domain, label));
+        Channel { send, online, task }
+    }
+
+    /// Hold a room for each listed member. Drop the others after a linger, or
+    /// at once when the directory no longer contains them.
+    pub fn meet(&mut self, node: &Mesh, now: Instant) -> Result<()> {
+        let wanted = node.meeting_peers(now);
+        if wanted.is_empty() && self.rooms.is_empty() {
+            return Ok(());
+        }
+        let runtime = data::runtime()?;
+        for peer in wanted {
+            if let Some((_, used)) = self.rooms.get_mut(&peer) {
+                *used = now;
+            } else if !self.outgoing.contains_key(&peer) && self.policy == HostPolicy::Standard {
+                let leg = self.leg(node.id(), peer, node.meeting_room(peer)?, false, runtime);
+                self.rooms.insert(peer, (leg, now));
+            }
+        }
+        self.rooms.retain(|peer, (_, used)| {
+            node.peer_path_revision(*peer).is_some()
+                && now.saturating_duration_since(*used) < ROOM_LINGER
+        });
+        Ok(())
+    }
+
+    fn channel(&self, id: Id) -> Option<&Channel> {
+        self.outgoing
+            .get(&id)
+            .or_else(|| self.rooms.get(&id).map(|(leg, _)| leg))
     }
 
     // Each WebSocket send finishes its flush before the next queue item.
@@ -320,7 +382,7 @@ impl Channels {
         &self,
         id: Id,
     ) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
-        let leg = self.outgoing.get(&id)?;
+        let leg = self.channel(id)?;
         leg.online
             .load(Ordering::Acquire)
             .then(|| Self::flush(leg.send.clone()))
@@ -330,6 +392,7 @@ impl Channels {
         let queues = futures_util::future::join_all(
             self.outgoing
                 .values()
+                .chain(self.rooms.values().map(|(leg, _)| leg))
                 .filter(|leg| leg.online.load(Ordering::Acquire))
                 .map(|leg| Self::flush(leg.send.clone())),
         );
@@ -343,7 +406,8 @@ impl Channels {
             return Err(Error::Denied);
         }
         let id = packet_destination(&bytes)?;
-        let channel = self.outgoing.get(&id).ok_or(Error::Denied)?;
+        // The peer's room may still be opening. That is loss, not a refusal.
+        let channel = self.channel(id).ok_or(Error::NoRoute)?;
         if !channel.online.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
@@ -366,17 +430,17 @@ mod tests {
     #[test]
     fn continuity_relay_reserves_control_and_ack_slots_without_reordering() -> Result<()> {
         use crate::Priority::*;
-        let (tx, mut rx) = queue::channel(64);
-        let mut sent = 0u8;
+        let (tx, mut rx) = queue::channel(LEG);
+        let mut sent = 0;
         for (class, limit) in [
-            (Some(Background), 40),
-            (Some(Normal), 48),
-            (Some(Interactive), 56),
-            (None, 60),
+            (Some(Background), LEG - 80),
+            (Some(Normal), LEG - 48),
+            (Some(Interactive), LEG - 16),
+            (None, LEG - 8),
         ] {
             let traffic = || class.map_or(Traffic::Protocol, Traffic::Scope);
             while sent < limit {
-                traffic().enqueue(&tx, vec![sent])?;
+                traffic().enqueue(&tx, vec![sent as u8])?;
                 sent += 1;
             }
             assert!(matches!(
@@ -384,15 +448,15 @@ mod tests {
                 Err(Error::Capacity)
             ));
         }
-        for n in sent..64 {
-            Traffic::Control.enqueue(&tx, vec![n])?;
+        for n in sent..LEG {
+            Traffic::Control.enqueue(&tx, vec![n as u8])?;
         }
         assert!(matches!(
             Traffic::Control.enqueue(&tx, vec![]),
             Err(Error::Capacity)
         ));
-        for n in 0..64 {
-            assert!(matches!(rx.try_recv(),Ok(Outgoing::Data(v,_)) if v==[n]));
+        for n in 0..LEG {
+            assert!(matches!(rx.try_recv(),Ok(Outgoing::Data(v,_)) if v==[n as u8]));
         }
         assert!(!Traffic::Protocol.permitted(HostPolicy::Standard, &AtomicBool::new(true)));
         Ok(())

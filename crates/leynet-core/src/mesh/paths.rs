@@ -7,7 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use super::{Action, Datagram, Link, Mesh};
+use super::{Action, Datagram, Mesh};
 use crate::config::AddressPlan;
 use crate::identity::Id;
 use crate::{Error, Result};
@@ -62,7 +62,7 @@ impl Mesh {
                 .wrapping_add(1)
                 .to_be_bytes();
             for entry in self.peers.values_mut() {
-                entry.shortcut = Some(Box::new(Link::managed_path()));
+                entry.renew_shortcut();
                 entry.learned = None;
                 entry.candidate = None;
             }
@@ -84,7 +84,7 @@ impl Mesh {
             let Some(entry) = self.peers.get_mut(&id) else {
                 continue;
             };
-            if !entry.link.live(now) || !entry.link.permits(self.require_negotiation, PATHS, now) {
+            if !entry.link.live(now) || !entry.link.permits(PATHS, now) {
                 continue;
             }
             let mut payload = [PATHS; 21];
@@ -98,17 +98,31 @@ impl Mesh {
         }
     }
 
-    pub(super) fn learn_hints(&mut self, from: Id, bytes: &[u8], now: Instant) -> Result<Action> {
+    pub(super) fn learn_hints(
+        &mut self,
+        from: Id,
+        bytes: &[u8],
+        order: ([u8; 8], u64),
+        now: Instant,
+    ) -> Result<Action> {
         let (epoch, bytes) = bytes.split_first_chunk::<8>().ok_or(Error::Packet)?;
         let hints: &[u8; 12] = bytes.try_into().map_err(|_| Error::Packet)?;
         let candidate_addr = choose(&self.config.address_plan, &self.hints, hints);
         let entry = self.peers.get_mut(&from).ok_or(Error::Denied)?;
+        // Hints overtaken by newer ones are stale. Other traffic is unrelated.
+        if entry
+            .hinted
+            .is_some_and(|(session, last)| session == order.0 && order.1 <= last)
+        {
+            return Err(Error::Denied);
+        }
+        entry.hinted = Some(order);
         if entry
             .remote_epoch
             .replace(*epoch)
             .is_some_and(|old| old != *epoch)
         {
-            entry.shortcut = Some(Box::new(Link::managed_path()));
+            entry.renew_shortcut();
             entry.learned = None;
             self.next_hints = None;
         }

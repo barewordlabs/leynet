@@ -79,6 +79,32 @@ impl KeyHandle {
         }
     }
 
+    /// Key that authenticates handshake frames between this pair. Both ends
+    /// derive it from their static agreement. It never protects payloads.
+    pub(crate) fn hello_key(&self, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+        let shared = match self.key.as_ref() {
+            Key::Local(id) => {
+                let agreed =
+                    StaticSecret::from(*id.secret_bytes()).diffie_hellman(&PublicKey::from(*peer));
+                if !agreed.was_contributory() {
+                    return Err(Error::Authentication);
+                }
+                Zeroizing::new(agreed.to_bytes())
+            }
+            Key::External(slot) => agreement(slot.as_ref(), &self.public, peer)?,
+        };
+        let (a, b) = if self.public < *peer {
+            (&self.public, peer)
+        } else {
+            (peer, &self.public)
+        };
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(HELLO_SALT), shared.as_ref())
+            .expand_multi_info(&[a, b], key.as_mut())
+            .map_err(|_| Error::State)?;
+        Ok(key)
+    }
+
     pub(crate) fn handshake(&self) -> Result<Builder<'_>> {
         let params = "Noise_KK_25519_ChaChaPoly_SHA256".parse()?;
         Ok(match self.key.as_ref() {

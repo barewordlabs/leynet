@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::{Access, Action, Contact, DirectCheck, Layer, Mesh};
 use crate::config::{AddressPlan, Ipv4Cidr, MeshConfig, PortPlan};
-use crate::identity::Identity;
+use crate::identity::{Id, Identity, card_id};
 
 #[test]
 fn delayed_packets_deliver_once_without_rewinding_address_or_service_permission() {
@@ -237,10 +237,14 @@ fn exercise_paths(direct_only: bool) {
         expanded.extend_from_slice(&[23; 32]);
         assert!(
             member
-                .roster(owner.id(), &expanded, Instant::now())
+                .roster(owner.id(), &expanded, Duration::ZERO, Instant::now())
                 .is_err()
         );
-        assert!(member.roster(owner.id(), &[0], Instant::now()).is_err());
+        assert!(
+            member
+                .roster(owner.id(), &[0], Duration::ZERO, Instant::now())
+                .is_err()
+        );
         assert_eq!(member.status(Instant::now()).len(), 1);
     }
     owner.set_udp_hints([192, 168, 1, 9, 32, 0, 11, 12, 13, 14, 42, 0]);
@@ -248,7 +252,8 @@ fn exercise_paths(direct_only: bool) {
     let start = Instant::now();
     let owner_wan: SocketAddr = ([11, 12, 13, 14], 42 * 256).into();
     let member_wan: SocketAddr = ([21, 22, 23, 24], 52 * 256).into();
-    let delayed = std::cell::RefCell::new(Vec::new());
+    // One reply may cross a session change. More would mean a stuck session.
+    let late = std::cell::Cell::new(0);
     let traffic = |sender: &mut Mesh,
                    receiver: &mut Mesh,
                    src: SocketAddr,
@@ -256,16 +261,7 @@ fn exercise_paths(direct_only: bool) {
                    when: Instant,
                    udp: bool,
                    relay: bool| {
-        let mut direct_sent = false;
         for packet in sender.tick(when) {
-            if packet.0 != marker && udp && !direct_only && when < start + Duration::from_secs(20) {
-                // A separate OFFER follows the heartbeat on this tick.
-                if direct_sent {
-                    delayed.borrow_mut().push((src, packet.1));
-                    continue;
-                }
-                direct_sent = true;
-            }
             let (from, to) = if packet.0 == marker {
                 if !relay {
                     continue;
@@ -279,8 +275,12 @@ fn exercise_paths(direct_only: bool) {
                 (src, dest)
             };
             if let Ok(Action::Send(reply)) = receiver.receive(from, &packet.1, when) {
-                assert_eq!(reply.0, from);
-                sender.receive(to, &reply.1, when).unwrap();
+                // A directory acknowledgement can take the primary path before
+                // this side has confirmed the direct one.
+                let back = if reply.0 == marker { marker } else { to };
+                if back != marker || relay {
+                    late.set(late.get() + u32::from(sender.receive(back, &reply.1, when).is_err()));
+                }
             }
         }
     };
@@ -340,26 +340,6 @@ fn exercise_paths(direct_only: bool) {
     for t in 12..20 {
         step(&mut owner, &mut member, t, true, true);
     }
-    if !direct_only {
-        let when = start + Duration::from_secs(19);
-        assert!(
-            owner.peers[&member.id()]
-                .shortcut
-                .as_ref()
-                .unwrap()
-                .live(when)
-        );
-        assert!(!delayed.borrow().is_empty());
-        check(&mut owner, &mut member, when, marker, marker);
-        for (src, body) in delayed.borrow_mut().drain(..) {
-            let dest = if src == owner_wan {
-                &mut member
-            } else {
-                &mut owner
-            };
-            dest.receive(src, &body, when).unwrap();
-        }
-    }
     for t in 20..25 {
         step(&mut owner, &mut member, t, true, true);
     }
@@ -400,6 +380,7 @@ fn exercise_paths(direct_only: bool) {
         marker,
         marker,
     );
+    assert!(late.get() <= 1);
 }
 
 #[test]
@@ -418,8 +399,6 @@ fn inner_transport_tags_are_pairwise_distinct() {
         super::PATHS,
         #[cfg(feature = "channel")]
         super::CHANNEL,
-        super::AGREEMENT,
-        super::DIRECTORY_PAGE,
         super::members::DELTA,
         super::members::APPLIED,
         super::members::INTEREST,
@@ -556,67 +535,193 @@ fn channel_frames_do_not_collide_with_paths_on_managed_switched_link() {
     }
 }
 
-#[test]
-fn session_offers_are_authenticated_immutable_and_optional_for_legacy() -> crate::Result<()> {
-    use crate::compat::{Offer, Protocol};
-    let a = Identity::from_secret([101; 32])?;
-    let b = Identity::from_secret([102; 32])?;
-    let src: SocketAddr = ([192, 0, 2, 11], 4101).into();
-    let dst: SocketAddr = ([192, 0, 2, 12], 4102).into();
-    let contact = |peer: &Identity, endpoint| Contact {
-        name: peer.id.text(),
-        card: peer.contact(),
+fn pinned(id: &Identity, endpoint: SocketAddr) -> Contact {
+    Contact {
+        name: id.id.text(),
+        card: id.contact(),
         endpoint: Some(endpoint),
         via: None,
         meet: None,
         automatic: false,
         access: Access::Full,
-    };
-    let peer = contact(&a, src);
-    let mut left = Mesh::new(a, vec![contact(&b, dst)], MeshConfig::default())?;
-    let mut right = Mesh::new(b, vec![peer], MeshConfig::default())?;
-    right.require_negotiation(true);
-    let now = Instant::now();
-    {
-        let (sender, receiver, from, to) = (&mut left, &mut right, src, dst);
-        let hello = sender.tick(now).remove(0);
-        let Action::Send(reply) = receiver.receive(from, &hello.1, now)? else {
-            panic!()
-        };
-        sender.receive(to, &reply.1, now)?;
     }
-    let hello = right.tick(now).remove(0);
-    let Action::Send(reply) = left.receive(dst, &hello.1, now)? else {
-        panic!()
-    };
-    right.receive(src, &reply.1, now)?;
-    let packets = left.tick(now);
-    let normal = right.tick(now);
-    left.receive(dst, &normal[0].1, now)?;
-    assert!(left.status(now)[0].online);
-    assert!(left.status(now)[0].negotiated.is_none());
-    right.receive(src, &packets[0].1, now)?;
-    assert!(!right.status(now)[0].online);
-    let mut corrupt = packets[1].1.clone();
-    *corrupt.last_mut().unwrap() ^= 1;
-    assert!(right.receive(src, &corrupt, now).is_err());
-    assert!(!right.status(now)[0].online);
-    right.receive(src, &packets[1].1, now)?;
-    assert!(right.status(now)[0].online);
-    assert_eq!(
-        right.status(now)[0]
-            .negotiated
-            .unwrap()
-            .version(Protocol::Mesh),
-        Some(4)
+}
+
+const SRC: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 4101);
+const DST: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)), 4102);
+
+fn pair() -> crate::Result<(Mesh, Mesh)> {
+    let a = Identity::from_secret([101; 32])?;
+    let b = Identity::from_secret([102; 32])?;
+    let (to_a, to_b) = (pinned(&a, SRC), pinned(&b, DST));
+    Ok((
+        Mesh::new(a, vec![to_b], MeshConfig::default())?,
+        Mesh::new(b, vec![to_a], MeshConfig::default())?,
+    ))
+}
+
+fn answer(node: &mut Mesh, from: SocketAddr, hello: &[u8], now: Instant) -> crate::Result<Vec<u8>> {
+    match node.receive(from, hello, now)? {
+        Action::Send(reply) => Ok(reply.1),
+        other => panic!("expected a handshake reply, got {other:?}"),
+    }
+}
+
+/// Complete both directions and exchange one heartbeat each.
+fn connect(left: &mut Mesh, right: &mut Mesh, now: Instant) -> crate::Result<()> {
+    let hello = left.tick(now).remove(0).1;
+    let reply = answer(right, SRC, &hello, now)?;
+    left.receive(DST, &reply, now)?;
+    let hello = right.tick(now).remove(0).1;
+    let reply = answer(left, DST, &hello, now)?;
+    right.receive(SRC, &reply, now)?;
+    for packet in left.tick(now) {
+        right.receive(SRC, &packet.1, now)?;
+    }
+    for packet in right.tick(now) {
+        left.receive(DST, &packet.1, now)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sessions_agree_on_revisions_before_any_data() -> crate::Result<()> {
+    use crate::compat::Protocol;
+    let (mut left, mut right) = pair()?;
+    let now = Instant::now();
+    assert!(
+        left.seal_service_request(right.id(), b"early", now)
+            .is_err()
     );
-    assert!(right.receive(src, &packets[1].1, now).is_err());
-    let mut incompatible = Offer::default().with(Protocol::Mesh, true)?.encode();
-    incompatible[6] = 16;
-    let changed = left.envelope(right.id(), super::AGREEMENT, &incompatible, now)?;
-    assert!(right.receive(src, &changed.1, now).is_err());
-    assert!(!right.status(now)[0].online);
-    assert!(right.seal_service_request(left.id(), b"test", now).is_err());
+    connect(&mut left, &mut right, now)?;
+    for (node, peer) in [(&left, right.id()), (&right, left.id())] {
+        let status = node.peer_status(peer, now).unwrap();
+        assert!(status.online);
+        let agreed = status.negotiated.unwrap();
+        assert_eq!(agreed.version(Protocol::Mesh), Some(1));
+        assert_eq!(
+            agreed.version(Protocol::Channel),
+            cfg!(feature = "channel").then_some(1)
+        );
+        assert_eq!(agreed.version(Protocol::Rpc), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_incompatible_peer_is_reported_on_both_sides_and_never_connects() -> crate::Result<()> {
+    use crate::compat::{Offer, Protocol};
+    let (mut left, mut right) = pair()?;
+    let now = Instant::now();
+    // Requires a family the other side does not offer.
+    let entry = left.peers.get_mut(&right.id()).unwrap();
+    entry.link.offer = Some(
+        Offer::default()
+            .with(Protocol::Mesh, true)?
+            .with(Protocol::Join, true)?,
+    );
+    let hello = left.tick(now).remove(0).1;
+    let reply = answer(&mut right, SRC, &hello, now)?;
+    assert!(left.receive(DST, &reply, now).is_err());
+    for (node, peer) in [(&left, right.id()), (&right, left.id())] {
+        let status = node.peer_status(peer, now).unwrap();
+        assert_eq!(status.state, super::PeerState::Incompatible);
+        assert!(!status.online && status.negotiated.is_none());
+    }
+    assert!(left.seal_service_request(right.id(), b"x", now).is_err());
+    // An upgrade on one side recovers without restarting the other.
+    left.peers.get_mut(&right.id()).unwrap().link.offer = None;
+    let later = now + Duration::from_secs(4);
+    connect(&mut left, &mut right, later)?;
+    assert!(left.status(later)[0].online && right.status(later)[0].online);
+    Ok(())
+}
+
+#[test]
+fn forged_handshakes_cost_no_state_and_never_delay_the_real_peer() -> crate::Result<()> {
+    let (mut left, mut right) = pair()?;
+    let now = Instant::now();
+    let hello = left.tick(now).remove(0).1;
+    assert_eq!(hello.len(), super::link::HELLO);
+    // Every single-byte corruption and every truncation is refused, including
+    // one that only changes the initiation stamp.
+    for at in 4..hello.len() {
+        let mut forged = hello.clone();
+        forged[at] ^= 1;
+        assert!(right.receive(SRC, &forged, now).is_err(), "byte {at}");
+    }
+    for len in 0..hello.len() {
+        assert!(right.receive(SRC, &hello[..len], now).is_err());
+    }
+    for n in 0..500u32 {
+        let mut forged = hello.clone();
+        forged[45..49].copy_from_slice(&n.to_be_bytes());
+        assert!(right.receive(SRC, &forged, now).is_err());
+    }
+    // The limiter was never charged, so the genuine frame still answers now.
+    let reply = answer(&mut right, SRC, &hello, now)?;
+    for at in 4..reply.len() {
+        let mut forged = reply.clone();
+        forged[at] ^= 1;
+        assert!(left.receive(DST, &forged, now).is_err());
+    }
+    left.receive(DST, &reply, now)?;
+    Ok(())
+}
+
+#[test]
+fn replayed_handshakes_cannot_displace_a_live_attempt() -> crate::Result<()> {
+    let (mut left, mut right) = pair()?;
+    let start = Instant::now();
+    let recorded = left.tick(start).remove(0).1;
+    answer(&mut right, SRC, &recorded, start)?;
+    // The first attempt was lost. The peer tries again with a newer stamp.
+    let now = start + Duration::from_secs(4);
+    let hello = left.tick(now).remove(0).1;
+    let reply = answer(&mut right, SRC, &hello, now)?;
+    for ms in (0..1900).step_by(50) {
+        let at = now + Duration::from_millis(ms);
+        assert!(right.receive(SRC, &recorded, at).is_err());
+        assert!(right.receive(SRC, &hello, at).is_err());
+    }
+    let confirm = now + Duration::from_millis(1900);
+    left.receive(DST, &reply, confirm)?;
+    let first = left.tick(confirm).remove(0).1;
+    right.receive(SRC, &first, confirm)?;
+    // A path reset must not make the recording look new again.
+    right.reset_peer_path_at(left.id(), confirm);
+    let retry = left.id();
+    left.reset_peer_path_at(right.id(), confirm);
+    let hello = left.tick(confirm).remove(0).1;
+    answer(&mut right, SRC, &hello, confirm)?;
+    assert!(right.receive(SRC, &recorded, confirm).is_err());
+    assert!(right.peer_status(retry, confirm).is_some());
+    Ok(())
+}
+
+#[test]
+fn a_peer_whose_clock_moved_backwards_still_reconnects() -> crate::Result<()> {
+    let (mut left, mut right) = pair()?;
+    let now = Instant::now();
+    let id = left.id();
+    right
+        .peers
+        .get_mut(&id)
+        .unwrap()
+        .link
+        .advance_heard(u64::MAX - 1);
+    connect(&mut left, &mut right, now)?;
+    assert!(right.status(now)[0].online);
+    // Confirmation adopts the lower stamp, so renewals are fresh again.
+    let later = now + Duration::from_secs(280);
+    let renewal = left
+        .tick(later)
+        .into_iter()
+        .find(|d| d.1[36] == 0)
+        .unwrap()
+        .1;
+    answer(&mut right, SRC, &renewal, later)?;
+    assert!(right.receive(SRC, &renewal, later).is_err());
     Ok(())
 }
 
@@ -646,18 +751,255 @@ fn directory_removal_reset_and_expiry_discard_learned_peer_grants() {
     full.extend_from_slice(&learned.public_key());
     let scope = crate::channel::AppScope::try_new(9).unwrap();
     for case in 0..3 {
-        member.roster(owner.id, &full, now).unwrap();
+        member.roster(owner.id, &full, Duration::ZERO, now).unwrap();
         assert!(!member.has_app_scope(learned.id, scope));
         member.grant_app_scope(learned.id, scope).unwrap();
         match case {
             0 => {
-                member.roster(owner.id, &[0], now).unwrap();
+                member.roster(owner.id, &[0], Duration::ZERO, now).unwrap();
             }
             1 => member.reset_peer_path_at(owner.id, now),
             _ => member.refresh_roster(now + Duration::from_secs(25), &mut Vec::new()),
         }
         assert!(!member.has_app_scope(learned.id, scope));
     }
+}
+
+/// Two members and their owner on a perfect switch. `owner_up` and `rooms`
+/// decide which legs deliver. Direct UDP is never available.
+struct Office {
+    owner: Mesh,
+    a: Mesh,
+    b: Mesh,
+    now: Instant,
+    owner_up: bool,
+    rooms: bool,
+}
+
+impl Office {
+    fn new(window: Duration) -> crate::Result<Self> {
+        let marker = MeshConfig::default().port_plan.switch_marker();
+        let keys = [201u8, 202, 203].map(|n| Identity::from_secret([n; 32]));
+        let [owner, a, b] = keys;
+        let (owner, a, b) = (owner?, a?, b?);
+        let card = pinned(&owner, marker);
+        let config = MeshConfig {
+            offline_window: window,
+            ..Default::default()
+        };
+        let roster = vec![pinned(&a, marker), pinned(&b, marker)];
+        let mut owner = Mesh::new(owner, roster, config)?;
+        owner.set_managed_owner()?;
+        let member = |key| -> crate::Result<Mesh> {
+            let mut mesh = Mesh::new(key, vec![card.clone()], MeshConfig::default())?;
+            mesh.set_managed_member(card_id(&card.card).unwrap())?;
+            Ok(mesh)
+        };
+        Ok(Self {
+            a: member(a)?,
+            b: member(b)?,
+            owner,
+            now: Instant::now(),
+            owner_up: true,
+            rooms: true,
+        })
+    }
+
+    fn deliver(&mut self, from: Id, packet: Vec<u8>) {
+        let marker = MeshConfig::default().port_plan.switch_marker();
+        let to = super::packet_destination(&packet).unwrap();
+        let owner = self.owner.id();
+        if [from, to].contains(&owner) && !self.owner_up {
+            return;
+        }
+        let now = self.now;
+        // A room exists only while both members ask for it.
+        if ![from, to].contains(&owner)
+            && !(self.rooms
+                && self.a.meeting_peers(now).contains(&self.b.id())
+                && self.b.meeting_peers(now).contains(&self.a.id()))
+        {
+            return;
+        }
+        let node = if to == owner {
+            &mut self.owner
+        } else if to == self.a.id() {
+            &mut self.a
+        } else {
+            &mut self.b
+        };
+        if let Ok(Action::Send(reply)) = node.receive(marker, &packet, now) {
+            assert_eq!(reply.0, marker);
+            self.deliver(to, reply.1);
+        }
+    }
+
+    fn run(&mut self, seconds: u64) {
+        for _ in 0..seconds {
+            self.now += Duration::from_secs(1);
+            for n in 0..3 {
+                let (id, sent) = match n {
+                    0 => (self.owner.id(), self.owner.tick(self.now)),
+                    1 => (self.a.id(), self.a.tick(self.now)),
+                    _ => (self.b.id(), self.b.tick(self.now)),
+                };
+                for packet in sent {
+                    self.deliver(id, packet.1);
+                }
+            }
+        }
+    }
+
+    fn connected(&self) -> bool {
+        let see = |x: &Mesh, y: &Mesh| x.peer_status(y.id(), self.now).is_some_and(|s| s.online);
+        see(&self.a, &self.b) && see(&self.b, &self.a)
+    }
+
+    fn stop_owner(&mut self) {
+        self.owner_up = false;
+        let id = self.owner.id();
+        self.a.reset_meeting_leg(id, self.now);
+        self.b.reset_meeting_leg(id, self.now);
+    }
+}
+
+#[test]
+fn members_stay_connected_through_an_owner_outage_and_obey_its_window() -> crate::Result<()> {
+    use super::DirectoryState;
+    let window = Duration::from_secs(600);
+    let mut office = Office::new(window)?;
+    office.run(20);
+    assert!(office.connected());
+    assert_eq!(
+        office.a.directory_state(office.now),
+        DirectoryState::Current
+    );
+    assert!(office.a.meeting_peers(office.now).is_empty());
+    let revision = office.a.peer_path_revision(office.b.id());
+
+    office.stop_owner();
+    office.run(90);
+    assert!(office.connected());
+    // Channels between members keep their path fence across the outage.
+    assert_eq!(office.a.peer_path_revision(office.b.id()), revision);
+    let DirectoryState::Offline { remaining } = office.a.directory_state(office.now) else {
+        panic!("the outage must be visible")
+    };
+    assert!(remaining <= window - Duration::from_secs(88));
+
+    // The owner returns, keeps both members and takes delivery back.
+    office.owner_up = true;
+    office.run(30);
+    assert!(office.connected());
+    assert_eq!(
+        office.a.directory_state(office.now),
+        DirectoryState::Current
+    );
+
+    office.stop_owner();
+    office.run(601);
+    assert_eq!(
+        office.a.directory_state(office.now),
+        DirectoryState::Missing
+    );
+    assert!(!office.connected());
+    assert_eq!(office.a.status(office.now).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_restarted_owner_never_drops_members_but_a_removed_member_goes_at_once() -> crate::Result<()> {
+    let marker = MeshConfig::default().port_plan.switch_marker();
+    let config = MeshConfig {
+        offline_window: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let rebuild = |cards: Vec<Contact>| -> crate::Result<Mesh> {
+        let mut owner = Mesh::new(Identity::from_secret([201; 32])?, cards, config.clone())?;
+        owner.set_managed_owner()?;
+        Ok(owner)
+    };
+    let (a, b) = (
+        Identity::from_secret([202; 32])?,
+        Identity::from_secret([203; 32])?,
+    );
+    let mut office = Office::new(Duration::from_secs(3600))?;
+    office.run(20);
+    office.stop_owner();
+    office.run(10);
+    office.owner = rebuild(vec![pinned(&a, marker), pinned(&b, marker)])?;
+    office.owner_up = true;
+    for _ in 0..60 {
+        office.run(1);
+        assert!(office.connected());
+    }
+    // Removal takes effect with the first directory the other member gets.
+    office.stop_owner();
+    office.owner = rebuild(vec![pinned(&a, marker)])?;
+    office.owner_up = true;
+    office.run(12);
+    assert!(office.a.peer_status(b.id, office.now).is_none());
+    assert!(!office.connected());
+    Ok(())
+}
+
+#[test]
+fn a_zero_window_ends_the_directory_with_the_owner() -> crate::Result<()> {
+    let mut office = Office::new(Duration::ZERO)?;
+    office.run(20);
+    assert!(office.connected());
+    assert!(office.a.directory_snapshot(office.now).is_none());
+    office.stop_owner();
+    assert_eq!(office.a.status(office.now).len(), 1);
+    assert!(!office.a.is_authorized(office.now));
+    assert!(office.a.meeting_peers(office.now).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_restarted_member_resumes_from_its_snapshot_until_the_window_ends() -> crate::Result<()> {
+    let mut office = Office::new(Duration::from_secs(600))?;
+    office.run(20);
+    let saved = office.a.directory_snapshot(office.now).unwrap();
+    office.stop_owner();
+    let marker = MeshConfig::default().port_plan.switch_marker();
+    let owner = Identity::from_secret([201; 32])?;
+    let restart = || -> crate::Result<Mesh> {
+        let key = Identity::from_secret([202; 32])?;
+        let mut mesh = Mesh::new(key, vec![pinned(&owner, marker)], MeshConfig::default())?;
+        mesh.set_managed_member(owner.id)?;
+        Ok(mesh)
+    };
+    let mut late = restart()?;
+    for age in [600, 601, 100_000] {
+        assert!(matches!(
+            late.restore_directory(&saved, Duration::from_secs(age), office.now),
+            Err(crate::Error::Expired)
+        ));
+    }
+    for cut in 0..saved.len() {
+        assert!(
+            late.restore_directory(&saved[..cut], Duration::ZERO, office.now)
+                .is_err()
+                || cut == 5
+        );
+        late = restart()?;
+    }
+    office.a = restart()?;
+    office
+        .a
+        .restore_directory(&saved, Duration::from_secs(500), office.now)?;
+    assert!(
+        office
+            .a
+            .restore_directory(&saved, Duration::ZERO, office.now)
+            .is_err()
+    );
+    office.run(60);
+    assert!(office.connected());
+    office.run(45);
+    assert_eq!(office.a.status(office.now).len(), 1);
+    Ok(())
 }
 
 #[test]
@@ -725,7 +1067,7 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
     let target = nodes.values_mut().next().unwrap();
     target.set_on_demand(true);
     let mut pages = vec![];
-    let mut invalid = vec![0; 13 + 31 * 33];
+    let mut invalid = vec![0; 17 + 31 * 33];
     invalid[8..10].copy_from_slice(&u16::MAX.to_be_bytes());
     assert!(
         target
@@ -736,19 +1078,13 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
     invalid[8..10].copy_from_slice(&65u16.to_be_bytes());
     assert!(
         target
-            .roster_page(owner.id(), &invalid[..14], [1; 8], true, now)
+            .roster_page(owner.id(), &invalid[..18], [1; 8], true, now)
             .is_err()
     );
     target.roster_page(owner.id(), &invalid, [1; 8], true, now)?;
     assert!(
         target
             .roster_page(owner.id(), &invalid, [1; 8], false, now)
-            .is_err()
-    );
-    invalid[11] = 1;
-    assert!(
-        target
-            .roster_page(owner.id(), &invalid, [2; 8], false, now)
             .is_err()
     );
     owner.refresh_roster(now, &mut pages);
@@ -764,6 +1100,13 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
     };
     owner.receive(marker, &ack.1, now)?;
     assert_eq!(target.status(now).len(), 66);
+    // An overtaken snapshot of the same session never replaces a newer one.
+    let session = super::Packet::parse(&pages[0].1)?.token;
+    assert!(
+        target
+            .roster_page(owner.id(), &invalid, session, false, now)
+            .is_err()
+    );
     assert_eq!(target.peers.values().filter(|e| e.dormant).count(), 65);
     let wake = *target.peers.iter().find(|(_, e)| e.dormant).unwrap().0;
     assert!(
@@ -898,5 +1241,210 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
         Action::Send(_)
     ));
     assert_eq!(target.status(later).len(), 2049);
+    Ok(())
+}
+
+#[test]
+fn a_farewell_ends_only_the_leaving_peers_sessions_at_once() -> crate::Result<()> {
+    let mut office = Office::new(Duration::from_secs(600))?;
+    office.run(20);
+    let owner = office.owner.id();
+    let revision = office.a.peer_path_revision(owner);
+    let goodbye = office.owner.farewell(office.now);
+    assert_eq!(goodbye.len(), 2);
+    assert!(office.owner.farewell(office.now).is_empty());
+    for packet in &goodbye {
+        office.deliver(owner, packet.1.clone());
+    }
+    office.owner_up = false;
+    for node in [&office.a, &office.b] {
+        assert!(!node.is_peer_live(owner, office.now));
+        assert!(matches!(
+            node.directory_state(office.now),
+            super::DirectoryState::Offline { .. }
+        ));
+        assert_eq!(node.meeting_peers(office.now).len(), 1);
+    }
+    assert_ne!(office.a.peer_path_revision(owner), revision);
+    assert!(office.connected());
+    // A replay after the owner returns cannot end its new session.
+    office.owner_up = true;
+    office.run(20);
+    assert!(office.a.is_peer_live(owner, office.now));
+    for packet in goodbye {
+        office.deliver(owner, packet.1);
+    }
+    assert!(office.a.is_peer_live(owner, office.now));
+    Ok(())
+}
+
+#[test]
+fn a_direct_path_must_answer_after_the_relay_leg_closes() -> crate::Result<()> {
+    for alive in [true, false] {
+        let mut link = Direct::new()?;
+        link.run(12);
+        assert!(link.member.uses_shortcut(link.owner.id(), link.now));
+        let revision = link.member.peer_path_revision(link.owner.id());
+        link.relay = false;
+        link.member.reset_meeting_leg(link.owner.id(), link.now);
+        link.owner_up = alive;
+        link.run_ticks(7);
+        assert_eq!(link.member.is_peer_live(link.owner.id(), link.now), alive);
+        assert_eq!(
+            link.member.peer_path_revision(link.owner.id()) == revision,
+            alive
+        );
+    }
+    Ok(())
+}
+
+/// An owner and one member with both a relay leg and a direct path.
+struct Direct {
+    owner: Mesh,
+    member: Mesh,
+    now: Instant,
+    owner_up: bool,
+    relay: bool,
+}
+
+impl Direct {
+    const OWNER: ([u8; 4], u16) = ([8, 8, 8, 8], 4001);
+    const MEMBER: ([u8; 4], u16) = ([9, 9, 9, 9], 4002);
+
+    fn new() -> crate::Result<Self> {
+        let marker = MeshConfig::default().port_plan.switch_marker();
+        let config = MeshConfig {
+            offline_window: Duration::from_secs(600),
+            relay: true,
+            ..Default::default()
+        };
+        let (x, y) = (Identity::generate()?, Identity::generate()?);
+        let (first, second) = (pinned(&x, marker), pinned(&y, marker));
+        let mut owner = Mesh::new(x, vec![second], config)?;
+        owner.set_managed_owner()?;
+        let mut member = Mesh::new(y, vec![first], MeshConfig::default())?;
+        member.set_managed_member(owner.id())?;
+        let hints = |(ip, port): ([u8; 4], u16)| {
+            let mut hints = [0; 12];
+            hints[6..10].copy_from_slice(&ip);
+            hints[10..].copy_from_slice(&port.to_be_bytes());
+            hints
+        };
+        owner.set_udp_hints(hints(Self::OWNER));
+        member.set_udp_hints(hints(Self::MEMBER));
+        Ok(Self {
+            owner,
+            member,
+            now: Instant::now(),
+            owner_up: true,
+            relay: true,
+        })
+    }
+
+    fn run(&mut self, seconds: u64) {
+        for _ in 0..seconds * 5 {
+            self.run_ticks(1);
+        }
+    }
+
+    fn run_ticks(&mut self, ticks: u64) {
+        for _ in 0..ticks {
+            self.now += Duration::from_millis(200);
+            if self.owner_up {
+                for packet in self.owner.tick(self.now) {
+                    self.deliver(true, packet);
+                }
+            }
+            for packet in self.member.tick(self.now) {
+                self.deliver(false, packet);
+            }
+        }
+    }
+
+    fn deliver(&mut self, from_owner: bool, super::Datagram(to, bytes): super::Datagram) {
+        let marker = self.owner.config().port_plan.switch_marker();
+        if !self.owner_up || (to == marker && !self.relay) {
+            return;
+        }
+        let (node, source) = if from_owner {
+            (&mut self.member, Self::OWNER)
+        } else {
+            (&mut self.owner, Self::MEMBER)
+        };
+        let source = if to == marker { marker } else { source.into() };
+        if let Ok(Action::Send(reply)) = node.receive(source, &bytes, self.now) {
+            self.deliver(!from_owner, reply);
+        }
+    }
+}
+
+/// Time until every pair of an owner and two members uses a direct path, with
+/// independent tick phases and a delayed wire.
+fn upgrade_time(seed: u64) -> crate::Result<Duration> {
+    let office = Office::new(Duration::from_secs(600))?;
+    let start = office.now;
+    let marker = office.a.config().port_plan.switch_marker();
+    let mut nodes = [office.owner, office.a, office.b];
+    let ids = [0, 1, 2].map(|n: usize| nodes[n].id());
+    let address = |n: usize| -> SocketAddr { ([8, 8, 8, n as u8 + 1], 4001).into() };
+    for (n, node) in nodes.iter_mut().enumerate() {
+        let mut hints = [0; 12];
+        hints[6..10].copy_from_slice(&[8, 8, 8, n as u8 + 1]);
+        hints[10..].copy_from_slice(&4001u16.to_be_bytes());
+        node.set_udp_hints(hints);
+    }
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut random = |range: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % range
+    };
+    let mut wire: Vec<(u64, usize, super::Datagram)> = Vec::new();
+    let mut due = [random(200), random(200), random(200)];
+    let delay = 1 + random(40);
+    for ms in 0..60_000 {
+        let now = start + Duration::from_millis(ms);
+        for (n, node) in nodes.iter_mut().enumerate() {
+            if ms >= due[n] {
+                due[n] = ms + 200 + random(10);
+                for packet in node.tick(now) {
+                    wire.push((ms + delay + random(5), n, packet));
+                }
+            }
+        }
+        let arrived: Vec<_> = wire.extract_if(.., |packet| packet.0 <= ms).collect();
+        for (_, from, super::Datagram(to, bytes)) in arrived {
+            let target = super::packet_destination(&bytes)?;
+            let n = ids.iter().position(|id| *id == target).unwrap();
+            // Members share no leg while the owner is up.
+            if to == marker && from != 0 && n != 0 {
+                continue;
+            }
+            let source = if to == marker { marker } else { address(from) };
+            match nodes[n].receive(source, &bytes, now) {
+                Ok(Action::Send(reply)) => wire.push((ms + delay + random(5), n, reply)),
+                Ok(Action::Introduce(x, y)) => {
+                    wire.push((ms + delay + random(5), n, x));
+                    wire.push((ms + delay + random(5), n, y));
+                }
+                _ => {}
+            }
+        }
+        if (0..3).all(|x| (0..3).all(|y| x == y || nodes[x].uses_shortcut(ids[y], now))) {
+            return Ok(Duration::from_millis(ms));
+        }
+    }
+    Err(crate::Error::Expired)
+}
+
+#[test]
+fn direct_paths_open_promptly_whatever_the_timing() -> crate::Result<()> {
+    let mut times = (1..=100)
+        .map(upgrade_time)
+        .collect::<crate::Result<Vec<_>>>()?;
+    times.sort();
+    // Discovery through the owner, then a handshake on each direct path.
+    assert!(times[99] < Duration::from_secs(3), "{:?}", times[99]);
     Ok(())
 }

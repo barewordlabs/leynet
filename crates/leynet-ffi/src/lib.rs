@@ -91,7 +91,7 @@ pub struct LeyNetChannel {
 #[serde(deny_unknown_fields)]
 struct FfiHostConfig {
     #[serde(default)]
-    require_negotiation: bool,
+    offline_window_seconds: Option<u32>,
     #[serde(default)]
     app_namespace: Option<String>,
     #[serde(default)]
@@ -109,6 +109,9 @@ unsafe fn parse_host_config(
     namespace: Option<&str>,
 ) -> Result<HostConfig, LeyNetStatus> {
     let mut cfg = HostConfig::default();
+    if namespace.is_some() {
+        cfg.offline_window = leynet_host::DEFAULT_OFFLINE_WINDOW;
+    }
     if !json.is_null() {
         let raw = unsafe { read_c_str(json) }?;
         let parsed: FfiHostConfig =
@@ -127,7 +130,9 @@ unsafe fn parse_host_config(
         }
         cfg.stun = parsed.stun.filter(|s| !s.is_empty());
         cfg.local_discovery = parsed.local_discovery;
-        cfg.require_negotiation = parsed.require_negotiation;
+        if let Some(seconds) = parsed.offline_window_seconds {
+            cfg.offline_window = Duration::from_secs(seconds.into());
+        }
     }
     Ok(cfg)
 }

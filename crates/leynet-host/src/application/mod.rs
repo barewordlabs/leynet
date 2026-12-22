@@ -2,6 +2,7 @@
 mod broadcast;
 mod channels;
 mod connectivity;
+mod directory;
 pub use connectivity::*;
 mod group;
 pub(crate) mod recovery;
@@ -32,6 +33,7 @@ use crate::{
     rendezvous::{SelectorPolicy, validate_endpoint},
 };
 pub use channels::*;
+pub(crate) use runtime::Pace;
 use runtime::Runtime;
 pub use runtime::{
     ChannelKind, DeploymentProfile, Diagnostics, FlowLimits, FlowSample, IdentityProvider,
@@ -66,6 +68,7 @@ pub struct Builder {
     interests: Option<Arc<crate::mesh::Interests>>,
     transport: Option<Arc<dyn crate::DatagramCarrier>>,
     path_policy: Option<Arc<dyn crate::PathPolicy>>,
+    offline_window: Option<Duration>,
 }
 
 impl Builder {
@@ -141,13 +144,24 @@ impl Builder {
         self.meeting = Some(meeting.into());
         self
     }
-    /// Configure transport policy and platform adapters. Named channels always require negotiation.
+    /// Configure transport policy and platform adapters.
     pub fn config(mut self, config: HostConfig) -> Self {
         self.config = config;
         self
     }
+    /// How long members keep working after losing this owner. Defaults to
+    /// [`DEFAULT_OFFLINE_WINDOW`](crate::DEFAULT_OFFLINE_WINDOW). A removed
+    /// member that cannot reach the owner keeps access to other members that
+    /// cannot reach it either, for up to this long. Zero ends the network with
+    /// its owner.
+    pub fn offline_window(mut self, window: Duration) -> Self {
+        self.offline_window = Some(window);
+        self
+    }
     pub async fn build(self) -> Result<LeyNet> {
-        blocking(move || self.restore()).await
+        let network = blocking(move || self.restore()).await?;
+        network.keep_directory();
+        Ok(network)
     }
     fn restore(mut self) -> Result<LeyNet> {
         if self.namespace.is_empty()
@@ -169,7 +183,11 @@ impl Builder {
             _ => return Err(Error::Configuration),
         });
         self.config.app_domain = app_domain_from_namespace(&self.namespace);
-        self.config.require_negotiation = true;
+        self.config.offline_window = match self.offline_window {
+            Some(window) => window,
+            None if self.config.offline_window.is_zero() => crate::DEFAULT_OFFLINE_WINDOW,
+            None => self.config.offline_window,
+        };
         if let Some(port) = self.transport {
             self.config.transport = Some(port);
         }
@@ -264,27 +282,30 @@ impl Builder {
         }
         let mut host = Host::restore_with(keys, profiles, self.config)?;
         host.set_on_demand(self.on_demand)?;
-        if let Some(port) = &carrier {
-            host.start_carrier(port.clone())?;
-        } else if host.profiles().group().is_some() {
-            host.start(Options::default())?;
+        let mut state = State {
+            host,
+            carrier,
+            store,
+            meeting: self.meeting,
+            station,
+            closed: false,
+            invite_generation: 0,
+            conditions: Default::default(),
+            preferences: Default::default(),
+            manual_rate: 0,
+            busy: Default::default(),
+            broadcasts: Default::default(),
+        };
+        if let Some(port) = &state.carrier {
+            state.host.start_carrier(port.clone())?;
+        } else if state.host.profiles().group().is_some() {
+            state.resume_directory()?;
+            state.host.start(Options::default())?;
         }
         Ok(LeyNet {
             runtime: Runtime::new(self.policy, self.scheduler, self.profile),
-            inner: Arc::new(Mutex::new(State {
-                host,
-                carrier,
-                store,
-                meeting: self.meeting,
-                station,
-                closed: false,
-                invite_generation: 0,
-                conditions: Default::default(),
-                preferences: Default::default(),
-                manual_rate: 0,
-                busy: Default::default(),
-                broadcasts: Default::default(),
-            })),
+            handles: Arc::new(()),
+            inner: Arc::new(Mutex::new(state)),
         })
     }
 }
@@ -464,6 +485,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 #[derive(Clone)]
 pub struct LeyNet {
     pub(crate) runtime: Arc<Runtime>,
+    // Counts application handles. Background work holds only the state.
+    handles: Arc<()>,
     inner: Arc<Mutex<State>>,
 }
 
@@ -478,7 +501,6 @@ impl LeyNet {
             || namespace.len() > 160
             || !namespace.bytes().all(|b| b.is_ascii_graphic())
             || host.config().app_domain != app_domain_from_namespace(&namespace)
-            || !host.config().require_negotiation
         {
             return Err(Error::Configuration);
         }
@@ -500,6 +522,7 @@ impl LeyNet {
         };
         Ok(Self {
             runtime: Runtime::new(None, None, DeploymentProfile::Server),
+            handles: Arc::new(()),
             inner: Arc::new(Mutex::new(State {
                 host,
                 carrier: None,
@@ -520,7 +543,7 @@ impl LeyNet {
         Builder::default()
     }
     pub(crate) fn last_handle(&self) -> bool {
-        Arc::strong_count(&self.inner) == 1
+        Arc::strong_count(&self.handles) == 1
     }
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
         let state = self.inner.lock().map_err(|_| Error::State)?;
@@ -1007,6 +1030,14 @@ impl LeyNet {
         if let Some(drain) = drain {
             let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
         }
+        let last = {
+            let state = self.lock()?;
+            state.host.farewell();
+            state.host.drain()
+        };
+        if let Some(last) = last {
+            let _ = tokio::time::timeout(Duration::from_millis(500), last).await;
+        }
         let rt = self.runtime.clone();
         let (station, storage) = self
             .update(move |s| {
@@ -1014,6 +1045,7 @@ impl LeyNet {
                 rt.suspended.store(false, Ordering::Release);
                 rt.signal(NetworkEvent::Shutdown);
                 s.closed = true;
+                let _ = s.save_directory(&mut None);
                 s.host.stop();
                 Ok((s.station.take(), s.store.storage.take()))
             })
@@ -1043,6 +1075,9 @@ impl LeyNet {
         scope: crate::channel::AppScope,
         route: Option<crate::channel::routed::Route>,
     ) -> Result<crate::ChannelHandle> {
+        // A full window of data plus the acknowledgements for our own.
+        let depth = 2 * usize::from(self.runtime.budget.channel_window);
+        let route = route.map(|route| (route, depth));
         self.lock()?.host.open_route(peer, scope, route)
     }
 }

@@ -23,8 +23,8 @@ use zeroize::Zeroizing;
 pub use frame::{Layer, MTU};
 pub use link::MAGIC;
 use link::{Event, Link, Packet};
-pub use members::Interests;
-use members::{DIRECTORY, DIRECTORY_PAGE, Directory};
+use members::{DIRECTORY, Directory};
+pub use members::{DirectoryState, Interests};
 use paths::PATHS;
 
 use crate::config::MeshConfig;
@@ -41,6 +41,9 @@ pub const MAX_SERVICE_DATAGRAM: usize = 1200;
 
 const PROBE: u8 = 17;
 const SAMPLE: u8 = 18;
+const BYE: u8 = 19;
+/// Time for a direct path to prove itself after the peer's relay leg closed.
+const PROOF: Duration = Duration::from_secs(1);
 const MEET: u8 = 7;
 const ENDPOINT: u8 = 8;
 const RELAY: u8 = 3;
@@ -50,7 +53,8 @@ const ETHERNET: u8 = 2;
 const REQUEST: u8 = 5;
 const RESPONSE: u8 = 6;
 const CHANNEL: u8 = 11;
-const AGREEMENT: u8 = 12;
+/// Peers that may hold a direct meeting room each while the owner is away.
+pub const ROOM_LIMIT: usize = 64;
 
 /// Channel data selection. Control traffic always follows the managed mesh.
 #[cfg(feature = "channel")]
@@ -141,6 +145,8 @@ pub fn contact_id(contact: &Contact) -> Option<Id> {
 
 struct Peer {
     key: [u8; 32],
+    // Derived on first use. A slot-backed identity answers one agreement.
+    gate: std::sync::OnceLock<Zeroizing<[u8; 32]>>,
     id: Id,
     via: Option<Id>,
     meet: Option<Id>,
@@ -148,6 +154,13 @@ struct Peer {
 }
 
 impl Peer {
+    fn gate(&self, identity: &KeyHandle) -> Result<&[u8; 32]> {
+        if self.gate.get().is_none() {
+            let _ = self.gate.set(identity.hello_key(&self.key)?);
+        }
+        self.gate.get().map(|key| &**key).ok_or(Error::State)
+    }
+
     fn parse(contact: Contact) -> Result<Self> {
         if contact.name.trim().is_empty()
             || contact.name.len() > 64
@@ -178,6 +191,7 @@ impl Peer {
         Ok(Self {
             id,
             key,
+            gate: Default::default(),
             via,
             meet,
             contact,
@@ -195,7 +209,14 @@ struct Entry {
     nearby: Option<SocketAddr>,
     asked: Option<Instant>,
     remote_epoch: Option<[u8; 8]>,
+    // Session and sequence of the last accepted address hints.
+    hinted: Option<([u8; 8], u64)>,
     path_revision: u64,
+    // Last time a managed owner saw this member online.
+    present: Option<Instant>,
+    // The relay leg closed. The peer may be gone, so the direct path must
+    // answer this token.
+    suspect: Option<(Instant, [u8; 16])>,
 }
 
 impl Entry {
@@ -210,22 +231,22 @@ impl Entry {
             nearby: None,
             asked: None,
             remote_epoch: None,
+            hinted: None,
             path_revision: 0,
+            present: None,
+            suspect: None,
+        }
+    }
+
+    fn renew_shortcut(&mut self) {
+        match &mut self.shortcut {
+            Some(link) => link.reset(),
+            empty => *empty = Some(Box::new(Link::managed_path())),
         }
     }
 
     fn use_direct(&self, now: Instant) -> bool {
-        self.learned.is_some()
-            && self.shortcut.as_ref().is_some_and(|link| {
-                // The authenticated echo can arrive before the separate offer.
-                // Do not move negotiated traffic onto a path that cannot yet
-                // carry the current wire revision. Legacy pairs still work.
-                link.live(now)
-                    && self
-                        .link
-                        .selection(now)
-                        .is_none_or(|primary| link.selection(now) == Some(primary))
-            })
+        self.learned.is_some() && self.shortcut.as_ref().is_some_and(|link| link.live(now))
     }
 
     fn selected(&self, now: Instant) -> &Link {
@@ -280,7 +301,7 @@ pub enum DirectCheck {
 pub enum PeerState {
     #[default]
     Connecting,
-    Negotiating,
+    /// The peer authenticated but shares no required protocol revision.
     Incompatible,
     AwaitingDirectory,
     Online,
@@ -395,12 +416,17 @@ impl HostPolicy {
 pub struct Mesh {
     interests: Option<std::sync::Arc<Interests>>,
     on_demand: bool,
-    require_negotiation: bool,
     config: MeshConfig,
     policy: HostPolicy,
     directory: Directory,
     pending_roster: Option<members::Assembly>,
+    // Last directory generation this owner published.
+    published: u64,
+    // Owner sessions that delivered a directory, over the relay and direct.
+    owner_sessions: [Option<[u8; 8]>; 2],
     publication: members::Publication,
+    // Entries learned later never reuse a revision an earlier admission had.
+    admissions: u64,
     identity: KeyHandle,
     peers: BTreeMap<Id, Box<Entry>>,
     gateway: bool,
@@ -456,11 +482,13 @@ impl Mesh {
             identity,
             interests: None,
             on_demand: false,
-            require_negotiation: false,
             policy: HostPolicy::Standard,
             directory: Directory::None,
             pending_roster: None,
+            published: 0,
+            owner_sessions: [None; 2],
             publication: members::Publication::default(),
+            admissions: 0,
             peers,
             gateway: false,
             shared: None,
@@ -507,14 +535,11 @@ impl Mesh {
         self.policy != HostPolicy::Standard
             && self.policy.permits_ip(true)
             && self.directory.authorized(now)
-            && self.peers.values().next().is_some_and(|p| {
-                p.use_direct(now) && p.selected(now).permits(self.require_negotiation, IP, now)
-            })
-    }
-
-    /// Block application traffic until this peer sends a valid session offer.
-    pub fn require_negotiation(&mut self, required: bool) {
-        self.require_negotiation = required;
+            && self
+                .peers
+                .values()
+                .next()
+                .is_some_and(|p| p.use_direct(now) && p.selected(now).permits(IP, now))
     }
 
     pub const fn id(&self) -> Id {
@@ -637,20 +662,23 @@ impl Mesh {
         }
     }
 
-    /// Current monotonic `path_revision` bound to `id`'s active first hop.
+    /// Current monotonic `path_revision` of `id`. An explicit relay route
+    /// follows its first hop. A managed member keeps its own revision, so an
+    /// owner restart does not reset channels between other members.
     pub fn peer_path_revision(&self, id: Id) -> Option<u64> {
-        let first = self.peers.get(&id)?.peer.via.unwrap_or(id);
-        Some(self.peers.get(&first)?.path_revision)
+        let entry = self.peers.get(&id)?;
+        match entry.peer.via {
+            Some(first) if !self.is_managed() => Some(self.peers.get(&first)?.path_revision),
+            _ => Some(entry.path_revision),
+        }
     }
 
     pub fn can_reach_service(&self, id: Id, now: Instant) -> bool {
         self.directory.authorized(now)
-            && self.peers.get(&id).is_some_and(|peer| {
-                peer.gateway(now)
-                    && peer
-                        .selected(now)
-                        .permits(self.require_negotiation, REQUEST, now)
-            })
+            && self
+                .peers
+                .get(&id)
+                .is_some_and(|peer| peer.gateway(now) && peer.selected(now).permits(REQUEST, now))
     }
 
     /// Return the ephemeral 16-byte service grant currently advertised by `id`
@@ -661,11 +689,7 @@ impl Mesh {
         }
         self.peers
             .get(&id)
-            .filter(|p| {
-                p.gateway(now)
-                    && p.selected(now)
-                        .permits(self.require_negotiation, REQUEST, now)
-            })
+            .filter(|p| p.gateway(now) && p.selected(now).permits(REQUEST, now))
             .and_then(|p| p.selected(now).service_grant(now))
             .cloned()
             .ok_or(Error::ServiceUnavailable)
@@ -817,19 +841,7 @@ impl Mesh {
         if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
             return Err(Error::Denied);
         }
-        let selected = self
-            .peers
-            .get(&to)
-            .and_then(|peer| peer.selected(now).selection(now));
-        // A receive rekey replaces the authenticated offer. Treat a valid
-        // routed frame as temporarily unsendable until agreement returns.
-        if selected.is_none()
-            && frame_bytes.starts_with(crate::channel::routed::PREFIX)
-            && crate::channel::routed::Packet::decode(frame_bytes).is_ok()
-        {
-            return Err(Error::Unavailable);
-        }
-        if !Self::valid_channel(frame_bytes, selected) {
+        if !Self::valid_channel(frame_bytes) {
             return Err(Error::Packet);
         }
         let rev = self.peer_path_revision(to).ok_or(Error::Denied)?;
@@ -849,12 +861,10 @@ impl Mesh {
     }
 
     #[cfg(feature = "channel")]
-    fn valid_channel(bytes: &[u8], selected: Option<crate::compat::Selection>) -> bool {
+    fn valid_channel(bytes: &[u8]) -> bool {
         use crate::channel::routed;
         if bytes.starts_with(routed::PREFIX) {
-            let rev = selected.and_then(|s| s.version(crate::compat::Protocol::Channel));
-            routed::Packet::decode(bytes)
-                .is_ok_and(|p| matches!(rev, Some(3..=4)) || (rev == Some(2) && !p.datagram()))
+            routed::Packet::decode(bytes).is_ok()
         } else {
             bytes.len() <= crate::channel::MAX_ENCODED_FRAME
         }
@@ -862,12 +872,10 @@ impl Mesh {
 
     fn readiness(&self, peer: &Entry, now: Instant) -> PeerState {
         let link = peer.selected(now);
-        if link.rejected() {
+        if link.rejected(now) {
             PeerState::Incompatible
         } else if !link.live(now) {
             PeerState::Connecting
-        } else if !link.permits(self.require_negotiation, IP, now) {
-            PeerState::Negotiating
         } else if !self.directory.authorized(now) {
             PeerState::AwaitingDirectory
         } else {
@@ -960,6 +968,11 @@ impl Mesh {
                 };
                 Ok(Datagram(to, packet))
             }
+            // The owner relay is gone but its directory is still valid. The
+            // embedding carries this frame over the pair's own meeting room.
+            Some(_) if self.owner_offline(now) => {
+                Ok(Datagram(self.config.port_plan.switch_marker(), packet))
+            }
             Some(via) => self.envelope(via, RELAY, &packet, now),
         }
     }
@@ -972,10 +985,7 @@ impl Mesh {
     }
     fn seal_plain(&mut self, to: Id, tag: u8, plain: &[u8], now: Instant) -> Result<Datagram> {
         let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
-        if !peer
-            .selected(now)
-            .permits(self.require_negotiation, tag, now)
-        {
+        if !peer.selected(now).permits(tag, now) {
             return Err(Error::Unavailable);
         }
         if matches!(tag, RELAY | FORWARD) && peer.peer.via.is_some() {
@@ -1001,11 +1011,7 @@ impl Mesh {
             return Err(Error::Denied);
         }
         let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
-        if !peer.link.live(now)
-            || !peer.link.v4(now)
-            || !peer.link.permits(true, tag, now)
-            || peer.selected(now).selection(now) != peer.link.selection(now)
-        {
+        if !peer.link.live(now) || !peer.link.permits(tag, now) {
             return Err(Error::Unavailable);
         }
         Ok(Datagram(
@@ -1013,6 +1019,37 @@ impl Mesh {
             peer.link.seal(self.identity.id, to, body, now)?,
         ))
     }
+    /// Tell every connected peer that this node is leaving, so none of them
+    /// waits for a timeout. Send these last: no session survives the call.
+    pub fn farewell(&mut self, now: Instant) -> Vec<Datagram> {
+        let mut result = Vec::new();
+        for id in self.peers.keys().copied().collect::<Vec<_>>() {
+            let Some(entry) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            if let (Some(link), Some((address, _))) = (&mut entry.shortcut, entry.learned)
+                && link.live(now)
+                && let Ok(bytes) = link.seal(self.identity.id, id, &[BYE], now)
+            {
+                result.push(Datagram(address, bytes));
+            }
+            if entry.link.live(now)
+                && let Ok(bytes) = entry.link.seal(self.identity.id, id, &[BYE], now)
+                && let Ok(datagram) = self.wrap(id, bytes, None, now)
+            {
+                result.push(datagram);
+            }
+        }
+        // Sessions relayed through another peer needed its link above.
+        for entry in self.peers.values_mut() {
+            entry.link.reset();
+            if entry.shortcut.is_some() {
+                entry.renew_shortcut();
+            }
+        }
+        result
+    }
+
     /// True when the mesh would normally use the negotiated UDP shortcut.
     pub fn uses_shortcut(&self, to: Id, now: Instant) -> bool {
         self.peers.get(&to).is_some_and(|p| p.use_direct(now))
@@ -1066,7 +1103,9 @@ impl Mesh {
     pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
         let mut result = Vec::new();
         self.refresh_roster(now, &mut result);
+        self.prove_paths(now, &mut result);
         let managed = self.is_managed();
+        let wake = self.owner_offline(now) && self.peers.len() <= ROOM_LIMIT + 1;
         if managed {
             self.announce_hints(now, &mut result);
         }
@@ -1078,6 +1117,8 @@ impl Mesh {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
+            // Nobody can deliver a connection hint while the owner is away.
+            peer.dormant &= !wake;
             if peer.dormant {
                 continue;
             }
@@ -1090,10 +1131,7 @@ impl Mesh {
             let gateway = self.directory.authorized(now)
                 && (self.gateway || self.shared == Some(id))
                 && peer.peer.contact.access.service();
-            let gateway = gateway
-                && peer
-                    .selected(now)
-                    .permits(self.require_negotiation, REQUEST, now);
+            let gateway = gateway && peer.selected(now).permits(REQUEST, now);
             let mut ad = Zeroizing::new(vec![0, u8::from(gateway)]);
             if gateway {
                 if self.shared == Some(id)
@@ -1139,9 +1177,6 @@ impl Mesh {
                 && (peer.learned.is_some() || Packet::parse(&bytes).is_ok_and(|p| p.is_hello()))
             {
                 result.push(Datagram(address, bytes));
-                if let Some(offer) = link.offer(self.identity.id, id, now) {
-                    result.push(Datagram(address, offer));
-                }
             }
             let main = if peer.direct().is_some()
                 || peer.candidate.is_some()
@@ -1156,18 +1191,15 @@ impl Mesh {
             } else {
                 None
             };
-            let offer = main
-                .as_ref()
-                .and_then(|_| peer.link.offer(self.identity.id, id, now));
             if let Some(helper) = introduce
                 && let Ok(request) = self.envelope(helper, MEET, id.as_bytes(), now)
             {
                 result.push(request);
             }
-            for bytes in main.into_iter().chain(offer) {
-                if let Ok(datagram) = self.wrap(id, bytes, None, now) {
-                    result.push(datagram);
-                }
+            if let Some(bytes) = main
+                && let Ok(datagram) = self.wrap(id, bytes, None, now)
+            {
+                result.push(datagram);
             }
         }
         result
@@ -1213,7 +1245,7 @@ impl Mesh {
             || !self.directory.authorized(now)
             || self.policy != HostPolicy::Standard
             || bytes[36] != 2
-            || !peer.link.v4(now)
+            || peer.link.selection(now).is_none()
         {
             return Err(Error::Denied);
         }
@@ -1248,9 +1280,12 @@ impl Mesh {
                 entry.peer.via.is_some()
             };
         let learn = via.is_none() && (!managed || direct);
+        // Members can meet without the owner. The pair's own Noise link
+        // authenticates the frame whichever relay delivered it.
+        let room = managed && !direct && via.is_none() && entry.peer.via.is_some();
         let active = if direct {
             entry.shortcut.as_deref_mut().ok_or(Error::Denied)?
-        } else if entry.peer.via == via {
+        } else if entry.peer.via == via || room {
             &mut entry.link
         } else {
             return Err(Error::Denied);
@@ -1259,15 +1294,17 @@ impl Mesh {
         let received = active.receive(&self.identity, &entry.peer, &packet, now)?;
         entry.dormant = false;
         if managed && !was_live && active.live(now) {
-            if let Directory::Owner { next } = &mut self.directory {
+            if let Directory::Owner { next, .. } = &mut self.directory {
                 *next = None;
             }
             if !direct {
                 self.next_hints = None;
             }
         }
-        let (data, newest) = match received {
-            Event::Reply(bytes) if direct => return Ok(Action::Send(Datagram(address, bytes))),
+        let data = match received {
+            Event::Reply(bytes) if direct || room => {
+                return Ok(Action::Send(Datagram(address, bytes)));
+            }
             Event::Reply(bytes) => {
                 return self.wrap(from, bytes, Some(address), now).map(Action::Send);
             }
@@ -1278,21 +1315,15 @@ impl Mesh {
                 return Ok(Action::None);
             }
             Event::Data { bytes, newest } => {
-                if !newest && matches!(bytes.first(), Some(&DIRECTORY | &PATHS | &members::DELTA)) {
-                    return Err(Error::Denied);
-                }
                 if learn && newest {
                     entry.confirmed(address, now);
                 }
-                (bytes, newest)
+                bytes
             }
         };
         let (&kind, body) = data.split_first().ok_or(Error::Packet)?;
         if carried && !matches!(kind, PROBE | CHANNEL) {
             return Err(Error::Denied);
-        }
-        if kind == AGREEMENT {
-            return Ok(Action::None);
         }
         if kind != 0
             && !(if direct {
@@ -1300,7 +1331,7 @@ impl Mesh {
             } else {
                 &entry.link
             })
-            .permits(self.require_negotiation, kind, now)
+            .permits(kind, now)
         {
             return Err(Error::Denied);
         }
@@ -1319,7 +1350,14 @@ impl Mesh {
         match kind {
             0 if body.len() == 1 && body[0] <= 1 => Ok(Action::None),
             0 if managed && body.len() == 17 && body[0] == 2 => Ok(Action::None),
-            PATHS if managed && !direct => self.learn_hints(from, body, now),
+            BYE if body.is_empty() => {
+                self.disconnect(from, now);
+                Ok(Action::None)
+            }
+            PATHS if managed && !direct => {
+                let order = (packet.token, packet.sequence);
+                self.learn_hints(from, body, order, now)
+            }
             IP | ETHERNET => {
                 let layer = if kind == IP {
                     Layer::Ip
@@ -1333,15 +1371,7 @@ impl Mesh {
                 }
                 Ok(Action::Frame(layer, body.to_vec()))
             }
-            DIRECTORY if via.is_none() && body.len() <= members::LEGACY_BYTES => {
-                let result = self.roster(from, body, now)?;
-                self.pending_roster = None;
-                self.publication.current = None;
-                Ok(result)
-            }
-            DIRECTORY_PAGE if via.is_none() => {
-                self.roster_page(from, body, packet.token, newest, now)
-            }
+            DIRECTORY if via.is_none() => self.roster_page(from, body, packet.token, direct, now),
             members::DELTA if via.is_none() => self.receive_delta(from, body, now),
             PROBE | SAMPLE
                 if self.policy == HostPolicy::Standard
@@ -1350,6 +1380,9 @@ impl Mesh {
             {
                 let (token, pad) = body.split_first_chunk::<16>().ok_or(Error::Packet)?;
                 if kind == SAMPLE && pad.is_empty() {
+                    if direct && entry.suspect.is_some_and(|(_, asked)| asked == *token) {
+                        entry.suspect = None;
+                    }
                     return Ok(Action::PathSample {
                         peer: from,
                         token: *token,
@@ -1406,14 +1439,7 @@ impl Mesh {
             CHANNEL if self.directory.authorized(now) => {
                 let (&scope_tag, frame_bytes) = body.split_first().ok_or(Error::Packet)?;
                 let scope = crate::channel::AppScope::from_wire_tag(scope_tag)?;
-                let selected = if direct {
-                    entry.shortcut.as_deref().ok_or(Error::Denied)?
-                } else {
-                    &entry.link
-                };
-                let selection = selected.selection(now);
-                if !self.has_app_scope(from, scope) || !Self::valid_channel(frame_bytes, selection)
-                {
+                if !self.has_app_scope(from, scope) || !Self::valid_channel(frame_bytes) {
                     return Err(Error::Denied);
                 }
                 let path_revision = self.peer_path_revision(from).ok_or(Error::Denied)?;

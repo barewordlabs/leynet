@@ -1,6 +1,7 @@
 use leynet_host::{
     Error, FileStorage, LeyNet, MAX_MESSAGE, MemoryStorage, PairCode, Peer, Result, Storage,
-    identity::Identity, mesh::Access,
+    identity::{Id, Identity},
+    mesh::Access,
 };
 use std::time::Duration;
 
@@ -159,8 +160,8 @@ async fn production_channels_survive_loss_and_apply_backpressure() -> Result<()>
     lab.partition(&[0], &[1])?;
     let write = tokio::spawn(async move {
         let bytes = vec![0x42; 40000];
-        for n in 0..12 {
-            if let Err(e) = a.send_on(n + 1, &bytes).await {
+        for n in 0..24 {
+            if let Err(e) = a.send_on(n % 12 + 1, &bytes).await {
                 panic!("send {n} failed {e:?} stats {:?}", a.stats());
             }
         }
@@ -170,7 +171,7 @@ async fn production_channels_survive_loss_and_apply_backpressure() -> Result<()>
     assert!(!write.is_finished());
     lab.heal()?;
     lab.advance(Duration::from_secs(4)).await?;
-    assert_eq!(b.stats()?.unread_messages, 8);
+    assert_eq!(b.stats()?.unread_messages, b.stats()?.queue_capacity);
     assert!(b.stats()?.backpressure > 0 && !write.is_finished());
     lab.link(
         0,
@@ -183,12 +184,12 @@ async fn production_channels_survive_loss_and_apply_backpressure() -> Result<()>
         },
     )?;
     let read = tokio::spawn(async move {
-        for n in 0..12 {
+        for n in 0..24 {
             let message = b
                 .receive_message()
                 .await
                 .unwrap_or_else(|e| panic!("receive {n} failed {e:?} stats {:?}", b.stats()));
-            assert_eq!(message.stream_id, n + 1);
+            assert_eq!(message.stream_id, n % 12 + 1);
             assert_eq!(message.payload, vec![0x42; 40000]);
         }
         Ok::<_, Error>(b)
@@ -197,9 +198,9 @@ async fn production_channels_survive_loss_and_apply_backpressure() -> Result<()>
     assert!(write.is_finished() && read.is_finished());
     let a = write.await.unwrap()?;
     let b = read.await.unwrap()?;
-    assert_eq!(a.stats()?.sent, 12);
+    assert_eq!(a.stats()?.sent, 24);
     assert!(a.stats()?.retransmitted_frames > 0);
-    assert_eq!(b.stats()?.received, 12);
+    assert_eq!(b.stats()?.received, 24);
     assert!(lab.stats()?.dropped > 0 && lab.stats()?.duplicated > 0);
     lab.heal()?;
     let rev = a.stats()?.path_revision;
@@ -233,7 +234,7 @@ async fn production_channels_survive_loss_and_apply_backpressure() -> Result<()>
         a.stats()?.state,
         leynet_host::ChannelState::DeliveryUncertain
     );
-    assert_eq!(b.stats()?.received, 13);
+    assert_eq!(b.stats()?.received, 25);
     let trace = serde_json::to_vec(&lab.trace()?).map_err(|_| Error::State)?;
     let replay: leynet_host::simulation::Trace =
         serde_json::from_slice(&trace).map_err(|_| Error::State)?;
@@ -351,7 +352,6 @@ async fn colliding_topics_and_independent_streams_isolate_pressure_and_ownership
             a.channel("20").reliable().ordered().open(),
             b.channel("20").reliable().ordered().open(),
         )?;
-        assert_eq!(first.stats()?.channel_revision, 4);
         first.send(b"on zero").await?;
         other.send(b"on twenty").await?;
         assert_eq!(first_rx.receive().await?, b"on zero");
@@ -373,13 +373,14 @@ async fn colliding_topics_and_independent_streams_isolate_pressure_and_ownership
         ));
         let (slow, slow_rx) = &pairs[0];
         let (fast, fast_rx) = &pairs[30];
-        for i in 0..8 {
+        let queue = slow_rx.stats()?.queue_capacity as u8;
+        for i in 0..queue {
             slow.send([i]).await?;
         }
-        let ninth = slow.send([8]);
-        tokio::pin!(ninth);
+        let extra = slow.send([queue]);
+        tokio::pin!(extra);
         tokio::select! {
-            r=&mut ninth=>panic!("ninth message completed without receive space {r:?}"),
+            r=&mut extra=>panic!("a message completed without receive space {r:?}"),
             _=tokio::time::sleep(Duration::from_millis(500))=>{}
         }
         assert!(slow_rx.stats()?.backpressure > 0);
@@ -388,8 +389,8 @@ async fn colliding_topics_and_independent_streams_isolate_pressure_and_ownership
         assert_eq!(fast.stats()?.bytes_sent, 6);
         assert_eq!(fast_rx.stats()?.bytes_received, 6);
         assert_eq!(slow_rx.receive().await?, [0]);
-        ninth.await?;
-        for i in 1..=8 {
+        extra.await?;
+        for i in 1..=queue {
             assert_eq!(slow_rx.receive().await?, [i]);
         }
         Ok::<_, Error>(())
@@ -744,22 +745,22 @@ async fn pipelined_messages_reorder_without_early_completion() -> Result<()> {
         },
     )?;
     let writes = tokio::spawn(async move {
-        futures_util::future::try_join_all((0..16).map(|n| tx.send([n; 600]))).await?;
+        futures_util::future::try_join_all((0..32).map(|n| tx.send([n; 600]))).await?;
         Ok::<_, Error>(tx)
     });
     lab.advance(Duration::from_secs(2)).await?;
-    assert_eq!(rx.stats()?.unread_messages, 8);
+    assert_eq!(rx.stats()?.unread_messages, rx.stats()?.queue_capacity);
     assert!(!writes.is_finished());
     let read = tokio::spawn(async move {
-        for i in 0..16u8 {
+        for i in 0..32u8 {
             assert_eq!(rx.receive().await?, [i; 600]);
         }
         Ok::<_, Error>(rx)
     });
     lab.advance(Duration::from_secs(16)).await?;
     assert!(writes.is_finished() && read.is_finished());
-    assert_eq!(writes.await.unwrap()?.stats()?.sent, 16);
-    assert_eq!(read.await.unwrap()?.stats()?.received, 16);
+    assert_eq!(writes.await.unwrap()?.stats()?.sent, 32);
+    assert_eq!(read.await.unwrap()?.stats()?.received, 32);
     Ok(())
 }
 
@@ -1348,7 +1349,7 @@ mod slots {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("network.json"))?)
                 .map_err(|_| Error::Configuration)?;
-        assert_eq!(saved["format_version"], 3);
+        assert_eq!(saved["format_version"], 1);
         assert_eq!(saved["cards"][1], card);
         assert_ne!(saved["cards"][0], card);
         let changed = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2885,7 +2886,7 @@ async fn integration_archive_is_atomic_and_bounded() -> Result<()> {
     let manifest = tmp.path().join("data/network.json");
     let mut invalid: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest)?).unwrap();
-    assert_eq!(invalid["format_version"], 10);
+    assert_eq!(invalid["format_version"], 1);
     book.retire("b").await?;
     assert!(book.inventory().await?.items.is_empty());
     owner.shutdown().await?;
@@ -3517,5 +3518,126 @@ async fn recovery_settles_fast_recipient_even_when_another_write_times_out() -> 
         book.resume_safe(Duration::from_secs(1)).await?[0].outcome,
         RecoveryOutcome::Review
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_meet_after_a_restart_while_the_owner_is_away() -> Result<()> {
+    let meeting = leynet_host::meeting::Server::bind(([127, 0, 0, 1], 0).into())?;
+    let endpoint = meeting.address().to_string();
+    let tmp = tempfile::tempdir()?;
+    let build = |n: u8| -> Result<_> {
+        Ok(LeyNet::builder()
+            .namespace("com.example.offline")
+            .identity(Identity::from_secret([n; 32])?)
+            .meeting(&endpoint)
+            .storage(FileStorage::open(tmp.path().join(n.to_string()))?)
+            .build())
+    };
+    let owner = build(1)?.await?;
+    let (left, right) = tokio::try_join!(build(2)?, build(3)?)?;
+    join(&owner, &left).await?;
+    join(&owner, &right).await?;
+    let (a, b) = (left.snapshot()?.id, right.snapshot()?.id);
+    let (a, b) = (Id::parse(&a)?, Id::parse(&b)?);
+    let exchange = |left: LeyNet, right: LeyNet| async move {
+        let (to_right, to_left) = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let (Ok(x), Ok(y)) = (left.peer(b), right.peer(a)) {
+                    return (x, y);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::Expired)?;
+        let (x, y) = tokio::try_join!(
+            to_right.channel("documents").open(),
+            to_left.channel("documents").open()
+        )?;
+        x.send(b"without the owner").await?;
+        assert_eq!(y.receive().await?, b"without the owner");
+        Ok::<_, Error>(())
+    };
+    exchange(left.clone(), right.clone())
+        .await
+        .inspect_err(|e| eprintln!("exchange 0: {e:?}"))?;
+    owner.shutdown().await?;
+    drop(owner);
+    // Live members carry on, and so do members that restart in the meantime.
+    exchange(left.clone(), right.clone())
+        .await
+        .inspect_err(|e| eprintln!("exchange 1: {e:?}"))?;
+    left.shutdown().await?;
+    right.shutdown().await?;
+    drop((left, right));
+    let (left, right) = tokio::try_join!(build(2)?, build(3)?)?;
+    assert!(matches!(
+        left.snapshot()?.directory,
+        leynet_host::DirectoryStatus::Offline { remaining_seconds } if remaining_seconds > 86_000
+    ));
+    exchange(left.clone(), right.clone())
+        .await
+        .inspect_err(|e| eprintln!("exchange 2: {e:?}"))?;
+    // A damaged copy fails closed without breaking the member's own record.
+    left.shutdown().await?;
+    drop(left);
+    let copy = tmp.path().join("2/directory.bin");
+    let mut bytes = std::fs::read(&copy)?;
+    bytes[30] ^= 1;
+    std::fs::write(&copy, bytes)?;
+    let left = build(2)?.await?;
+    assert_eq!(
+        left.snapshot()?.directory,
+        leynet_host::DirectoryStatus::Missing
+    );
+    assert!(left.peer(b).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_members_outlive_an_owner_that_hosts_the_meeting_point() -> Result<()> {
+    let (owner, left, right) = tokio::try_join!(ephemeral(), ephemeral(), ephemeral())?;
+    let (a, _) = join(&owner, &left).await?;
+    let (b, _) = join(&owner, &right).await?;
+    let direct = async {
+        loop {
+            if let (Ok(x), Ok(y)) = (left.peer(b.id()), right.peer(a.id()))
+                && x.status()?.online
+                && !x.status()?.relayed
+                && !y.status()?.relayed
+            {
+                return Ok::<_, Error>((x, y));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let (x, y) = tokio::time::timeout(Duration::from_secs(20), direct)
+        .await
+        .map_err(|_| Error::Expired)??;
+    let (tx, rx) = tokio::try_join!(x.channel("documents").open(), y.channel("documents").open())?;
+    tx.send(b"before").await?;
+    assert_eq!(rx.receive().await?, b"before");
+    owner.shutdown().await?;
+    drop(owner);
+    let started = std::time::Instant::now();
+    let mut n = 0u32;
+    while started.elapsed() < Duration::from_secs(10) {
+        n += 1;
+        if let Err(e) = tx.send(n.to_be_bytes()).await {
+            panic!(
+                "send {n} after {:?}: {e:?} {:?} {:?} {:?}",
+                started.elapsed(),
+                x.status(),
+                left.snapshot()?.directory,
+                tx.stats()
+            );
+        }
+        assert_eq!(rx.receive().await?, n.to_be_bytes());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (tx, rx) = tokio::try_join!(x.channel("later").open(), y.channel("later").open())?;
+    tx.send(b"after").await?;
+    assert_eq!(rx.receive().await?, b"after");
     Ok(())
 }

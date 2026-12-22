@@ -605,7 +605,7 @@ async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::
             "service": {
                 "role": "owner",
                 "key_file": wrapping,
-                "require_negotiation": true,
+                "offline_window_seconds": 3600,
                 "app_namespace": ns,
                 "broadcast": "changes"
             },

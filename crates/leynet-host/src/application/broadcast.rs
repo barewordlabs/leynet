@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const MAX_BODY: usize = 60 * 1024;
 const ROWS: usize = 256;
 const BYTES: usize = 4 * 1024 * 1024;
+// A bare checkpoint, or a checkpoint followed by appended journal frames.
+const CHECKPOINT: &[u8; 4] = b"LNO1";
+const JOURNAL: &[u8; 4] = b"LNW1";
 const APPEND: u8 = 1;
 const READ: u8 = 2;
 const ACK: u8 = 3;
@@ -148,26 +151,14 @@ impl Log {
         let mut out = Zeroizing::new(Vec::with_capacity(
             self.bytes + 128 + self.readers.len() * 64 + self.rows.len() * 28,
         ));
-        out.extend(if self.previous.len() > 1 {
-            b"LNB4"
-        } else if !self.previous.is_empty() {
-            b"LNB3"
-        } else if self.removed.is_empty() {
-            b"LNB1"
-        } else {
-            b"LNB2"
-        });
+        out.extend(CHECKPOINT);
         out.extend(self.scope);
         out.extend(self.high.to_be_bytes());
-        if !self.removed.is_empty() || !self.previous.is_empty() {
-            out.extend((self.removed.len() as u16).to_be_bytes());
-            for id in &self.removed {
-                out.extend(id.as_bytes());
-            }
+        out.extend((self.removed.len() as u16).to_be_bytes());
+        for id in &self.removed {
+            out.extend(id.as_bytes());
         }
-        if self.previous.len() > 1 {
-            out.push(self.previous.len() as u8);
-        }
+        out.push(self.previous.len() as u8);
         for generation in &self.previous {
             out.extend((generation.len() as u16).to_be_bytes());
             for (id, c) in generation {
@@ -193,7 +184,7 @@ impl Log {
             return Err(Error::Capacity);
         }
         if self.store.incremental() {
-            let mut frame = Zeroizing::new(b"LNW1".to_vec());
+            let mut frame = Zeroizing::new(JOURNAL.to_vec());
             frame.extend((out.len() as u32).to_be_bytes());
             frame.extend(&*out);
             out = frame;
@@ -260,7 +251,7 @@ impl Log {
                 self.persist()
             };
         };
-        if let Some(mut rest) = data.strip_prefix(b"LNW1") {
+        if let Some(mut rest) = data.strip_prefix(JOURNAL) {
             if data.len() > ROLLOVER {
                 return Err(Error::Capacity);
             }
@@ -293,15 +284,12 @@ impl Log {
             };
             Ok(())
         } else {
-            self.snapshot(&data)?;
-            if self.store.incremental() {
-                self.persist()?;
-            }
-            Ok(())
+            // Written by a store without appends. The next write starts a journal.
+            self.snapshot(&data)
         }
     }
     fn snapshot(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() < 76
+        if data.len() < 79
             || data.len()
                 > 79 + 2 * MAX_DEPTH
                     + self.readers.len() * (72 + 56 * MAX_DEPTH)
@@ -315,35 +303,24 @@ impl Log {
             return Err(Error::State);
         }
         let magic = take::<4>(&mut input)?;
-        if !matches!(&magic, b"LNB1" | b"LNB2" | b"LNB3" | b"LNB4")
-            || take::<32>(&mut input)? != self.scope
-        {
+        if &magic != CHECKPOINT || take::<32>(&mut input)? != self.scope {
             return Err(Error::State);
         }
         self.high = u64::from_be_bytes(take(&mut input)?);
-        if &magic != b"LNB1" {
-            let count = u16::from_be_bytes(take(&mut input)?) as usize;
-            if (count == 0 && &magic == b"LNB2") || count > self.readers.len() {
+        let count = u16::from_be_bytes(take(&mut input)?) as usize;
+        if count > self.readers.len() {
+            return Err(Error::Packet);
+        }
+        for _ in 0..count {
+            let id = Id::from_bytes(take(&mut input)?);
+            if !self.readers.contains_key(&id) || !self.removed.insert(id) {
                 return Err(Error::Packet);
             }
-            for _ in 0..count {
-                let id = Id::from_bytes(take(&mut input)?);
-                if !self.readers.contains_key(&id) || !self.removed.insert(id) {
-                    return Err(Error::Packet);
-                }
-            }
         }
-        let depth = match &magic {
-            b"LNB3" => 1,
-            b"LNB4" => {
-                let [n] = take(&mut input)?;
-                if !(2..=MAX_DEPTH).contains(&(n as usize)) {
-                    return Err(Error::Packet);
-                }
-                n as usize
-            }
-            _ => 0,
-        };
+        let [depth] = take(&mut input)?;
+        if depth as usize > MAX_DEPTH {
+            return Err(Error::Packet);
+        }
         for _ in 0..depth {
             let mut generation = BTreeMap::new();
             let count = u16::from_be_bytes(take(&mut input)?) as usize;

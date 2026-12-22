@@ -28,8 +28,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub const MAX_MESSAGE: usize = 65536;
 const BIND: u32 = u32::MAX;
-const QUEUE: usize = 8;
-const WINDOW: u16 = 8;
+/// Largest burst of paced frames before the pump looks at its other work.
+const BURST: usize = 16;
+// Every message admitted to one channel, split into frames.
+const MAX_QUEUED_FRAMES: usize = 32 * MAX_MESSAGE.div_ceil(crate::channel::MAX_FRAME_PAYLOAD);
 const RETRY: Duration = Duration::from_millis(250);
 const OPEN_LIMIT: Duration = Duration::from_secs(30);
 
@@ -62,7 +64,6 @@ pub struct ChannelStats {
     pub pacing_queue: usize,
     pub waiting_writes: usize,
     pub unread_messages: usize,
-    pub channel_revision: u8,
     pub path_revision: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
@@ -135,7 +136,7 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(local: Id, peer: Id, revision: u64, binding: Binding) -> Self {
+    fn new(local: Id, peer: Id, revision: u64, binding: Binding, window: u16) -> Self {
         Self {
             local,
             peer,
@@ -146,7 +147,7 @@ impl Driver {
             sent_binding: false,
             remote_bound: false,
             ready: false,
-            window: WINDOW,
+            window,
             retries: 0,
         }
     }
@@ -159,7 +160,7 @@ impl Driver {
             ChannelProfile {
                 max_message_bytes: MAX_MESSAGE,
                 initial_credit: self.window,
-                max_outbound_queue: QUEUE * MAX_MESSAGE.div_ceil(crate::channel::MAX_FRAME_PAYLOAD),
+                max_outbound_queue: usize::from(self.window) + MAX_QUEUED_FRAMES,
                 retransmit_interval: RETRY,
                 max_retransmits: 40,
             },
@@ -214,12 +215,6 @@ impl Driver {
         if frame.kind == FrameKind::Open && self.local < self.peer {
             return Err(Error::State);
         }
-        if (frame.kind == FrameKind::Ack && frame.credit > self.window)
-            || (frame.kind == FrameKind::Open
-                && frame.payload.get(21..) != Some(self.window.to_be_bytes().as_slice()))
-        {
-            return Err(Error::Packet);
-        }
         match session.receive_decoded(frame, revision, now)? {
             ChannelEvent::Opened { ack_frame } | ChannelEvent::AckOnly { ack_frame } => {
                 out.frames.push(ack_frame)
@@ -265,7 +260,7 @@ impl Driver {
         Ok(out)
     }
     fn send(&mut self, message: &Message, now: Instant) -> Result<Output> {
-        if !self.ready || self.window == WINDOW && self.pending() {
+        if !self.ready {
             return Err(Error::State);
         }
         let frames = self.session.as_mut().ok_or(Error::State)?.send_message(
@@ -300,12 +295,50 @@ struct Pending {
     _permit: Permit,
 }
 struct Write {
+    // A dropped send() withdraws a message that has not left. A queued one stays.
+    withdraw: bool,
     permit: Permit,
     state: Arc<AtomicU8>,
     ticket: u64,
     expires: u64,
     message: Message,
     done: oneshot::Sender<Result<()>>,
+}
+
+/// Delivery of one message accepted by [`MessageChannel::queue`].
+#[must_use = "a dropped receipt hides a failed delivery"]
+pub struct Receipt {
+    done: oneshot::Receiver<Result<()>>,
+    state: Arc<AtomicU8>,
+    deadline: Option<tokio::time::Instant>,
+}
+impl Receipt {
+    /// Reliable completion means cumulative peer ACK. Datagram completion
+    /// means local submission.
+    pub async fn delivered(self) -> Result<()> {
+        let state = self.state;
+        let done = async {
+            self.done.await.unwrap_or_else(|_| {
+                Err(if state.load(Ordering::Acquire) == SUBMITTED {
+                    Error::DeliveryUncertain
+                } else {
+                    Error::State
+                })
+            })
+        };
+        match self.deadline {
+            None => done.await,
+            Some(end) => tokio::time::timeout_at(end, done)
+                .await
+                .unwrap_or_else(|_| {
+                    if state.swap(CANCELLED, Ordering::AcqRel) == SUBMITTED {
+                        Err(Error::DeliveryUncertain)
+                    } else {
+                        Err(Error::Expired)
+                    }
+                }),
+        }
+    }
 }
 
 pub struct MessageChannel {
@@ -389,7 +422,6 @@ impl MessageChannel {
             Error::Capacity
         })?;
         let queue = match settings.priority {
-            crate::Priority::Background => 2,
             crate::Priority::Interactive if kind.unreliable() => 2,
             _ => peer.network.resource_budget().messages_per_queue,
         };
@@ -424,6 +456,7 @@ impl MessageChannel {
             ready: Some(ready),
             pending: VecDeque::new(),
             paced: VecDeque::new(),
+            pace: Default::default(),
             quit,
         };
         let task = tokio::spawn(async move {
@@ -500,12 +533,32 @@ impl MessageChannel {
                     .problem(crate::Operation::Channel, &key, e);
             })
     }
+    /// Queue a message behind earlier ones without waiting for the peer.
+    /// Returns once the channel has room. Await the [`Receipt`] to learn of
+    /// delivery, or drop it if a later message confirms this one: receipts
+    /// complete in order. Use this instead of [`send`](Self::send) in a loop,
+    /// which moves one message per round trip.
+    pub async fn queue(&self, data: impl AsRef<[u8]>) -> Result<Receipt> {
+        self.start(1, data.as_ref(), None, false).await
+    }
     async fn submit_inner(
         &self,
         stream_id: u32,
         data: &[u8],
         deadline: Option<tokio::time::Instant>,
     ) -> Result<()> {
+        self.start(stream_id, data, deadline, true)
+            .await?
+            .delivered()
+            .await
+    }
+    async fn start(
+        &self,
+        stream_id: u32,
+        data: &[u8],
+        deadline: Option<tokio::time::Instant>,
+        withdraw: bool,
+    ) -> Result<Receipt> {
         if data.len() > MAX_MESSAGE
             || !(1..=crate::channel::MAX_CONCURRENT_STREAMS as u32).contains(&stream_id)
             || self.kind.unreliable()
@@ -551,6 +604,7 @@ impl MessageChannel {
             drop(admission);
             let (done, rx) = oneshot::channel();
             slot.send(Write {
+                withdraw,
                 permit,
                 state: state.clone(),
                 ticket,
@@ -561,26 +615,22 @@ impl MessageChannel {
                 },
                 done,
             });
-            rx.await.unwrap_or_else(|_| {
-                Err(if state.load(Ordering::Acquire) == SUBMITTED {
-                    Error::DeliveryUncertain
-                } else {
-                    Error::State
-                })
+            Ok(Receipt {
+                done: rx,
+                state,
+                deadline,
             })
         };
         match deadline {
             None => send.await,
             Some(end) => tokio::time::timeout_at(end, send)
                 .await
-                .unwrap_or_else(|_| {
-                    if state.swap(CANCELLED, Ordering::AcqRel) == SUBMITTED {
-                        Err(Error::DeliveryUncertain)
-                    } else {
-                        Err(Error::Expired)
-                    }
-                }),
+                .unwrap_or(Err(Error::Expired)),
         }
+    }
+    /// Messages worth keeping in flight at once.
+    pub(crate) fn depth(&self) -> usize {
+        2 * self.outgoing.max_capacity()
     }
     pub async fn receive(&self) -> Result<Vec<u8>> {
         Ok(self.receive_message().await?.payload)
@@ -661,6 +711,7 @@ struct Pump {
     ready: Option<oneshot::Sender<Result<()>>>,
     pending: VecDeque<Pending>,
     paced: VecDeque<Vec<u8>>,
+    pace: crate::application::Pace,
     quit: oneshot::Receiver<()>,
 }
 
@@ -701,8 +752,7 @@ impl Pump {
         observation_id: u64,
         peer: &Peer,
         binding: &Binding,
-        passive: bool,
-    ) -> Result<(ChannelHandle, Option<Exchange>, u8, u64)> {
+    ) -> Result<(ChannelHandle, Exchange, u64)> {
         loop {
             let epoch = peer.network.runtime.generation();
             if peer.network.runtime.suspended.load(Ordering::Acquire) {
@@ -713,14 +763,16 @@ impl Pump {
             match status.state {
                 PeerState::Incompatible => return Err(Error::Denied),
                 PeerState::Online => {
-                    let version = status.negotiated.and_then(|s| s.version(Protocol::Channel));
-                    let route = match version {
-                        Some(3..=4) => Some(binding.route),
-                        Some(2) if binding.bytes[4] <= 3 => Some(binding.route),
-                        Some(1) if !passive && binding.bytes[4] <= 1 => None,
-                        _ => return Err(Error::Denied),
-                    };
-                    let handle = peer.network.channel(peer.id, binding.scope, route)?;
+                    if status
+                        .negotiated
+                        .and_then(|s| s.version(Protocol::Channel))
+                        .is_none()
+                    {
+                        return Err(Error::Denied);
+                    }
+                    let handle =
+                        peer.network
+                            .channel(peer.id, binding.scope, Some(binding.route))?;
                     peer.network.runtime.observe(
                         Some(observation_id),
                         if status.relayed {
@@ -730,12 +782,7 @@ impl Pump {
                         },
                         "Authenticated route selected during channel setup.",
                     );
-                    return Ok((
-                        handle,
-                        route.map(Exchange::new).transpose()?,
-                        version.ok_or(Error::Denied)?,
-                        epoch,
-                    ));
+                    return Ok((handle, Exchange::new(binding.route)?, epoch));
                 }
                 _ => tokio::time::sleep(Duration::from_millis(50)).await,
             }
@@ -753,10 +800,11 @@ impl Pump {
             {
                 return Err(Error::Denied);
             }
-            let (mut handle, mut exchange, version, epoch) = tokio::select! {
+            let window = self.peer.network.resource_budget().channel_window;
+            let (mut handle, mut wire, epoch) = tokio::select! {
                 _=changes.changed(), if self.ready.is_some()=>continue,
                 _=&mut self.quit=>return Ok(()),
-                result=Self::acquire_peer(self.observation_id,&self.peer,&self.binding,self.settings.passive)=>result?,
+                result=Self::acquire_peer(self.observation_id,&self.peer,&self.binding)=>result?,
                 _=tokio::time::sleep_until(deadline),if self.ready.is_some()&&!self.settings.passive=>return Err(Error::Unavailable),
             };
             if !self.peer.network.runtime.policy.allow_channel(
@@ -771,13 +819,11 @@ impl Pump {
                 handle.peer(),
                 handle.path_revision(),
                 self.binding.clone(),
+                window,
             );
             self.epoch = epoch;
             self.paced.clear();
             let mut scheduled = None;
-            if version >= 3 {
-                driver.window = 64;
-            }
             let mut passive = self.settings.passive && !self.settings.probe && self.ready.is_some();
             let mut received_seq = 0;
             let mut sent_seq = 0u64;
@@ -811,6 +857,12 @@ impl Pump {
                 if self.pending.front().is_some_and(|p| now >= p.deadline) {
                     return Err(Error::Unavailable);
                 }
+                if handle.take_moved()
+                    && let Some(session) = &mut driver.session
+                {
+                    session.path_moved(now);
+                    timer.reset_immediately();
+                }
                 // Limit work per wake so one busy channel cannot monopolize the worker.
                 let mut more = false;
                 let mut ack = None;
@@ -821,55 +873,48 @@ impl Pump {
                             body,
                         }) => {
                             more = i == 15;
-                            let body = if let Some(wire) = &mut exchange {
-                                passive = false;
-                                let was_established = wire.established();
-                                match wire.receive(&body, now)? {
-                                    Event::Ignore => continue,
-                                    Event::Frame(bytes) => bytes,
-                                    Event::Reply(reply) => {
-                                        self.send_wire(&handle, &reply)?;
-                                        continue;
-                                    }
-                                    Event::Established(reply) => {
-                                        if was_established {
-                                            ack = None;
-                                            if !self.pending.is_empty()
-                                                || self.kind == ChannelKind::Rpc
-                                                    && self.ready.is_none()
-                                            {
-                                                return Err(Error::State);
-                                            }
-                                            driver = Driver::new(
-                                                handle.local_id(),
-                                                handle.peer(),
-                                                handle.path_revision(),
-                                                self.binding.clone(),
-                                            );
-                                            if version >= 3 {
-                                                driver.window = 64;
-                                            }
-                                            self.paced.clear();
-                                            scheduled = None;
-                                            received_seq = 0;
-                                            sent_seq = 0;
-
-                                            let mut stats =
-                                                self.stats.lock().map_err(|_| Error::State)?;
-                                            stats.state = ChannelState::Reconnecting;
-                                            self.event(stats.state);
-                                            stats.ready = false;
-                                            stats.reconnects += 1;
-                                        }
-                                        self.send_wire(&handle, &reply)?;
-                                        continue;
-                                    }
+                            passive = false;
+                            let was_established = wire.established();
+                            let body = match wire.receive(&body, now)? {
+                                Event::Ignore => continue,
+                                Event::Frame(bytes) => bytes,
+                                Event::Reply(reply) => {
+                                    self.send_wire(&handle, &reply)?;
+                                    continue;
                                 }
-                            } else {
-                                body.as_slice()
+                                Event::Established(reply) => {
+                                    if was_established {
+                                        ack = None;
+                                        if !self.pending.is_empty()
+                                            || self.kind == ChannelKind::Rpc && self.ready.is_none()
+                                        {
+                                            return Err(Error::State);
+                                        }
+                                        driver = Driver::new(
+                                            handle.local_id(),
+                                            handle.peer(),
+                                            handle.path_revision(),
+                                            self.binding.clone(),
+                                            window,
+                                        );
+                                        self.paced.clear();
+                                        scheduled = None;
+                                        received_seq = 0;
+                                        sent_seq = 0;
+
+                                        let mut stats =
+                                            self.stats.lock().map_err(|_| Error::State)?;
+                                        stats.state = ChannelState::Reconnecting;
+                                        self.event(stats.state);
+                                        stats.ready = false;
+                                        stats.reconnects += 1;
+                                    }
+                                    self.send_wire(&handle, &reply)?;
+                                    continue;
+                                }
                             };
                             if body.starts_with(b"LND1") {
-                                if !self.kind.unreliable() || version < 3 {
+                                if !self.kind.unreliable() {
                                     return Err(Error::Packet);
                                 }
                                 let d = Datagram::decode(body)?;
@@ -916,15 +961,13 @@ impl Pump {
                                 .as_ref()
                                 .map_or(0, ChannelSession::fast_retransmits);
                             let mut out = match driver.input(frame, path_revision, now) {
-                                Err(Error::Unavailable)
-                                    if kind == FrameKind::Close && version >= 4 =>
-                                {
+                                Err(Error::Unavailable) if kind == FrameKind::Close => {
                                     // Only echo a validated CLOSE for this channel incarnation.
                                     // A closing pump consumes the response without echoing it.
                                     if let Some(session) = &mut driver.session
                                         && let Ok(reply) = session.close_frame()
                                     {
-                                        let _ = self.send_inner(&handle, exchange.as_ref(), &reply);
+                                        let _ = self.send_inner(&handle, &wire, &reply);
                                     }
                                     return Err(Error::Unavailable);
                                 }
@@ -935,10 +978,14 @@ impl Pump {
                                 .as_ref()
                                 .is_some_and(|s| s.fast_retransmits() > repairs)
                             {
+                                let repaired = driver
+                                    .session
+                                    .as_ref()
+                                    .map_or(0, |s| s.fast_retransmits() - repairs);
                                 self.flow.feedback(None);
                                 let mut stats = self.stats.lock().map_err(|_| Error::State)?;
-                                stats.fast_retransmitted_frames += 1;
-                                stats.retransmitted_frames += 1;
+                                stats.fast_retransmitted_frames += repaired;
+                                stats.retransmitted_frames += repaired;
                                 self.record("sack_repair","A gap was repaired before timeout. Check reordering if frequent.");
                             }
                             if self.kind.unreliable() && !out.messages.is_empty() {
@@ -947,18 +994,14 @@ impl Pump {
                             // Within one bounded drain the newest cumulative/SACK
                             // supersedes earlier ACKs. Never defer the binding or
                             // a message-completion ACK past a local delivery.
-                            if version >= 3
-                                && active
-                                && kind == FrameKind::Data
-                                && out.frames.len() == 1
-                            {
+                            if active && kind == FrameKind::Data && out.frames.len() == 1 {
                                 if out.messages.is_empty() {
                                     ack = out.frames.pop();
                                     continue;
                                 }
                                 ack = None;
                             }
-                            self.emit(&mut handle, exchange.as_ref(), out).await?;
+                            self.emit(&handle, &wire, out)?;
                             if kind == FrameKind::Ack
                                 && driver
                                     .session
@@ -989,7 +1032,7 @@ impl Pump {
                     }
                 }
                 if let Some(frame) = ack {
-                    self.send_inner(&handle, exchange.as_ref(), &frame)?;
+                    self.send_inner(&handle, &wire, &frame)?;
                 }
                 {
                     let mut s = self.stats.lock().map_err(|_| Error::State)?;
@@ -1000,7 +1043,6 @@ impl Pump {
                     if s.ready {
                         s.state = ChannelState::Ready;
                     }
-                    s.channel_revision = version;
                     s.path_revision = driver.revision;
                     (
                         s.peer_window_bytes,
@@ -1015,6 +1057,9 @@ impl Pump {
                         s.congestion_window = session.congestion_window().unwrap_or_default();
                         s.inflight_frames = session.inflight_count();
                         s.queued_frames = session.queued_count();
+                        if let Some(rate) = session.pacing_rate() {
+                            s.pacing_bytes_per_second = s.pacing_bytes_per_second.min(rate as u32);
+                        }
                     }
                 }
                 if driver.ready && self.ready.is_some() {
@@ -1038,7 +1083,7 @@ impl Pump {
                 if scheduled.is_none()
                     && let Some(frame) = self.paced.front()
                 {
-                    scheduled = Some(self.flow.schedule(frame.len())?);
+                    scheduled = Some(self.schedule(&driver, frame.len())?);
                 }
                 let at = scheduled.unwrap_or_else(tokio::time::Instant::now);
                 tokio::select! {
@@ -1047,16 +1092,13 @@ impl Pump {
                         if let Some(session) = &mut driver.session
                             && let Ok(frame) = session.close_frame()
                         {
-                            let sent = self.send_inner(&handle, exchange.as_ref(), &frame);
+                            let sent = self.send_inner(&handle, &wire, &frame);
                             // A local socket flush alone cannot prevent a disconnect
                             // overtaking the final ACK in the peer's worker queue.
-                            if sent.is_ok() && version >= 4 && driver.ready
-                                && self.peer.network.last_handle()
-                                && let Some(wire) = exchange.as_mut()
-                            {
+                            if sent.is_ok() && driver.ready && self.peer.network.last_handle() {
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(2),
-                                    Self::await_close(&mut handle, wire, session.channel_id())
+                                    Self::await_close(&mut handle, &mut wire, session.channel_id())
                                 ).await;
                             }
                         }
@@ -1074,37 +1116,35 @@ impl Pump {
                     }
                     _=timer.tick()=>{
                         if passive{continue}
-                        if let Some(wire)=&mut exchange {
-                            if let Some(hello)=wire.poll_binding(tokio::time::Instant::now().into_std(),driver.ready){self.send_wire(&handle,&hello)?;}
-                            if !wire.established(){continue}
-                        }
+                        if let Some(hello)=wire.poll_binding(tokio::time::Instant::now().into_std(),driver.ready){self.send_wire(&handle,&hello)?;}
+                        if !wire.established(){continue}
                         if !self.paced.is_empty(){continue}
                         let before=driver.retries;
                         let out=driver.tick(tokio::time::Instant::now().into_std())?;
                         if driver.retries>before && driver.ready{self.flow.feedback(None);self.record("retransmit_timeout","Inspect loss and delay on the current path.");}
                         self.stats.lock().map_err(|_|Error::State)?.retransmitted_frames+=driver.retries-before;
-                        self.emit(&mut handle,exchange.as_ref(),out).await?;
+                        self.emit(&handle,&wire,out)?;
                     }
                     _=async{if at>tokio::time::Instant::now(){tokio::time::sleep_until(at).await}},if scheduled.is_some()=>{
                         // Amortize pump bookkeeping over a bounded burst. Each frame
                         // still reserves its own pace slot and checks the live path.
-                        for _ in 0..4 {
+                        for _ in 0..BURST {
                             let frame=self.paced.pop_front().ok_or(Error::State)?;
                             scheduled=None;
                             let seq=u32::from_be_bytes(frame[16..20].try_into().map_err(|_|Error::Packet)?);
                             if driver.session.as_mut().ok_or(Error::State)?.mark_transmitted(seq,tokio::time::Instant::now().into_std()){
-                                self.send_inner(&handle,exchange.as_ref(),&frame)?;
+                                self.send_inner(&handle,&wire,&frame)?;
                             }
                             let Some(next)=self.paced.front() else {break};
-                            let due=self.flow.schedule(next.len())?;
+                            let due=self.schedule(&driver,next.len())?;
                             scheduled=Some(due);
                             if due>tokio::time::Instant::now(){break}
                         }
                         if scheduled.is_some(){tokio::task::yield_now().await;}
                     }
-                    write=self.writes.recv(), if driver.ready && self.pending.len()<(if version>=3{self.writes.max_capacity()}else{1})=>{
+                    write=self.writes.recv(), if driver.ready && self.pending.len()<self.writes.max_capacity()=>{
                         let Some(write)=write else{return Ok(())};
-                        self.write(&mut handle,exchange.as_ref(),&mut driver,&mut sent_seq,write).await?;
+                        self.write(&handle,&wire,&mut driver,&mut sent_seq,write)?;
                     }
                     _=handle.signal.notified()=>{}
                 }
@@ -1142,15 +1182,15 @@ impl Pump {
         }
     }
 
-    async fn write(
+    fn write(
         &mut self,
-        handle: &mut ChannelHandle,
-        exchange: Option<&Exchange>,
+        handle: &ChannelHandle,
+        wire: &Exchange,
         driver: &mut Driver,
         sent_seq: &mut u64,
         write: Write,
     ) -> Result<()> {
-        if write.done.is_closed() {
+        if write.withdraw && write.done.is_closed() {
             return Ok(());
         }
         if self.kind == ChannelKind::Latest && self.latest.load(Ordering::Acquire) != write.ticket {
@@ -1177,8 +1217,7 @@ impl Pump {
                 payload: &write.message.payload,
             }
             .encode()?;
-            let wire = exchange.ok_or(Error::State)?.frame(&body)?;
-            match handle.send_frame(&wire) {
+            match handle.send_frame(&wire.frame(&body)?) {
                 Ok(()) => self.completed(len, write.done)?,
                 Err(e) => {
                     self.stats.lock().map_err(|_| Error::State)?.dropped += 1;
@@ -1196,7 +1235,7 @@ impl Pump {
                 done: write.done,
                 _permit: write.permit,
             });
-            self.emit(handle, exchange, out).await?;
+            self.emit(handle, wire, out)?;
         }
 
         Ok(())
@@ -1243,12 +1282,18 @@ impl Pump {
         stats.received += 1;
         Ok(())
     }
-    async fn emit(
-        &mut self,
-        handle: &mut ChannelHandle,
-        exchange: Option<&Exchange>,
-        out: Output,
-    ) -> Result<()> {
+    // The peer's rate limit and this channel's congestion window both apply.
+    fn schedule(&mut self, driver: &Driver, bytes: usize) -> Result<tokio::time::Instant> {
+        let at = self.flow.schedule(bytes)?;
+        let rate = driver
+            .session
+            .as_ref()
+            .and_then(ChannelSession::pacing_rate);
+        Ok(rate.map_or(at, |rate| {
+            at.max(self.pace.reserve(tokio::time::Instant::now(), bytes, rate))
+        }))
+    }
+    fn emit(&mut self, handle: &ChannelHandle, wire: &Exchange, out: Output) -> Result<()> {
         // Reserve capacity before acknowledging. Enqueue the completion
         // ACK before waking a reader that might immediately shut down.
         let reserved = if out.messages.is_empty() {
@@ -1264,7 +1309,7 @@ impl Pump {
             if frame.get(5) == Some(&(FrameKind::Data as u8)) && self.ready.is_none() {
                 self.paced.push_back(frame);
             } else {
-                self.send_inner(handle, exchange, &frame)?;
+                self.send_inner(handle, wire, &frame)?;
             }
         }
         if let Some(permits) = reserved {
@@ -1275,18 +1320,10 @@ impl Pump {
         Ok(())
     }
 
-    fn send_inner(
-        &self,
-        handle: &ChannelHandle,
-        exchange: Option<&Exchange>,
-        frame: &[u8],
-    ) -> Result<()> {
+    fn send_inner(&self, handle: &ChannelHandle, wire: &Exchange, frame: &[u8]) -> Result<()> {
         let priority =
             (frame.get(5) == Some(&(FrameKind::Data as u8))).then_some(self.settings.priority);
-        match exchange {
-            None => self.send_class(handle, frame, priority),
-            Some(wire) => self.send_class(handle, &wire.frame(frame)?, priority),
-        }
+        self.send_class(handle, &wire.frame(frame)?, priority)
     }
     fn send_wire(&self, handle: &ChannelHandle, bytes: &[u8]) -> Result<()> {
         self.send_class(handle, bytes, None)
@@ -1313,15 +1350,15 @@ impl Pump {
 mod tests {
     use super::*;
     #[test]
-    fn legacy_binding_rejects_equal_scope_with_a_different_name() -> Result<()> {
+    fn binding_rejects_equal_scope_with_a_different_name() -> Result<()> {
         let (a, b) = (Id::from_bytes([1; 8]), Id::from_bytes([2; 8]));
         let now = Instant::now();
         let first = Binding::new(0, "0", None)?;
         let second = Binding::new(0, "20", None)?;
         assert_eq!(first.scope, second.scope);
         assert_ne!(first.route, second.route);
-        let mut sender = Driver::new(a, b, 1, first);
-        let mut receiver = Driver::new(b, a, 1, second);
+        let mut sender = Driver::new(a, b, 1, first, 64);
+        let mut receiver = Driver::new(b, a, 1, second, 64);
         let open = sender.tick(now)?.frames.remove(0);
         let reply = receiver.input(ChannelFrame::decode(&open)?, 1, now)?;
         let binding = sender

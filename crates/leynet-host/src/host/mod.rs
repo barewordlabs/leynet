@@ -4,20 +4,22 @@
 //! Noise sessions, virtual interfaces, or service gateways.
 
 mod channels;
+mod directory;
 mod paths;
 mod worker;
+pub use directory::{DIRECTORY_BYTES, SavedDirectory};
 pub use worker::DatagramCarrier;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::profiles::Root;
 use leynet_core::channel::AppScope;
 use leynet_core::config::{AddressPlan, DEFAULT_MESH_UDP_PORT, MeshConfig, PortPlan};
 use leynet_core::identity::{Id, Identity, KeyHandle, format_contact_card};
 
-use leynet_core::mesh::{Access, Contact, LIMIT, Layer, Mesh, Status, contact_id};
+use leynet_core::mesh::{Access, Contact, DirectoryState, LIMIT, Layer, Mesh, Status, contact_id};
 #[cfg(feature = "psk-gateway")]
 use leynet_core::psk_rpc;
 use leynet_core::rendezvous::{SelectorPolicy, validate_endpoint};
@@ -58,8 +60,6 @@ pub const DEFAULT_MAX_PSK_INFLIGHT: usize = 16;
 /// Application-supplied runtime configuration for [`Host`].
 #[derive(Clone)]
 pub struct HostConfig {
-    /// Require authenticated wire agreement before application traffic.
-    pub require_negotiation: bool,
     pub policy: HostPolicy,
     pub network: Option<Arc<dyn crate::NetworkIo>>,
     pub interests: Option<Arc<crate::mesh::Interests>>,
@@ -72,6 +72,10 @@ pub struct HostConfig {
     /// Match the meeting switch's per-leg wire budget. Direct UDP is unaffected.
     pub relay_bytes_per_second: u32,
     pub local_discovery: bool,
+    /// Owner setting. How long members keep the last directory, their direct
+    /// paths and their own meeting rooms after losing this owner. Zero ends a
+    /// managed network with its owner. See [`MeshConfig::offline_window`].
+    pub offline_window: Duration,
     pub local_ip_provider: Arc<dyn LocalIpProvider>,
     pub max_psk_body: usize,
     pub max_psk_inflight: usize,
@@ -80,7 +84,6 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            require_negotiation: false,
             policy: HostPolicy::Standard,
             network: None,
             interests: None,
@@ -92,6 +95,7 @@ impl Default for HostConfig {
             stun: None,
             relay_bytes_per_second: crate::meeting::Limits::default().bytes_per_second,
             local_discovery: false,
+            offline_window: Duration::ZERO,
             local_ip_provider: Arc::new(RouteTableIpProvider),
             max_psk_body: DEFAULT_MAX_PSK_BODY,
             max_psk_inflight: DEFAULT_MAX_PSK_INFLIGHT,
@@ -123,6 +127,7 @@ impl HostConfig {
             app_domain: self.app_domain,
             relay,
             local_discovery: self.local_discovery,
+            offline_window: self.offline_window,
         }
     }
 }
@@ -159,11 +164,42 @@ impl Default for Options {
     }
 }
 
+/// [`DirectoryState`] in whole seconds for status output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DirectoryStatus {
+    /// This node owns its roster, or the owner is connected.
+    Current,
+    /// The owner is away. Members keep working for this long.
+    Offline { remaining_seconds: u64 },
+    /// Waiting for the owner. Only the owner is reachable.
+    #[default]
+    Missing,
+}
+
+impl From<DirectoryState> for DirectoryStatus {
+    fn from(state: DirectoryState) -> Self {
+        match state {
+            DirectoryState::Current => Self::Current,
+            DirectoryState::Offline { remaining } => Self::Offline {
+                remaining_seconds: remaining.as_secs(),
+            },
+            DirectoryState::Missing => Self::Missing,
+        }
+    }
+}
+
+/// Default owner setting for application networks and `leynetd`.
+pub const DEFAULT_OFFLINE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Non-secret observable state snapshot of a [`Host`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub reconnecting: bool,
     pub owner: Option<bool>,
+    /// Whether the managed directory is current, or how long it still lasts.
+    #[serde(default)]
+    pub directory: DirectoryStatus,
     pub meeting: Option<String>,
     pub inviting: bool,
     pub switched: bool,
@@ -198,6 +234,8 @@ pub struct Host {
     running: Option<Worker>,
     invitation: Option<ActiveMemberInvite>,
     station: Option<meeting::Server>,
+    // Survives stop and start, so a network change never waits for the owner.
+    resume: Option<SavedDirectory>,
 }
 
 impl Host {
@@ -264,15 +302,41 @@ impl Host {
             running: None,
             invitation: None,
             station: None,
+            resume: None,
         })
     }
 
-    /// Require authenticated mesh agreement before carrying application traffic.
-    pub fn require_negotiation(&mut self, required: bool) -> Result<()> {
+    /// A copy of the owner's directory worth keeping for a restart. Present
+    /// only on a member whose owner publishes an offline window.
+    pub fn directory(&self) -> Result<Option<SavedDirectory>> {
+        let Some(worker) = &self.running else {
+            return Ok(None);
+        };
+        let (state, records) = worker.directory()?;
+        Ok(records
+            .zip(self.profiles.peers().first().and_then(contact_id))
+            .and_then(|(records, owner)| SavedDirectory::capture(owner, state, records)))
+    }
+
+    pub(crate) fn directory_window(&self) -> Result<Duration> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .directory_window()
+    }
+
+    /// How current the managed directory is.
+    pub fn directory_state(&self) -> Result<DirectoryState> {
+        self.running.as_ref().ok_or(Error::State)?.directory_state()
+    }
+
+    /// Resume the next managed start from a saved directory if the owner is
+    /// away. A copy from another owner, or past its window, is ignored.
+    pub fn resume_directory(&mut self, saved: SavedDirectory) -> Result<()> {
         if self.running.is_some() {
             return Err(Error::State);
         }
-        self.config.require_negotiation = required;
+        self.resume = Some(saved);
         Ok(())
     }
 
@@ -450,7 +514,12 @@ impl Host {
         let reconnecting = self.running.is_some()
             && self.profiles.group().is_some_and(|g| !g.owner)
             && !peers.iter().any(|peer| peer.via.is_none() && peer.online);
+        let directory = match &self.running {
+            Some(worker) => worker.directory_state()?.into(),
+            None => DirectoryStatus::default(),
+        };
         Ok(Snapshot {
+            directory,
             reconnecting,
             owner: self.profiles.group().map(|g| g.owner),
             meeting: self.profiles.group().map(|g| g.meeting.clone()),
@@ -488,12 +557,11 @@ impl Host {
         {
             return Err(Error::Denied);
         }
-        let mut node = Mesh::new(
+        let node = Mesh::new(
             self.key_handle()?,
             self.profiles.peers().to_vec(),
             self.config.mesh_config(false),
         )?;
-        node.require_negotiation(self.config.require_negotiation);
         self.running = Some(Worker::external(node, port, &self.config));
         Ok(())
     }
@@ -541,12 +609,11 @@ impl Host {
         if self.config.policy != HostPolicy::Standard {
             return Err(Error::Denied);
         }
-        let mut node = Mesh::new(
+        let node = Mesh::new(
             self.key_handle()?,
             self.profiles.peers().to_vec(),
             self.config.mesh_config(options.relay),
         )?;
-        node.require_negotiation(self.config.require_negotiation);
         self.running = Some(Worker::start(node, options, None, device, &self.config)?);
         Ok(())
     }
@@ -616,7 +683,6 @@ impl Host {
         options.relay = is_owner && self.config.policy == HostPolicy::Standard;
         options.port = 0;
         let mut node = Mesh::new(identity, contacts, self.config.mesh_config(options.relay))?;
-        node.require_negotiation(self.config.require_negotiation);
         match role {
             Some(ManagedRole::Owner) => {
                 node.set_managed_owner()?;
@@ -627,6 +693,9 @@ impl Host {
             Some(ManagedRole::Member) => {
                 let owner_id = contact_id(&self.profiles.peers()[0]).ok_or(Error::Denied)?;
                 node.set_managed_member(owner_id)?;
+                if let Some(saved) = self.resume.as_ref().filter(|s| s.owner() == owner_id) {
+                    let _ = node.restore_directory(saved.records(), saved.age(), Instant::now());
+                }
                 node.set_on_demand(self.on_demand);
             }
             None => {}
@@ -664,11 +733,20 @@ impl Host {
     pub(crate) fn replace_network(&mut self, io: Arc<dyn crate::NetworkIo>) {
         self.config.network = Some(io);
     }
+    /// Announce a deliberate stop. Drain afterwards to flush relay legs.
+    pub(crate) fn farewell(&self) {
+        if let Some(worker) = &self.running {
+            worker.farewell();
+        }
+    }
     pub(crate) fn drain(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
         self.running.as_ref()?.drain()
     }
 
     pub fn stop(&mut self) {
+        if let Ok(Some(saved)) = self.directory() {
+            self.resume = Some(saved);
+        }
         self.running = None;
         self.invitation = None;
         self.station = None;
@@ -1154,7 +1232,7 @@ impl Host {
         &self,
         peer: Id,
         scope: AppScope,
-        route: Option<crate::channel::routed::Route>,
+        route: Option<(crate::channel::routed::Route, usize)>,
     ) -> Result<ChannelHandle> {
         let local_id = self.key_handle()?.id;
         self.running

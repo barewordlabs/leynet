@@ -65,13 +65,19 @@ impl TransferControl {
     pub fn progress(&self) -> watch::Receiver<TransferProgress> {
         self.progress.subscribe()
     }
-    async fn checkpoint(&self, total: u64, left: u64, resumed_from: u64) -> Result<()> {
+    fn paused(&self) -> bool {
+        *self.command.borrow() == Command::Pause
+    }
+    fn report(&self, total: u64, left: u64, resumed_from: u64) {
         self.progress.send_replace(TransferProgress {
             bytes: total - left,
             total,
             resumed_from,
             published: false,
         });
+    }
+    async fn checkpoint(&self, total: u64, left: u64, resumed_from: u64) -> Result<()> {
+        self.report(total, left, resumed_from);
         let mut rx = self.command.subscribe();
         let command = *rx
             .wait_for(|v| *v != Command::Pause)
@@ -205,15 +211,28 @@ impl Peer {
         let prefix = hash_prefix(&mut file, resumed_from).await?.finalize();
         ch.send(record(b"LFP1", &prefix)).await?;
         expect(&ch, b"LFA1", 0).await?;
-        let mut left = bytes - resumed_from;
+        // Fill the path instead of waiting a round trip per chunk. Report only
+        // acknowledged bytes, and finish what is in flight before a pause.
+        let (mut unread, mut left) = (bytes - resumed_from, bytes - resumed_from);
         let mut buf = vec![0; MAX_MESSAGE];
+        let mut sent = std::collections::VecDeque::new();
         control.checkpoint(bytes, left, resumed_from).await?;
         while left > 0 {
-            let n = left.min(MAX_MESSAGE as u64) as usize;
-            file.read_exact(&mut buf[..n]).await?;
-            ch.send(&buf[..n]).await?;
-            left -= n as u64;
-            control.checkpoint(bytes, left, resumed_from).await?;
+            while unread > 0 && sent.len() < ch.depth() && !control.paused() {
+                let n = unread.min(MAX_MESSAGE as u64) as usize;
+                file.read_exact(&mut buf[..n]).await?;
+                sent.push_back((n as u64, ch.queue(&buf[..n]).await?));
+                unread -= n as u64;
+            }
+            if let Some((n, receipt)) = sent.pop_front() {
+                receipt.delivered().await?;
+                left -= n;
+            }
+            if sent.is_empty() {
+                control.checkpoint(bytes, left, resumed_from).await?;
+            } else {
+                control.report(bytes, left, resumed_from);
+            }
         }
         if file.metadata().await?.len() != bytes {
             return Err(Error::State);

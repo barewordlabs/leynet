@@ -45,11 +45,17 @@ impl PersistCtx<'_> {
             .revision
             .checked_add(1)
             .ok_or(leynet_core::Error::State)?;
+        // Refuse an oversized roster before touching the store. The lease and
+        // the current roster stay valid.
+        let sealed = match self.vault.seal(next_rev, self.profile, profiles) {
+            Ok(sealed) => sealed,
+            Err(Failure::Full) => return Err(leynet_core::Error::Capacity),
+            Err(_) => return Err(leynet_core::Error::State),
+        };
         let persist = || -> Result<()> {
             if !self.fence.valid() {
                 return Err(Failure::Fenced);
             }
-            let sealed = self.vault.seal(next_rev, self.profile, profiles)?;
             Handle::current().block_on(self.db.save(self.epoch, *self.revision, &sealed))?;
             if !self.fence.valid() {
                 return Err(Failure::Fenced);
@@ -336,9 +342,11 @@ impl Resident {
                 leynet_core::mesh::contact_id(c).ok_or(Failure::Config)
             })
             .collect::<Result<Vec<_>>>()?;
-        let capacity = leynet_host::STORE_BYTES
-            .checked_sub(8 + self.profile.profiles.encode_legacy()?.len())
-            .ok_or(Failure::Config)?;
+        let capacity = self
+            .vault
+            .capacity()
+            .checked_sub(self.profile.profiles.encode()?.len())
+            .ok_or(Failure::Full)?;
         let store = TopicStore {
             profile: self.profile,
             vault: self.vault,

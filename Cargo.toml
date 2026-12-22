@@ -48,3 +48,20 @@ tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 webpki-roots = "1"
 x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1.9.0"
+
+# Handshakes dominate the test suites. Optimize only the arithmetic, so our own
+# code keeps full debug checks and fast incremental builds.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.snow]
+opt-level = 3

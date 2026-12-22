@@ -3,13 +3,21 @@
 //! Separating the two directions removes simultaneous-open races and lets both
 //! NATs acquire UDP mappings. Replacing a receive key requires confirmation
 //! with the first authenticated transport packet.
+//!
+//! Handshake frames carry each side's protocol offer, so a session cannot
+//! exist without an agreed revision. A MAC keyed by the pair's static secret
+//! rejects forged frames before any Noise work or rate limit is charged, and
+//! an increasing initiation stamp keeps replays from displacing a live attempt.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use snow::{HandshakeState, StatelessTransportState};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use super::{AGREEMENT, Peer};
+use super::Peer;
 use crate::compat::{Offer, Protocol, Selection};
 use crate::identity::{Id, KeyHandle};
 use crate::{Error, Result, random};
@@ -21,6 +29,19 @@ const LIFE: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(3);
 const PING: Duration = Duration::from_secs(10);
 pub(super) const MAX: usize = 1690;
+/// Ephemeral key, encrypted 17-byte offer and Noise tag.
+const NOISE: usize = 32 + 17 + 16;
+const TAG: usize = 16;
+/// Complete size of either handshake frame.
+#[cfg(test)]
+pub(super) const HELLO: usize = HEADER + NOISE + TAG;
+/// Time left for an answer once the peer is known to be present.
+const HASTEN: Duration = Duration::from_millis(250);
+/// Minimum spacing of authenticated initiations from one peer.
+const SPACING: Duration = Duration::from_millis(200);
+/// A stale initiation cannot replace an unconfirmed attempt younger than this.
+/// Keep it below RETRY so a peer whose clock went backwards still connects.
+const SHELTER: Duration = Duration::from_secs(2);
 
 type Token = [u8; 8];
 
@@ -35,7 +56,7 @@ pub(super) struct Packet<'a> {
     pub to: Id,
     kind: u8,
     pub(super) token: Token,
-    sequence: u64,
+    pub(super) sequence: u64,
     header: &'a [u8],
     body: &'a [u8],
 }
@@ -81,6 +102,7 @@ fn header(from: Id, to: Id, token: Token, sequence: u64, kind: u8) -> Vec<u8> {
 
 struct Opening {
     token: Token,
+    stamp: u64,
     state: HandshakeState,
     created: Instant,
 }
@@ -89,11 +111,10 @@ struct Session {
     token: Token,
     state: StatelessTransportState,
     created: Instant,
+    stamp: u64,
+    selection: Selection,
     high: u64,
     seen: u128,
-    offer: Option<([u8; 17], Selection)>,
-    rejected: bool,
-    next_offer: Option<Instant>,
     service_grant: Option<Zeroizing<[u8; 16]>>,
     advertisement: Option<(u64, bool, Instant)>,
     next_echo: u64,
@@ -101,16 +122,15 @@ struct Session {
 }
 
 impl Opening {
-    fn established(self, now: Instant) -> Result<Session> {
+    fn established(self, selection: Selection, now: Instant) -> Result<Session> {
         Ok(Session {
             token: self.token,
+            stamp: self.stamp,
+            selection,
             state: self.state.into_stateless_transport_mode()?,
             created: now,
             high: 0,
             seen: 0,
-            offer: None,
-            rejected: false,
-            next_offer: None,
             service_grant: None,
             advertisement: None,
             next_echo: 0,
@@ -147,21 +167,6 @@ impl Session {
         }
         self.seen |= 1u128 << age;
         out.truncate(n);
-        // Only authenticated, replay-checked plaintext can set the
-        // immutable offer. Never recover from an invalid offer by fallback.
-        if self.rejected {
-            return Err(Error::Denied);
-        }
-        if out.first() == Some(&AGREEMENT) {
-            self.rejected = true;
-            let bytes: [u8; 17] = out[1..].try_into().map_err(|_| Error::Packet)?;
-            let selected = Offer::peer().negotiate(&bytes)?;
-            if self.offer.is_some_and(|(old, _)| old != bytes) {
-                return Err(Error::Denied);
-            }
-            self.offer = Some((bytes, selected));
-            self.rejected = false;
-        }
         let mut echo = None;
         let extended = managed
             && match out.as_slice() {
@@ -201,12 +206,23 @@ impl Session {
 pub(super) struct Link {
     private_direct: bool,
     opening: Option<Opening>,
+    // An unanswered attempt replaced early, and when to replace the current one.
+    overtaken: Option<Opening>,
+    hasten: Option<Instant>,
     offered: Option<Session>,
     inbound: Option<Session>,
     outbound: Option<Session>,
     last_seen: Option<Instant>,
     last_ping: Option<Instant>,
-    last_offer: Option<Instant>,
+    // Initiation stamps survive a path reset. The highest accepted remote
+    // stamp fences replays, the highest local stamp keeps ours increasing.
+    heard: u64,
+    stamped: u64,
+    accepted: Option<Instant>,
+    accepted_stale: Option<Instant>,
+    incompatible: Option<Instant>,
+    #[cfg(test)]
+    pub(super) offer: Option<Offer>,
     handshake_ms: Option<u64>,
     // A confirmed inbound replacement can mean the peer lost both directions.
     // Renew the return path without discarding the still-usable outbound key.
@@ -217,13 +233,29 @@ pub(super) struct Link {
 pub(super) enum Event {
     Reply(Vec<u8>),
     Established(Instant),
-    Data { bytes: Vec<u8>, newest: bool },
+    Data {
+        bytes: Vec<u8>,
+        /// No later frame of this session arrived first.
+        newest: bool,
+    },
+}
+
+/// Wall time only orders attempts across restarts. It grants no authority, and
+/// a peer whose clock moved backwards still connects through the stale path.
+pub(super) fn stamp(last: &mut u64) -> u64 {
+    let wall = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|t| u64::try_from(t.as_micros()).ok())
+        .unwrap_or_default();
+    *last = wall.max(last.saturating_add(1));
+    *last
 }
 
 fn handshake(
     identity: &KeyHandle,
     peer: &Peer,
-    token: Token,
+    (token, stamp): (Token, u64),
     initiator: bool,
     private_direct: bool,
     now: Instant,
@@ -233,7 +265,7 @@ fn handshake(
     } else {
         (peer.id, identity.id)
     };
-    let mut prologue = header(from, to, token, 0, 0);
+    let mut prologue = header(from, to, token, stamp, 0);
     if private_direct {
         prologue.extend_from_slice(MANAGED_UDP_PROLOGUE);
     }
@@ -248,18 +280,61 @@ fn handshake(
     };
     Ok(Opening {
         token,
+        stamp,
         state,
         created: now,
     })
 }
 
-fn send_hello(from: Id, to: Id, opening: &mut Opening, kind: u8) -> Result<Vec<u8>> {
-    let mut frame = header(from, to, opening.token, 0, kind);
-    frame.resize(HEADER + 48, 0);
-    if opening.state.write_message(&[], &mut frame[HEADER..])? != 48 {
+fn authenticator(key: &[u8; 32], frame: &[&[u8]]) -> Result<[u8; TAG]> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| Error::Configuration)?;
+    for part in frame {
+        mac.update(part);
+    }
+    let full = mac.finalize().into_bytes();
+    full[..TAG].try_into().map_err(|_| Error::Configuration)
+}
+
+fn send_hello(
+    identity: &KeyHandle,
+    peer: &Peer,
+    opening: &mut Opening,
+    kind: u8,
+    offer: Offer,
+) -> Result<Vec<u8>> {
+    let mut frame = header(identity.id, peer.id, opening.token, opening.stamp, kind);
+    frame.resize(HEADER + NOISE, 0);
+    if opening
+        .state
+        .write_message(&offer.encode(), &mut frame[HEADER..])?
+        != NOISE
+    {
         return Err(Error::Packet);
     }
+    let tag = authenticator(peer.gate(identity)?, &[&frame])?;
+    frame.extend_from_slice(&tag);
     Ok(frame)
+}
+
+/// Check the pair MAC before touching link state, then return the Noise body.
+fn authentic<'a>(identity: &KeyHandle, peer: &Peer, p: &Packet<'a>) -> Result<&'a [u8]> {
+    if p.body.len() != NOISE + TAG {
+        return Err(Error::Packet);
+    }
+    let (body, tag) = p.body.split_at(NOISE);
+    let expected = authenticator(peer.gate(identity)?, &[p.header, body])?;
+    if !bool::from(expected.ct_eq(tag)) {
+        return Err(Error::Authentication);
+    }
+    Ok(body)
+}
+
+fn remote_offer(opening: &mut Opening, body: &[u8]) -> Result<[u8; 17]> {
+    let mut plain = [0; 17];
+    if opening.state.read_message(body, &mut plain)? != plain.len() {
+        return Err(Error::Packet);
+    }
+    Ok(plain)
 }
 
 impl Link {
@@ -290,68 +365,53 @@ impl Link {
     #[cfg(feature = "channel")]
     pub(crate) fn clear_outbound(&mut self) {
         self.outbound = None;
-        self.opening = None;
+        (self.opening, self.overtaken, self.hasten) = (None, None, None);
         self.last_ping = None;
     }
 
-    pub fn rejected(&self) -> bool {
-        self.inbound.as_ref().is_some_and(|s| s.rejected)
+    /// Drop every session. Stamps survive so recorded initiations stay stale.
+    pub fn reset(&mut self) {
+        *self = Self {
+            private_direct: self.private_direct,
+            heard: self.heard,
+            stamped: self.stamped,
+            #[cfg(test)]
+            offer: self.offer,
+            ..Self::default()
+        };
     }
 
+    #[cfg(test)]
+    pub(super) fn advance_heard(&mut self, stamp: u64) {
+        self.heard = stamp;
+    }
+
+    fn local_offer(&self) -> Offer {
+        #[cfg(test)]
+        if let Some(offer) = self.offer {
+            return offer;
+        }
+        Offer::peer()
+    }
+
+    /// The peer authenticated recently but shares no required revision.
+    pub fn rejected(&self, now: Instant) -> bool {
+        self.incompatible
+            .is_some_and(|at| now.duration_since(at) < PING * 3)
+    }
+
+    /// Revisions agreed by the session that carries outgoing traffic.
     pub fn selection(&self, now: Instant) -> Option<Selection> {
-        let s = self.inbound.as_ref()?;
-        if s.rejected || now.duration_since(s.created) >= LIFE {
-            return None;
-        }
-        s.offer.map(|(_, selected)| selected)
+        [&self.outbound, &self.inbound]
+            .into_iter()
+            .flatten()
+            .find(|s| now.duration_since(s.created) < LIFE)
+            .map(|s| s.selection)
     }
 
-    pub fn v4(&self, now: Instant) -> bool {
+    pub fn permits(&self, tag: u8, now: Instant) -> bool {
         self.selection(now)
-            .is_some_and(|s| s.version(Protocol::Mesh) == Some(4))
-    }
-    pub fn permits(&self, strict: bool, tag: u8, now: Instant) -> bool {
-        if self.inbound.as_ref().is_some_and(|s| s.rejected) {
-            return false;
-        }
-        if matches!(tag, super::PROBE | super::SAMPLE) {
-            return self.v4(now);
-        }
-        if matches!(
-            tag,
-            super::members::INTEREST | super::members::APPLIED | super::members::DELTA
-        ) {
-            return self
-                .selection(now)
-                .is_some_and(|s| matches!(s.version(Protocol::Mesh), Some(3..=4)));
-        }
-        if tag == super::DIRECTORY_PAGE {
-            return self
-                .selection(now)
-                .is_some_and(|s| matches!(s.version(Protocol::Mesh), Some(2..=4)));
-        }
-        match self.selection(now) {
-            None => !strict && self.inbound.as_ref().is_none_or(|s| s.offer.is_none()),
-            Some(selected) => {
-                tag != 11 || matches!(selected.version(Protocol::Channel), Some(1..=4))
-            }
-        }
-    }
-
-    // A separate encrypted control datagram preserves all existing v1 frames.
-    pub fn offer(&mut self, from: Id, to: Id, now: Instant) -> Option<Vec<u8>> {
-        let session = self.outbound.as_mut()?;
-        if self.last_ping != Some(now) || session.next_offer.is_some_and(|at| at > now) {
-            return None;
-        }
-        session.next_offer = now.checked_add(if now.duration_since(session.created) < PING * 3 {
-            PING
-        } else {
-            PING * 6
-        });
-        let mut plain = [AGREEMENT; 18];
-        plain[1..].copy_from_slice(&Offer::peer().encode());
-        self.seal(from, to, &plain, now).ok()
+            .is_some_and(|s| tag != super::CHANNEL || s.version(Protocol::Channel).is_some())
     }
 
     pub fn live(&self, now: Instant) -> bool {
@@ -391,13 +451,17 @@ impl Link {
                     || (!self.live(now) && now.duration_since(s.created) > self.interval())
             });
         if refresh
-            && self
+            && (self
                 .opening
                 .as_ref()
                 .is_none_or(|o| now.duration_since(o.created) >= RETRY)
+                || self.hasten.is_some_and(|at| now >= at))
         {
-            let mut opening = handshake(identity, peer, random()?, true, self.private_direct, now)?;
-            let bytes = send_hello(identity.id, peer.id, &mut opening, 0)?;
+            // Still accept a late answer to the attempt this one overtakes.
+            self.overtaken = self.hasten.take().and(self.opening.take());
+            let attempt = (random()?, stamp(&mut self.stamped));
+            let mut opening = handshake(identity, peer, attempt, true, self.private_direct, now)?;
+            let bytes = send_hello(identity, peer, &mut opening, 0, self.local_offer())?;
             self.opening = Some(opening);
             return Ok(Some(bytes));
         }
@@ -449,32 +513,79 @@ impl Link {
         now: Instant,
     ) -> Result<Event> {
         match p.kind {
-            0 if p.sequence == 0 && p.body.len() == 48 => {
-                if self
-                    .last_offer
-                    .is_some_and(|last| now.duration_since(last) < Duration::from_millis(200))
-                {
+            0 => {
+                let body = authentic(identity, peer, p)?;
+                let fresh = p.sequence > self.heard;
+                let gate = if fresh {
+                    &mut self.accepted
+                } else {
+                    // Either a replay, or a peer whose clock moved backwards.
+                    // Never let it displace an attempt that may still confirm.
+                    if self
+                        .offered
+                        .as_ref()
+                        .is_some_and(|s| now.duration_since(s.created) < SHELTER)
+                    {
+                        return Err(Error::Authentication);
+                    }
+                    &mut self.accepted_stale
+                };
+                if gate.is_some_and(|last| now.duration_since(last) < SPACING) {
                     return Err(Error::Capacity);
                 }
-                self.last_offer = Some(now);
-                let mut opening =
-                    handshake(identity, peer, p.token, false, self.private_direct, now)?;
-                if opening.state.read_message(p.body, &mut [0; 48])? != 0 {
-                    return Err(Error::Packet);
+                *gate = Some(now);
+                // The peer is there now. An attempt it has not answered may
+                // have come too early, so do not wait out the whole retry.
+                if self.opening.is_some()
+                    && self
+                        .overtaken
+                        .as_ref()
+                        .is_none_or(|o| now.duration_since(o.created) >= RETRY)
+                {
+                    self.hasten.get_or_insert(now + HASTEN);
                 }
-                let frame = send_hello(identity.id, peer.id, &mut opening, 1)?;
-                self.offered = Some(opening.established(now)?);
+                let attempt = (p.token, p.sequence);
+                let mut opening =
+                    handshake(identity, peer, attempt, false, self.private_direct, now)?;
+                let offer = remote_offer(&mut opening, body)?;
+                self.heard = self.heard.max(p.sequence);
+                let local = self.local_offer();
+                // Always answer an authentic peer. It learns why no session
+                // follows from our offer instead of retrying in the dark.
+                let frame = send_hello(identity, peer, &mut opening, 1, local)?;
+                match local.negotiate(&offer) {
+                    Ok(selection) => self.offered = Some(opening.established(selection, now)?),
+                    Err(_) => self.incompatible = Some(now),
+                }
                 Ok(Event::Reply(frame))
             }
-            1 if p.sequence == 0 && p.body.len() == 48 => {
-                let opening = self
-                    .opening
+            1 => {
+                let body = authentic(identity, peer, p)?;
+                let local = self.local_offer();
+                let answered = |o: &Opening| {
+                    o.token == p.token
+                        && o.stamp == p.sequence
+                        && now.duration_since(o.created) < RETRY
+                };
+                let slot = if self.overtaken.as_ref().is_some_and(answered) {
+                    &mut self.overtaken
+                } else {
+                    &mut self.opening
+                };
+                let opening = slot
                     .as_mut()
-                    .filter(|o| o.token == p.token && now.duration_since(o.created) < RETRY)
+                    .filter(|o| answered(o))
                     .ok_or(Error::Authentication)?;
-                if opening.state.read_message(p.body, &mut [0; 48])? != 0 {
-                    return Err(Error::Packet);
-                }
+                let offer = remote_offer(opening, body)?;
+                let selection = match local.negotiate(&offer) {
+                    Ok(selection) => selection,
+                    Err(e) => {
+                        self.incompatible = Some(now);
+                        return Err(e);
+                    }
+                };
+                let opening = slot.take().ok_or(Error::State)?;
+                (self.opening, self.overtaken, self.hasten) = (None, None, None);
                 let requested_at = opening.created;
                 self.handshake_ms = Some(now.duration_since(requested_at).as_millis() as u64);
                 // A locally initiated renewal can itself elicit a return
@@ -486,7 +597,8 @@ impl Link {
                         None
                     };
                 self.return_refresh = false;
-                self.outbound = Some(self.opening.take().ok_or(Error::State)?.established(now)?);
+                self.incompatible = None;
+                self.outbound = Some(opening.established(selection, now)?);
                 self.last_ping = None;
                 Ok(Event::Established(requested_at))
             }
@@ -510,6 +622,12 @@ impl Link {
                         self.return_refresh = true;
                     }
                     self.inbound = self.offered.take();
+                    // Confirmation proves this attempt is live. Follow its
+                    // stamp even when the peer's clock moved backwards.
+                    if let Some(session) = &self.inbound {
+                        self.heard = session.stamp;
+                    }
+                    self.incompatible = None;
                     if self.private_direct {
                         self.last_ping = None;
                         if let Some(outbound) = &mut self.outbound {

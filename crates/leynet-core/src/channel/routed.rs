@@ -1,11 +1,12 @@
-//! Channel revision 2. A route selects an inbox, a fresh exchange selects
-//! this particular open, and the LNC1 session still checks the full binding.
+//! Routed channel envelope (`LNE1`). A route selects an inbox, a fresh exchange
+//! selects this particular open, and the LNC1 session still checks the full
+//! binding.
 use super::{ChannelFrame, MAX_ENCODED_FRAME};
 use crate::{Error, Result, random};
 use std::time::{Duration, Instant};
 
 pub type Route = [u8; 16];
-pub const PREFIX: &[u8; 4] = b"LNC2";
+pub const PREFIX: &[u8; 4] = b"LNE1";
 const HEADER: usize = 36;
 const CONFIRM: &[u8] = &[1];
 
@@ -55,7 +56,7 @@ impl<'a> Packet<'a> {
 }
 
 const DATAGRAM: &[u8; 4] = b"LND1";
-/// Best effort payload within an established, authenticated revision 3 route.
+/// Best effort payload within an established, authenticated route.
 pub struct Datagram<'a> {
     pub sequence: u64,
     pub expires_ms: u64,
@@ -299,7 +300,7 @@ mod tests {
             body: &[],
         }
         .encode();
-        assert_eq!(&wire,b"LNC2\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0");
+        assert_eq!(&wire,b"LNE1\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0");
         for n in 0..HEADER {
             assert!(Packet::decode(&wire[..n]).is_err());
         }

@@ -20,6 +20,7 @@
 //!     app_domain: app_domain_from_namespace("example.org/demo/v1"),
 //!     relay: false,
 //!     local_discovery: false,
+//!     offline_window: std::time::Duration::ZERO,
 //! };
 //!
 //! let contact = Contact {

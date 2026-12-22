@@ -372,8 +372,6 @@ fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device
 
     let mut host_a = Host::new([51; 32], vec![contact_b])?;
     let mut host_b = Host::new([52; 32], vec![contact_a])?;
-    host_a.require_negotiation(true)?;
-    host_b.require_negotiation(true)?;
     host_a.start(Options {
         port: port_a,
         ..Default::default()
@@ -394,14 +392,13 @@ fn live_channel_handle_transfers_reliable_lnc1_messages_and_custom_packet_device
         )
     })?;
 
-    assert!(host_a.require_negotiation(false).is_err());
     for host in [&host_a, &host_b] {
         let agreed = host.snapshot()?.peers[0]
             .negotiated
             .ok_or(Error::Unavailable)?;
         assert_eq!(
             agreed.version(leynet_host::compat::Protocol::Channel),
-            Some(4)
+            Some(1)
         );
     }
     // Verify PacketDevice delivery on B.

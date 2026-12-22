@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use leynet_core::config::{AddressPlan, PortPlan, app_domain_from_namespace};
 use leynet_host::HostConfig;
@@ -20,6 +21,10 @@ use zeroize::Zeroizing;
 use crate::{Failure, Result};
 
 pub const DEFAULT_INVITE_PURPOSE: u8 = 2;
+
+fn offline_window() -> u64 {
+    leynet_host::DEFAULT_OFFLINE_WINDOW.as_secs()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,8 +82,11 @@ pub enum Service {
         #[serde(default)]
         broadcast: Option<String>,
         stun: Option<String>,
-        #[serde(default)]
-        require_negotiation: bool,
+        /// How long members keep working after losing this owner. Defaults to
+        /// one day. A revoked member that cannot reach the owner keeps access
+        /// to other members for up to this long. Zero disables it.
+        #[serde(default = "offline_window")]
+        offline_window_seconds: u64,
         /// Optional application namespace hashed via `SHA-256(ns)[..8]` into `app_domain`.
         #[serde(default)]
         app_namespace: Option<String>,
@@ -111,7 +119,7 @@ impl Service {
     pub fn owner_host_config(&self) -> Result<HostConfig> {
         let Service::Owner {
             stun,
-            require_negotiation,
+            offline_window_seconds,
             app_namespace,
             address_plan,
             port_plan,
@@ -121,7 +129,7 @@ impl Service {
             return Err(Failure::Config);
         };
         let mut cfg = HostConfig {
-            require_negotiation: *require_negotiation,
+            offline_window: Duration::from_secs(*offline_window_seconds),
             ..HostConfig::default()
         };
         if let Some(plan) = address_plan {
@@ -247,7 +255,7 @@ impl Config {
         if file.metadata()?.len() > 64 * 1024 {
             return Err(Failure::Config);
         }
-        let mut config: Self = serde_json::from_reader(file).map_err(|_| Failure::Config)?;
+        let mut config: Self = serde_json::from_reader(file).map_err(Failure::Parse)?;
         #[cfg(feature = "postgres")]
         let postgres = config.database.is_some();
         #[cfg(not(feature = "postgres"))]
@@ -301,12 +309,10 @@ impl Config {
             Service::Owner {
                 broadcast,
                 app_namespace,
-                require_negotiation,
                 ..
             } => {
                 if let Some(name) = broadcast
-                    && (!*require_negotiation
-                        || app_namespace.is_none()
+                    && (app_namespace.is_none()
                         || !(1..=96).contains(&name.len())
                         || !name.bytes().all(|b| b.is_ascii_graphic()))
                 {
@@ -321,6 +327,15 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// Raft replicates the whole vault in one message, so it holds a smaller roster.
+    pub fn vault_bytes(&self) -> usize {
+        #[cfg(feature = "raft")]
+        if self.raft.is_some() {
+            return leynet_host::STORE_BYTES;
+        }
+        leynet_host::RESIDENT_BYTES
     }
 
     pub fn role(&self) -> &'static str {

@@ -22,7 +22,8 @@ pub enum Priority {
     Interactive,
 }
 
-/// Snapshot supplied to a scheduler on delivery or loss.
+/// Snapshot supplied to a scheduler on delivery or loss. Every channel already
+/// answers loss with its own congestion window.
 #[derive(Clone, Copy, Debug)]
 pub struct FlowSample {
     pub peer: Id,
@@ -162,23 +163,26 @@ pub struct ResourceBudget {
     pub channels: usize,
     pub channels_per_peer: usize,
     pub messages_per_queue: usize,
+    /// Receive window of each channel in frames of up to 1,200 bytes.
+    pub channel_window: u16,
     pub bytes_per_peer: usize,
     pub bytes_per_second: u32,
     pub calls_per_service: usize,
 }
 impl DeploymentProfile {
     pub fn budget(self) -> ResourceBudget {
-        let (channels, channels_per_peer, messages_per_queue, kib, mib, calls_per_service) =
+        let (channels, channels_per_peer, messages_per_queue, window, kib, mib, calls_per_service) =
             match self {
-                Self::Constrained => (8, 4, 2, 64, 1, 2),
-                Self::Mobile => (32, 8, 4, 128, 4, 8),
-                Self::Desktop => (128, 32, 8, 1024, 32, 32),
-                Self::Server => (128, 32, 8, 2048, 128, 32),
+                Self::Constrained => (8, 4, 2, 64, 64, 1, 2),
+                Self::Mobile => (32, 8, 8, 256, 512, 8, 8),
+                Self::Desktop => (128, 32, 16, 1024, 2048, 64, 32),
+                Self::Server => (128, 32, 16, 1024, 4096, 128, 32),
             };
         ResourceBudget {
             channels,
             channels_per_peer,
             messages_per_queue,
+            channel_window: window,
             bytes_per_peer: kib * 1024,
             bytes_per_second: mib * 1024 * 1024,
             calls_per_service,
@@ -405,8 +409,8 @@ impl Runtime {
                 pacing: cap,
                 minimum: None,
                 active: 0,
-                limit: (128 * 1024).min(self.budget.bytes_per_peer),
-                paced: Instant::now(),
+                limit: START.min(self.budget.bytes_per_peer),
+                paced: Pace::default(),
                 sampled: Instant::now(),
                 delivered: 0,
                 bandwidth: 0,
@@ -498,6 +502,28 @@ impl Runtime {
     }
 }
 
+// Timers wake a millisecond or two late. Without credit for that delay the
+// timer resolution, not the pace, would limit fast paths.
+const TIMER: Duration = Duration::from_millis(2);
+
+/// Send times for one stream of frames.
+#[derive(Default)]
+pub(crate) struct Pace(Option<Instant>);
+impl Pace {
+    /// Reserve the next slot at `rate` bytes per second. Idle time earns at
+    /// most three frames or one timer period of credit.
+    pub(crate) fn reserve(&mut self, now: Instant, bytes: usize, rate: f64) -> Instant {
+        let burst = Duration::from_secs_f64(3600.0 / rate).max(TIMER);
+        let earliest = now.checked_sub(burst).unwrap_or(now);
+        let at = self.0.map_or(now, |next| next.max(earliest));
+        self.0 = Some(at + Duration::from_secs_f64(bytes as f64 / rate));
+        at
+    }
+}
+
+// Peer window before the first delivery sample.
+const START: usize = 256 * 1024;
+
 struct Budget {
     cap: u32,
     pacing: u32,
@@ -506,7 +532,7 @@ struct Budget {
     sampled: Instant,
     delivered: u64,
     bandwidth: u64,
-    paced: Instant,
+    paced: Pace,
     limit: usize,
     next: Instant,
     serial: u64,
@@ -555,7 +581,7 @@ impl Flow {
             s.bandwidth = 0;
             s.delivered = 0;
             s.sampled = Instant::now();
-            s.limit = (128 * 1024).min(self.maximum);
+            s.limit = START.min(self.maximum);
             s.pacing = s.cap;
         } else if s.pacing == old {
             s.pacing = s.cap;
@@ -587,11 +613,8 @@ impl Flow {
     pub(crate) fn schedule(&self, bytes: usize) -> Result<Instant> {
         let mut s = self.state.lock().map_err(|_| Error::State)?;
         let now = Instant::now();
-        let burst =
-            Duration::from_secs_f64(3600.0 / f64::from(s.pacing)).min(Duration::from_millis(1));
-        let at = s.paced.max(now.checked_sub(burst).unwrap_or(now));
-        s.paced = at + Duration::from_secs_f64(bytes as f64 / f64::from(s.pacing));
-        Ok(at)
+        let rate = f64::from(s.pacing);
+        Ok(s.paced.reserve(now, bytes, rate))
     }
     pub(crate) fn metrics(&self) -> Result<(usize, u64, u32)> {
         let s = self.state.lock().map_err(|_| Error::State)?;
@@ -609,40 +632,29 @@ impl Flow {
                 if elapsed >= rtt.max(Duration::from_millis(20)) {
                     let rate = (s.delivered as f64 / elapsed.as_secs_f64())
                         .min(f64::from(self.rate)) as u64;
-                    s.bandwidth = if s.bandwidth == 0 {
+                    // Follow a faster path at once and a slower one gradually.
+                    s.bandwidth = if rate >= s.bandwidth {
                         rate
                     } else {
                         (3 * s.bandwidth + rate) / 4
                     };
-                    if s.minimum
-                        .is_some_and(|base| rtt > base + base.max(Duration::from_millis(20)))
-                    {
-                        s.pacing = s
-                            .pacing
-                            .saturating_sub(s.pacing / 8)
-                            .max(self.rate.min(65536));
-                    } else {
-                        s.pacing = s
-                            .pacing
-                            .saturating_add((s.pacing / 8).max(65536))
-                            .min(self.rate);
-                    }
                     s.sampled = Instant::now();
                     s.delivered = 0;
                 }
                 // Two delay products plus room for one whole application message.
+                // Discount queueing, so bulk data cannot fill a deep buffer.
+                let trip = s.minimum.map_or(rtt, |base| rtt.min(2 * base.max(TIMER)));
                 let target = (crate::MAX_MESSAGE
-                    + (2.0 * s.bandwidth as f64 * rtt.as_secs_f64()) as usize)
+                    + (2.0 * s.bandwidth as f64 * trip.as_secs_f64()) as usize)
                     .clamp(
                         2 * crate::MAX_MESSAGE,
                         self.maximum.max(2 * crate::MAX_MESSAGE),
                     )
                     .min(self.maximum);
-                s.limit = (s.limit + 1200).min(target);
-            } else {
-                s.limit = (s.limit / 2).max(crate::MAX_MESSAGE);
-                s.pacing = (s.pacing / 2).max(self.rate.min(65536));
+                s.limit = (s.limit + bytes as usize).min(target);
             }
+            // Each channel's congestion window answers loss. This limit only
+            // shares the peer between channels.
             let limits = self.scheduler.adjust(
                 FlowSample {
                     peer: self.peer,
@@ -653,7 +665,7 @@ impl Flow {
                 },
                 FlowLimits {
                     window_bytes: s.limit,
-                    bytes_per_second: s.pacing,
+                    bytes_per_second: s.cap,
                 },
             );
             s.limit = limits
@@ -732,11 +744,11 @@ impl Flow {
                 } else if s.next > now && !expedite {
                     Some(s.next)
                 } else {
-                    // Allow a short idle burst, then charge each admitted message to the shared clock.
+                    // Allow a short burst after a late timer, then charge each admitted message to the shared clock.
                     let interval = Duration::from_secs_f64(bytes as f64 / f64::from(s.pacing));
                     s.next = s
                         .next
-                        .max(now.checked_sub(Duration::from_millis(1)).unwrap_or(now))
+                        .max(now.checked_sub(Duration::from_millis(2)).unwrap_or(now))
                         + interval;
                     if expedite {
                         s.expedited_until = s.next;
@@ -879,7 +891,7 @@ mod tests {
         let rt = Runtime::new(None, Some(Arc::new(Override)), DeploymentProfile::Mobile);
         let flow = rt.flow(Id::from_bytes([5; 8]))?;
         flow.feedback(None);
-        assert_eq!(flow.metrics()?.2, rt.budget.bytes_per_second / 2);
+        assert_eq!(flow.metrics()?.2, rt.budget.bytes_per_second);
         flow.feedback(Some((1024, Some(Duration::from_millis(5)))));
         assert_eq!(flow.metrics()?.0, crate::MAX_MESSAGE);
         assert_eq!(flow.metrics()?.2, rt.budget.bytes_per_second);

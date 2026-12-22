@@ -4,8 +4,6 @@
 use std::net::SocketAddr;
 
 use prost::Message as _;
-#[cfg(test)]
-use raft::eraftpb::ConfState;
 use raft::eraftpb::{ConfChange, Entry, EntryType, HardState, Message, Snapshot};
 use raft::{GetEntriesContext, Storage, storage::MemStorage};
 use serde::{Deserialize, Serialize};
@@ -16,10 +14,8 @@ use crate::{Failure, Result, config::Raft};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Journal {
-    #[serde(default)]
     pub format_version: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) membership: Option<Members>,
+    pub(super) membership: Members,
     pub seed: [u8; 16],
     pub(super) peers: Vec<SocketAddr>,
     pub id: u64,
@@ -36,11 +32,6 @@ impl From<raft::Error> for Failure {
     }
 }
 
-#[cfg(test)]
-fn voters(n: usize) -> ConfState {
-    ConfState::from(((1..=n as u64).collect::<Vec<_>>(), vec![]))
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Image {
@@ -49,15 +40,9 @@ struct Image {
     state: State,
 }
 
-// A normal no-op with a distinct context commits the compatibility floor
-// without consuming an owner revision. Snapshots carry the same floor.
-pub(super) const ACTIVATE: &[u8] = b"leynet/raft/membership/1";
-
 impl Journal {
     pub(super) fn members(&self) -> Members {
-        self.membership
-            .clone()
-            .unwrap_or_else(|| Members::initial(&self.peers))
+        self.membership.clone()
     }
 
     pub fn seed(cfg: &Raft) -> Result<Self> {
@@ -65,7 +50,7 @@ impl Journal {
         getrandom::fill(&mut seed).map_err(|_| Failure::Consensus)?;
         Ok(Self {
             format_version: 1,
-            membership: Some(Members::initial(&cfg.peers)),
+            membership: Members::initial(&cfg.peers),
             seed,
             peers: cfg.peers.clone(),
             id: 0,
@@ -80,7 +65,7 @@ impl Journal {
     pub fn check(&self, cfg: &Raft) -> Result<()> {
         let members = self.members();
         members.check()?;
-        if self.format_version > 1
+        if self.format_version != 1
             || self.peers != cfg.peers
             || !members.nodes.contains_key(&cfg.id)
             || (self.id != 0 && self.id != cfg.id)
@@ -154,15 +139,11 @@ impl Disk {
             if msg.get_snapshot().get_metadata().index != self.log()?.commit {
                 return Err(Failure::Consensus);
             }
-            // Preserve the original wire image until the first configuration change.
-            msg.mut_snapshot().data = match &self.log()?.membership {
-                None => serde_json::to_vec(self.applied()?),
-                Some(membership) => serde_json::to_vec(&Image {
-                    format_version: 1,
-                    membership: membership.clone(),
-                    state: self.applied()?.clone(),
-                }),
-            }
+            msg.mut_snapshot().data = serde_json::to_vec(&Image {
+                format_version: 1,
+                membership: self.log()?.members(),
+                state: self.applied()?.clone(),
+            })
             .map_err(|_| Failure::Consensus)?;
         }
         Ok(())
@@ -182,19 +163,13 @@ impl Disk {
             if meta.index <= log.commit {
                 return Err(Failure::Consensus);
             }
-            if let Ok(image) = serde_json::from_slice::<Image>(&s.data) {
-                image.membership.check()?;
-                if image.format_version != 1 || image.membership.last_id < log.members().last_id {
-                    return Err(Failure::Consensus);
-                }
-                log.membership = Some(image.membership);
-                state = image.state;
-            } else {
-                if log.membership.is_some() {
-                    return Err(Failure::Consensus);
-                }
-                state = serde_json::from_slice(&s.data).map_err(|_| Failure::Consensus)?;
+            let image: Image = serde_json::from_slice(&s.data).map_err(|_| Failure::Consensus)?;
+            image.membership.check()?;
+            if image.format_version != 1 || image.membership.last_id < log.membership.last_id {
+                return Err(Failure::Consensus);
             }
+            log.membership = image.membership;
+            state = image.state;
             if !log.members().matches(meta.get_conf_state())
                 || state.revision < self.applied()?.revision
                 || !state.enabled
@@ -211,15 +186,10 @@ impl Disk {
             if entry.entry_type == EntryType::EntryConfChange as i32 {
                 let change =
                     ConfChange::decode(entry.data.as_slice()).map_err(|_| Failure::Consensus)?;
-                log.membership = Some(log.members().changed(&change)?);
+                log.membership = log.membership.changed(&change)?;
                 changes.push(change);
             } else if entry.entry_type != EntryType::EntryNormal as i32 {
                 return Err(Failure::Consensus);
-            } else if entry.context == ACTIVATE {
-                if !entry.data.is_empty() || log.membership.is_some() {
-                    return Err(Failure::Consensus);
-                }
-                log.membership = Some(log.members());
             } else if !entry.data.is_empty() {
                 let next: State =
                     serde_json::from_slice(&entry.data).map_err(|_| Failure::Consensus)?;
@@ -243,44 +213,5 @@ impl Disk {
         self.journal = Some(log);
         self.publish(state)?;
         Ok(changes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_previous_prost_journal_and_voter_encoding() -> Result<()> {
-        // The previous schema encoded repeated voter IDs as packed varints.
-        // Both forms must remain readable during snapshot catch-up.
-        let packed = ConfState::decode(&[0x0a, 3, 1, 2, 3][..]).map_err(|_| Failure::Consensus)?;
-        assert_eq!(packed, voters(3));
-        assert_eq!(
-            ConfState::decode(packed.encode_to_vec().as_slice()).unwrap(),
-            packed
-        );
-
-        let log = Journal {
-            format_version: 1,
-            membership: None,
-            seed: [1; 16],
-            peers: (1..=3)
-                .map(|i| SocketAddr::from(([127, 0, 0, 1], i)))
-                .collect(),
-            id: 1,
-            term: 3,
-            vote: 1,
-            commit: 1,
-            applied_term: 2,
-            // EntryNormal, term 3, index 2, one data byte.
-            tail: vec!["10031802220161".into()],
-        };
-        let restored = log.restore()?;
-        assert_eq!(restored.term(1)?, 2);
-        let tail = entries(&restored, 2, 3)?;
-        assert_eq!(tail[0].term, 3);
-        assert_eq!(hex::encode(tail[0].encode_to_vec()), log.tail[0]);
-        Ok(())
     }
 }

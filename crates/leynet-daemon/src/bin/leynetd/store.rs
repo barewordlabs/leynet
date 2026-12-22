@@ -46,7 +46,7 @@ impl State {
             || self.revision < 0
             || (!self.enabled && (self.revision != 0 || self.epoch != 0))
             || !match role {
-                "owner" => (104..=leynet_host::STORE_BYTES + 104).contains(&self.sealed.len()),
+                "owner" => (104..=leynet_host::RESIDENT_BYTES + 104).contains(&self.sealed.len()),
                 "relay" => self.enabled && self.sealed.is_empty() && self.revision == 0,
                 _ => false,
             }
@@ -72,14 +72,6 @@ impl State {
 }
 
 impl Store {
-    pub fn migrate(cfg: &Config) -> Result<()> {
-        #[cfg(feature = "postgres")]
-        if cfg.database.is_some() {
-            return Err(Failure::Config);
-        }
-        local::Disk::migrate(cfg)
-    }
-
     pub async fn connect(cfg: &Config) -> Result<Self> {
         #[cfg(feature = "postgres")]
         if cfg.database.is_some() {

@@ -1,20 +1,30 @@
 //! Managed directory mode: a member delegates roster authority to one pinned
-//! owner. Learned members travel inside the owner's Noise link and expire on
-//! disconnect or after 24 seconds without renewal.
+//! owner. Learned members travel inside the owner's Noise link. A member that
+//! loses the owner keeps the last directory for the offline window the owner
+//! published. With a zero window the directory ends with the owner link, or
+//! after 24 seconds without renewal.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use super::{Access, Action, Contact, Datagram, Entry, LIMIT, Link, Mesh, Peer};
+use super::{Access, Action, Contact, Datagram, Entry, LIMIT, Mesh, Peer};
+use crate::config::MAX_OFFLINE_WINDOW;
 use crate::identity::{Id, format_contact_card};
 use crate::{Error, Result, random};
+use zeroize::Zeroizing;
 
 pub(super) const DIRECTORY: u8 = 9;
-pub(super) const DIRECTORY_PAGE: u8 = 13;
 pub(super) const DELTA: u8 = 14;
 pub(super) const APPLIED: u8 = 15;
 pub(super) const INTEREST: u8 = 16;
 const PAGE: usize = 31;
+/// `generation[8] || count[2] || index[2] || window_seconds[4] || role[1]`.
+const PAGE_HEADER: usize = 17;
+/// A member that dropped off recently is still listed, and so is every admitted
+/// member right after the owner starts. Others keep their direct paths to it.
+const SETTLE: Duration = Duration::from_secs(30);
+/// Largest roster listed in full while an owner settles.
+const SETTLE_LIMIT: usize = 1023;
 
 /// Symmetric owner-selected discovery edges. Absent entries see only the owner.
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -62,7 +72,7 @@ impl Mesh {
         }
         self.interests = edges;
         self.publication = Publication::default();
-        self.directory = Directory::Owner { next: None };
+        self.republish();
         self.relay_requests.clear();
         Ok(())
     }
@@ -74,6 +84,8 @@ pub(super) struct Publication {
     pub(super) current: Option<[u8; 8]>,
     previous: View,
     acknowledged: BTreeSet<Id>,
+    // Resend early, once, if a connected member has not confirmed by then.
+    retry: Option<Instant>,
     // One sorted projection per permission class. A cursor skips the
     // recipient's own entry without allocating another directory.
     views: [Vec<(Id, u8, [u8; 32])>; 3],
@@ -139,13 +151,14 @@ fn changes(previous: &View, current: &View) -> Vec<Id> {
         .collect()
 }
 
-pub(super) const LEGACY_BYTES: usize = 1 + PAGE * 33;
 const PERIOD: Duration = Duration::from_secs(4);
+const RESEND: Duration = Duration::from_secs(1);
 
 pub(super) struct Assembly {
     session: [u8; 8],
     generation: [u8; 8],
     deadline: Instant,
+    window: Duration,
     data: Vec<u8>,
     received: Vec<bool>,
     remaining: usize,
@@ -160,11 +173,25 @@ pub(super) enum Directory {
     None,
     Owner {
         next: Option<Instant>,
+        settled: Option<Instant>,
     },
     Member {
         owner: Id,
+        // The last window the owner published, and when this copy expires.
+        window: Duration,
         until: Option<Instant>,
     },
+}
+
+/// How current a managed member's directory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryState {
+    /// This node owns its roster, or the owner is connected.
+    Current,
+    /// The owner is away. The last directory stays valid for this long.
+    Offline { remaining: Duration },
+    /// No valid directory. Only the owner is reachable.
+    Missing,
 }
 
 impl Directory {
@@ -218,10 +245,44 @@ impl Mesh {
                 entry.use_direct(now) && entry.selected(now).selection(now).is_some()
             });
         self.reset_primary(id, now, !keep);
+        if keep
+            && let Some(entry) = self.peers.get_mut(&id)
+            && let Ok(token) = crate::random()
+        {
+            entry.suspect = Some((now, token));
+        }
+    }
+
+    /// The peer is gone. Drop both sessions and fence its route.
+    pub(super) fn disconnect(&mut self, id: Id, now: Instant) {
+        if let Some(entry) = self.peers.get_mut(&id) {
+            entry.suspect = None;
+            entry.learned = None;
+            entry.candidate = None;
+            if entry.shortcut.is_some() {
+                entry.renew_shortcut();
+            }
+        }
+        self.reset_primary(id, now, true);
+    }
+
+    pub(super) fn prove_paths(&mut self, now: Instant, output: &mut Vec<super::Datagram>) {
+        let suspects: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, entry)| entry.suspect.map(|(at, token)| (id, at, token)))
+            .collect();
+        for (id, at, token) in suspects {
+            if now.saturating_duration_since(at) >= super::PROOF {
+                self.disconnect(id, now);
+            } else if let Ok(probe) = self.path_probe(id, token, 96, now) {
+                output.push(probe);
+            }
+        }
     }
     fn reset_primary(&mut self, id: Id, now: Instant, fence: bool) {
         if let Some(entry) = self.peers.get_mut(&id) {
-            entry.link = Link::default();
+            entry.link.reset();
             if fence {
                 entry.path_revision = entry.path_revision.wrapping_add(1);
             }
@@ -233,17 +294,142 @@ impl Mesh {
         self.requests.retain(|(a, b), _| *a != id && *b != id);
         self.relay_requests.retain(|(a, b), _| *a != id && *b != id);
         match &mut self.directory {
-            Directory::Member { owner, until }
+            Directory::Member { owner, .. }
                 if *owner == id && !self.peers.get(&id).is_some_and(|p| p.use_direct(now)) =>
             {
                 self.pending_roster = None;
                 self.publication.current = None;
-                self.peers.retain(|member, _| *member == id);
-                *until = None;
-                self.prune_authorizations();
+                self.expire_directory(now, true);
             }
-            Directory::Owner { next } => *next = None,
+            Directory::Owner { .. } => self.republish(),
             _ => {}
+        }
+    }
+
+    fn republish(&mut self) {
+        if let Directory::Owner { next, .. } = &mut self.directory {
+            *next = None;
+        }
+    }
+
+    // `lost` means the owner link ended. That alone ends a zero window.
+    fn expire_directory(&mut self, now: Instant, lost: bool) {
+        let Directory::Member {
+            owner,
+            window,
+            until,
+        } = &mut self.directory
+        else {
+            return;
+        };
+        if until.is_some_and(|deadline| now < deadline) && !(lost && window.is_zero()) {
+            return;
+        }
+        let owner = *owner;
+        *until = None;
+        self.pending_roster = None;
+        self.publication.current = None;
+        self.peers.retain(|id, _| *id == owner);
+        self.prune_authorizations();
+    }
+
+    /// A member with a valid directory whose owner is not connected.
+    pub(super) fn owner_offline(&self, now: Instant) -> bool {
+        matches!(self.directory, Directory::Member { owner, .. }
+            if self.directory.authorized(now)
+                && !self.peers.get(&owner).is_some_and(|e| e.selected(now).live(now)))
+    }
+
+    pub fn directory_state(&self, now: Instant) -> DirectoryState {
+        match self.directory {
+            Directory::Member { until, .. } if self.owner_offline(now) => DirectoryState::Offline {
+                remaining: until.map_or(Duration::ZERO, |at| at.saturating_duration_since(now)),
+            },
+            _ if self.directory.authorized(now) => DirectoryState::Current,
+            _ => DirectoryState::Missing,
+        }
+    }
+
+    /// Members that need their own meeting room because the owner relay is
+    /// away. Empty while the owner is connected. At most [`super::ROOM_LIMIT`].
+    pub fn meeting_peers(&self, now: Instant) -> Vec<Id> {
+        if !self.owner_offline(now) {
+            return Vec::new();
+        }
+        self.peers
+            .iter()
+            .filter(|(_, e)| e.peer.via.is_some() && !e.dormant)
+            .map(|(&id, _)| id)
+            .take(super::ROOM_LIMIT)
+            .collect()
+    }
+
+    /// Bilateral `/v1/meet` room for a member met without the owner.
+    pub fn meeting_room(&self, id: Id) -> Result<Zeroizing<[u8; 32]>> {
+        let card = &self.peers.get(&id).ok_or(Error::NoRoute)?.peer.contact.card;
+        self.identity
+            .channel_room(card, self.config.app_domain)
+            .map(Zeroizing::new)
+    }
+
+    /// How long this directory outlives its owner. Zero without a window.
+    pub fn directory_window(&self) -> Duration {
+        match self.directory {
+            Directory::Member { window, .. } => window,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Export the last published directory for a restart without the owner.
+    /// It contains public cards and access modes only. Store it with the
+    /// profile, because whoever can replace it chooses this node's peers.
+    pub fn directory_snapshot(&self, now: Instant) -> Option<Vec<u8>> {
+        let Directory::Member { owner, window, .. } = self.directory else {
+            return None;
+        };
+        if window.is_zero() || !self.directory.authorized(now) {
+            return None;
+        }
+        let role = self.peers.get(&owner)?.peer.contact.access;
+        let mut out = Vec::with_capacity(5 + self.peers.len() * 33);
+        out.extend_from_slice(&(window.as_secs() as u32).to_be_bytes());
+        out.push(code(role));
+        for entry in self.peers.values().filter(|e| e.peer.via.is_some()) {
+            append(&mut out, code(entry.peer.contact.access), &entry.peer.key);
+        }
+        Some(out)
+    }
+
+    /// Resume from a snapshot last renewed `age` ago. The owner replaces it as
+    /// soon as it is reachable. Fails once the published window has passed.
+    pub fn restore_directory(&mut self, saved: &[u8], age: Duration, now: Instant) -> Result<()> {
+        let Directory::Member {
+            owner, until: None, ..
+        } = self.directory
+        else {
+            return Err(Error::State);
+        };
+        let (seconds, body) = saved.split_first_chunk::<4>().ok_or(Error::Packet)?;
+        let window = Duration::from_secs(u32::from_be_bytes(*seconds).into());
+        let remaining = window
+            .checked_sub(age)
+            .filter(|left| !left.is_zero() && window <= MAX_OFFLINE_WINDOW)
+            .ok_or(Error::Expired)?;
+        self.roster(owner, body, window, now)?;
+        if let Directory::Member { until, .. } = &mut self.directory {
+            *until = now.checked_add(remaining);
+        }
+        Ok(())
+    }
+
+    /// Count time that monotonic clocks missed, such as system sleep, against
+    /// the owner's offline window.
+    pub fn age_directory(&mut self, by: Duration, now: Instant) {
+        if let Directory::Member {
+            until: Some(at), ..
+        } = &mut self.directory
+        {
+            *at = at.checked_sub(by).unwrap_or(now);
         }
     }
 
@@ -275,13 +461,15 @@ impl Mesh {
                 old.peer.contact = entry.peer.contact.clone();
                 *entry = old;
             } else {
-                entry.shortcut = Some(Box::new(Link::managed_path()));
+                entry.renew_shortcut();
+                self.admissions = self.admissions.wrapping_add(1);
+                entry.path_revision = self.admissions;
             }
         }
         self.publication.pending.clear();
         self.peers = next.peers;
         self.prune_authorizations();
-        self.directory = Directory::Owner { next: None };
+        self.republish();
         self.next_hints = None;
         Ok(())
     }
@@ -304,7 +492,7 @@ impl Mesh {
         self.publication = Publication::default();
         self.path_epoch = random()?;
         for entry in self.peers.values_mut() {
-            entry.shortcut = Some(Box::new(Link::managed_path()));
+            entry.renew_shortcut();
         }
         self.directory = if let Some(id) = owner {
             if self.peers.len() != 1 || !self.peers.contains_key(&id) {
@@ -312,11 +500,15 @@ impl Mesh {
             }
             Directory::Member {
                 owner: id,
+                window: Duration::ZERO,
                 until: None,
             }
         } else {
             self.config.relay = true;
-            Directory::Owner { next: None }
+            Directory::Owner {
+                next: None,
+                settled: None,
+            }
         };
         Ok(())
     }
@@ -328,27 +520,26 @@ impl Mesh {
         from: Id,
         page: &[u8],
         session: [u8; 8],
-        newest: bool,
+        direct: bool,
         now: Instant,
     ) -> Result<Action> {
-        if !matches!(self.directory, Directory::Member {owner, ..} if owner == from)
-            || self.policy != super::HostPolicy::Standard
-        {
+        if !matches!(self.directory, Directory::Member {owner, ..} if owner == from) {
             return Err(Error::Denied);
         }
-        let (header, records) = page.split_at_checked(13).ok_or(Error::Packet)?;
-        let generation = header[..8].try_into().map_err(|_| Error::Packet)?;
+        let (header, records) = page.split_at_checked(PAGE_HEADER).ok_or(Error::Packet)?;
+        let generation: [u8; 8] = header[..8].try_into().map_err(|_| Error::Packet)?;
         let count = u16::from_be_bytes([header[8], header[9]]) as usize;
         let index = u16::from_be_bytes([header[10], header[11]]) as usize;
-        grant(header[12])?;
+        let seconds = header[12..16].try_into().map_err(|_| Error::Packet)?;
+        let window = Duration::from_secs(u32::from_be_bytes(seconds).into());
+        let role = header[16];
+        grant(role)?;
+        // An empty directory is still one page.
+        let pages = count.div_ceil(PAGE).max(1);
         let start = index * PAGE;
-        if !(PAGE + 1..LIMIT).contains(&count)
-            || (count > 1023
-                && !self
-                    .peers
-                    .get(&from)
-                    .is_some_and(|e| e.selected(now).v4(now)))
-            || start >= count
+        if count >= LIMIT
+            || window > MAX_OFFLINE_WINDOW
+            || index >= pages
             || records.len() != (count - start).min(PAGE) * 33
         {
             return Err(Error::Packet);
@@ -358,23 +549,34 @@ impl Mesh {
             .as_ref()
             .is_none_or(|p| p.session != session || p.generation != generation || now >= p.deadline)
         {
-            if !newest {
+            // Generations only grow. An owner whose clock moved backwards
+            // starts over with a new session.
+            let known = &mut self.owner_sessions[usize::from(direct)];
+            if *known == Some(session)
+                && self
+                    .publication
+                    .current
+                    .is_some_and(|last| generation <= last)
+            {
                 return Err(Error::Denied);
             }
+            *known = Some(session);
             let mut data = vec![0; 1 + count * 33];
-            data[0] = header[12];
+            data[0] = role;
             self.pending_roster = Some(Assembly {
                 session,
                 generation,
                 deadline: now + if count > 1023 { LEASE } else { PERIOD },
+                window,
                 data,
-                received: vec![false; count.div_ceil(PAGE)],
-                remaining: count.div_ceil(PAGE),
+                received: vec![false; pages],
+                remaining: pages,
             });
         }
         let pending = self.pending_roster.as_mut().ok_or(Error::State)?;
         if pending.data.len() != 1 + count * 33
-            || pending.data[0] != header[12]
+            || pending.data[0] != role
+            || pending.window != window
             || pending.received[index]
         {
             return Err(Error::Packet);
@@ -387,7 +589,7 @@ impl Mesh {
             return Ok(Action::None);
         }
         let full = self.pending_roster.take().ok_or(Error::State)?;
-        self.roster(from, &full.data, now)?;
+        self.roster(from, &full.data, window, now)?;
         Ok(self.acknowledge(from, generation, now))
     }
 
@@ -406,7 +608,7 @@ impl Mesh {
         let a = self.peers.get(&from).ok_or(Error::Denied)?;
         let b = self.peers.get(&to).ok_or(Error::Denied)?;
         if scope(a.peer.contact.access, b.peer.contact.access).is_none()
-            || !b.selected(now).permits(true, INTEREST, now)
+            || !b.selected(now).permits(INTEREST, now)
         {
             return Ok(Action::None);
         }
@@ -444,6 +646,7 @@ impl Mesh {
     pub(super) fn receive_delta(&mut self, from: Id, body: &[u8], now: Instant) -> Result<Action> {
         let Directory::Member {
             owner,
+            window,
             until: Some(until),
         } = self.directory
         else {
@@ -452,14 +655,9 @@ impl Mesh {
         let (header, updates) = body.split_at_checked(16).ok_or(Error::Packet)?;
         if owner != from
             || now >= until
-            || (self.peers.len() > 1024
-                && !self
-                    .peers
-                    .get(&owner)
-                    .is_some_and(|entry| entry.selected(now).v4(now)))
-            || self.policy != super::HostPolicy::Standard
+            || (self.policy != super::HostPolicy::Standard && !updates.is_empty())
             || !self.publication.current.is_some_and(|id| id == header[..8])
-            || header[..8] == header[8..]
+            || header[8..] <= header[..8]
             || updates.len() > PAGE * 33
             || !updates.len().is_multiple_of(33)
         {
@@ -469,7 +667,8 @@ impl Mesh {
         if updates.is_empty() {
             self.directory = Directory::Member {
                 owner,
-                until: Some(now + LEASE),
+                window,
+                until: Some(now + window.max(LEASE)),
             };
         } else {
             let role = self
@@ -506,26 +705,26 @@ impl Mesh {
                     view.insert(id, (key, access));
                 }
             }
-            if !(PAGE + 1..LIMIT).contains(&view.len())
-                || (view.len() > 1023
-                    && !self
-                        .peers
-                        .get(&owner)
-                        .is_some_and(|entry| entry.selected(now).v4(now)))
-            {
+            if view.len() >= LIMIT {
                 return Err(Error::Packet);
             }
             let mut data = vec![code(role)];
             for (key, mode) in view.values() {
                 append(&mut data, code(*mode), key);
             }
-            self.roster(owner, &data, now)?;
+            self.roster(owner, &data, window, now)?;
         }
         self.pending_roster = None;
         Ok(self.acknowledge(owner, generation, now))
     }
 
-    pub(super) fn roster(&mut self, from: Id, body: &[u8], now: Instant) -> Result<Action> {
+    pub(super) fn roster(
+        &mut self,
+        from: Id,
+        body: &[u8],
+        window: Duration,
+        now: Instant,
+    ) -> Result<()> {
         let Directory::Member { owner, .. } = self.directory else {
             return Err(Error::Denied);
         };
@@ -534,7 +733,11 @@ impl Mesh {
         if self.policy != super::HostPolicy::Standard
             && (role != Access::Packets || !body.is_empty())
         {
-            self.directory = Directory::Member { owner, until: None };
+            self.directory = Directory::Member {
+                owner,
+                window: Duration::ZERO,
+                until: None,
+            };
             return Err(Error::Denied);
         }
         if from != owner || !body.len().is_multiple_of(33) || body.len() > 33 * (LIMIT - 1) {
@@ -587,7 +790,7 @@ impl Mesh {
             && self
                 .peers
                 .get(&owner)
-                .is_some_and(|entry| entry.selected(now).permits(true, INTEREST, now));
+                .is_some_and(|entry| entry.selected(now).permits(INTEREST, now));
         if self.on_demand && !defer {
             for entry in self.peers.values_mut() {
                 entry.dormant = false;
@@ -596,7 +799,9 @@ impl Mesh {
         for peer in incoming {
             let mut entry = Box::new(Entry::new(peer));
             entry.dormant = defer;
-            entry.shortcut = Some(Box::new(Link::managed_path()));
+            entry.renew_shortcut();
+            self.admissions = self.admissions.wrapping_add(1);
+            entry.path_revision = self.admissions;
             self.peers.insert(entry.peer.id, entry);
             self.next_hints = None;
         }
@@ -604,7 +809,8 @@ impl Mesh {
         self.prune_authorizations();
         self.directory = Directory::Member {
             owner,
-            until: Some(now + LEASE),
+            window,
+            until: Some(now + window.max(LEASE)),
         };
         if !was_authorized && (self.gateway || self.shared.is_some()) {
             for entry in self.peers.values_mut() {
@@ -614,7 +820,7 @@ impl Mesh {
                 }
             }
         }
-        Ok(Action::None)
+        Ok(())
     }
 
     pub(super) fn refresh_roster(&mut self, now: Instant, output: &mut Vec<Datagram>) {
@@ -622,39 +828,51 @@ impl Mesh {
             self.flush_snapshots(now, output);
             return;
         }
-        match &mut self.directory {
+        let window = self.config.offline_window;
+        let again;
+        let settling = match &mut self.directory {
             Directory::None => return,
-            Directory::Member { owner, until } => {
-                if until.is_some_and(|deadline| now >= deadline)
-                    || self
-                        .peers
-                        .get(owner)
-                        .is_none_or(|e| !e.selected(now).live(now))
-                {
-                    self.pending_roster = None;
-                    self.publication.current = None;
-                    self.peers.retain(|id, _| id == owner);
-                    *until = None;
-                    self.prune_authorizations();
-                }
+            Directory::Member { owner, .. } => {
+                let lost = self
+                    .peers
+                    .get(owner)
+                    .is_none_or(|e| !e.selected(now).live(now));
+                self.expire_directory(now, lost);
                 return;
             }
-            Directory::Owner { next } => {
-                if next.is_some_and(|t| now < t) {
+            Directory::Owner { next, settled } => {
+                let retry = self.peers.len() <= SETTLE_LIMIT
+                    && self.publication.retry.take_if(|at| now >= *at).is_some()
+                    && self.peers.iter().any(|(id, p)| {
+                        p.selected(now).live(now) && !self.publication.acknowledged.contains(id)
+                    });
+                if !retry && next.is_some_and(|t| now < t) {
                     return;
                 }
+                again = !retry;
                 *next = Some(now + PERIOD);
+                now < *settled.get_or_insert(now + SETTLE)
             }
-        }
+        };
+        let everyone = settling && !window.is_zero() && self.peers.len() <= SETTLE_LIMIT;
+        let mut connected = BTreeSet::new();
         let online: View = self
             .peers
-            .iter()
-            .filter(|(_, p)| p.selected(now).live(now))
-            .map(|(&id, p)| (id, (p.peer.key, p.peer.contact.access)))
+            .iter_mut()
+            .filter_map(|(&id, p)| {
+                let live = p.selected(now).live(now);
+                if live {
+                    p.present = Some(now);
+                    connected.insert(id);
+                }
+                // Members use a zero window to require live presence.
+                let recent = !window.is_zero()
+                    && p.present
+                        .is_some_and(|at| now.saturating_duration_since(at) < SETTLE);
+                (live || recent || everyone).then_some((id, (p.peer.key, p.peer.contact.access)))
+            })
             .collect();
-        let generation = (online.len() > PAGE + 1)
-            .then(random::<8>)
-            .and_then(Result::ok);
+        let generation = super::link::stamp(&mut self.published).to_be_bytes();
         let previous = std::mem::take(&mut self.publication);
         // Both modes retain the same acknowledged base. Graph replacement
         // clears the base so no delta can cross an interest-policy boundary.
@@ -669,7 +887,7 @@ impl Mesh {
                 .filter_map(|(&id, &(key, mode))| scope(role, mode).map(|a| (id, a, key)))
                 .collect::<Vec<_>>()
         });
-        for (&target, &(_, access)) in &online {
+        for (&target, &(_, access)) in online.iter().filter(|(id, _)| connected.contains(id)) {
             let role = code(access);
             let sparse = interests.as_ref().map(|edges| {
                 edges
@@ -684,24 +902,14 @@ impl Mesh {
                     .collect::<Vec<_>>()
             });
             let projection = sparse.as_ref().unwrap_or(&views[role as usize]);
-            // A dense view includes the recipient. A sparse one never does.
-            let visible = projection.len() - usize::from(sparse.is_none());
-            if visible > 1023 && !self.peers[&target].selected(now).v4(now) {
-                continue;
-            }
-            if let (Some(base), Some(next)) = (previous.current, generation)
+            if let Some(base) = previous.current
                 && previous.acknowledged.contains(&target)
                 && previous.previous.get(&target) == online.get(&target)
-                && visible > PAGE
                 && changed.len() <= PAGE
-                && self
-                    .peers
-                    .get(&target)
-                    .is_some_and(|p| p.selected(now).permits(true, DELTA, now))
             {
                 let mut delta = Vec::with_capacity(16 + changed.len() * 33);
                 delta.extend_from_slice(&base);
-                delta.extend_from_slice(&next);
+                delta.extend_from_slice(&generation);
                 for id in &changed {
                     if interests
                         .as_ref()
@@ -729,40 +937,26 @@ impl Mesh {
                 }
                 continue;
             }
-            if visible <= PAGE {
-                let mut body = vec![role];
-                for (id, a, key) in projection {
-                    if *id != target {
-                        append(&mut body, *a, key);
-                    }
-                }
-                if let Ok(packet) = self.envelope(target, DIRECTORY, &body, now) {
-                    output.push(packet);
-                }
-            } else if generation.is_some()
-                && self.peers[&target]
-                    .selected(now)
-                    .permits(true, DIRECTORY_PAGE, now)
-            {
-                let skip = if sparse.is_some() {
-                    usize::MAX
-                } else if let Ok(skip) = projection.binary_search_by_key(&target, |r| r.0) {
-                    skip
-                } else {
-                    continue;
-                };
-                self.publication.pending.push_back(Cursor {
-                    sparse,
-                    target,
-                    role,
-                    skip,
-                    page: 0,
-                });
-            }
+            // A dense view includes the recipient. A sparse one never does.
+            let skip = if sparse.is_some() {
+                usize::MAX
+            } else if let Ok(skip) = projection.binary_search_by_key(&target, |r| r.0) {
+                skip
+            } else {
+                continue;
+            };
+            self.publication.pending.push_back(Cursor {
+                sparse,
+                target,
+                role,
+                skip,
+                page: 0,
+            });
         }
         self.publication.previous = online;
         self.publication.views = views;
-        self.publication.current = generation;
+        self.publication.current = Some(generation);
+        self.publication.retry = again.then(|| now + RESEND);
         self.flush_snapshots(now, output);
     }
 
@@ -774,7 +968,8 @@ impl Mesh {
         // Bound temporary ciphertext independently of the number of members.
         let mut budget = 2048;
         let mut active = Vec::new();
-        let mut body = Vec::with_capacity(13 + PAGE * 33);
+        let window = self.config.offline_window.as_secs() as u32;
+        let mut body = Vec::with_capacity(PAGE_HEADER + PAGE * 33);
         while budget > 0
             && let Some(mut cursor) = self.publication.pending.pop_front()
         {
@@ -791,13 +986,14 @@ impl Mesh {
                 body.extend_from_slice(&generation);
                 body.extend_from_slice(&(count as u16).to_be_bytes());
                 body.extend_from_slice(&(cursor.page as u16).to_be_bytes());
+                body.extend_from_slice(&window.to_be_bytes());
                 body.push(cursor.role);
                 for i in start..end {
                     let (_, mode, key) = &view[i + usize::from(i >= cursor.skip)];
                     append(&mut body, *mode, key);
                 }
                 budget -= 1;
-                let Ok(packet) = self.envelope(cursor.target, DIRECTORY_PAGE, &body, now) else {
+                let Ok(packet) = self.envelope(cursor.target, DIRECTORY, &body, now) else {
                     resume = false;
                     break;
                 };

@@ -1,5 +1,6 @@
-//! Version selection for encrypted mesh sessions and authenticated application channels.
-//! Never insert an offer into an existing v1 packet or infer consent from a timeout.
+//! Version selection for mesh sessions and authenticated application channels.
+//! Both `LNM1` handshake frames carry an encrypted offer, so no session exists
+//! without agreement. Never infer consent from a timeout.
 use crate::{Error, Result};
 
 /// Stable bit positions in an offer, independent of Cargo feature selection.
@@ -54,8 +55,8 @@ pub struct Offer {
 impl Offer {
     pub(crate) fn peer() -> Self {
         let mut versions = [0; 6];
-        versions[Protocol::Mesh as usize] = 15;
-        versions[Protocol::Channel as usize] = if Protocol::Channel.compiled() { 15 } else { 0 };
+        versions[Protocol::Mesh as usize] = 1;
+        versions[Protocol::Channel as usize] = u16::from(Protocol::Channel.compiled());
         Self {
             versions,
             required: 1,
@@ -75,8 +76,8 @@ impl Offer {
         Ok(self)
     }
 
-    /// Encode a descriptor for a dedicated authenticated record. Mesh sends
-    /// it under tag 12. Never append it to a fixed-size v1 payload.
+    /// Encode a descriptor for an authenticated record. The mesh sends it as
+    /// the encrypted payload of each handshake frame.
     pub fn encode(self) -> [u8; 17] {
         let mut bytes = [0; 17];
         bytes[..4].copy_from_slice(b"LNV1");
@@ -120,35 +121,6 @@ impl Selection {
 mod tests {
     use super::{Offer, Protocol::*};
     use crate::Result;
-
-    #[cfg(feature = "channel")]
-    #[test]
-    fn channel_revision_four_requires_a_shared_offer() -> Result<()> {
-        let current = Offer::peer();
-        let mut v3 = current;
-        v3.versions[Channel as usize] = 7;
-        v3.versions[Mesh as usize] = 7;
-        assert_eq!(v3.negotiate(&current.encode())?.version(Mesh), Some(3));
-        assert_eq!(current.negotiate(&v3.encode())?.version(Mesh), Some(3));
-        assert_eq!(current.negotiate(&current.encode())?.version(Mesh), Some(4));
-        assert_eq!(v3.negotiate(&current.encode())?.version(Channel), Some(3));
-        let mut v2 = current;
-        v2.versions[Mesh as usize] = 3;
-        assert_eq!(v2.negotiate(&current.encode())?.version(Mesh), Some(2));
-        assert_eq!(current.negotiate(&v2.encode())?.version(Mesh), Some(2));
-        v2.versions[Channel as usize] = 3;
-        assert_eq!(v2.negotiate(&current.encode())?.version(Channel), Some(2));
-        let old = Offer::default().with(Mesh, true)?.with(Channel, false)?;
-        assert_eq!(current.negotiate(&old.encode())?.version(Mesh), Some(1));
-        assert_eq!(old.negotiate(&current.encode())?.version(Mesh), Some(1));
-        assert_eq!(current.negotiate(&old.encode())?.version(Channel), Some(1));
-        assert_eq!(old.negotiate(&current.encode())?.version(Channel), Some(1));
-        assert_eq!(
-            current.negotiate(&current.encode())?.version(Channel),
-            Some(4)
-        );
-        Ok(())
-    }
 
     #[test]
     fn optional_future_and_required_versions_are_distinct() -> Result<()> {

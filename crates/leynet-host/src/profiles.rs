@@ -101,6 +101,8 @@ use zeroize::Zeroizing;
 pub const PERSONAL: &str = "Personal";
 pub const MAX_NETWORKS: usize = 8;
 pub const STORE_BYTES: usize = 256 * 1024;
+/// Sealed resident payloads. Fits a complete roster of [`leynet_core::mesh::LIMIT`] members.
+pub const RESIDENT_BYTES: usize = 12 * 1024 * 1024;
 /// Application profiles have a separate budget from sealed resident and Raft payloads.
 pub const PROFILE_BYTES: usize = 24 * 1024 * 1024;
 
@@ -132,7 +134,6 @@ pub struct Profiles {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredProfiles {
-    #[serde(default)]
     format_version: u16,
     selected: usize,
     networks: Vec<Profile>,
@@ -141,7 +142,7 @@ struct StoredProfiles {
 impl TryFrom<StoredProfiles> for Profiles {
     type Error = Error;
     fn try_from(store: StoredProfiles) -> Result<Self> {
-        if store.format_version > 1
+        if store.format_version != 1
             || store.selected >= store.networks.len()
             || store.networks.len() > MAX_NETWORKS
             || store
@@ -177,45 +178,12 @@ impl Profiles {
         if bytes.len() > PROFILE_BYTES {
             return Err(Error::Capacity);
         }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Stored {
-            Profiles(Profiles),
-            Original(Vec<Contact>),
-        }
-        match serde_json::from_slice(bytes).map_err(|_| Error::Configuration)? {
-            Stored::Profiles(store) => Ok(store),
-            Stored::Original(peers) if peers.len() <= leynet_core::mesh::LIMIT => {
-                Ok(Self::personal(peers))
-            }
-            Stored::Original(_) => Err(Error::Capacity),
-        }
+        serde_json::from_slice(bytes).map_err(|_| Error::Configuration)
     }
 
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         let bytes = Zeroizing::new(serde_json::to_vec(self).map_err(|_| Error::Configuration)?);
         if bytes.len() > PROFILE_BYTES {
-            return Err(Error::Capacity);
-        }
-        Ok(bytes)
-    }
-
-    /// Original object form for v1 resident payloads during rolling upgrades.
-    #[cfg(feature = "resident")]
-    pub fn encode_legacy(&self) -> Result<Zeroizing<Vec<u8>>> {
-        #[derive(Serialize)]
-        struct Legacy<'a> {
-            selected: usize,
-            networks: &'a [Profile],
-        }
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&Legacy {
-                selected: self.selected,
-                networks: &self.networks,
-            })
-            .map_err(|_| Error::Configuration)?,
-        );
-        if bytes.len() > STORE_BYTES {
             return Err(Error::Capacity);
         }
         Ok(bytes)
@@ -468,17 +436,13 @@ mod tests {
 mod format_tests {
     use super::*;
     #[test]
-    fn migrate_original_and_unversioned_stores() -> Result<()> {
-        let old = br#"{"selected":0,"networks":[{"name":"Personal","salt":null,"peers":[]}]}"#;
-        for input in [b"[]".as_slice(), old] {
-            let profiles = Profiles::decode(input)?;
-            let bytes = profiles.encode()?;
-            assert_eq!(&**bytes, br#"{"format_version":1,"selected":0,"networks":[{"name":"Personal","salt":null,"peers":[]}]}"#);
-            assert_eq!(Profiles::decode(&bytes)?.encode()?, bytes);
-            #[cfg(feature = "resident")]
-            assert_eq!(&**profiles.encode_legacy()?, old);
-        }
+    fn only_the_current_format_is_read() -> Result<()> {
+        let bytes = Profiles::personal(vec![]).encode()?;
+        assert_eq!(&**bytes, br#"{"format_version":1,"selected":0,"networks":[{"name":"Personal","salt":null,"peers":[]}]}"#);
+        assert_eq!(Profiles::decode(&bytes)?.encode()?, bytes);
         for invalid in [
+            "[]",
+            r#"{"selected":0,"networks":[{"name":"Personal","salt":null,"peers":[]}]}"#,
             r#"{"selected":0,"networks":[]}"#,
             r#"{"format_version":2,"selected":0,"networks":[{"name":"Personal","peers":[]}]}"#,
             r#"{"selected":1,"networks":[{"name":"Personal","peers":[]}]}"#,

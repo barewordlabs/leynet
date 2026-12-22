@@ -36,6 +36,15 @@ pub trait Storage: Send + 'static {
         usize::MAX
     }
     fn commit(&mut self, data: &[u8]) -> Result<()>;
+    /// A copy of the owner's directory beside the record, up to
+    /// [`crate::DIRECTORY_BYTES`]. Losing it costs nothing but the ability to
+    /// restart while the owner is away, which is what the default does.
+    fn load_directory(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn save_directory(&mut self, _data: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Ephemeral sessions only. Drop loses all enrollment state.
@@ -254,10 +263,28 @@ impl Storage for FileStorage {
         if data.len() > MAX {
             return Err(Error::Capacity);
         }
+        self.publish(self.file, data)
+    }
+    fn load_directory(&mut self) -> Result<Option<Vec<u8>>> {
+        let file = self.directory.join(DIRECTORY);
+        match file.symlink_metadata() {
+            Ok(m) if m.is_file() && m.len() <= crate::DIRECTORY_BYTES as u64 => {
+                Ok(Some(fs::read(file)?))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn save_directory(&mut self, data: &[u8]) -> Result<()> {
+        self.publish(DIRECTORY, data)
+    }
+}
+const DIRECTORY: &str = "directory.bin";
+impl FileStorage {
+    fn publish(&self, file: &str, data: &[u8]) -> Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(&self.directory)?;
         tmp.write_all(data)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(self.directory.join(self.file))
+        tmp.persist(self.directory.join(file))
             .map_err(|e| e.error)?;
         #[cfg(unix)]
         File::open(&self.directory)?.sync_all()?;
@@ -265,6 +292,9 @@ impl Storage for FileStorage {
     }
 }
 
+const FORMAT: u16 = 1;
+
+// Empty fields are omitted. An unknown field or version never loads.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -317,28 +347,7 @@ impl Store {
         }
         let mut record: Record =
             serde_json::from_slice(&bytes).map_err(|_| Error::Configuration)?;
-        if record.format_version
-            != if record.lifecycle.extended() {
-                10
-            } else if record.jobs.values().any(|j| j.data.starts_with('@')) {
-                9
-            } else if !record.lifecycle.empty() {
-                8
-            } else if record.interests.is_some() {
-                7
-            } else if !record.jobs.is_empty() {
-                6
-            } else if !record.devices.is_empty() {
-                5
-            } else if !record.revoked.is_empty() {
-                4
-            } else if self.slots.is_some() {
-                3
-            } else if record.pending.is_empty() {
-                1
-            } else {
-                2
-            }
+        if record.format_version != FORMAT
             || record.namespace != self.namespace
             || record.root != self.root
             || record
@@ -437,7 +446,7 @@ impl Store {
                 return Err(Error::Configuration);
             }
         }
-        self.lifecycle.migrate(&mut self.jobs)?;
+        self.lifecycle.validate(&self.jobs)?;
         self.local = record.local;
         Ok(record.profiles)
     }
@@ -613,27 +622,7 @@ impl Store {
             revoked: self.revoked.iter().map(|id| id.text()).collect(),
             jobs: manifest.jobs,
             lifecycle: self.lifecycle.clone(),
-            format_version: if self.lifecycle.extended() {
-                10
-            } else if !manifest.live.is_empty() {
-                9
-            } else if !self.lifecycle.empty() {
-                8
-            } else if self.interests.is_some() {
-                7
-            } else if !self.jobs.is_empty() {
-                6
-            } else if !devices.is_empty() {
-                5
-            } else if !self.revoked.is_empty() {
-                4
-            } else if self.slots.is_some() {
-                3
-            } else if pending.is_empty() {
-                1
-            } else {
-                2
-            },
+            format_version: FORMAT,
             pending: pending.iter().map(|id| id.text()).collect(),
             namespace: self.namespace.clone(),
             root: self.root.clone(),
@@ -815,7 +804,7 @@ impl LeyNet {
                     .storage
                     .as_ref()
                     .is_some_and(|store| store.supports_succession())
-                    || r.format_version != if r.lifecycle.extended() { 10 } else { 8 }
+                    || r.format_version != FORMAT
                     || r.namespace != s.store.namespace
                     || !r
                         .profiles

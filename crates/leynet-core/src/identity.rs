@@ -17,6 +17,8 @@ pub const CARD_PREFIX: &str = "lyn1-";
 pub const PROFILE_HKDF_INFO: &[u8] = b"leynet/v1/profile";
 /// HKDF salt for deriving bilateral `/v1/meet` data-channel rooms.
 pub const MEETING_CHANNEL_SALT: &[u8] = b"leynet/v1/meeting-channel";
+/// HKDF salt for the key that authenticates `LNM1` handshake frames.
+pub const HELLO_SALT: &[u8] = b"leynet/v1/hello";
 
 /// 8-byte peer selector derived from `SHA-256(public_key)[0..8]`.
 ///

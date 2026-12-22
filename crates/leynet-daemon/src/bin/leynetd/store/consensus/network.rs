@@ -22,13 +22,9 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 // Only used for a direct reply when the sender joined while we were offline.
 #[derive(prost::Message)]
 struct Extensions {
-    #[prost(uint32, tag = "50002")]
-    features: u32,
     #[prost(string, tag = "50001")]
     address: String,
 }
-
-pub const MEMBERSHIP: u32 = 1;
 
 pub struct Network {
     pub id: u64,
@@ -38,7 +34,7 @@ pub struct Network {
 }
 
 pub enum Event {
-    Incoming(Box<Message>, Option<SocketAddr>, u32),
+    Incoming(Box<Message>, Option<SocketAddr>),
     Sent { to: u64, snapshot: bool, ok: bool },
     Rejected,
 }
@@ -76,7 +72,7 @@ impl Network {
         hs.into_transport_mode().or_else(protocol)
     }
 
-    async fn receive(&self, mut stream: TcpStream) -> Result<(Message, Option<SocketAddr>, u32)> {
+    async fn receive(&self, mut stream: TcpStream) -> Result<(Message, Option<SocketAddr>)> {
         let mut session = self.session(&mut stream, false).await?;
         // Authenticate the total length before allocating or accepting any chunks.
         let mut header = [0; 20];
@@ -127,7 +123,7 @@ impl Network {
         }
         let n = session.write_message(&[], &mut buf).or_else(protocol)?;
         stream.write_all(&buf[..n]).await?;
-        Ok((msg, route, hint.features))
+        Ok((msg, route))
     }
 
     async fn send(&self, msg: Message, target: SocketAddr) -> Result<()> {
@@ -139,7 +135,6 @@ impl Network {
             .filter(|_| matches!(msg.get_msg_type(), MsgHeartbeat | MsgAppend | MsgSnapshot));
         Extensions {
             address: address.map(|a| a.to_string()).unwrap_or_default(),
-            features: MEMBERSHIP,
         }
         .encode(&mut bytes)
         .or_else(protocol)?;
@@ -164,7 +159,7 @@ impl Network {
 
     pub async fn incoming(self: Arc<Self>, stream: TcpStream) -> Event {
         match timeout(TIMEOUT, self.receive(stream)).await {
-            Ok(Ok((msg, route, features))) => Event::Incoming(Box::new(msg), route, features),
+            Ok(Ok((msg, route))) => Event::Incoming(Box::new(msg), route),
             _ => Event::Rejected,
         }
     }

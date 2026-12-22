@@ -96,11 +96,6 @@ pub struct Inventory {
 }
 
 impl Lifecycle {
-    pub(in crate::application) fn extended(&self) -> bool {
-        !self.archive.is_empty()
-            || self.archive_limit != JOB_LIMIT
-            || self.streams.values().any(|c| c.route.is_some())
-    }
     pub(super) fn check_archive(&self, jobs: &Entries) -> Result<()> {
         let mut seen = BTreeSet::new();
         if self.archive_limit > JOB_LIMIT || self.archive.len() > self.archive_limit {

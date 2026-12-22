@@ -113,7 +113,7 @@ async fn main() -> Result<()> {
             "transport":"local managed pair","seconds":elapsed,"messages":stats.sent,
             "verified_bytes":stats.bytes_sent,"mib_per_second":stats.bytes_sent as f64/1048576.0/elapsed,
             "mean_echo_ms":total.as_secs_f64()*1000.0/batches as f64,"max_echo_ms":peak.as_secs_f64()*1000.0,
-            "revision":stats.channel_revision,"retransmitted_frames":stats.retransmitted_frames,
+            "retransmitted_frames":stats.retransmitted_frames,
             "congestion_window":stats.congestion_window,"relayed":a.status()?.relayed
         })
     );

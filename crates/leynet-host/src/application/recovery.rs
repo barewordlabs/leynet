@@ -297,7 +297,7 @@ impl Lifecycle {
         self.streams.len()
     }
 
-    pub(super) fn migrate(&mut self, jobs: &mut Entries) -> Result<()> {
+    pub(super) fn validate(&self, jobs: &Entries) -> Result<()> {
         self.check_archive(jobs)?;
         let mut keys = std::collections::BTreeSet::new();
         if self.streams.len() > STREAM_LIMIT
@@ -314,42 +314,13 @@ impl Lifecycle {
         {
             return Err(Error::Configuration);
         }
-        // Older profiles kept all confirmed writer bodies in the live queue.
-        let mut migrated = vec![];
-        for (key, entry) in jobs.iter() {
-            if matches!(entry.operation, Operation::Broadcast | Operation::Command) {
-                let writer = entry.writer()?;
-                let (stream, epoch) = writer.stream(entry.operation)?;
-                if !writer.pending {
-                    if self
-                        .streams
-                        .get(&stream)
-                        .is_none_or(|c| (c.epoch, c.sequence) < (epoch, writer.sequence))
-                    {
-                        self.streams.insert(
-                            stream,
-                            Checkpoint {
-                                epoch,
-                                sequence: writer.sequence,
-                                route: Some(writer.route(entry.operation)?),
-                                key: Some(key.clone()),
-                            },
-                        );
-                    }
-                    migrated.push(key.clone());
-                }
-            }
-        }
-        for key in migrated {
-            jobs.remove(&key);
-        }
         let mut pending = std::collections::BTreeSet::new();
         let mut additional = 0;
         for (key, entry) in jobs.iter() {
             if matches!(entry.operation, Operation::Command | Operation::Broadcast) {
                 let writer = entry.writer()?;
                 let (stream, epoch) = writer.stream(entry.operation)?;
-                if !pending.insert(stream.clone()) {
+                if !writer.pending || !pending.insert(stream.clone()) {
                     return Err(Error::Configuration);
                 }
                 match self.streams.get(&stream) {
@@ -979,7 +950,7 @@ mod lifecycle_tests {
     use super::*;
 
     #[tokio::test]
-    async fn lifecycle_compacts_2048_generations_and_rejects_stale_replay() -> Result<()> {
+    async fn lifecycle_compacts_generations_and_rejects_stale_replay() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("writer");
         let build = || -> Result<_> {
@@ -999,39 +970,21 @@ mod lifecycle_tests {
         let code = owner.invite().await?;
         let (peer, _) = tokio::try_join!(owner.accept(), guest.pair(code))?;
         let id = peer.id();
-        let mut lifecycle = Lifecycle::default();
-        for epoch in 1..=2048 {
-            let w = Writer {
-                scope: peer.job_scope()?,
-                name: format!("leynet.broadcast.v2.{epoch}.edits"),
-                sequence: 1,
-                digest: [0; 32],
-                pending: false,
-            };
-            let mut old = Entries::from([(
-                format!("key{epoch}"),
-                Entry {
-                    operation: Operation::Broadcast,
-                    data: hex::encode(serde_json::to_vec(&w).unwrap()),
-                    payload: None,
-                    retry_cache: Default::default(),
-                    metadata: Default::default(),
-                },
-            )]);
-            lifecycle.migrate(&mut old)?;
-            assert!(old.is_empty());
+        for epoch in 1..=64 {
+            let name = format!("leynet.broadcast.v2.{epoch}.edits");
+            let (w, slot) =
+                Writer::reserve(&peer, &name, "editor", Operation::Broadcast, b"test").await?;
+            w.confirm(slot).await?;
         }
-        assert_eq!(lifecycle.streams.len(), 1);
-        owner
-            .update(move |s| {
-                s.store.lifecycle = lifecycle;
-                s.store.save(s.host.profiles())
-            })
-            .await?;
+        {
+            let state = owner.lock()?;
+            assert_eq!(state.store.lifecycle.streams.len(), 1);
+            assert!(state.store.jobs.is_empty());
+        }
         owner.shutdown().await?;
         let owner = build()?.await?;
         let peer = owner.peer(id)?;
-        for epoch in 2049..=2060 {
+        for epoch in 65..=76 {
             let (w, slot) = Writer::reserve(
                 &peer,
                 &format!("leynet.broadcast.v2.{epoch}.edits"),
@@ -1046,7 +999,7 @@ mod lifecycle_tests {
         owner.recovery().retire("editor").await?;
         let (w, slot) = Writer::reserve(
             &peer,
-            "leynet.broadcast.v2.2060.edits",
+            "leynet.broadcast.v2.76.edits",
             "new",
             Operation::Broadcast,
             b"test",
@@ -1057,7 +1010,7 @@ mod lifecycle_tests {
         assert!(matches!(
             Writer::reserve(
                 &peer,
-                "leynet.broadcast.v2.2059.edits",
+                "leynet.broadcast.v2.75.edits",
                 "old",
                 Operation::Broadcast,
                 b"test"

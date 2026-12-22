@@ -57,7 +57,6 @@ struct Client {
     next: AtomicU64,
     calls: Calls,
     control: mpsc::Sender<(u8, u64)>,
-    credit: bool,
     _writer: Worker,
     _worker: Worker,
 }
@@ -132,7 +131,7 @@ impl Responses {
             return Ok(None);
         }
         let result = match tokio::time::timeout_at(self.end, async {
-            if self.client.credit && self.consumed == REFILL {
+            if self.consumed == REFILL {
                 // Await *before* dequeuing so cancelling next never loses a reply.
                 if !self.rx.is_closed() {
                     let _ = self.client.control.send((CREDIT, self.id)).await;
@@ -152,7 +151,7 @@ impl Responses {
             self.cancel.take();
         } else if result.is_err() {
             self.cancel()
-        } else if self.client.credit {
+        } else {
             self.consumed += 1;
         }
         result
@@ -191,7 +190,7 @@ impl ServiceListener {
 }
 struct Call {
     signal: watch::Sender<bool>,
-    credit: Option<Arc<Semaphore>>,
+    credit: Arc<Semaphore>,
 }
 type Active = Arc<Mutex<BTreeMap<u64, Call>>>;
 struct Session(Active);
@@ -207,7 +206,7 @@ pub struct Request {
     pub body: Vec<u8>,
     id: u64,
     channel: Arc<MessageChannel>,
-    credit: Option<Arc<Semaphore>>,
+    credit: Arc<Semaphore>,
     cancelled: watch::Receiver<bool>,
     active: Active,
     failed: mpsc::Sender<u64>,
@@ -226,18 +225,17 @@ impl Request {
     }
     pub async fn chunk(&mut self, bytes: impl AsRef<[u8]>) -> Result<()> {
         let credit = self.credit.clone();
-        let permit = if let Some(credit) = &credit {
-            Some(tokio::select! { biased;
-                _=self.cancelled()=>return Err(Error::Cancelled),
-                result=credit.acquire()=>result.map_err(|_|Error::Cancelled)?
-            })
-        } else {
-            None
+        let permit = tokio::select! { biased;
+            _=self.cancelled()=>return Err(Error::Cancelled),
+            result=credit.acquire()=>result.map_err(|_|Error::Cancelled)?
         };
-        self.send(CHUNK, bytes.as_ref()).await?;
-        if let Some(permit) = permit {
-            permit.forget()
+        // Do not wait a round trip per chunk. The END receipt covers them all.
+        let frame = encode(CHUNK, self.id, bytes.as_ref())?;
+        tokio::select! {biased;
+            _=self.cancelled.wait_for(|v|*v)=>return Err(Error::Cancelled),
+            result=self.channel.queue(frame)=>drop(result?)
         }
+        permit.forget();
         Ok(())
     }
     pub async fn finish(mut self) -> Result<()> {
@@ -293,7 +291,6 @@ impl Peer {
     }
     async fn connect_service(&self, name: &str) -> Result<Arc<Client>> {
         let channel = self.rpc_channel(name, false, false).await?;
-        let credit = channel.stats()?.channel_revision >= 4;
         let calls = Calls::default();
         let (control, mut commands) = mpsc::channel(CALLS * 3);
         let routes = calls.clone();
@@ -327,13 +324,8 @@ impl Peer {
                     }
                 };
                 if let Some(tx) = tx {
-                    if credit {
-                        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(response) {
-                            break;
-                        }
-                    } else {
-                        // Older senders do not understand CREDIT. Apply transport pressure.
-                        let _ = tx.send(response).await;
+                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(response) {
+                        break;
                     }
                 }
             }
@@ -347,7 +339,6 @@ impl Peer {
             next: AtomicU64::new(1),
             calls,
             control,
-            credit,
             _worker: Worker(worker),
             _writer: Worker(writer),
         }))
@@ -400,7 +391,6 @@ impl Peer {
     }
 }
 async fn serve(channel: Arc<MessageChannel>, tx: &mpsc::Sender<Request>, name: &str) {
-    let credit = channel.stats().is_ok_and(|s| s.channel_revision >= 4);
     let (failed, mut failures) = mpsc::channel(CALLS);
     let session = Session(Active::default());
     let active = &session.0;
@@ -416,8 +406,8 @@ async fn serve(channel: Arc<MessageChannel>, tx: &mpsc::Sender<Request>, name: &
             }
             continue;
         }
-        if op == CREDIT && credit {
-            if let Some(tokens) = map.get(&id).and_then(|c| c.credit.as_ref()) {
+        if op == CREDIT {
+            if let Some(tokens) = map.get(&id).map(|c| &c.credit) {
                 if tokens.available_permits() > WINDOW - REFILL {
                     break;
                 }
@@ -435,7 +425,7 @@ async fn serve(channel: Arc<MessageChannel>, tx: &mpsc::Sender<Request>, name: &
             continue;
         }
         let (signal, cancelled) = watch::channel(false);
-        let credit = credit.then(|| Arc::new(Semaphore::new(WINDOW)));
+        let credit = Arc::new(Semaphore::new(WINDOW));
         map.insert(
             id,
             Call {

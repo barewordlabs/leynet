@@ -312,8 +312,10 @@ void leynet_string_free(char *ptr);
 void leynet_bytes_free(uint8_t *ptr, size_t len);
 LeyNetStatus leynet_contact_validate(const char *card);
 
-/* Optional config_json field "require_negotiation" defaults to false.
- * When true, application traffic waits for authenticated peer offers.
+/* Optional config_json field "offline_window_seconds": how long members keep
+ * working after losing this owner, at most 30 days. Defaults to 0 for a host
+ * and to 86400 for an application network. A removed member that cannot reach the
+ * owner keeps access to other members that cannot reach it for up to that long.
  * Persist leynet_host_profiles_json output verbatim for profiles_json. */
 LeyNetStatus leynet_host_create(
     const uint8_t *secret_32,

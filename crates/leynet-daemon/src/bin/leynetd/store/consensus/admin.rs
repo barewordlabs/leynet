@@ -59,7 +59,6 @@ pub(crate) struct Status {
     pub applied: u64,
     pub last_index: u64,
     pub next_id: u64,
-    pub membership_enabled: bool,
     pub members: Vec<Progress>,
 }
 
@@ -138,7 +137,6 @@ impl Node {
             applied: log.commit,
             last_index: r.raft_log.last_index(),
             next_id: book.last_id + 1,
-            membership_enabled: log.membership.is_some(),
             members,
         })
     }
@@ -173,9 +171,6 @@ impl Node {
             }
             _ => return Err(Failure::Refused),
         };
-        if self.disk.log()?.membership.is_none() {
-            return Err(Failure::Upgrade);
-        }
         let change = ConfChange {
             node_id: id,
             change_type: kind as i32,

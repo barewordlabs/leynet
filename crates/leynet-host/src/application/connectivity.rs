@@ -120,11 +120,6 @@ impl Peer {
                 PeerState::AwaitingDirectory => {
                     (Recovering, "directory", "Waiting for a directory lease.")
                 }
-                PeerState::Negotiating => (
-                    Recovering,
-                    "negotiating",
-                    "Waiting for protocol negotiation.",
-                ),
                 _ => (
                     Recovering,
                     "connecting",

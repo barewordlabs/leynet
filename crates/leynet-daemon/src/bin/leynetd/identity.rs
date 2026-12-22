@@ -18,9 +18,13 @@ use crate::config::{Config, Service, private_file};
 use crate::store::{State, Store};
 use crate::{Failure, Result};
 
+// Key and move fingerprint, then the length of the optional topic log.
+const HEADER: usize = 64 + 4;
+
 pub struct Vault {
     key: Zeroizing<[u8; 32]>,
     cluster: String,
+    capacity: usize,
 }
 
 pub struct Owner {
@@ -52,7 +56,12 @@ impl Vault {
         Ok(Self {
             key,
             cluster: cfg.cluster.clone(),
+            capacity: cfg.vault_bytes(),
         })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     fn binding(&self, revision: i64) -> Vec<u8> {
@@ -66,20 +75,17 @@ impl Vault {
 
     pub fn seal(&self, revision: i64, owner: &Owner, profiles: &Profiles) -> Result<Vec<u8>> {
         let nonce = random::<24>()?;
-        // Resident v1 is shared with older PostgreSQL and Raft voters.
-        let profile = profiles.encode_legacy()?;
-        let mut body = Zeroizing::new(Vec::with_capacity(profile.len() + 64));
+        let profile = profiles.encode()?;
+        let topic = owner.topic.as_deref().map_or(&[][..], |log| log);
+        if profile.len() + topic.len() > self.capacity {
+            return Err(Failure::Full);
+        }
+        let mut body = Zeroizing::new(Vec::with_capacity(HEADER + topic.len() + profile.len()));
         body.extend_from_slice(owner.key.as_slice());
         body.extend_from_slice(&owner.moved);
-        if let Some(topic) = &owner.topic {
-            body.extend_from_slice(b"LNO2");
-            body.extend_from_slice(&(topic.len() as u32).to_be_bytes());
-            body.extend_from_slice(topic);
-        }
+        body.extend_from_slice(&(topic.len() as u32).to_be_bytes());
+        body.extend_from_slice(topic);
         body.extend_from_slice(&profile);
-        if body.len() > leynet_host::STORE_BYTES + 64 {
-            return Err(Failure::Storage);
-        }
         let encrypted = XChaCha20Poly1305::new((&*self.key).into())
             .encrypt(
                 XNonce::from_slice(&nonce),
@@ -108,18 +114,13 @@ impl Vault {
                 )
                 .map_err(|_| Failure::Seal)?,
         );
-        let (header, profile) = body.split_first_chunk::<64>().ok_or(Failure::Seal)?;
-        let (topic, profile) = if let Some(rest) = profile.strip_prefix(b"LNO2") {
-            let (len, rest) = rest.split_first_chunk::<4>().ok_or(Failure::Seal)?;
-            let (log, profile) = rest
-                .split_at_checked(u32::from_be_bytes(*len) as usize)
-                .ok_or(Failure::Seal)?;
-            (Some(Zeroizing::new(log.to_vec())), profile)
-        } else {
-            (None, profile)
-        };
+        let (header, rest) = body.split_first_chunk::<64>().ok_or(Failure::Seal)?;
+        let (len, rest) = rest.split_first_chunk::<4>().ok_or(Failure::Seal)?;
+        let (topic, profile) = rest
+            .split_at_checked(u32::from_be_bytes(*len) as usize)
+            .ok_or(Failure::Seal)?;
         Ok(Owner {
-            topic,
+            topic: (!topic.is_empty()).then(|| Zeroizing::new(topic.to_vec())),
             key: exact(&header[..32])?,
             moved: header[32..].try_into().map_err(|_| Failure::Seal)?,
             profiles: Profiles::decode(profile)?,
@@ -226,13 +227,9 @@ pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> R
     if owner.moved != fingerprint(&root, &name, &before)? {
         let mut source = Profiles::decode(&before)?;
         let (key, selected) = source.take_owner(name.clone(), &root, &mesh_cfg)?;
-        let mut remaining = source.encode()?;
-        // Resume a staged pre-upgrade move using its original byte identity.
-        if owner.moved != fingerprint(&root, &name, &remaining)? {
-            remaining = source.encode_legacy()?;
-        }
+        let remaining = source.encode()?;
         if key != owner.key
-            || selected.encode_legacy()? != owner.profiles.encode_legacy()?
+            || selected.encode()? != owner.profiles.encode()?
             || owner.moved != fingerprint(&root, &name, &remaining)?
         {
             return Err(Failure::Conflict);
@@ -251,6 +248,7 @@ mod tests {
         let mut vault = Vault {
             key: Zeroizing::new([19; 32]),
             cluster: "one".into(),
+            capacity: leynet_host::RESIDENT_BYTES,
         };
         let owner = Owner {
             topic: None,
