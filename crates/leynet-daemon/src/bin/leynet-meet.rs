@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use leynet_host::Fence;
-use leynet_host::meeting::{Limits, Switch};
+use leynet_host::meeting::{Limits, Reflector, Switch};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -24,11 +24,19 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(version, about = "Standalone LeyNet /v1/meet WebSocket switch (LNR1)")]
+#[command(
+    name = "leynet-meet",
+    version,
+    about = "Standalone LeyNet /v1/meet WebSocket switch (LNR1)"
+)]
 struct Args {
     /// Listen address (e.g. 127.0.0.1:48774 or 0.0.0.0:8443).
     #[arg(long)]
     listen: SocketAddr,
+    /// Tell peers their public UDP address here (e.g. 0.0.0.0:3478), so that
+    /// they can connect directly. They ask port 3478 of this host name.
+    #[arg(long)]
+    stun_listen: Option<SocketAddr>,
     /// PEM certificate chain for native TLS termination.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -223,6 +231,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let traffic = switch.traffic();
     let fence = Fence::default();
     let listener = TcpListener::bind(args.listen)?;
+    if let Some(address) = args.stun_listen {
+        let reflector = Reflector::bind(address)?;
+        tracing::info!(event = "leynet_meet_stun", address = %reflector.address()?);
+        tokio::spawn(reflector.serve(fence.clone()));
+    }
     let (tls_cfg, tls_reload) = match tls {
         Some((cfg, resolver)) => (Some(cfg), Some(resolver)),
         None => (None, None),

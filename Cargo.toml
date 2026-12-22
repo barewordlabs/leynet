@@ -49,6 +49,11 @@ webpki-roots = "1"
 x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1.9.0"
 
+# Released libraries are embedded in apps, so size matters as well as speed.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 # Handshakes dominate the test suites. Optimize only the arithmetic, so our own
 # code keeps full debug checks and fast incremental builds.
 [profile.dev.package.curve25519-dalek]

@@ -6,6 +6,7 @@
 
 use crate::network::Network;
 mod limits;
+mod reflect;
 mod switch;
 
 use std::io::{ErrorKind, Read, Write};
@@ -29,6 +30,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 pub use limits::{Limits, Traffic};
+pub use reflect::Reflector;
 pub use switch::Switch;
 
 pub const DEFAULT_PORT: u16 = DEFAULT_SWITCH_WS_PORT;

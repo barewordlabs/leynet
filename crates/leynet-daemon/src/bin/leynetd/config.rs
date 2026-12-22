@@ -81,6 +81,7 @@ pub enum Service {
         /// Freeze the confirmed roster as one ordered topic.
         #[serde(default)]
         broadcast: Option<String>,
+        /// Defaults to the meeting point on UDP 3478. Empty means local only.
         stun: Option<String>,
         /// How long members keep working after losing this owner. Defaults to
         /// one day. A revoked member that cannot reach the owner keeps access
@@ -102,6 +103,10 @@ pub enum Service {
     },
     Relay {
         listen: SocketAddr,
+        /// Tell peers their public UDP address here, so that they can connect
+        /// directly. They ask port 3478 of the meeting point's host name.
+        #[serde(default)]
+        stun_listen: Option<SocketAddr>,
         tls: Option<Tls>,
         #[serde(default)]
         limits: Limits,
@@ -141,7 +146,7 @@ impl Service {
         if let Some(ns) = app_namespace {
             cfg.app_domain = app_domain_from_namespace(ns);
         }
-        cfg.stun = stun.clone().filter(|s| !s.is_empty());
+        cfg.stun = stun.clone();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -320,7 +325,15 @@ impl Config {
                 }
                 config.service.owner_host_config()?;
             }
-            Service::Relay { listen, tls, .. } => {
+            Service::Relay {
+                listen,
+                tls,
+                stun_listen,
+                ..
+            } => {
+                if stun_listen.is_some_and(|a| a.port() == 0) {
+                    return Err(Failure::Config);
+                }
                 if listen.port() == 0 || (!listen.ip().is_loopback() && tls.is_none()) {
                     return Err(Failure::Tls);
                 }

@@ -128,7 +128,7 @@ unsafe fn parse_host_config(
         if let Some(ports) = parsed.port_plan {
             cfg.port_plan = ports;
         }
-        cfg.stun = parsed.stun.filter(|s| !s.is_empty());
+        cfg.stun = parsed.stun;
         cfg.local_discovery = parsed.local_discovery;
         if let Some(seconds) = parsed.offline_window_seconds {
             cfg.offline_window = Duration::from_secs(seconds.into());

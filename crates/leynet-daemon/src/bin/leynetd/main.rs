@@ -102,6 +102,7 @@ impl From<Role> for Access {
 
 #[derive(Parser)]
 #[command(
+    name = "leynetd",
     version,
     about = "Run a standalone or redundant LeyNet owner or managed /v1/meet relay switch"
 )]

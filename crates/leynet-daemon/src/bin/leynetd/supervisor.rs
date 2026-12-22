@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use leynet_host::meeting::Switch;
+use leynet_host::meeting::{Reflector, Switch};
 use leynet_host::{Fence, Host};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -102,10 +102,16 @@ fn start(
             )
         }
         Prepared::Relay(switch, tls) => {
-            let Service::Relay { listen, .. } = cfg.service else {
+            let Service::Relay {
+                listen,
+                stun_listen,
+                ..
+            } = cfg.service
+            else {
                 return Err(Failure::Config);
             };
             let listener = TcpListener::bind(listen)?;
+            let reflector = stun_listen.map(Reflector::bind).transpose()?;
             let traffic = switch.traffic();
             let (guard, runner) = (fence.clone(), switch.clone());
             let (tls_cfg, tls_resolver) = match tls {
@@ -113,7 +119,13 @@ fn start(
                 None => (None, None),
             };
             (
-                tokio::spawn(async move { Ok(runner.serve(listener, tls_cfg, guard).await?) }),
+                tokio::spawn(async move {
+                    if let Some(reflector) = reflector {
+                        // Ends with the same fence as the switch.
+                        tokio::spawn(reflector.serve(guard.clone()));
+                    }
+                    Ok(runner.serve(listener, tls_cfg, guard).await?)
+                }),
                 Some(switch),
                 None,
                 Some(traffic),

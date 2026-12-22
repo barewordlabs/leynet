@@ -9,14 +9,17 @@ import subprocess as sp
 import sys
 import tempfile
 
+import notices
+
 ROOT = Path(__file__).resolve().parents[2]
 FFI = ROOT / 'crates/leynet-ffi'
 TARGETS = ('aarch64-apple-ios', 'aarch64-apple-ios-sim')
 
 
-def build(work, sdk):
+def build(work, sdk, profile):
     target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')).resolve()
     sp.run(['cargo', 'build', '--locked', '-p', 'leynet-ffi', '--lib',
+            '--profile', {'debug': 'dev'}.get(profile, profile),
             '--target', TARGETS[0], '--target', TARGETS[1]], cwd=ROOT,
            env=dict(os.environ, IPHONEOS_DEPLOYMENT_TARGET='16.0'), check=True)
     headers = work / 'include'
@@ -27,7 +30,7 @@ def build(work, sdk):
     for platform in TARGETS:
         lib = work / platform / 'libCLeyNet.a'
         lib.parent.mkdir()
-        shutil.copyfile(target / platform / 'debug/libleynet_ffi.a', lib)
+        shutil.copyfile(target / platform / profile / 'libleynet_ffi.a', lib)
         args.extend(['-library', lib, '-headers', headers])
     bundle = sdk / 'CLeyNet.xcframework'
     sp.run([*args, '-output', bundle], check=True)
@@ -38,6 +41,7 @@ def build(work, sdk):
         raise RuntimeError(f'Unexpected slices {actual}')
     shutil.copytree(FFI / 'swift/Sources/LeyNet', sdk / 'Sources/LeyNet')
     shutil.copyfile(ROOT / 'LICENSE', sdk / 'LICENSE')
+    (sdk / notices.NAME).write_bytes(notices.collect(notices.dependencies(TARGETS[0], 'leynet-ffi')))
     (sdk / 'Package.swift').write_text("""// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(
@@ -59,6 +63,7 @@ let package = Package(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='new package directory')
+    parser.add_argument('--profile', choices=['debug', 'release'], default='release')
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists():
@@ -67,7 +72,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         work = Path(directory)
         sdk = work / 'LeyNet'
-        build(work, sdk)
+        build(work, sdk, args.profile)
         sp.run([sys.executable, ROOT / 'infra/scripts/check-ios.py', sdk], check=True)
         sdk.rename(output)
     print('Verified local iOS package', output)

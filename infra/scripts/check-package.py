@@ -1,52 +1,106 @@
-"""Check the operating guide and its assets in a Linux or macOS archive."""
+#!/usr/bin/env python3
+"""Verify release archives against this checkout and run their programs.
 
+Checks the digest, the exact file list, every packaged document, the
+third-party notices and the processor each program needs. Programs run when
+this machine matches the target. Repeat with the same commit that built them.
+"""
+import hashlib
+import platform
 from pathlib import Path
 import re
-import tarfile
+import subprocess
 import sys
+import tarfile
+import tempfile
+import zipfile
+
+import notices
+import package
 
 
-INFRA = Path(__file__).resolve().parents[1]
+def read(path):
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            return {i.filename: (archive.read(i), i.filename.endswith((".exe", ".dll"))) for i in archive.infolist()}
+    with tarfile.open(path, "r:gz") as archive:
+        members = archive.getmembers()
+        if not all(m.isfile() for m in members):
+            raise ValueError("only regular files belong in an archive")
+        return {m.name: (archive.extractfile(m).read(), bool(m.mode & 0o100)) for m in members}
 
 
-def check(target, archive):
-    if target.endswith("-apple-darwin"):
-        unit = "launchd/dev.leynet.owner.plist"
-    elif "-linux-" in target:
-        unit = "systemd/leynet@.service"
-    else:
-        raise ValueError(f"unsupported target {target}")
+def check(path):
+    name = path.name.removesuffix(".zip").removesuffix(".tar.gz")
+    kind = "sdk" if name.startswith("leynet-sdk-") else "tools"
+    listing, crate, prefix = package.KINDS[kind]
+    target = name.removeprefix(f"{prefix}-{package.version()}-")
+    digest, _, named = path.with_name(f"{path.name}.sha256").read_text().strip().partition("  ")
+    if named != path.name or digest != hashlib.sha256(path.read_bytes()).hexdigest():
+        raise ValueError("the digest does not match")
+    files = read(path)
+    expected = listing(target)
+    if sorted(files) != sorted([entry[0] for entry in expected] + ["LICENSE", notices.NAME]):
+        raise ValueError(f"unexpected contents {sorted(files)}")
+    for entry, source, program in expected:
+        data, executable = files[entry]
+        if source and data != source.read_bytes():
+            raise ValueError(f"{entry} differs from {source}")
+        if program and package.built_for(data) != (package.system(target), target.split("-")[0]):
+            raise ValueError(f"{entry} was not built for {target}")
+        if program and not executable:
+            raise ValueError(f"{entry} cannot run")
+    if files[notices.NAME][0] != notices.collect(notices.dependencies(target, crate)):
+        raise ValueError("the notices differ from the locked dependencies")
+    if kind == "tools":
+        guide(files, target)
+        run(files, target)
+    print(f"Verified {path.name}")
 
-    assets = [
-        "README.md", unit, str(Path(unit).with_name("owner.json")),
-        "systemd/relay.json", "postgres/schema.sql", "postgres/access.sql",
-        "monitoring/alerts.yml", "monitoring/alerts.test.yml", "monitoring/probe.py",
-    ]
-    with tarfile.open(archive, "r:gz") as bundle:
-        members = bundle.getmembers()
-        for source in assets:
-            name = Path(source).name
-            matches = [item for item in members if item.name == name]
-            if len(matches) != 1 or not matches[0].isfile():
-                raise ValueError(f"expected one regular file at archive root: {name}")
-            if bundle.extractfile(matches[0]).read() != (INFRA / source).read_bytes():
-                raise ValueError(f"{name} differs from {source}")
 
-        # Check the arguments operators actually copy from the packaged guide.
-        guide = bundle.extractfile("README.md").read().decode()
-        if "-linux-" in target:
-            service = bundle.extractfile("leynet@.service").read().decode()
-            if ("Environment=HOME=/var/lib/leynet-%i" not in service
-                    or "StateDirectory=leynet-%i" not in service or "ProtectSystem=strict" not in service
-                    or "state=/var/lib/leynet-owner" not in guide
-                    or "state=/var/lib/leynet-relay" not in guide
-                    or any('"$state/' not in line for line in guide.splitlines()
-                           if line.startswith("leynetd ") and "raft export" in line)):
-                raise ValueError("backup examples must use the unit's writable state directory")
-        paths = re.findall(r"(?:-f |python3 -I |promtool test rules )([^\s`]+)", guide)
-        if sorted(set(paths)) != ["access.sql", "alerts.test.yml", "probe.py", "schema.sql"]:
-            raise ValueError(f"unexpected file paths in packaged commands: {paths}")
+def guide(files, target):
+    """Check the arguments operators copy from the packaged guide."""
+    text = files["README.md"][0].decode()
+    if package.system(target) == "linux":
+        service = files["leynet@.service"][0].decode()
+        if ("Environment=HOME=/var/lib/leynet-%i" not in service
+                or "StateDirectory=leynet-%i" not in service or "ProtectSystem=strict" not in service
+                or "state=/var/lib/leynet-owner" not in text
+                or "state=/var/lib/leynet-relay" not in text
+                or any('"$state/' not in line for line in text.splitlines()
+                       if line.startswith("leynetd ") and "raft export" in line)):
+            raise ValueError("backup examples must use the unit's writable state directory")
+    paths = re.findall(r"(?:-f |python3 -I |promtool test rules )([^\s`]+)", text)
+    if sorted(set(paths)) != ["access.sql", "alerts.test.yml", "probe.py", "schema.sql"]:
+        raise ValueError(f"unexpected file paths in packaged commands: {paths}")
+
+
+def run(files, target):
+    here = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}.get(platform.system())
+    processor = {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine())
+    if (package.system(target), target.split("-")[0]) != (here, processor):
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        for name, (data, program) in files.items():
+            if not program:
+                continue
+            path = Path(directory) / name
+            path.write_bytes(data)
+            path.chmod(0o755)
+            output = subprocess.check_output([path, "--version"], text=True, timeout=60)
+            if output.split() != [name.removesuffix(".exe"), package.version()]:
+                raise ValueError(f"{name} reports {output!r}")
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(f"usage: {Path(sys.argv[0]).name} ARCHIVE...")
+    for name in sys.argv[1:]:
+        try:
+            check(Path(name).resolve())
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            sys.exit(f"{Path(name).name}: {error}")
 
 
 if __name__ == "__main__":
-    check(*sys.argv[1:])
+    main()

@@ -260,6 +260,7 @@ impl Drop for Request {
 }
 
 impl Peer {
+    /// Call a service that this peer serves under the same name.
     pub async fn service_client(&self, name: &str) -> Result<ServiceClient> {
         Ok(ServiceClient {
             peer: self.clone(),
@@ -343,6 +344,9 @@ impl Peer {
             _writer: Worker(writer),
         }))
     }
+    /// Serve calls from this peer. One side of a pair serves a given name and
+    /// the other calls it. When both sides offer the same service, give each
+    /// direction its own name, for example by including the server's ID.
     pub async fn listen_service(&self, name: &str) -> Result<ServiceListener> {
         let mut channel = self.rpc_channel(name, true, false).await?;
         let (tx, rx) = mpsc::channel(CALLS);

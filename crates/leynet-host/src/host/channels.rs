@@ -279,7 +279,7 @@ impl Channels {
             meeting: meeting.to_owned(),
             app_domain: config.app_domain,
             switch_marker: config.port_plan.switch_marker(),
-            stun: config.stun.clone(),
+            stun: super::reflector(config.stun.as_deref(), meeting),
             local_ip_provider: config.local_ip_provider.clone(),
             network: Network(config.network.clone()),
             policy: config.policy,

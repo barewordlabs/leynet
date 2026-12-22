@@ -68,6 +68,9 @@ pub struct HostConfig {
     pub address_plan: AddressPlan,
     pub port_plan: PortPlan,
     pub app_domain: [u8; 8],
+    /// Where a managed network asks for this device's public UDP address, as
+    /// `host:port`. `None` asks the meeting point itself on port 3478 when it
+    /// has a host name. An empty string only uses local addresses.
     pub stun: Option<String>,
     /// Match the meeting switch's per-leg wire budget. Direct UDP is unaffected.
     pub relay_bytes_per_second: u32,
@@ -107,7 +110,7 @@ impl HostConfig {
     pub fn validate(&self) -> Result<()> {
         self.address_plan.validate()?;
         self.port_plan.validate()?;
-        if let Some(stun) = self.stun.as_deref() {
+        if let Some(stun) = self.stun.as_deref().filter(|s| !s.is_empty()) {
             validate_stun_endpoint(stun)?;
         }
         if !(16384..=268_435_456).contains(&self.relay_bytes_per_second)
@@ -393,17 +396,15 @@ impl Host {
         self
     }
 
-    /// Configure or clear the STUN server (`host:port`) used on managed direct
-    /// UDP sockets. Empty string or `None` selects LAN-only direct discovery.
+    /// Replace [`HostConfig::stun`] while stopped.
     pub fn set_stun(&mut self, endpoint: Option<String>) -> Result<()> {
         if self.running.is_some() {
             return Err(Error::State);
         }
-        let normalized = endpoint.filter(|s| !s.is_empty());
-        if let Some(ref s) = normalized {
+        if let Some(s) = endpoint.as_deref().filter(|s| !s.is_empty()) {
             validate_stun_endpoint(s)?;
         }
-        self.config.stun = normalized;
+        self.config.stun = endpoint;
         Ok(())
     }
 
@@ -1412,6 +1413,17 @@ fn default_contact(peer: [u8; 32], prefix: &str, access: Access) -> Contact {
     }
 }
 
+/// The STUN server to use with this meeting point.
+fn reflector(configured: Option<&str>, meeting: &str) -> Option<String> {
+    match configured {
+        Some("") => None,
+        Some(server) => Some(server.to_owned()),
+        // A meeting point with an address serves one local network.
+        None if meeting.parse::<SocketAddr>().is_ok() => None,
+        None => Some(format!("{meeting}:{}", leynet_core::stun::DEFAULT_PORT)),
+    }
+}
+
 fn validate_stun_endpoint(s: &str) -> Result<()> {
     let (name, port) = s.rsplit_once(':').ok_or(Error::Configuration)?;
     if name.is_empty()
@@ -1424,6 +1436,19 @@ fn validate_stun_endpoint(s: &str) -> Result<()> {
         return Err(Error::Configuration);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn devices_ask_their_own_meeting_point_unless_told_otherwise() {
+    let host = "meet.example.com";
+    assert_eq!(
+        reflector(None, host).as_deref(),
+        Some("meet.example.com:3478")
+    );
+    assert_eq!(reflector(None, "192.168.1.9:48774"), None);
+    assert_eq!(reflector(Some(""), host), None);
+    assert_eq!(reflector(Some("a.b:1"), host).as_deref(), Some("a.b:1"));
 }
 
 const _: fn() = || {

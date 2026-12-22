@@ -848,6 +848,21 @@ impl LeyNet {
         p.status()?;
         Ok(p)
     }
+    /// The device that owns this network. None when this device owns it, or
+    /// before joining one.
+    pub fn owner(&self) -> Result<Option<Peer>> {
+        let id = {
+            let state = self.lock()?;
+            let profiles = state.host.profiles();
+            match profiles.group() {
+                Some(group) if !group.owner => {
+                    profiles.peers().first().and_then(crate::mesh::contact_id)
+                }
+                _ => None,
+            }
+        };
+        id.map(|id| self.peer(id)).transpose()
+    }
     /// Attach, replace or detach a managed channel carrier without interrupting pairing.
     pub fn set_transport(&self, port: Option<Arc<dyn crate::DatagramCarrier>>) -> Result<()> {
         let mut s = self.lock()?;

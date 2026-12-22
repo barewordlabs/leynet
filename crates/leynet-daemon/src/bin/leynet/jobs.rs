@@ -1,0 +1,443 @@
+//! Commands that finish. They run in this process, or inside a running
+//! `leynet up` that reports back over its private socket.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use leynet_host::{DirectoryStatus, Error, PairCode, TransferControl};
+use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::mpsc};
+use zeroize::Zeroizing;
+
+use crate::home::Home;
+use crate::node::{ACCESS, Node};
+use crate::serve::Call;
+use crate::{Failure, Result};
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "job", deny_unknown_fields)]
+pub enum Job {
+    Invite { name: Option<String>, yes: bool },
+    Status { json: bool, wait: u64 },
+    Rename { peer: String, name: String },
+    Remove { peer: String, yes: bool },
+    Send { peer: String, files: Vec<PathBuf> },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    /// Results go to standard output, everything else to standard error.
+    Output(String),
+    Note(String),
+    Progress {
+        name: String,
+        bytes: u64,
+        total: u64,
+    },
+    /// Needs a yes or no.
+    Confirm(String),
+    Done,
+    Failed(String),
+}
+
+pub fn show(event: &Event) {
+    let mut err = std::io::stderr().lock();
+    let _ = match event {
+        Event::Output(text) => writeln!(std::io::stdout().lock(), "{text}"),
+        Event::Note(text) => writeln!(err, "{text}"),
+        Event::Progress { name, bytes, total } if err.is_terminal() => {
+            let percent = (bytes * 100).checked_div(*total).unwrap_or(100);
+            write!(err, "\r{name}  {percent}%").and_then(|()| err.flush())
+        }
+        Event::Confirm(text) => write!(err, "{text} [y/N] ").and_then(|()| err.flush()),
+        _ => Ok(()),
+    };
+}
+pub async fn answer() -> bool {
+    line()
+        .await
+        .is_some_and(|text| matches!(text.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+async fn line() -> Option<Zeroizing<String>> {
+    tokio::task::spawn_blocking(|| {
+        let mut text = Zeroizing::new(String::with_capacity(512));
+        std::io::Read::take(std::io::stdin().lock(), 512)
+            .read_line(&mut text)
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|_| text)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub enum Console {
+    Terminal,
+    #[cfg(unix)]
+    Remote(OwnedWriteHalf, mpsc::Receiver<bool>),
+}
+impl Console {
+    pub async fn emit(&mut self, event: Event) -> Result<()> {
+        match self {
+            Self::Terminal => show(&event),
+            #[cfg(unix)]
+            Self::Remote(out, _) => {
+                let mut line = Zeroizing::new(serde_json::to_vec(&event)?);
+                line.push(b'\n');
+                out.write_all(&line).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn confirm(&mut self, question: String) -> Result<bool> {
+        self.emit(Event::Confirm(question)).await?;
+        Ok(match self {
+            Self::Terminal => answer().await,
+            #[cfg(unix)]
+            Self::Remote(_, answers) => answers.recv().await.unwrap_or(false),
+        })
+    }
+}
+
+pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()> {
+    match job {
+        Job::Invite { name, yes } => {
+            let result = invite(node, name, yes, console).await;
+            if result.is_err() {
+                let _ = node.net.cancel_invite().await;
+            }
+            result
+        }
+        Job::Status { json, wait } => {
+            node.settle(Duration::from_secs(wait)).await?;
+            let text = if json {
+                serde_json::to_string_pretty(&node.snapshot()?)?
+            } else {
+                status(node)?
+            };
+            console.emit(Event::Output(text)).await
+        }
+        Job::Rename { peer, name } => {
+            owner(node)?;
+            let (peer, status) = node.find(&peer)?;
+            node.net
+                .set_member(peer.id(), name.as_str(), status.access)
+                .await?;
+            console
+                .emit(Event::Note(format!("{} is now {name}.", status.name)))
+                .await
+        }
+        Job::Remove { peer, yes } => {
+            owner(node)?;
+            let (peer, status) = node.find(&peer)?;
+            let question = format!("Remove {} and refuse it from now on?", status.name);
+            if !yes && !console.confirm(question).await? {
+                return Err("Nothing changed.".into());
+            }
+            node.net.revoke(peer.id()).await?;
+            console
+                .emit(Event::Note(format!("{} was removed.", status.name)))
+                .await
+        }
+        Job::Send { peer, files } => send(node, &peer, &files, console).await,
+    }
+}
+
+fn owner(node: &Node) -> Result<()> {
+    if node.snapshot()?.owner == Some(false) {
+        return Err("Only the device that owns this network can do that.".into());
+    }
+    Ok(())
+}
+
+async fn invite(node: &Node, name: Option<String>, yes: bool, console: &mut Console) -> Result<()> {
+    owner(node)?;
+    let code = node.net.invite_with_access(ACCESS).await?;
+    console
+        .emit(Event::Note(
+            "On the other device run leynet join and enter this one-time code:".into(),
+        ))
+        .await?;
+    console
+        .emit(Event::Output(code.expose().to_owned()))
+        .await?;
+    let pending = node.net.review().await?;
+    let id = pending.enrollment().peer;
+    // The other device gives up after 15 seconds, so an answer must come soon.
+    if !yes
+        && !console
+            .confirm(format!(
+                "A device entered the code. Add it as {}?",
+                id.text()
+            ))
+            .await?
+    {
+        return Err("The device was not added.".into());
+    }
+    let peer = match pending.approve().await {
+        // The device is saved. It confirms the next time it connects.
+        Err(Error::DeliveryUncertain) => node.net.peer(id)?,
+        other => other?,
+    };
+    let name = match name {
+        Some(name) => {
+            node.net.set_member(id, name.as_str(), ACCESS).await?;
+            name
+        }
+        None => peer.status()?.name,
+    };
+    console.emit(Event::Note(format!("Added {name}."))).await?;
+    // Without leynet up this process is the owner's whole network. Stay until
+    // the new device has its confirmation and leaves.
+    if matches!(console, Console::Terminal) {
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        while peer.status()?.online && tokio::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
+}
+
+pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
+    if home.exists() && home.settings()?.meeting.is_some() {
+        return Err(
+            "This device already owns a network. Choose another folder with --home.".into(),
+        );
+    }
+    if std::io::stdin().is_terminal() {
+        eprint!("Code: ");
+    }
+    let text = line().await.ok_or("No code was entered.")?;
+    let code = PairCode::parse(text.trim().to_owned())?;
+    if !home.exists() {
+        home.create_member(stun)?;
+    }
+    let node = Node::open(home).await?;
+    if node.snapshot()?.owner.is_some() {
+        node.close().await;
+        return Err(
+            "This device already joined a network. Choose another folder with --home.".into(),
+        );
+    }
+    eprintln!("Waiting for approval on the other device.");
+    let result = tokio::select! {
+        result = node.net.pair(code) => match result {
+            Ok(_) => {
+                // The owner needs a moment to see this device too.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok("Run leynet up to stay connected, or leynet status to look around.")
+            }
+            // The network is saved. The next command finishes the exchange.
+            Err(Error::DeliveryUncertain) => {
+                Ok("The owner has not answered yet. Run leynet status to check.")
+            }
+            Err(e) => Err(e.into()),
+        },
+        _ = tokio::signal::ctrl_c() => Err(Failure::from("Stopped.")),
+    };
+    let id = node.snapshot().map(|s| s.id);
+    node.close().await;
+    let next = result?;
+    eprintln!("Joined as {}. {next}", id?);
+    Ok(())
+}
+
+fn status(node: &Node) -> Result<String> {
+    let snapshot = node.snapshot()?;
+    let role = match snapshot.owner {
+        None => {
+            return Ok(format!(
+                "This device is {}. No other devices yet. Run leynet invite.",
+                snapshot.id
+            ));
+        }
+        Some(true) => "owns",
+        Some(false) => "joined",
+    };
+    let mut text = format!(
+        "This device is {} and {role} the network at {}.\n",
+        snapshot.id,
+        snapshot
+            .meeting
+            .as_deref()
+            .unwrap_or("an unknown meeting point")
+    );
+    match snapshot.directory {
+        DirectoryStatus::Current => {}
+        DirectoryStatus::Offline { remaining_seconds } => text.push_str(&format!(
+            "The owner is away. Devices stay connected for another {} h {} min.\n",
+            remaining_seconds / 3600,
+            remaining_seconds / 60 % 60
+        )),
+        DirectoryStatus::Missing => text
+            .push_str("Waiting for the owner. Other devices are unreachable until it returns.\n"),
+    }
+    text.push_str(&format!(
+        "\n{:<24}{:<18}{:<10}{:<8}LATENCY",
+        "NAME", "ID", "STATE", "PATH"
+    ));
+    let mut devices = node.devices()?;
+    devices.sort_by(|a, b| (!a.online, &a.name).cmp(&(!b.online, &b.name)));
+    for d in devices {
+        let (state, path) = match (d.online, d.relayed) {
+            (false, _) => ("offline", "-"),
+            (_, true) => ("online", "relay"),
+            _ => ("online", "direct"),
+        };
+        let latency = d
+            .latency_ms
+            .filter(|_| d.online)
+            .map_or("-".into(), |ms| format!("{ms} ms"));
+        text.push_str(&format!(
+            "\n{:<24}{:<18}{state:<10}{path:<8}{latency}",
+            d.name, d.id
+        ));
+    }
+    Ok(text)
+}
+
+async fn send(node: &Node, peer: &str, files: &[PathBuf], console: &mut Console) -> Result<()> {
+    let (peer, status) = node.find(peer)?;
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("This file name cannot be sent.")?;
+        let size = tokio::fs::metadata(path).await?.len();
+        let mut token = [0u8; 16];
+        getrandom::fill(&mut token).map_err(|_| Error::Entropy)?;
+        let token = hex::encode(token);
+        // One token names every attempt, so a retry resumes where it stopped.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let offer = Call::Offer {
+                name: name.into(),
+                size,
+                token: token.clone(),
+            };
+            let result = async {
+                node.ask(&peer, &status, &offer).await?;
+                transfer(&peer, &token, path, name, console).await
+            }
+            .await;
+            match result {
+                Ok(()) => break,
+                Err(e) if e.passing() && attempt < 5 => {
+                    tokio::time::sleep(Duration::from_secs(1)).await
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        console
+            .emit(Event::Note(format!("\rSent {name} to {}.", status.name)))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn transfer(
+    peer: &leynet_host::Peer,
+    token: &str,
+    path: &Path,
+    name: &str,
+    console: &mut Console,
+) -> Result<()> {
+    let control = TransferControl::default();
+    let mut progress = control.progress();
+    let channel = file_channel(token);
+    let work = peer.send_file_with(&channel, path, &control);
+    tokio::pin!(work);
+    let mut timer = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            result = &mut work => return result.map(drop).map_err(Into::into),
+            _ = timer.tick() => {
+                if progress.has_changed().unwrap_or(false) {
+                    let now = *progress.borrow_and_update();
+                    console.emit(Event::Progress { name: name.into(), bytes: now.bytes, total: now.total }).await?;
+                }
+            }
+        }
+    }
+}
+pub fn file_channel(token: &str) -> String {
+    format!("leynet.file.{token}")
+}
+
+pub async fn doctor(home: &Home) -> Result<()> {
+    let mut failed = false;
+    let mut report = |ok: bool, text: String| {
+        failed |= !ok;
+        println!("{}  {text}", if ok { "ok  " } else { "FAIL" });
+    };
+    let settings = home.settings()?;
+    match home.identity() {
+        Ok(_) => report(
+            true,
+            format!("The key in {} is private.", home.path().display()),
+        ),
+        Err(e) => report(false, e.to_string()),
+    }
+    let bound = std::net::UdpSocket::bind("0.0.0.0:0");
+    report(
+        bound.is_ok(),
+        "UDP sockets are available for direct paths.".into(),
+    );
+    #[cfg(unix)]
+    let running = tokio::net::UnixStream::connect(home.socket()).await.is_ok();
+    #[cfg(not(unix))]
+    let running = false;
+    let mut meeting = settings.meeting.clone();
+    if running {
+        report(
+            true,
+            "leynet up is running. See leynet status for connections.".into(),
+        );
+    } else {
+        match Node::open(home).await {
+            Ok(node) => {
+                let _ = node.settle(Duration::from_secs(8)).await;
+                let snapshot = node.snapshot()?;
+                meeting = meeting.or(snapshot.meeting);
+                let devices = node.devices()?;
+                let online = devices.iter().filter(|d| d.online).count();
+                report(
+                    devices.is_empty() || online > 0,
+                    format!("{online} of {} other devices are connected.", devices.len()),
+                );
+                report(
+                    snapshot.directory != DirectoryStatus::Missing,
+                    "The list of devices is available.".into(),
+                );
+                node.close().await;
+            }
+            Err(e) => report(false, e.to_string()),
+        }
+    }
+    if let Some(meeting) = meeting.filter(|_| !settings.lan) {
+        let target = if meeting.contains(':') {
+            meeting.clone()
+        } else {
+            format!("{meeting}:443")
+        };
+        let reached = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(target),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
+        report(
+            reached,
+            format!("The meeting point {meeting} accepts connections."),
+        );
+    }
+    if failed {
+        return Err("Something above needs attention.".into());
+    }
+    Ok(())
+}

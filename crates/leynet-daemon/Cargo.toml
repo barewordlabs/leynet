@@ -1,6 +1,6 @@
 [package]
 name = "leynet-daemon"
-description = "SAC-backed standalone and HA owner/relay daemon (leynetd) and standalone /v1/meet switch (leynet-meet)"
+description = "SAC-backed standalone and HA owner/relay daemon (leynetd) standalone /v1/meet switch (leynet-meet) and command-line client (leynet)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -48,6 +48,10 @@ zeroize.workspace = true
 [dev-dependencies]
 leynet-core = { workspace = true, features = ["simulation"] }
 tempfile = "3"
+
+[[bin]]
+name = "leynet"
+path = "src/bin/leynet/main.rs"
 
 [[bin]]
 name = "leynet-meet"

@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Package release builds for one target.
+
+The tools archive has leynet, leynetd and leynet-meet with their operating
+guide. The SDK archive has the C header, both library forms and the Swift
+client. Build first:
+
+    cargo build --release --locked --target TARGET -p leynet-daemon --all-features --bins
+    cargo build --release --locked --target TARGET -p leynet-ffi
+
+Prints each archive path. Existing archives are never replaced.
+"""
+import argparse
+import gzip
+import hashlib
+import io
+import os
+from pathlib import Path
+import struct
+import sys
+import tarfile
+import tomllib
+import zipfile
+
+import notices
+
+ROOT = Path(__file__).resolve().parents[2]
+INFRA = ROOT / "infra"
+FFI = ROOT / "crates/leynet-ffi"
+TOOLS = ("leynet", "leynetd", "leynet-meet")
+SYSTEMS = {"apple-darwin": "macos", "linux-gnu": "linux", "linux-musl": "linux",
+           "windows-msvc": "windows", "windows-gnu": "windows", "windows-gnullvm": "windows"}
+
+
+def system(target):
+    for suffix, name in SYSTEMS.items():
+        if target.endswith(suffix) and target.split("-")[0] in ("x86_64", "aarch64"):
+            return name
+    raise ValueError(f"unsupported target {target}")
+
+
+def built_for(data):
+    """The system and processor that an executable or shared library needs."""
+    if data[:4] == b"\xcf\xfa\xed\xfe":
+        cpu = {0x01000007: "x86_64", 0x0100000C: "aarch64"}.get(struct.unpack_from("<I", data, 4)[0])
+        return "macos", cpu
+    if data[:6] == b"\x7fELF\x02\x01":
+        return "linux", {62: "x86_64", 183: "aarch64"}.get(struct.unpack_from("<H", data, 18)[0])
+    if data[:2] == b"MZ":
+        header = struct.unpack_from("<I", data, 60)[0]
+        if data[header:header + 4] == b"PE\0\0":
+            machine = struct.unpack_from("<H", data, header + 4)[0]
+            return "windows", {0x8664: "x86_64", 0xAA64: "aarch64"}.get(machine)
+    raise ValueError("not a 64-bit program or shared library")
+
+
+def version():
+    return tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+
+
+def tools(target):
+    """Name in the archive, source and whether it is a program."""
+    name = system(target)
+    suffix = ".exe" if name == "windows" else ""
+    files = [(tool + suffix, None, True) for tool in TOOLS]
+    unit = {"linux": ["systemd/leynet@.service", "systemd/owner.json"],
+            "macos": ["launchd/dev.leynet.owner.plist", "launchd/owner.json"],
+            "windows": ["systemd/owner.json"]}[name]
+    for asset in [*unit, "systemd/relay.json", "postgres/schema.sql", "postgres/access.sql",
+                  "monitoring/alerts.yml", "monitoring/alerts.test.yml", "monitoring/probe.py", "README.md"]:
+        files.append((Path(asset).name, INFRA / asset, False))
+    return files
+
+
+def sdk(target):
+    static, shared = {
+        "macos": ("libleynet_ffi.a", ["libleynet_ffi.dylib"]),
+        "linux": ("libleynet_ffi.a", ["libleynet_ffi.so"]),
+        "windows": (("leynet_ffi.lib", ["leynet_ffi.dll", "leynet_ffi.dll.lib"]) if target.endswith("msvc")
+                    else ("libleynet_ffi.a", ["leynet_ffi.dll", "libleynet_ffi.dll.a"])),
+    }[system(target)]
+    files = [(f"lib/{static}", None, False)]
+    files += [(f"lib/{name}", None, name.endswith((".dylib", ".so", ".dll"))) for name in shared]
+    files += [("include/leynet.h", FFI / "include/leynet.h", False), ("README.md", FFI / "README.md", False)]
+    for folder in ("swift/Sources", "kotlin"):
+        for path in sorted((FFI / folder).rglob("*")):
+            if path.is_file():
+                files.append((path.relative_to(FFI).as_posix(), path, False))
+    files.append(("swift/Package.swift", FFI / "swift/Package.swift", False))
+    return files
+
+
+KINDS = {"tools": (tools, "leynet-daemon", "leynet"), "sdk": (sdk, "leynet-ffi", "leynet-sdk")}
+
+
+def contents(kind, target, binaries):
+    """Everything the archive holds, as {name: (bytes, is a program)}."""
+    listing, crate, _ = KINDS[kind]
+    result = {}
+    for name, source, program in listing(target):
+        data = (source or binaries / Path(name).name).read_bytes()
+        if program and built_for(data) != (system(target), target.split("-")[0]):
+            raise ValueError(f"{name} was not built for {target}")
+        result[name] = (data, program)
+    result["LICENSE"] = ((ROOT / "LICENSE").read_bytes(), False)
+    result[notices.NAME] = (notices.collect(notices.dependencies(target, crate)), False)
+    return result
+
+
+def write(files, windows):
+    """The same inputs always give the same archive."""
+    out = io.BytesIO()
+    if windows:
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, (data, _) in sorted(files.items()):
+                archive.writestr(zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0)), data, zipfile.ZIP_DEFLATED)
+        return out.getvalue()
+    with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as packed:
+        with tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for name, (data, program) in sorted(files.items()):
+                item = tarfile.TarInfo(name)
+                item.size, item.mode = len(data), 0o755 if program else 0o644
+                archive.addfile(item, io.BytesIO(data))
+    return out.getvalue()
+
+
+def publish(folder, name, data):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    with path.open("xb") as file:
+        file.write(data)
+    with (folder / f"{name}.sha256").open("x") as file:
+        file.write(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("target")
+    parser.add_argument("--kind", choices=KINDS, action="append", help="defaults to both")
+    parser.add_argument("--out", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+    try:
+        windows = system(args.target) == "windows"
+        base = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+        binaries = base / args.target / "release"
+        for kind in args.kind or KINDS:
+            files = contents(kind, args.target, binaries)
+            name = f"{KINDS[kind][2]}-{version()}-{args.target}.{'zip' if windows else 'tar.gz'}"
+            print(publish(args.out, name, write(files, windows)))
+    except (OSError, ValueError) as error:
+        sys.exit(f"Could not package {args.target}: {error}")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "THIRD_PARTY_NOTICES.txt"
@@ -17,10 +16,10 @@ def cargo(*args):
     return subprocess.check_output(["cargo", *args], cwd=ROOT, text=True)
 
 
-def dependencies(target):
+def dependencies(target, crate):
     # Cargo resolves target-specific edges and optional features. Exclude
     # dev tools, build scripts and procedural macros from binary notices.
-    tree = cargo("tree", "--locked", "-p", "leynet-daemon", "--all-features",
+    tree = cargo("tree", "--locked", "-p", crate, "--all-features",
                  "--target", target, "--edges", "normal,no-proc-macro",
                  "--no-dedupe", "--prefix", "none", "--format", "{p}")
     names = {line.split(" (", 1)[0] for line in tree.splitlines()}
@@ -36,6 +35,9 @@ def dependencies(target):
         packages[name] = package
     if names != packages.keys():
         raise ValueError(f"missing metadata for {names - packages.keys()}")
+    required = {"leynet-daemon": {"sac", "hydra-raft", "tokio-postgres"}, "leynet-ffi": {"snow", "tokio"}}
+    if not required[crate] <= {p["name"] for p in packages.values()}:
+        raise ValueError("incomplete release dependency graph")
     return [packages[name] for name in sorted(names)
             if packages[name]["id"] not in graph["workspace_members"]]
 
@@ -74,21 +76,8 @@ def collect(packages):
 
 
 def main():
-    target, *archives = sys.argv[1:]
-    packages = dependencies(target)
-    if not {"sac", "hydra-raft", "tokio-postgres"} <= {p["name"] for p in packages}:
-        raise ValueError("incomplete release dependency graph")
-    expected = collect(packages)
-    if not archives:
-        sys.stdout.buffer.write(expected)
-        return
-    with tarfile.open(archives[0], "r:gz") as archive:
-        members = [m for m in archive if m.name == NAME]
-        if len(members) != 1 or not members[0].isfile() or members[0].size != len(expected):
-            raise ValueError("missing or invalid notices in release archive")
-        if archive.extractfile(members[0]).read() != expected:
-            raise ValueError("archived notices differ from locked dependencies")
-    print(f"Verified notices for {len(packages)} packages on {target}")
+    target, crate = sys.argv[1:]
+    sys.stdout.buffer.write(collect(dependencies(target, crate)))
 
 
 if __name__ == "__main__":

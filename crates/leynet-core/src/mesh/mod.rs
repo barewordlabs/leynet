@@ -1003,6 +1003,14 @@ impl Mesh {
         self.wrap(to, packet, None, now)
     }
 
+    /// Seal any content as an authenticated peer, for adversarial tests.
+    #[cfg(feature = "simulation")]
+    pub fn seal_unchecked(&mut self, to: Id, plain: &[u8], now: Instant) -> Result<Datagram> {
+        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
+        let packet = peer.link.seal(self.identity.id, to, plain, now)?;
+        self.wrap(to, packet, None, now)
+    }
+
     fn carried(&mut self, to: Id, tag: u8, body: &[u8], now: Instant) -> Result<Datagram> {
         if !self.is_managed()
             || !self.directory.authorized(now)

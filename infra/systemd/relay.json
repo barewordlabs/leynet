@@ -6,6 +6,7 @@
   "service": {
     "role": "relay",
     "listen": "0.0.0.0:8443",
+    "stun_listen": "0.0.0.0:3478",
     "tls": {
       "certificate": "/etc/leynet/relay/fullchain.pem",
       "private_key": "/etc/leynet/relay/private.pem"
