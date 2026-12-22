@@ -33,21 +33,25 @@ typedef enum LeyNetStatus {
 typedef struct LeyNetHost LeyNetHost;
 typedef struct LeyNetChannel LeyNetChannel;
 
-/* Blocking high-level interface. Use independent threads for opposite ends.
- * Both parties open the same name. No handle may be freed during a call.
- * NULL directory selects ephemeral storage. NULL meeting hosts on loopback.
- * Free invitation strings with leynet_code_free and other strings with
- * leynet_string_free. Free received buffers with leynet_bytes_free. */
+/* Two layers share this library.
+ *
+ * leynet_network_* and the handles it opens are the application interface:
+ * pairing, channels, files, services, topics and recovery. Start here.
+ * leynet_host_* and leynet_channel_* are the lower-level interface for
+ * programs that own their packets, such as a VPN extension.
+ *
+ * Every call in the application interface blocks. Use separate threads for
+ * opposite ends. No handle may be freed during a call. Strings are UTF-8.
+ * Free invitation strings with leynet_code_free, other strings with
+ * leynet_string_free and buffers with leynet_bytes_free(data, len). A failed
+ * call leaves its outputs untouched.
+ *
+ * Options structures start with size. Zero the structure, set size to its
+ * sizeof, then set the fields you need. Zero always selects the default. A
+ * library refuses a size it does not know. A timeout of 0 waits without a
+ * limit, unless a function says otherwise. */
 typedef struct LeyNetNetwork LeyNetNetwork;
 typedef struct LeyNetMessages LeyNetMessages;
-LeyNetStatus leynet_network_create(const uint8_t *secret32, const char *app_namespace,
-    const char *directory, const char *meeting, LeyNetNetwork **out);
-/* Same JSON settings as leynet_host_create. Named channels always require negotiation. */
-LeyNetStatus leynet_network_create_configured(const uint8_t *secret32, const char *app_namespace,
-    const char *directory, const char *meeting, const char *config_json, LeyNetNetwork **out);
-enum { LEYNET_CONSTRAINED, LEYNET_MOBILE, LEYNET_DESKTOP, LEYNET_SERVER };
-LeyNetStatus leynet_network_create_profile(const uint8_t *secret32, const char *app_namespace,
-    const char *directory, const char *meeting, const char *config_json, uint8_t profile, LeyNetNetwork **out);
 /* Opaque static X25519 slots. The table is copied. retain/release own the
  * context across all worker lifetimes, including after network_free. All
  * callbacks must be thread safe, bounded and non-reentrant. salt16 is NULL
@@ -66,8 +70,6 @@ typedef struct LeyNetKeyStore {
  * networking. Supply count consecutive 16-byte salts or NULL for zero.
  * This checks key operations and mapping, not device provenance. */
 LeyNetStatus leynet_key_store_check(const LeyNetKeyStore *, const uint8_t *salts, size_t count);
-LeyNetStatus leynet_network_create_hardware(const LeyNetKeyStore *store, const char *app_namespace,
-    const char *directory, const char *meeting, const char *config_json, uint8_t profile, LeyNetNetwork **out);
 /* Application extensions. Copy the table, retain once and release after the
  * last worker. Callbacks must be thread safe, bounded and non-reentrant.
  * For custom storage supply both load and commit and a NULL directory. Hold
@@ -75,7 +77,9 @@ LeyNetStatus leynet_network_create_hardware(const LeyNetKeyStore *store, const c
  * 0 for absent or -1 for error. The second call fills exactly that length.
  * Commit must atomically replace the record. Never retain buffer pointers.
  * allow is an optional additional channel restriction, called on new opens.
- * Supply exactly one identity (key or keys). */
+ * The directory pair is optional and follows the same rules. It keeps a
+ * member's copy of the owner's directory, at most 4 MiB, so that the member
+ * can restart while the owner is away. Losing that copy is harmless. */
 typedef struct LeyNetExtensions {
     void *context;
     void (*retain)(void *);
@@ -83,10 +87,22 @@ typedef struct LeyNetExtensions {
     int64_t (*load)(void *, uint8_t *out, size_t capacity);
     bool (*commit)(void *, const uint8_t *data, size_t length);
     bool (*allow)(void *, const char *peer, const char *name, uint8_t kind);
+    int64_t (*load_directory)(void *, uint8_t *out, size_t capacity);
+    bool (*commit_directory)(void *, const uint8_t *data, size_t length);
 } LeyNetExtensions;
-LeyNetStatus leynet_network_create_extended(const uint8_t *key, const LeyNetKeyStore *keys,
-    const char *app_namespace, const char *directory, const char *meeting, const char *config_json,
-    uint8_t profile, const LeyNetExtensions *extensions, LeyNetNetwork **out);
+enum { LEYNET_DESKTOP, LEYNET_CONSTRAINED, LEYNET_MOBILE, LEYNET_SERVER };
+typedef struct LeyNetOptions {
+    size_t size;
+    const uint8_t *secret32;     /* exactly one of secret32 and keys */
+    const LeyNetKeyStore *keys;
+    const char *app_namespace;   /* required, for example com.example.app */
+    const char *directory;       /* private folder, or NULL to keep nothing */
+    const char *meeting;         /* host:port or URL, or NULL to host on loopback */
+    const char *config_json;     /* same settings as leynet_host_create */
+    const LeyNetExtensions *extensions;
+    uint8_t profile;             /* resource budget, LEYNET_DESKTOP by default */
+} LeyNetOptions;
+LeyNetStatus leynet_network_create(const LeyNetOptions *, LeyNetNetwork **out);
 
 typedef struct LeyNetApproval LeyNetApproval;
 typedef struct LeyNetGroup LeyNetGroup;
@@ -94,17 +110,14 @@ typedef struct LeyNetTopic LeyNetTopic;
 typedef struct LeyNetSubscriber LeyNetSubscriber;
 typedef struct LeyNetTransport LeyNetTransport;
 
-/* Additive managed APIs. Strings are UTF-8. Release allocated output strings
- * with leynet_string_free and buffers with leynet_bytes_free(data, len).
- * EMPTY leaves outputs untouched. Finish calls before freeing a handle. */
 /* Local administrative reports include peer IDs, topic names and operation keys.
  * Release JSON with leynet_string_free. Limits 0..128, zero disables auto-archive. */
 /* Kinds 0..7 are messages, service, stream, file, datagram, sequenced,
  * latest and RPC. Limits apply to new opens and live pacing. 255/0 resets.
  * resume_safe accepts 1..300000 ms. Read each outcome before acting. */
-LeyNetStatus leynet_connectivity(const LeyNetNetwork *, const char *peer, uint8_t kind, char **out_json);
-LeyNetStatus leynet_peer_limits(const LeyNetNetwork *, const char *peer, uint8_t channel_kinds, uint32_t bytes_per_second);
-LeyNetStatus leynet_resume_safe(const LeyNetNetwork *, uint32_t timeout_ms, char **out_json);
+LeyNetStatus leynet_network_connectivity(const LeyNetNetwork *, const char *peer, uint8_t kind, char **out_json);
+LeyNetStatus leynet_network_peer_limits(const LeyNetNetwork *, const char *peer, uint8_t channel_kinds, uint32_t bytes_per_second);
+LeyNetStatus leynet_network_resume_safe(const LeyNetNetwork *, uint32_t timeout_ms, char **out_json);
 /* Subscribe before the first pass. One waiter per cursor. Wait returns OK
  * for a new hint or timer expiry, EMPTY at shutdown and CANCELLED after
  * cancellation. Hints coalesce. Cancel may race wait and is permanent.
@@ -115,54 +128,51 @@ LeyNetStatus leynet_recovery_wait(const LeyNetRecoveryWatch *, uint32_t timeout_
 void leynet_recovery_cancel(const LeyNetRecoveryWatch *);
 void leynet_recovery_watch_free(LeyNetRecoveryWatch *);
 /* Capture the generation before an external scan. Validation does not grant trust. */
-LeyNetStatus leynet_discovery_generation(const LeyNetNetwork *, uint64_t *out);
-LeyNetStatus leynet_validate_discovery(const LeyNetNetwork *, uint64_t generation, const char *devices_json);
-LeyNetStatus leynet_inventory(const LeyNetNetwork *, char **out_json);
-LeyNetStatus leynet_resources(const LeyNetNetwork *, char **out_json);
+LeyNetStatus leynet_network_discovery_generation(const LeyNetNetwork *, uint64_t *out);
+LeyNetStatus leynet_network_validate_discovery(const LeyNetNetwork *, uint64_t generation, const char *devices_json);
+LeyNetStatus leynet_network_inventory(const LeyNetNetwork *, char **out_json);
+LeyNetStatus leynet_network_resources(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_recovery_archive(const LeyNetNetwork *, const char *key);
-LeyNetStatus leynet_archive_limit(const LeyNetNetwork *, uint32_t limit);
+LeyNetStatus leynet_network_archive_limit(const LeyNetNetwork *, uint32_t limit);
 /* Flags 1 battery saver, 2 thermal pressure, 4 background. Weights 0 inherit
  * or 1..16. Channel kind bit mask applies to new opens, 255 allows all. */
-LeyNetStatus leynet_conditions(const LeyNetNetwork *, uint64_t generation, uint8_t metered,
+LeyNetStatus leynet_network_conditions(const LeyNetNetwork *, uint64_t generation, uint8_t metered,
     uint8_t flags, uint8_t background, uint8_t normal, uint8_t interactive, uint8_t channel_kinds);
-LeyNetStatus leynet_pressure(const LeyNetNetwork *, char **out_json);
-LeyNetStatus leynet_contact_card(const LeyNetNetwork *, char **out_card);
-LeyNetStatus leynet_account_peer(const LeyNetNetwork *, const char *account, char **out_id);
+LeyNetStatus leynet_network_pressure(const LeyNetNetwork *, char **out_json);
+LeyNetStatus leynet_network_contact_card(const LeyNetNetwork *, char **out_card);
+LeyNetStatus leynet_network_account_peer(const LeyNetNetwork *, const char *account, char **out_id);
 /* Drain and close topics first. Retirement permanently fences a persistent
  * profile. Import ONLY an administrator-controlled retired store. */
-LeyNetStatus leynet_retire_owner(const LeyNetNetwork *, const char *successor);
-LeyNetStatus leynet_assume_ownership(const LeyNetNetwork *, const char *trusted_directory);
-LeyNetStatus leynet_follow_owner(const LeyNetNetwork *, const char *previous, const char *verified_card);
-LeyNetStatus leynet_unresolved(const LeyNetNetwork *, char **jobs_json);
-LeyNetStatus leynet_bind_device(const LeyNetNetwork *, const char *account, const char *id, bool delegate);
-LeyNetStatus leynet_approval_delegated(const LeyNetApproval *, uint8_t threshold, const char *previous, char **id);
-LeyNetStatus leynet_vote(const LeyNetNetwork *, const char *owner, const char *card, uint8_t access, const char *previous, uint32_t timeout_ms);
+LeyNetStatus leynet_network_retire_owner(const LeyNetNetwork *, const char *successor);
+LeyNetStatus leynet_network_assume_ownership(const LeyNetNetwork *, const char *trusted_directory);
+LeyNetStatus leynet_network_follow_owner(const LeyNetNetwork *, const char *previous, const char *verified_card);
+LeyNetStatus leynet_network_unresolved(const LeyNetNetwork *, char **jobs_json);
+LeyNetStatus leynet_network_bind_device(const LeyNetNetwork *, const char *account, const char *id, bool delegate);
+LeyNetStatus leynet_network_vote(const LeyNetNetwork *, const char *owner, const char *card, uint8_t access, const char *previous, uint32_t timeout_ms);
 LeyNetStatus leynet_topic_start(const LeyNetNetwork *, const char *peer_ids, const char *name, uint64_t epoch, const char *directory, LeyNetTopic **out);
 /* Quiesce all publishers and drain readers before advancing membership.
  * If lag returns STATE, reopen the authoritative storage before serving. */
 LeyNetStatus leynet_topic_lag(const LeyNetTopic *, char **lag_json);
 LeyNetStatus leynet_topic_evict(const LeyNetTopic *, const char *reader);
-/* Retain 1..32 prior epochs, default 8. */
-LeyNetStatus leynet_topic_advance_with_history(const LeyNetTopic *, const char *peer_ids, uint32_t depth, uint64_t *epoch);
-LeyNetStatus leynet_topic_advance(const LeyNetTopic *, const char *peer_ids, uint64_t *epoch);
+/* Retain the receipts of depth prior epochs, 1..32. 0 selects 8. */
+LeyNetStatus leynet_topic_advance(const LeyNetTopic *, const char *peer_ids, uint32_t depth, uint64_t *epoch);
 void leynet_topic_free(LeyNetTopic *);
-LeyNetStatus leynet_subscribe(const LeyNetNetwork *, const char *owner, const char *name, uint64_t epoch, LeyNetSubscriber **out);
-LeyNetStatus leynet_publish(const LeyNetSubscriber *, const char *writer, const uint8_t *data, size_t len, uint64_t *position);
-LeyNetStatus leynet_publication_next(const LeyNetSubscriber *, uint64_t *position, char **author, uint64_t *sequence, uint8_t **data, size_t *len);
-LeyNetStatus leynet_acknowledge(const LeyNetSubscriber *, uint64_t position);
+LeyNetStatus leynet_subscriber_open(const LeyNetNetwork *, const char *owner, const char *name, uint64_t epoch, LeyNetSubscriber **out);
+LeyNetStatus leynet_subscriber_publish(const LeyNetSubscriber *, const char *writer, const uint8_t *data, size_t len, uint64_t *position);
+LeyNetStatus leynet_subscriber_next(const LeyNetSubscriber *, uint64_t *position, char **author, uint64_t *sequence, uint8_t **data, size_t *len);
+LeyNetStatus leynet_subscriber_acknowledge(const LeyNetSubscriber *, uint64_t position);
 void leynet_subscriber_free(LeyNetSubscriber *);
-LeyNetStatus leynet_transport(const LeyNetNetwork *, uint8_t count, LeyNetTransport **out);
-LeyNetStatus leynet_path(const LeyNetTransport *, uint8_t index, uint16_t mtu, uint32_t rtt_ms, uint16_t loss_per_mille, bool metered);
-LeyNetStatus leynet_ingest(const LeyNetTransport *, uint8_t index, const uint8_t *data, size_t len);
-LeyNetStatus leynet_egress(const LeyNetTransport *, uint8_t index, char **peer, uint8_t **data, size_t *len);
+LeyNetStatus leynet_transport_open(const LeyNetNetwork *, uint8_t count, LeyNetTransport **out);
+LeyNetStatus leynet_transport_path(const LeyNetTransport *, uint8_t index, uint16_t mtu, uint32_t rtt_ms, uint16_t loss_per_mille, bool metered);
+LeyNetStatus leynet_transport_ingest(const LeyNetTransport *, uint8_t index, const uint8_t *data, size_t len);
+LeyNetStatus leynet_transport_egress(const LeyNetTransport *, uint8_t index, char **peer, uint8_t **data, size_t *len);
 void leynet_transport_free(LeyNetTransport *);
 /* Copy a complete policy atomically. Masks use bits primary=1, carrier=2,
    direct=4. History 16..4096, low_power 0/1, costs in microseconds.
    Application data and probes only. Reapply after an interface change.
    Shared handles require external lifetime synchronization with free. */
-LeyNetStatus leynet_path_preferences(const LeyNetNetwork *, uint8_t allowed, uint8_t metered, uint8_t low_power, uint32_t history, uint32_t primary, uint32_t carrier, uint32_t direct);
-LeyNetStatus leynet_rate_limit(const LeyNetNetwork *, uint32_t bytes_per_second);
-LeyNetStatus leynet_approval_replace(const LeyNetApproval *, const char *previous, char **peer_id);
+LeyNetStatus leynet_network_path_preferences(const LeyNetNetwork *, uint8_t allowed, uint8_t metered, uint8_t low_power, uint32_t history, uint32_t primary, uint32_t carrier, uint32_t direct);
+LeyNetStatus leynet_network_rate_limit(const LeyNetNetwork *, uint32_t bytes_per_second);
 LeyNetStatus leynet_network_set_on_demand(const LeyNetNetwork *, uint8_t enabled);
 LeyNetStatus leynet_network_revoke(const LeyNetNetwork *, const char *peer_id);
 LeyNetStatus leynet_network_allow_reenrollment(const LeyNetNetwork *, const char *peer_id);
@@ -173,14 +183,12 @@ LeyNetStatus leynet_network_diagnostics(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_group_open(const LeyNetNetwork *, const char *peer_ids, const char *name, LeyNetGroup **out);
 LeyNetStatus leynet_group_send(const LeyNetGroup *, const uint8_t *bytes, size_t len, char **receipt_json);
 void leynet_group_free(LeyNetGroup *);
-LeyNetStatus leynet_publication_stage(const LeyNetNetwork *, const char *peer_ids, const char *name, const uint8_t *bytes, size_t len, const char *directory);
-/* A NULL group only reads the journal. A live group submits pending entries. */
-LeyNetStatus leynet_publication_deliver(const LeyNetGroup *, const char *directory, char **receipt_json);
-LeyNetStatus leynet_publication_reconcile(const char *directory, const char *peer_id, uint8_t received);
 /* Alternative to accept. Review the public card, confirm within 12s or free to decline.
  * Free the approval after either decision. A pending result may be reconciled or forgotten. */
 LeyNetStatus leynet_network_review(const LeyNetNetwork *, char **card, uint8_t *access, LeyNetApproval **out);
-LeyNetStatus leynet_approval_confirm(const LeyNetApproval *, char **peer_id);
+/* previous is NULL, or the device this one replaces. threshold 0 confirms as
+ * the owner. 1..16 also waits for that many votes from leynet_network_vote. */
+LeyNetStatus leynet_approval_confirm(const LeyNetApproval *, uint8_t threshold, const char *previous, char **peer_id);
 void leynet_approval_free(LeyNetApproval *);
 LeyNetStatus leynet_network_pending(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_network_reconcile(const LeyNetNetwork *, const char *peer_id, uint32_t timeout_ms);
@@ -196,44 +204,48 @@ LeyNetStatus leynet_network_forget(const LeyNetNetwork *, const char *peer_id);
 LeyNetStatus leynet_network_snapshot(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_network_inject(const LeyNetNetwork *, uint8_t layer, const uint8_t *data, size_t len);
 LeyNetStatus leynet_network_read(const LeyNetNetwork *, uint8_t *layer, uint8_t **data, size_t *len);
-LeyNetStatus leynet_messages_open(const LeyNetNetwork *, const char *peer_id,
-    const char *name, bool service, LeyNetMessages **out);
-/* Independent stream. Both endpoints select the same nonzero stream.
- * Use the usual message send/receive/stats/free functions on the result. */
-LeyNetStatus leynet_stream_open(const LeyNetNetwork *, const char *peer_id,
-    const char *name, uint32_t stream, LeyNetMessages **out);
-typedef struct LeyNetTransferReceipt {
-    uint64_t bytes;
-    uint64_t resumed_from;
-    uint8_t sha256[32];
-} LeyNetTransferReceipt;
-/* Local UTF-8 paths only. Receive inside an application-owned directory.
- * Both calls block until receipt or failure. Retry using the same arguments. */
-LeyNetStatus leynet_send_file(const LeyNetNetwork *, const char *peer_id,
-    const char *name, const char *source, LeyNetTransferReceipt *out);
-LeyNetStatus leynet_receive_file(const LeyNetNetwork *, const char *peer_id,
-    const char *name, const char *destination, uint64_t limit, LeyNetTransferReceipt *out);
-LeyNetStatus leynet_messages_send(const LeyNetMessages *, uint32_t stream, const uint8_t *data, size_t len);
+enum { LEYNET_ORDERED, LEYNET_DATAGRAM, LEYNET_SEQUENCED, LEYNET_LATEST };
+enum { LEYNET_NORMAL, LEYNET_BACKGROUND, LEYNET_INTERACTIVE };
+/* Both ends open the same name. Either may open first. A passive end only
+ * answers, and also learns about an interruption without sending. */
+typedef struct LeyNetChannelOptions {
+    size_t size;
+    const char *peer;            /* required */
+    const char *name;            /* required */
+    uint32_t stream;             /* nonzero opens an independent ordered stream */
+    uint32_t ttl_ms;             /* drop older messages, for unordered modes */
+    uint32_t timeout_ms;
+    uint8_t mode;                /* LEYNET_ORDERED by default */
+    uint8_t priority;            /* LEYNET_NORMAL by default */
+    bool service;                /* allow a peer limited to services */
+    bool passive;
+} LeyNetChannelOptions;
+LeyNetStatus leynet_messages_open(const LeyNetNetwork *, const LeyNetChannelOptions *, LeyNetMessages **out);
+/* Returns once the peer has the message, or once an unordered one is sent.
+ * stream is 1..16 and shares the channel's order. Use 1 unless you need more. */
+LeyNetStatus leynet_messages_send(const LeyNetMessages *, uint32_t stream, const uint8_t *data, size_t len, uint32_t timeout_ms);
+/* Send many messages from one thread without waiting a round trip for each.
+ * queue returns once the channel has room and reports an earlier failure if
+ * there was one. flush returns once the peer has every queued message. Flush
+ * before freeing. After TIMEOUT flush again. */
+LeyNetStatus leynet_messages_queue(const LeyNetMessages *, uint32_t stream, const uint8_t *data, size_t len);
+LeyNetStatus leynet_messages_flush(const LeyNetMessages *, uint32_t timeout_ms);
+/* A timeout of 0 polls. */
 LeyNetStatus leynet_messages_receive(const LeyNetMessages *, uint32_t timeout_ms,
     uint32_t *stream, uint8_t **data, size_t *len);
 LeyNetStatus leynet_messages_stats(const LeyNetMessages *, char **out_json);
 /* Free event and progress JSON with leynet_string_free.
  * One cursor per observer, starting at open. On CAPACITY refresh the
  * snapshot and continue. After the shutdown event next returns STATE.
- * Free only when idle. leynet_network_event keeps its shared cursor. */
+ * Free only when idle. A timeout of 0 polls. */
 typedef struct LeyNetEvents LeyNetEvents;
 LeyNetStatus leynet_events_open(const LeyNetNetwork *, LeyNetEvents **out);
 LeyNetStatus leynet_events_next(const LeyNetEvents *, uint32_t timeout_ms, char **out_json);
 void leynet_events_free(LeyNetEvents *);
-LeyNetStatus leynet_network_event(const LeyNetNetwork *, uint32_t timeout_ms, char **out_json);
 enum { LEYNET_SUSPEND, LEYNET_RESUME, LEYNET_REBIND };
 LeyNetStatus leynet_network_lifecycle(const LeyNetNetwork *, uint8_t operation);
 enum { LEYNET_CODE, LEYNET_LINK, LEYNET_SVG };
 LeyNetStatus leynet_code_format(const char *code, uint8_t format, char **out_secret);
-enum { LEYNET_ORDERED, LEYNET_DATAGRAM, LEYNET_SEQUENCED, LEYNET_LATEST };
-enum { LEYNET_BACKGROUND, LEYNET_NORMAL, LEYNET_INTERACTIVE };
-LeyNetStatus leynet_messages_connect(const LeyNetNetwork *, const char *peer_id, const char *name,
-    uint8_t mode, uint8_t priority, uint32_t ttl_ms, bool passive, uint32_t timeout_ms, LeyNetMessages **out);
 /* Reusable allowlisted listener. One accept at a time. wait=true waits
  * through temporary pauses and capacity pressure. Timeout keeps it armed.
  * Keep the network alive. Finish calls before freeing the listener. */
@@ -242,37 +254,47 @@ LeyNetStatus leynet_listener_open(const LeyNetNetwork *, const char *name, const
 LeyNetStatus leynet_listener_accept(const LeyNetListener *, bool wait, uint32_t timeout_ms, LeyNetMessages **out);
 void leynet_listener_free(LeyNetListener *);
 LeyNetStatus leynet_messages_peer(const LeyNetMessages *, char **out_peer_id);
-LeyNetStatus leynet_messages_send_with_timeout(const LeyNetMessages *, const uint8_t *data, size_t len, uint32_t timeout_ms);
+typedef struct LeyNetTransferReceipt {
+    uint64_t bytes;
+    uint64_t resumed_from;
+    uint8_t sha256[32];
+} LeyNetTransferReceipt;
+/* A transfer handle controls and observes one run from another thread. */
 typedef struct LeyNetTransfer LeyNetTransfer;
 enum { LEYNET_TRANSFER_PAUSE, LEYNET_TRANSFER_RESUME, LEYNET_TRANSFER_CANCEL };
 LeyNetTransfer *leynet_transfer_create(void);
 LeyNetStatus leynet_transfer_command(const LeyNetTransfer *, uint8_t operation);
 LeyNetStatus leynet_transfer_progress(const LeyNetTransfer *, char **out_json);
-LeyNetStatus leynet_transfer_file(const LeyNetTransfer *, const LeyNetNetwork *, const char *peer_id,
-    const char *name, const char *path, bool receive, uint64_t limit, LeyNetTransferReceipt *out);
-LeyNetStatus leynet_transfer_job(const LeyNetTransfer *, const LeyNetNetwork *, const char *peer_id,
-    const char *name, const char *path, bool receive, uint64_t limit, const char *directory,
-    uint8_t attempts, bool reconcile, LeyNetTransferReceipt *out);
-/* A NULL group only inspects the receipt. leynet_inventory lists live and
+/* Both ends run a transfer with the same name. Without a key the transfer runs
+ * once, and running it again resumes the partial file. With a key the network
+ * records it, so it survives a restart. To continue recorded work, supply only
+ * its key and original path. Receive inside a folder the application owns. */
+typedef struct LeyNetTransferOptions {
+    size_t size;
+    const char *peer;
+    const char *name;
+    const char *path;            /* required, a local file */
+    const char *key;             /* or NULL */
+    uint64_t limit;              /* largest file to receive, in bytes */
+    bool receive;
+    uint8_t attempts;            /* with a key: 1..10, 0 selects 3 */
+    bool reconcile;              /* with a key: settle an uncertain result */
+} LeyNetTransferOptions;
+/* Returns after the verified receipt or a failure. The transfer may be NULL. */
+LeyNetStatus leynet_transfer_run(const LeyNetTransfer *, const LeyNetNetwork *,
+    const LeyNetTransferOptions *, LeyNetTransferReceipt *out);
+/* A NULL group only inspects the receipt. leynet_network_inventory lists live and
  * archived work, writer fences and leases. Check can_retire, can_abandon and
  * can_archive before changing a record. These flags are snapshots. */
-LeyNetStatus leynet_recovery_transfer(const LeyNetTransfer *, const LeyNetNetwork *, const char *peer_id,
-    const char *name, const char *path, bool receive, uint64_t limit, const char *key,
-    uint8_t attempts, bool reconcile, LeyNetTransferReceipt *out);
-/* Select an existing transfer by key. Require its original authorized path. */
-LeyNetStatus leynet_recovery_reopen_transfer(const LeyNetTransfer *, const LeyNetNetwork *,
-    const char *key, const char *path, uint8_t attempts, bool reconcile, LeyNetTransferReceipt *out);
 LeyNetStatus leynet_recovery_stage(const LeyNetNetwork *, const char *key, const char *peer_ids, const char *name, const uint8_t *data, size_t len);
 LeyNetStatus leynet_recovery_deliver(const LeyNetNetwork *, const char *key, const LeyNetGroup *, char **receipt_json);
 LeyNetStatus leynet_recovery_reconcile(const LeyNetNetwork *, const char *key, const char *peer_id, uint8_t received);
 /* Destructive local discard. A pending writer generation is sealed.
    No cancellation, redirection or assertion about remote delivery. */
 LeyNetStatus leynet_recovery_abandon(const LeyNetNetwork *, const char *key);
-/* Use a later epoch of the same topic. Pass the original epoch to
- * reconcile_epoch. reconcile_previous checks the immediate predecessor.
+/* Use a later epoch of the same topic and pass the original one.
  * OK with position zero proves non-commit. Any error leaves it unknown. */
-LeyNetStatus leynet_reconcile_epoch(const LeyNetSubscriber *, const char *key, uint64_t original_epoch, uint64_t *position);
-LeyNetStatus leynet_reconcile_previous(const LeyNetSubscriber *, const char *key, uint64_t *position);
+LeyNetStatus leynet_subscriber_reconcile(const LeyNetSubscriber *, const char *key, uint64_t original_epoch, uint64_t *position);
 LeyNetStatus leynet_recovery_retire(const LeyNetNetwork *, const char *key);
 void leynet_transfer_free(LeyNetTransfer *);
 /* Discovery hints are untrusted. Verify the full device card independently. */
@@ -289,8 +311,8 @@ LeyNetStatus leynet_service_open(const LeyNetNetwork *, const char *peer_id, con
     bool listen, uint32_t timeout_ms, LeyNetService **out);
 LeyNetStatus leynet_service_call(const LeyNetService *, const uint8_t *, size_t, uint32_t timeout_ms, LeyNetCall **out);
 /* Sequential command for a cooperating durable reducer. Free the JSON with leynet_string_free. */
-LeyNetStatus leynet_devices(const LeyNetNetwork *, const char *account, char **ids_json);
-LeyNetStatus leynet_interests(const LeyNetNetwork *, const char *comma_separated_pairs);
+LeyNetStatus leynet_network_devices(const LeyNetNetwork *, const char *account, char **ids_json);
+LeyNetStatus leynet_network_interests(const LeyNetNetwork *, const char *comma_separated_pairs);
 LeyNetStatus leynet_service_submit(const LeyNetService *, const char *writer, const uint8_t *data,
                                     size_t len, uint32_t timeout_ms, char **receipt_json);
 LeyNetStatus leynet_service_commit(const LeyNetService *, uint64_t sequence, const uint8_t *data,

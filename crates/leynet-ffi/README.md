@@ -290,23 +290,23 @@ slots for distinct salts.
 
 | Workflow | C | Swift | Kotlin |
 |---|---|---|---|
-| Attach a bounded carrier | `leynet_transport`, `leynet_path`, `leynet_egress`, `leynet_ingest` | `transport(links:)` | `transport(links)` |
-| Control traffic | `leynet_messages_connect`, `leynet_rate_limit` | `realtime`, `background`, `setRateLimit` | `realtime`, `background`, `setRateLimit` |
-| Select discovery edges | `leynet_interests` | `setInterests` | `setInterests` |
-| List confirmed devices | `leynet_devices` | `devices` | `devices` |
+| Attach a bounded carrier | `leynet_transport_open`, `leynet_transport_path`, `leynet_transport_egress`, `leynet_transport_ingest` | `transport(links:)` | `transport(links)` |
+| Control traffic | `leynet_messages_connect`, `leynet_network_rate_limit` | `realtime`, `background`, `setRateLimit` | `realtime`, `background`, `setRateLimit` |
+| Select discovery edges | `leynet_network_interests` | `setInterests` | `setInterests` |
+| List confirmed devices | `leynet_network_devices` | `devices` | `devices` |
 | Auto-sequence a command | `leynet_service_submit` | `submit` | `submit` |
-| Delegate enrollment | `leynet_bind_device`, `leynet_vote`, `leynet_approval_delegated` | `bindDevice`, `vote`, `delegated` | `bindDevice`, `vote`, `delegated` |
+| Delegate enrollment | `leynet_network_bind_device`, `leynet_network_vote`, `leynet_approval_delegated` | `bindDevice`, `vote`, `delegated` | `bindDevice`, `vote`, `delegated` |
 | Serve an ordered log | `leynet_topic_start` | `broadcast` | `broadcast` |
-| Read or write the log | `leynet_subscribe`, `leynet_publish`, `leynet_publication_next`, `leynet_acknowledge` | `subscribe`, `send`, `next`, `acknowledge` | Same as Swift |
+| Read or write the log | `leynet_subscriber_open`, `leynet_subscriber_publish`, `leynet_subscriber_next`, `leynet_subscriber_acknowledge` | `subscribe`, `send`, `next`, `acknowledge` | Same as Swift |
 | Inspect or change a drained topic | `leynet_topic_lag`, `leynet_topic_advance` | `lag()`, `advance(peers:)` | `lag()`, `advance(peers)` |
 | Stage and deliver from the profile | `leynet_recovery_stage`, `leynet_recovery_deliver` | `stagePublication(..., key:)`, `receipt(key:)`, `deliver(key:)` | `stage`, `receipt`, `deliver(network, key)` |
 | Resume a file from the profile | `leynet_recovery_transfer` | `transferJob(..., key:)` | `Transfer.profileJob` |
 | Record a confirmed outcome or retire a completed job | `leynet_recovery_reconcile`, `leynet_recovery_retire` | `reconcile(key:peer:received:)`, `retire(key:)` | `reconcile`, `retire` |
-| Inspect profile operations | `leynet_unresolved` | `unresolved()` | `unresolvedOperations()` |
-| Inspect pressure and failures | `leynet_pressure`, `leynet_network_diagnostics` | `pressure()`, `diagnostics()` | `pressure()`, `diagnosticReport()` |
-| Choose an account device | `leynet_account_peer` | `accountPeer` | `accountPeer`, `devicesFor` |
+| Inspect profile operations | `leynet_network_unresolved` | `unresolved()` | `unresolvedOperations()` |
+| Inspect pressure and failures | `leynet_network_pressure`, `leynet_network_diagnostics` | `pressure()`, `diagnostics()` | `pressure()`, `diagnosticReport()` |
+| Choose an account device | `leynet_network_account_peer` | `accountPeer` | `accountPeer`, `devicesFor` |
 | Withdraw a reader | `leynet_topic_evict` | `evict` | `evict` |
-| Transfer ownership | `leynet_contact_card`, `leynet_retire_owner`, `leynet_assume_ownership`, `leynet_follow_owner` | `contactCard`, `retireOwner`, `assumeOwnership`, `followOwner` | Same as Swift |
+| Transfer ownership | `leynet_network_contact_card`, `leynet_network_retire_owner`, `leynet_network_assume_ownership`, `leynet_network_follow_owner` | `contactCard`, `retireOwner`, `assumeOwnership`, `followOwner` | Same as Swift |
 
 Follow the [administrator handoff procedure](../../specs/application-api.md#transfer-workspace-ownership).
 Retirement permanently closes the source network. Use a trusted directory
@@ -356,13 +356,13 @@ review closures.
 | Intent | C | Swift | Kotlin |
 |---|---|---|---|
 | Check the current roster | `leynet_network_snapshot` | `try await network.snapshot()` | `network.snapshotAsync()` |
-| Update managed path costs | `leynet_path_preferences` | `setPathPreferences` or `updatePaths` | `setPathPreferences` or `updatePaths` |
+| Update managed path costs | `leynet_network_path_preferences` | `setPathPreferences` or `updatePaths` | `setPathPreferences` or `updatePaths` |
 | Check a predecessor write | `leynet_reconcile_previous` | `reconcilePrevious(writer:)` | `reconcilePrevious(writer)` |
 | Discard local recovery | `leynet_recovery_abandon` | `abandon(key:)` | `abandon(key)` |
 
 Use the same topic and authority. The previous operation checks just
 the immediate predecessor. For other retained epochs pass the original
-epoch to `leynet_reconcile_epoch`, `reconcileEpoch(writer:epoch:)` or
+epoch to `leynet_subscriber_reconcile`, `reconcileEpoch(writer:epoch:)` or
 `reconcileEpoch(writer, epoch)`. Choose 1–32 epochs per advance with
 `leynet_topic_advance_with_history`, `advance(peers:history:)` or
 `advanceAsync(peers, history)`. The default retains eight. Success returns a confirmed prior position or
@@ -399,11 +399,11 @@ additive microsecond costs and a history bound of 16 to 4,096. See
 | Intent | C | Swift | Kotlin |
 |---|---|---|---|
 | Attach before starting work | `leynet_events_open/next/free` | `eventSubscription().next()` | `eventSubscription().use { it.nextAsync() }` |
-| Inspect all work and writer fences | `leynet_inventory` | `inventory()` | `inventory()` |
+| Inspect all work and writer fences | `leynet_network_inventory` | `inventory()` | `inventory()` |
 | Compact a completed job | `leynet_recovery_archive` | `archive(key:)` | `archive(key)` |
-| Set receipt retention | `leynet_archive_limit` | `setArchiveLimit(_:)` | `setArchiveLimit(count)` |
-| Identify pressure by peer or topic | `leynet_resources` | `resources()` | `resources()` |
-| Apply platform policy | `leynet_conditions` | `setConditions` or `adapt` | `setConditions` or `adapt` |
+| Set receipt retention | `leynet_network_archive_limit` | `setArchiveLimit(_:)` | `setArchiveLimit(count)` |
+| Identify pressure by peer or topic | `leynet_network_resources` | `resources()` | `resources()` |
+| Apply platform policy | `leynet_network_conditions` | `setConditions` or `adapt` | `setConditions` or `adapt` |
 
 Each Swift `events` access and each Kotlin `networkEvents()` collection
 has a new cursor. The old network-level pull call keeps its shared cursor.
@@ -425,11 +425,11 @@ weights and channel masks. The platform adaptation closures run outside Rust loc
 
 | Operation | C | Swift and Kotlin |
 |---|---|---|
-| Explain readiness for a channel kind | `leynet_connectivity` | `connectivity` |
-| Narrow admission and cap a live peer | `leynet_peer_limits` | `setLimits` with `PeerLimits` |
-| Run one bounded recovery pass | `leynet_resume_safe` | `resumeSafe` |
+| Explain readiness for a channel kind | `leynet_network_connectivity` | `connectivity` |
+| Narrow admission and cap a live peer | `leynet_network_peer_limits` | `setLimits` with `PeerLimits` |
+| Run one bounded recovery pass | `leynet_network_resume_safe` | `resumeSafe` |
 | Install storage and admission callbacks | `leynet_network_create_extended` | `NetworkExtensions` |
-| Validate an app scan against lifecycle changes | `leynet_discovery_generation`, `leynet_validate_discovery` | `discover` with a scan closure |
+| Validate an app scan against lifecycle changes | `leynet_network_discovery_generation`, `leynet_network_validate_discovery` | `discover` with a scan closure |
 | Read observations after a sequence | Filter the diagnostics snapshot | `exportTelemetry` |
 
 A custom store replaces directory storage. Give it exclusive ownership of

@@ -14,6 +14,8 @@ pub struct LeyNetExtensions {
     load: Option<Read>,
     commit: Option<Write>,
     allow: Option<Allow>,
+    load_directory: Option<Read>,
+    commit_directory: Option<Write>,
 }
 
 struct Native(LeyNetExtensions);
@@ -41,115 +43,136 @@ impl leynet_host::Policy for Hooks {
         unsafe { allow(table.context, id.as_ptr(), name.as_ptr(), kind as u8) }
     }
 }
-impl leynet_host::Storage for Hooks {
-    fn load(&mut self) -> leynet_host::Result<Option<Zeroizing<Vec<u8>>>> {
-        let table = &self.0.0;
-        let load = table.load.ok_or(Error::Configuration)?;
-        let n = unsafe { load(table.context, ptr::null_mut(), 0) };
+impl Hooks {
+    /// Ask for the length, then for exactly that many bytes.
+    fn read(&self, load: Read, limit: usize) -> leynet_host::Result<Option<Zeroizing<Vec<u8>>>> {
+        let context = self.0.0.context;
+        let n = unsafe { load(context, ptr::null_mut(), 0) };
         if n == 0 {
             return Ok(None);
         }
         let len = usize::try_from(n).map_err(|_| Error::Unavailable)?;
-        if len > leynet_host::PROFILE_BYTES + 1024 {
+        if len > limit {
             return Err(Error::Capacity);
         }
         let mut bytes = Zeroizing::new(vec![0; len]);
-        if unsafe { load(table.context, bytes.as_mut_ptr(), len) } != n {
+        if unsafe { load(context, bytes.as_mut_ptr(), len) } != n {
             return Err(Error::Unavailable);
         }
         Ok(Some(bytes))
     }
-    fn commit(&mut self, bytes: &[u8]) -> leynet_host::Result<()> {
-        let table = &self.0.0;
-        let save = table.commit.ok_or(Error::Configuration)?;
-        if unsafe { save(table.context, bytes.as_ptr(), bytes.len()) } {
+    fn write(&self, save: Write, bytes: &[u8]) -> leynet_host::Result<()> {
+        if unsafe { save(self.0.0.context, bytes.as_ptr(), bytes.len()) } {
             Ok(())
         } else {
             Err(Error::Unavailable)
         }
     }
 }
-
-/// # Safety
-/// Supply exactly one identity, valid strings and a writable handle output.
-/// Both callback tables follow the lifetime and buffer contract in leynet.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_network_create_extended(
-    key: *const u8,
-    keys: *const LeyNetKeyStore,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    config: *const c_char,
-    profile: u8,
-    hooks: *const LeyNetExtensions,
-    out: *mut *mut LeyNetNetwork,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let hooks = *hooks.as_ref().ok_or(Status::InvalidArgument)?;
-            if hooks.release.is_none()
-                || hooks.load.is_some() != hooks.commit.is_some()
-                || (hooks.load.is_some() && !directory.is_null())
-                || key.is_null() == keys.is_null()
-            {
-                return Err(Status::InvalidArgument);
-            }
-            let mut builder = if let Some(store) = keys.as_ref() {
-                LeyNet::builder().key_store(store.acquire().ok_or(Status::InvalidArgument)?)
-            } else {
-                let mut secret = Zeroizing::new([0; 32]);
-                secret.copy_from_slice(slice::from_raw_parts(key, 32));
-                LeyNet::builder().identity(Identity::from_secret(*secret)?)
-            };
-            (hooks.retain.ok_or(Status::InvalidArgument)?)(hooks.context);
-            let native = Arc::new(Native(hooks));
-            if hooks.allow.is_some() {
-                builder = builder.policy(Hooks(native.clone()));
-            }
-            let storage = hooks.load.map(|_| Hooks(native));
-            construct(builder, ns, directory, meeting, config, profile, storage)
-        })
+impl leynet_host::Storage for Hooks {
+    fn load(&mut self) -> leynet_host::Result<Option<Zeroizing<Vec<u8>>>> {
+        let load = self.0.0.load.ok_or(Error::Configuration)?;
+        self.read(load, leynet_host::PROFILE_BYTES + 1024)
+    }
+    fn commit(&mut self, bytes: &[u8]) -> leynet_host::Result<()> {
+        self.write(self.0.0.commit.ok_or(Error::Configuration)?, bytes)
+    }
+    fn load_directory(&mut self) -> leynet_host::Result<Option<Vec<u8>>> {
+        let Some(load) = self.0.0.load_directory else {
+            return Ok(None);
+        };
+        Ok(self
+            .read(load, leynet_host::DIRECTORY_BYTES)?
+            .map(|bytes| bytes.to_vec()))
+    }
+    fn save_directory(&mut self, bytes: &[u8]) -> leynet_host::Result<()> {
+        self.0
+            .0
+            .commit_directory
+            .map_or(Ok(()), |save| self.write(save, bytes))
     }
 }
 
-pub(super) unsafe fn construct(
-    builder: leynet_host::Builder,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    config_json: *const c_char,
-    profile: u8,
-    storage: Option<impl leynet_host::Storage>,
-) -> Call<*mut LeyNetNetwork> {
+#[repr(C)]
+pub struct LeyNetOptions {
+    pub size: usize,
+    pub secret32: *const u8,
+    pub keys: *const LeyNetKeyStore,
+    pub app_namespace: *const c_char,
+    pub directory: *const c_char,
+    pub meeting: *const c_char,
+    pub config_json: *const c_char,
+    pub extensions: *const LeyNetExtensions,
+    pub profile: u8,
+}
+
+/// # Safety
+/// Pass options that follow leynet.h and a writable handle output. Both
+/// callback tables follow the lifetime and buffer contract there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_network_create(
+    options_in: *const LeyNetOptions,
+    out: *mut *mut LeyNetNetwork,
+) -> Status {
     use leynet_host::DeploymentProfile::*;
-    let budget = match profile {
-        0 => Constrained,
-        1 => Mobile,
-        2 => Desktop,
-        3 => Server,
-        _ => return Err(Status::Configuration),
-    };
     unsafe {
-        let namespace = read_c_str(ns)?;
-        let config = parse_host_config(config_json, Some(namespace))?;
-        let mut b = builder
-            .profile(budget)
-            .offline_window(config.offline_window)
-            .config(config)
-            .namespace(namespace);
-        if !meeting.is_null() {
-            b = b.meeting(read_c_str(meeting)?);
-        }
-        b = if let Some(storage) = storage {
-            b.storage(storage)
-        } else if directory.is_null() {
-            b.storage(MemoryStorage::default())
-        } else {
-            b.storage(FileStorage::open(read_c_str(directory)?)?)
-        };
-        let network = run(b.build())?;
-        let events = LeyNetEvents::open(&network);
-        Ok(Box::into_raw(Box::new(LeyNetNetwork(network, events))))
+        output(out, || {
+            let o = options(options_in)?;
+            let profile = match o.profile {
+                0 => Desktop,
+                1 => Constrained,
+                2 => Mobile,
+                3 => Server,
+                _ => return Err(Status::InvalidArgument),
+            };
+            let hooks = o.extensions.as_ref().copied();
+            if o.secret32.is_null() == o.keys.is_null()
+                || hooks.is_some_and(|h| {
+                    h.release.is_none()
+                        || h.load.is_some() != h.commit.is_some()
+                        || h.load_directory.is_some() != h.commit_directory.is_some()
+                        || (h.load_directory.is_some() && h.load.is_none())
+                        || (h.load.is_some() && !o.directory.is_null())
+                })
+            {
+                return Err(Status::InvalidArgument);
+            }
+            let namespace = read_c_str(o.app_namespace)?;
+            let config = parse_host_config(o.config_json, Some(namespace))?;
+            let builder = if let Some(store) = o.keys.as_ref() {
+                LeyNet::builder().key_store(store.acquire().ok_or(Status::InvalidArgument)?)
+            } else {
+                let mut secret = Zeroizing::new([0; 32]);
+                secret.copy_from_slice(slice::from_raw_parts(o.secret32, 32));
+                LeyNet::builder().identity(Identity::from_secret(*secret)?)
+            };
+            let mut builder = builder
+                .profile(profile)
+                .offline_window(config.offline_window)
+                .config(config)
+                .namespace(namespace);
+            if !o.meeting.is_null() {
+                builder = builder.meeting(read_c_str(o.meeting)?);
+            }
+            let mut storage = None;
+            if let Some(hooks) = hooks {
+                (hooks.retain.ok_or(Status::InvalidArgument)?)(hooks.context);
+                let native = Arc::new(Native(hooks));
+                if hooks.allow.is_some() {
+                    builder = builder.policy(Hooks(native.clone()));
+                }
+                storage = hooks.load.map(|_| Hooks(native));
+            }
+            builder = if let Some(storage) = storage {
+                builder.storage(storage)
+            } else if o.directory.is_null() {
+                builder.storage(MemoryStorage::default())
+            } else {
+                builder.storage(FileStorage::open(read_c_str(o.directory)?)?)
+            };
+            Ok(Box::into_raw(Box::new(LeyNetNetwork(
+                run(builder.build())?,
+            ))))
+        })
     }
 }

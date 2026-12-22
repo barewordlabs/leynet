@@ -10,6 +10,11 @@
 #include <time.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "fanout failed at line %d\n", __LINE__); exit(1); } } while (0)
+
+static LeyNetStatus create(const uint8_t *key, const char *domain, const char *directory, LeyNetNetwork **out) {
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain, .directory = directory};
+    return leynet_network_create(&options, out);
+}
 #ifdef CONSTRAINED
 enum { PEERS = 9, SIZE = 8192, ROUNDS = 2, PROFILE = LEYNET_CONSTRAINED };
 #else
@@ -59,8 +64,9 @@ static void *pair(void *arg) {
 static void *receive(void *arg) {
     struct endpoint *e = arg;
     LeyNetMessages *rx = NULL;
-    CHECK(leynet_messages_connect(e->net, e->remote, e->name, LEYNET_ORDERED, LEYNET_NORMAL,
-                                  0, true, 15000, &rx) == LEYNET_OK);
+    LeyNetChannelOptions options = {.size = sizeof options, .peer = e->remote, .name = e->name,
+        .passive = true, .timeout_ms = 15000};
+    CHECK(leynet_messages_open(e->net, &options, &rx) == LEYNET_OK);
     uint8_t *data = NULL;
     size_t n = 0;
     uint32_t stream = 0;
@@ -81,15 +87,16 @@ int main(void) {
     uint8_t key[32];
     memset(key, 61, sizeof key);
     LeyNetNetwork *owner = NULL;
-    LeyNetExtensions hooks = {NULL, retain, release, load, commit, NULL};
-    CHECK(leynet_network_create_extended(key, NULL, domain, NULL, NULL, NULL,
-                                         PROFILE, &hooks, &owner) == LEYNET_OK);
+    LeyNetExtensions hooks = {.retain = retain, .release = release, .load = load, .commit = commit};
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain,
+        .extensions = &hooks, .profile = PROFILE};
+    CHECK(leynet_network_create(&options, &owner) == LEYNET_OK);
     struct endpoint peers[PEERS] = {0};
     char ids[PEERS * 17] = {0};
     for (int i = 0; i < PEERS; ++i) {
         struct endpoint *e = &peers[i];
         memset(key, 64 + i, sizeof key);
-        CHECK(leynet_network_create(key, domain, NULL, NULL, &e->net) == LEYNET_OK);
+        CHECK(create(key, domain, NULL, &e->net) == LEYNET_OK);
         CHECK(leynet_network_invite(owner, 1, &e->code) == LEYNET_OK);
         CHECK(pthread_create(&e->thread, NULL, pair, e) == 0);
         CHECK(leynet_network_accept(owner, &e->local) == LEYNET_OK);
@@ -118,7 +125,7 @@ int main(void) {
         char *report = NULL, *receipt = NULL;
         commits = 0;
         double start = milliseconds();
-        CHECK(leynet_resume_safe(owner, 12000, &report) == LEYNET_OK);
+        CHECK(leynet_network_resume_safe(owner, 12000, &report) == LEYNET_OK);
         double elapsed = milliseconds() - start;
         unsigned writes = commits;
         CHECK(leynet_recovery_deliver(owner, name, NULL, &receipt) == LEYNET_OK);

@@ -11,6 +11,11 @@
 #include <sys/stat.h>
 #include <time.h>
 
+static LeyNetStatus create(const uint8_t *key, const char *domain, const char *directory, LeyNetNetwork **out) {
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain, .directory = directory};
+    return leynet_network_create(&options, out);
+}
+
 enum { samples = 12, jobs = 12, payload = 32768 };
 struct writer {
     LeyNetNetwork *network;
@@ -52,12 +57,12 @@ int main(int argc, char **argv) {
     struct writer writers[2] = {0};
     uint8_t key[32] = {41};
     LeyNetNetwork *owner = NULL;
-    assert(leynet_network_create(key, "com.example.isolation", NULL, NULL, &owner) == LEYNET_OK);
+    assert(create(key, "com.example.isolation", NULL, &owner) == LEYNET_OK);
     for (int i = 0; i < 2; ++i) {
         struct writer *w = &writers[i];
         snprintf(w->path, sizeof w->path, "%s-%d", argv[1], i);
         key[0]++;
-        assert(leynet_network_create(key, "com.example.isolation", w->path, NULL, &w->network) == LEYNET_OK);
+        assert(create(key, "com.example.isolation", w->path, &w->network) == LEYNET_OK);
         assert(leynet_network_invite(owner, 0, &w->code) == LEYNET_OK);
         pthread_t join;
         assert(pthread_create(&join, NULL, pair, w) == 0);
@@ -70,7 +75,7 @@ int main(int argc, char **argv) {
     LeyNetTopic *topic = NULL;
     assert(leynet_topic_start(owner, peers, "common", 0, argv[1], &topic) == LEYNET_OK);
     for (int i = 0; i < 2; ++i)
-        assert(leynet_subscribe(writers[i].network, writers[i].owner, "common", 0, &writers[i].client) == LEYNET_OK);
+        assert(leynet_subscriber_open(writers[i].network, writers[i].owner, "common", 0, &writers[i].client) == LEYNET_OK);
     uint64_t high = 0;
     for (int phase = 0; phase < 3; ++phase) {
         if (phase) stage(&writers[2 - phase]);
@@ -80,12 +85,12 @@ int main(int argc, char **argv) {
                 uint8_t byte = 1;
                 uint64_t pos = 0;
                 double start = millis();
-                assert(leynet_publish(w->client, "edits", &byte, 1, &pos) == LEYNET_OK);
+                assert(leynet_subscriber_publish(w->client, "edits", &byte, 1, &pos) == LEYNET_OK);
                 double elapsed = millis() - start;
                 if (r) w->time[r - 1] = elapsed;
                 assert(pos == ++high);
                 for (int i = 0; i < 2; ++i)
-                    assert(leynet_acknowledge(writers[i].client, pos) == LEYNET_OK);
+                    assert(leynet_subscriber_acknowledge(writers[i].client, pos) == LEYNET_OK);
             }
         }
         for (int i = 0; i < 2; ++i) {

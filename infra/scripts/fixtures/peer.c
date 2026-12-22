@@ -18,12 +18,11 @@ static void pause_poll(void) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 3 || argc == 9);
+    assert(argc == 3 || argc == 8);
     uint8_t secret[32];
     memset(secret, atoi(argv[1]), sizeof secret); // Disposable fixture identities
     LeyNetHost *host = NULL;
-    const char *config = argc == 9 && atoi(argv[8]) ? "{\"require_negotiation\":true}" : NULL;
-    assert(leynet_host_create(secret, config, argv[2], &host) == LEYNET_OK);
+    assert(leynet_host_create(secret, NULL, *argv[2] ? argv[2] : NULL, &host) == LEYNET_OK);
     char *view = NULL;
     if (argc == 3) {
         assert(leynet_host_snapshot_json(host, &view) == LEYNET_OK);
@@ -41,8 +40,6 @@ int main(int argc, char **argv) {
         assert(seconds() < limit);
         assert(leynet_host_snapshot_json(host, &view) == LEYNET_OK);
         bool online = strstr(view, "\"online\":true") != NULL;
-        // Strict pairs use the current libraries on both ends.
-        if (online && config) assert(strstr(view, "\"negotiated\":[4,4,0,0,0,0]"));
         leynet_string_free(view);
         if (online) break;
         pause_poll();

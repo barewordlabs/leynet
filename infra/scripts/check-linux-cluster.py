@@ -108,7 +108,7 @@ def exercise(nodes, duration):
                 views = [json.loads(nodes[i](f"{CLI} raft status")) for i in active]
                 index = views[0]["commit"]
                 if all(v["leader"] == ready[0]+1 and v["applied"] == v["commit"] == v["last_index"] == index
-                       and v["membership_enabled"] for v in views):
+                       for v in views):
                     return ready[0]
             time.sleep(.3)
         raise RuntimeError("quorum did not converge")

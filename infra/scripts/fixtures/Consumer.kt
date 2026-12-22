@@ -47,7 +47,7 @@ fun main(args: Array<String>) = runBlocking {
         // UNDISPATCHED runs to the first poll, so every cursor is attached before suspension.
         val cancelled = async(start = CoroutineStart.UNDISPATCHED) { net.networkEvents().take(1).toList() }
         cancelled.cancelAndJoin()
-        val idle = async(start = CoroutineStart.UNDISPATCHED) { net.nextEvent(30000) }
+        val idle = async(start = CoroutineStart.UNDISPATCHED) { net.eventSubscription().use { it.nextAsync(30000) } }
         kotlinx.coroutines.delay(25)
         withTimeout(2000) { idle.cancelAndJoin() }
         val ready = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -77,6 +77,7 @@ fun main(args: Array<String>) = runBlocking {
         check((aliased as? LeyNetException)?.status == Status.CONFIGURATION)
         Network(slots, "org.example.kotlin", extensions = NetworkExtensions(allow = { _, _, _ -> true })).use { b ->
             b.setOnDemand(true)
+            val events = a.eventSubscription()
             val link = Network.invitation(a.invite())
             val accepted = async { a.acceptAsync { it.access == Access.SERVICES && it.card.startsWith("lyn1-") } }
             val remote = b.pairPeer(link)
@@ -84,8 +85,9 @@ fun main(args: Array<String>) = runBlocking {
             val guest = accepted.await()
             check(a.pendingEnrollments() == "[]")
             a.reconcile(guest)
-            check(a.nextEvent().peer == guest && a.pendingDevices().isEmpty())
+            check(events.use { it.nextAsync() }.peer == guest && a.pendingDevices().isEmpty())
             check(store.load() != null)
+            check(a.snapshotAsync().directory.state == DirectoryState.CURRENT)
             a.setLimits(guest, PeerLimits(254, 32768u))
             val restricted = a.peer(guest).connectivity()
             check(restricted.state == ConnectionState.PAUSED && restricted.limits.bytesPerSecond == 32768u)
@@ -158,15 +160,6 @@ fun main(args: Array<String>) = runBlocking {
             val subscriber = CompletableFuture.supplyAsync { b.channel(owner, "updates", passive = true) }
             a.openGroupAsync("updates", listOf(guest)).use { group ->
                 subscriber.get().use { rx ->
-                    val journal = Files.createTempDirectory("leynet-job")
-                    try {
-                        val dir = journal.toString()
-                        a.stagePublication("updates", listOf(guest), byteArrayOf(7), dir)
-                        check(GroupChannel.receipt(dir).contains("pending"))
-                        check(group.deliver(dir).contains("acknowledged"))
-                        check(rx.receive().second.contentEquals(byteArrayOf(7)))
-                        check(group.deliver(dir).contains("acknowledged"))
-                    } finally { journal.toFile().deleteRecursively() }
                     a.stageAsync("pending", "updates", listOf(guest), byteArrayOf(9))
                     check(a.unresolvedOperations().any { it.key == "pending" && it.canAbandon && !it.canRetire && it.retry == RetryStrategy.RESUME })
                     check(a.deliveryReceipt("pending").recipients[guest] == RecipientState.PENDING)
@@ -194,14 +187,15 @@ fun main(args: Array<String>) = runBlocking {
                     val (stream, bytes) = receiver.receive()
                     check(stream == 12 && bytes.contentEquals(data))
                     check(receiver.channelStatistics().state == ChannelState.READY)
-                    sender.sendWithTimeout(byteArrayOf(), 3000)
+                    sender.send(byteArrayOf(), timeoutMs = 3000)
                     check(receiver.receive().second.isEmpty())
-                    try {
-                        sender.sendWithTimeout(data, 0)
-                        error("deadline ignored")
-                    } catch (e: LeyNetException) { check(e.status == Status.EXPIRED) }
-                    val problem = b.diagnosticReport().problems.last()
-                    check(problem.operation == OperationKind.CHANNEL && problem.retry == RetryStrategy.NEVER)
+                    // Queue ahead of the reader, then confirm everything at once.
+                    val sending = async {
+                        repeat(100) { sender.queueAsync(byteArrayOf(it.toByte())) }
+                        sender.flushAsync(10000)
+                    }
+                    repeat(100) { check(receiver.receiveAsync().second.single() == it.toByte()) }
+                    sending.await()
                 }
             }
             val listener = async { a.rpcAsync(guest, "pages", listen = true) }
@@ -217,8 +211,8 @@ fun main(args: Array<String>) = runBlocking {
                     }
                 }
             }
-            val file = CompletableFuture.supplyAsync { Transfer().use { runBlocking { it.profileJob(a, guest, "archive", args[1], "incoming", 10485760) } } }
-            val sent = Transfer().use { it.job(b, owner, "archive", args[0], args[1] + ".job") }
+            val file = CompletableFuture.supplyAsync { Transfer().use { runBlocking { it.job(a, guest, "archive", args[1], "incoming", 10485760) } } }
+            val sent = Transfer().use { it.job(b, owner, "archive", args[0], "outgoing") }
             val stored = file.get()
             Transfer().use {
                 val reopened = it.reopen(a, "incoming", args[1])

@@ -82,7 +82,7 @@ pub unsafe extern "C" fn leynet_events_free(events: *mut LeyNetEvents) {
 /// # Safety
 /// Live network and writable JSON output. Free using leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_inventory(
+pub unsafe extern "C" fn leynet_network_inventory(
     n: *const LeyNetNetwork,
     out: *mut *mut c_char,
 ) -> Status {
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn leynet_inventory(
 /// # Safety
 /// Live network and writable JSON output. Free using leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_resources(
+pub unsafe extern "C" fn leynet_network_resources(
     n: *const LeyNetNetwork,
     out: *mut *mut c_char,
 ) -> Status {
@@ -123,7 +123,10 @@ pub unsafe extern "C" fn leynet_recovery_archive(
 /// # Safety
 /// Live network for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_archive_limit(n: *const LeyNetNetwork, limit: u32) -> Status {
+pub unsafe extern "C" fn leynet_network_archive_limit(
+    n: *const LeyNetNetwork,
+    limit: u32,
+) -> Status {
     status(
         unsafe { network(n) }.and_then(|net| run(net.recovery().set_archive_limit(limit as usize))),
     )
@@ -131,7 +134,7 @@ pub unsafe extern "C" fn leynet_archive_limit(n: *const LeyNetNetwork, limit: u3
 /// # Safety
 /// Live network for the duration of this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_conditions(
+pub unsafe extern "C" fn leynet_network_conditions(
     n: *const LeyNetNetwork,
     generation: u64,
     metered: u8,
@@ -160,7 +163,7 @@ pub unsafe extern "C" fn leynet_conditions(
 /// # Safety
 /// Live network, NUL-terminated peer ID and writable JSON output. Release with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_connectivity(
+pub unsafe extern "C" fn leynet_network_connectivity(
     n: *const LeyNetNetwork,
     id: *const c_char,
     kind: u8,
@@ -184,7 +187,7 @@ pub unsafe extern "C" fn leynet_connectivity(
 /// # Safety
 /// Live network and NUL-terminated peer ID.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_peer_limits(
+pub unsafe extern "C" fn leynet_network_peer_limits(
     n: *const LeyNetNetwork,
     id: *const c_char,
     kinds: u8,
@@ -205,7 +208,7 @@ pub unsafe extern "C" fn leynet_peer_limits(
 /// # Safety
 /// Live network and writable JSON output. Release with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_resume_safe(
+pub unsafe extern "C" fn leynet_network_resume_safe(
     n: *const LeyNetNetwork,
     timeout_ms: u32,
     out: *mut *mut c_char,
@@ -222,7 +225,7 @@ pub unsafe extern "C" fn leynet_resume_safe(
 /// # Safety
 /// Live network and writable generation output.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_discovery_generation(
+pub unsafe extern "C" fn leynet_network_discovery_generation(
     n: *const LeyNetNetwork,
     out: *mut u64,
 ) -> Status {
@@ -231,7 +234,7 @@ pub unsafe extern "C" fn leynet_discovery_generation(
 /// # Safety
 /// Live network and a NUL-terminated UTF-8 JSON array of discovery hints.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_validate_discovery(
+pub unsafe extern "C" fn leynet_network_validate_discovery(
     n: *const LeyNetNetwork,
     generation: u64,
     hints: *const c_char,
@@ -276,33 +279,6 @@ pub unsafe extern "C" fn leynet_key_store_check(
                 .ok_or(Status::InvalidArgument)?;
             Ok(leynet_host::check_key_store(&device, profiles)?)
         })())
-    }
-}
-
-/// # Safety
-/// Pass live handles, valid C strings and a writable receipt. The path is
-/// application-supplied and must match the existing transfer journal.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_recovery_reopen_transfer(
-    t: *const LeyNetTransfer,
-    n: *const LeyNetNetwork,
-    key: *const c_char,
-    path: *const c_char,
-    attempts: u8,
-    reconcile: bool,
-    out: *mut LeyNetTransferReceipt,
-) -> Status {
-    unsafe {
-        output(out, || {
-            if !(1..=10).contains(&attempts) {
-                return Err(Status::InvalidArgument);
-            }
-            let control = &t.as_ref().ok_or(Status::InvalidArgument)?.0;
-            let mut job = run(network(n)?
-                .recovery()
-                .reopen_transfer(read_c_str(key)?, read_c_str(path)?))?;
-            finish_transfer(&mut job, control, attempts, reconcile)
-        })
     }
 }
 

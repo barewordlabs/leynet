@@ -19,7 +19,7 @@ def check(target, archive):
 
     assets = [
         "README.md", unit, str(Path(unit).with_name("owner.json")),
-        "systemd/relay.json", "postgres/schema.sql", "postgres/access.sql", "postgres/migrate-001.sql",
+        "systemd/relay.json", "postgres/schema.sql", "postgres/access.sql",
         "monitoring/alerts.yml", "monitoring/alerts.test.yml", "monitoring/probe.py",
     ]
     with tarfile.open(archive, "r:gz") as bundle:
@@ -44,7 +44,7 @@ def check(target, archive):
                            if line.startswith("leynetd ") and "raft export" in line)):
                 raise ValueError("backup examples must use the unit's writable state directory")
         paths = re.findall(r"(?:-f |python3 -I |promtool test rules )([^\s`]+)", guide)
-        if sorted(set(paths)) != ["access.sql", "alerts.test.yml", "migrate-001.sql", "probe.py", "schema.sql"]:
+        if sorted(set(paths)) != ["access.sql", "alerts.test.yml", "probe.py", "schema.sql"]:
             raise ValueError(f"unexpected file paths in packaged commands: {paths}")
 
 

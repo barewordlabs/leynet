@@ -9,6 +9,11 @@
 #include <time.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed at line %d\n", __LINE__); exit(1); } } while (0)
+
+static LeyNetStatus create(const uint8_t *key, const char *domain, const char *directory, LeyNetNetwork **out) {
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain, .directory = directory};
+    return leynet_network_create(&options, out);
+}
 enum { JOBS = 8, BYTES = 8192, READS = 51 };
 
 struct joiner {
@@ -40,9 +45,9 @@ int main(void) {
     struct joiner joiner = {0};
     uint8_t key[32];
     memset(key, 32, sizeof key);
-    CHECK(leynet_network_create(key, "com.example.inventory", NULL, NULL, &owner) == LEYNET_OK);
+    CHECK(create(key, "com.example.inventory", NULL, &owner) == LEYNET_OK);
     memset(key, 33, sizeof key);
-    CHECK(leynet_network_create(key, "com.example.inventory", NULL, NULL, &joiner.guest) == LEYNET_OK);
+    CHECK(create(key, "com.example.inventory", NULL, &joiner.guest) == LEYNET_OK);
     CHECK(leynet_network_invite(owner, 1, &joiner.code) == LEYNET_OK);
     pthread_t worker;
     CHECK(pthread_create(&worker, NULL, pair, &joiner) == 0);
@@ -59,7 +64,7 @@ int main(void) {
     }
     leynet_string_free(guest);
     char *first = NULL;
-    CHECK(leynet_inventory(owner, &first) == LEYNET_OK);
+    CHECK(leynet_network_inventory(owner, &first) == LEYNET_OK);
     for (int i = 0; i < JOBS; ++i) {
         char name[32];
         snprintf(name, sizeof name, "\"document-%d\"", i);
@@ -69,7 +74,7 @@ int main(void) {
     for (int i = 0; i < READS; ++i) {
         char *json = NULL;
         uint64_t start = now();
-        CHECK(leynet_inventory(owner, &json) == LEYNET_OK);
+        CHECK(leynet_network_inventory(owner, &json) == LEYNET_OK);
         samples[i] = now() - start;
         CHECK(strcmp(json, first) == 0);
         leynet_string_free(json);

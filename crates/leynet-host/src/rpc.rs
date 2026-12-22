@@ -323,10 +323,10 @@ impl Peer {
                         map.remove(&id)
                     }
                 };
-                if let Some(tx) = tx {
-                    if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(response) {
-                        break;
-                    }
+                if let Some(tx) = tx
+                    && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(response)
+                {
+                    break;
                 }
             }
             stop.abort();

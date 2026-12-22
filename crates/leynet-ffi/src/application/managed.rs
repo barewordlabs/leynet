@@ -14,30 +14,10 @@ pub unsafe extern "C" fn leynet_recovery_abandon(
     unsafe { status((|| run(network(n)?.recovery().abandon(read_c_str(key)?)))()) }
 }
 /// # Safety
-/// Live next-epoch subscriber, NUL-terminated key and writable position.
-/// Zero on success means a definitive non-commit in the previous epoch.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_reconcile_previous(
-    s: *const LeyNetSubscriber,
-    key: *const c_char,
-    out: *mut u64,
-) -> Status {
-    unsafe {
-        output(out, || {
-            Ok(run(s
-                .as_ref()
-                .ok_or(Status::InvalidArgument)?
-                .0
-                .reconcile_previous(read_c_str(key)?))?
-            .unwrap_or(0))
-        })
-    }
-}
-/// # Safety
 /// Live later-epoch subscriber, NUL-terminated key and writable position.
 /// Zero on success means a definitive non-commit in the specified epoch.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_reconcile_epoch(
+pub unsafe extern "C" fn leynet_subscriber_reconcile(
     s: *const LeyNetSubscriber,
     key: *const c_char,
     epoch: u64,
@@ -57,7 +37,7 @@ pub unsafe extern "C" fn leynet_reconcile_epoch(
 /// # Safety
 /// Live managed network. Scalar policy values are copied for use by workers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_path_preferences(
+pub unsafe extern "C" fn leynet_network_path_preferences(
     n: *const LeyNetNetwork,
     allowed: u8,
     metered: u8,
@@ -87,7 +67,7 @@ pub unsafe extern "C" fn leynet_path_preferences(
 /// # Safety
 /// Live network and writable JSON output. Release with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_unresolved(
+pub unsafe extern "C" fn leynet_network_unresolved(
     n: *const LeyNetNetwork,
     out: *mut *mut c_char,
 ) -> Status {
@@ -101,7 +81,7 @@ pub unsafe extern "C" fn leynet_unresolved(
 /// # Safety
 /// Live network and NUL-terminated account and peer ID.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_bind_device(
+pub unsafe extern "C" fn leynet_network_bind_device(
     n: *const LeyNetNetwork,
     account: *const c_char,
     id: *const c_char,
@@ -118,38 +98,10 @@ pub unsafe extern "C" fn leynet_bind_device(
     }
 }
 /// # Safety
-/// Live approval and writable ID output. Previous is null or a NUL-terminated ID.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_approval_delegated(
-    a: *const LeyNetApproval,
-    threshold: u8,
-    previous: *const c_char,
-    out: *mut *mut c_char,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let old = if previous.is_null() {
-                None
-            } else {
-                Some(Id::parse(read_c_str(previous)?)?)
-            };
-            let pending = a
-                .as_ref()
-                .ok_or(Status::InvalidArgument)?
-                .0
-                .lock()
-                .map_err(|_| Status::State)?
-                .take()
-                .ok_or(Status::State)?;
-            into_c_string(run(pending.delegated(threshold.into(), old))?.id().text())
-        })
-    }
-}
-/// # Safety
 /// Live network and NUL-terminated owner and independently verified candidate card.
 /// Previous is null for enrollment or the exact device ID to retire.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_vote(
+pub unsafe extern "C" fn leynet_network_vote(
     n: *const LeyNetNetwork,
     owner: *const c_char,
     card: *const c_char,
@@ -245,19 +197,6 @@ pub unsafe extern "C" fn leynet_topic_lag(t: *const LeyNetTopic, out: *mut *mut 
 pub unsafe extern "C" fn leynet_topic_advance(
     t: *const LeyNetTopic,
     ids: *const c_char,
-    out: *mut u64,
-) -> Status {
-    unsafe {
-        leynet_topic_advance_with_history(t, ids, leynet_host::DEFAULT_RECEIPT_DEPTH as u32, out)
-    }
-}
-/// # Safety
-/// Live drained topic, NUL-terminated IDs and writable epoch. Quiesce writers first.
-/// After an error check lag, reopening the authoritative store if stopped.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_topic_advance_with_history(
-    t: *const LeyNetTopic,
-    ids: *const c_char,
     depth: u32,
     out: *mut u64,
 ) -> Status {
@@ -267,7 +206,11 @@ pub unsafe extern "C" fn leynet_topic_advance_with_history(
             let ids = members(read_c_str(ids)?, topic.limit)?;
             let mut guard = topic.active.lock().map_err(|_| Status::State)?;
             let active = guard.as_ref().ok_or(Status::State)?;
-            let log = run(active.log.advance_with_history(ids, depth as usize))?;
+            let depth = match depth {
+                0 => leynet_host::DEFAULT_RECEIPT_DEPTH,
+                n => n as usize,
+            };
+            let log = run(active.log.advance_with_history(ids, depth))?;
             let epoch = log.epoch();
             let next = Serving::start(log)?;
             if let Some(old) = guard.replace(next) {
@@ -339,7 +282,7 @@ pub unsafe extern "C" fn leynet_topic_free(handle: *mut LeyNetTopic) {
 /// # Safety
 /// Live network, NUL-terminated owner ID and topic, writable output.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_subscribe(
+pub unsafe extern "C" fn leynet_subscriber_open(
     n: *const LeyNetNetwork,
     id: *const c_char,
     name: *const c_char,
@@ -357,7 +300,7 @@ pub unsafe extern "C" fn leynet_subscribe(
 /// # Safety
 /// Live client, NUL-terminated writer key, len readable bytes, writable position.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_publish(
+pub unsafe extern "C" fn leynet_subscriber_publish(
     s: *const LeyNetSubscriber,
     key: *const c_char,
     data: *const u8,
@@ -386,7 +329,7 @@ pub unsafe extern "C" fn leynet_publish(
 /// Live client and five distinct writable outputs. Free author with
 /// leynet_string_free and payload with leynet_bytes_free on success.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_publication_next(
+pub unsafe extern "C" fn leynet_subscriber_next(
     s: *const LeyNetSubscriber,
     pos: *mut u64,
     author: *mut *mut c_char,
@@ -417,7 +360,10 @@ pub unsafe extern "C" fn leynet_publication_next(
 /// # Safety
 /// Pass a live subscriber.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_acknowledge(s: *const LeyNetSubscriber, pos: u64) -> Status {
+pub unsafe extern "C" fn leynet_subscriber_acknowledge(
+    s: *const LeyNetSubscriber,
+    pos: u64,
+) -> Status {
     unsafe {
         status((|| {
             run(s
@@ -469,7 +415,7 @@ pub struct LeyNetTransport {
 /// # Safety
 /// Live network and writable output. Install up to eight managed links.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_transport(
+pub unsafe extern "C" fn leynet_transport_open(
     n: *const LeyNetNetwork,
     count: u8,
     out: *mut *mut LeyNetTransport,
@@ -496,7 +442,7 @@ pub unsafe extern "C" fn leynet_transport(
 /// # Safety
 /// Live transport. MTU includes the full encrypted packet.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_path(
+pub unsafe extern "C" fn leynet_transport_path(
     t: *const LeyNetTransport,
     index: u8,
     mtu: u16,
@@ -521,7 +467,7 @@ pub unsafe extern "C" fn leynet_path(
 /// # Safety
 /// Live transport and len readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_ingest(
+pub unsafe extern "C" fn leynet_transport_ingest(
     t: *const LeyNetTransport,
     index: u8,
     data: *const u8,
@@ -545,9 +491,9 @@ pub unsafe extern "C" fn leynet_ingest(
     }
 }
 /// # Safety
-/// Live transport and distinct outputs. Free as for leynet_publication_next.
+/// Live transport and distinct outputs. Free as for leynet_subscriber_next.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_egress(
+pub unsafe extern "C" fn leynet_transport_egress(
     t: *const LeyNetTransport,
     index: u8,
     peer: *mut *mut c_char,
@@ -589,14 +535,14 @@ pub unsafe extern "C" fn leynet_transport_free(t: *mut LeyNetTransport) {
 /// # Safety
 /// Live network. Zero restores the normal pacing cap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_rate_limit(n: *const LeyNetNetwork, rate: u32) -> Status {
+pub unsafe extern "C" fn leynet_network_rate_limit(n: *const LeyNetNetwork, rate: u32) -> Status {
     unsafe { status((|| Ok(network(n)?.set_rate_limit(rate)?))()) }
 }
 
 /// # Safety
 /// Live network and NUL-terminated account ID. Release JSON with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_devices(
+pub unsafe extern "C" fn leynet_network_devices(
     n: *const LeyNetNetwork,
     account: *const c_char,
     out: *mut *mut c_char,
@@ -615,7 +561,10 @@ pub unsafe extern "C" fn leynet_devices(
 /// # Safety
 /// Live network and NUL-terminated comma-separated pairs of IDs. Empty isolates members.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_interests(n: *const LeyNetNetwork, list: *const c_char) -> Status {
+pub unsafe extern "C" fn leynet_network_interests(
+    n: *const LeyNetNetwork,
+    list: *const c_char,
+) -> Status {
     unsafe {
         status((|| {
             let mut graph = leynet_host::Interests::default();
@@ -721,7 +670,10 @@ pub unsafe extern "C" fn leynet_recovery_retire(
 /// # Safety
 /// Live network and writable string output. Release with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_pressure(n: *const LeyNetNetwork, out: *mut *mut c_char) -> Status {
+pub unsafe extern "C" fn leynet_network_pressure(
+    n: *const LeyNetNetwork,
+    out: *mut *mut c_char,
+) -> Status {
     unsafe {
         output(out, || {
             into_c_string(
@@ -733,7 +685,7 @@ pub unsafe extern "C" fn leynet_pressure(n: *const LeyNetNetwork, out: *mut *mut
 /// # Safety
 /// Live network and writable string output. Release with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_contact_card(
+pub unsafe extern "C" fn leynet_network_contact_card(
     n: *const LeyNetNetwork,
     out: *mut *mut c_char,
 ) -> Status {
@@ -742,7 +694,7 @@ pub unsafe extern "C" fn leynet_contact_card(
 /// # Safety
 /// Live network, NUL-terminated account and writable ID. Release with leynet_string_free.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_account_peer(
+pub unsafe extern "C" fn leynet_network_account_peer(
     n: *const LeyNetNetwork,
     account: *const c_char,
     out: *mut *mut c_char,
@@ -756,7 +708,10 @@ pub unsafe extern "C" fn leynet_account_peer(
 /// # Safety
 /// Live persistent network and NUL-terminated successor ID. Success closes the network.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_retire_owner(n: *const LeyNetNetwork, id: *const c_char) -> Status {
+pub unsafe extern "C" fn leynet_network_retire_owner(
+    n: *const LeyNetNetwork,
+    id: *const c_char,
+) -> Status {
     unsafe {
         status((|| {
             run(network(n)?.retire_owner(Id::parse(read_c_str(id)?)?))
@@ -766,7 +721,7 @@ pub unsafe extern "C" fn leynet_retire_owner(n: *const LeyNetNetwork, id: *const
 /// # Safety
 /// Live network and NUL-terminated trusted retired profile directory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_assume_ownership(
+pub unsafe extern "C" fn leynet_network_assume_ownership(
     n: *const LeyNetNetwork,
     dir: *const c_char,
 ) -> Status {
@@ -779,7 +734,7 @@ pub unsafe extern "C" fn leynet_assume_ownership(
 /// # Safety
 /// Live network, NUL-terminated previous owner ID and independently verified new card.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_follow_owner(
+pub unsafe extern "C" fn leynet_network_follow_owner(
     n: *const LeyNetNetwork,
     previous: *const c_char,
     card: *const c_char,
@@ -847,7 +802,7 @@ pub unsafe extern "C" fn leynet_listener_accept(
                 )
             })?
             .ok_or(Status::Timeout)??;
-            Ok(Box::into_raw(Box::new(LeyNetMessages(ch))))
+            Ok(LeyNetMessages::new(ch))
         })
     }
 }

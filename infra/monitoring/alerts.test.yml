@@ -105,15 +105,13 @@ tests:
         alertname: LeyNetRaftMemberBehind
         exp_alerts: []
 
-  - name: Standalone does not require redundancy and a stalled upgrade is visible
+  - name: Standalone does not require redundancy
     interval: 1m
     input_series:
       - series: 'up{job="leynet",instance="a",cluster="single",role="owner"}'
         values: '1+0x32'
       - series: 'up{job="leynet",instance="b",cluster="branch",role="relay",ha="true"}'
         values: '1+0x32'
-      - series: 'leynet_raft_membership_enabled{job="leynet",instance="b",cluster="branch",role="relay"}'
-        values: '0+0x30 1'
     alert_rule_test:
       - eval_time: 3m
         alertname: LeyNetLostRedundancy
@@ -121,15 +119,3 @@ tests:
           - exp_labels: { cluster: branch, role: relay, severity: warning }
             exp_annotations:
               summary: Fewer than two LeyNet processes are reachable
-      - eval_time: 29m
-        alertname: LeyNetRaftUpgradePending
-        exp_alerts: []
-      - eval_time: 30m
-        alertname: LeyNetRaftUpgradePending
-        exp_alerts:
-          - exp_labels: { cluster: branch, role: relay, severity: warning }
-            exp_annotations:
-              summary: Check original voter versions and catch-up before changing membership
-      - eval_time: 31m
-        alertname: LeyNetRaftUpgradePending
-        exp_alerts: []

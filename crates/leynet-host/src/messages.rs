@@ -511,7 +511,15 @@ impl MessageChannel {
         data: impl AsRef<[u8]>,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        self.submit(1, data.as_ref(), Some(deadline)).await
+        self.send_on_with_deadline(1, data, deadline).await
+    }
+    pub async fn send_on_with_deadline(
+        &self,
+        stream_id: u32,
+        data: impl AsRef<[u8]>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.submit(stream_id, data.as_ref(), Some(deadline)).await
     }
     async fn submit(
         &self,
@@ -539,7 +547,10 @@ impl MessageChannel {
     /// complete in order. Use this instead of [`send`](Self::send) in a loop,
     /// which moves one message per round trip.
     pub async fn queue(&self, data: impl AsRef<[u8]>) -> Result<Receipt> {
-        self.start(1, data.as_ref(), None, false).await
+        self.queue_on(1, data).await
+    }
+    pub async fn queue_on(&self, stream_id: u32, data: impl AsRef<[u8]>) -> Result<Receipt> {
+        self.start(stream_id, data.as_ref(), None, false).await
     }
     async fn submit_inner(
         &self,

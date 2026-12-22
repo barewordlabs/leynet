@@ -3,9 +3,8 @@ import CryptoKit
 import Security
 
 let key = Data(repeating: 81, count: 32)
-let previous = CommandLine.arguments[1]
-for legacy in ["[]", previous] {
-    let host = try LeyNetHostHandle(secret32: key, configJSON: #"{"require_negotiation":true}"#, profilesJSON: legacy)
+do {
+    let host = try LeyNetHostHandle(secret32: key)
     let encoded = try host.profilesJSON()
     let value = try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
     precondition(value?["format_version"] as? Int == 1)
@@ -13,12 +12,14 @@ for legacy in ["[]", previous] {
     let again = try reopened.profilesJSON()
     precondition(again == encoded)
     let future = encoded.replacingOccurrences(of: #""format_version":1"#, with: #""format_version":200"#)
-    do {
-        _ = try LeyNetHostHandle(secret32: key, profilesJSON: future)
-        fatalError("accepted a future profile")
-    } catch LeyNetError.configuration {}
+    for refused in [future, "[]"] {
+        do {
+            _ = try LeyNetHostHandle(secret32: key, profilesJSON: refused)
+            fatalError("accepted an unknown profile format")
+        } catch LeyNetError.configuration {}
+    }
 }
-print("Swift profile migration and rejection passed")
+print("Swift profile round trip and rejection passed")
 
 // Software fixture with exactly one managed profile, no device access.
 final class TestKeys: LeyNetStaticKeys {
@@ -104,16 +105,7 @@ func verifyPublication(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
                        _ first: String, _ second: String) async throws {
     async let subscriber = b.connect("updates", peer: first, passive: true)
     let group = try await a.openGroup("updates", peers: [second])
-    let jobDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: jobDir) }
-    try await a.stagePublication("updates", peers: [second], data: Data([7]), directory: jobDir.path)
-    let staged = try await LeyNetGroupHandle.receipt(directory: jobDir.path)
-    precondition(staged.recipients[second] == .pending)
-    let delivered = try await group.deliver(directory: jobDir.path)
     let subscription = try await subscriber
-    let storedMessage = try await subscription.receive()
-    precondition(delivered.recipients[second] == .acknowledged && storedMessage.data == Data([7]))
-    _ = try await group.deliver(directory: jobDir.path)
     let groupReceipt = try await group.send(Data([8]))
     let received = try await subscription.receive()
     precondition(groupReceipt.recipients[second] == .acknowledged && received.data == Data([8]))
@@ -241,6 +233,7 @@ func verifyMessages() async throws {
     } catch LeyNetError.configuration {}
     let b = try LeyNetNetworkHandle(keyStore: slots, namespace: "com.example.swift", extensions: NetworkExtensions(allow: { _, _, _ in true }))
     try b.setOnDemand(true)
+    let events = try a.eventSubscription()
     let code = try await a.invite()
     async let accepted = a.accept { $0.card.hasPrefix("lyn1-") && $0.access == .services }
     let remote = try await b.pairPeer(LeyNetNetworkHandle.invitation(code))
@@ -249,9 +242,11 @@ func verifyMessages() async throws {
     let pending = try a.pendingEnrollments()
     precondition(pending.isEmpty)
     try await a.reconcile(second)
-    let paired = try await a.nextEvent()
+    let paired = try await events.next()
     precondition(paired.event == .paired && paired.peer == second)
     precondition(store.load() != nil)
+    let view = try await a.snapshot()
+    precondition(view.directory == DirectoryStatus(state: .current, remainingSeconds: nil))
     try await verifyAdapters(a, b, first, second)
     try await verifyRecovery(a, b, first, second)
     let revoked = try a.revoked()
@@ -272,7 +267,7 @@ func verifyChannels(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     try await cursor.send(Data([9, 7]), timeoutMilliseconds: 5000)
     let position = try await screen.receive()
     let counters = try screen.statistics()
-    precondition(position.data == Data([9, 7]) && counters.received == 1 && counters.channelRevision == 4 && counters.channelState == .ready)
+    precondition(position.data == Data([9, 7]) && counters.received == 1 && counters.channelState == .ready)
     async let opened = a.open("documents", peer: second)
     let incoming = try await b.open("documents", peer: first)
     let outgoing = try await opened
@@ -282,6 +277,16 @@ func verifyChannels(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     try await incoming.send(Data())
     let reply = try await outgoing.receive()
     precondition(reply.data.isEmpty)
+    // Queue ahead of the reader, then confirm everything at once.
+    async let queued: Void = {
+        for n in 0..<100 { try await incoming.queue(Data([UInt8(n)])) }
+        try await incoming.flush(timeoutMilliseconds: 10000)
+    }()
+    for n in 0..<100 {
+        let next = try await outgoing.receive()
+        precondition(next.data == Data([UInt8(n)]))
+    }
+    try await queued
     let stats = try JSONSerialization.jsonObject(with: Data(outgoing.statsJSON().utf8)) as? [String: Any]
     precondition(stats?["sent"] as? Int == 1)
     precondition(stats?["state"] as? String == "ready")
@@ -370,7 +375,7 @@ func verifyFiles(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     let contents = data + data + data
     try contents.write(to: src)
     let control = try TransferControl()
-    async let upload = a.transferJob("documents", peer: second, file: src, journal: root.appendingPathComponent("job"), control: control)
+    async let upload = a.transferJob("documents", peer: second, file: src, key: "outgoing", control: control)
     let download = try await b.transferJob("documents", peer: first, file: dst, key: "incoming", receiveLimit: UInt64(contents.count))
     let reloaded = try await b.reopenTransfer(key: "incoming", file: dst)
     precondition(reloaded == download)
@@ -396,8 +401,8 @@ func exchangeFile() async throws {
     let invitation = FileHandle.standardInput.readDataToEndOfFile()
     guard let code = String(data: invitation, encoding: .utf8) else { throw LeyNetError.invalidArgument }
     let peer = try await network.pair(code)
-    let source = URL(fileURLWithPath: CommandLine.arguments[2])
-    let output = URL(fileURLWithPath: CommandLine.arguments[3])
+    let source = URL(fileURLWithPath: CommandLine.arguments[1])
+    let output = URL(fileURLWithPath: CommandLine.arguments[2])
     let upload = try await network.sendFile("upload", peer: peer, source: source)
     let download = try await network.receiveFile("return", peer: peer, destination: output, limit: 1048576)
     precondition(upload == download && upload.resumedFrom == 0)
@@ -406,7 +411,7 @@ func exchangeFile() async throws {
 let finished = DispatchSemaphore(value: 0)
 Task.detached {
     do {
-        if CommandLine.arguments.count == 4 { try await exchangeFile() }
+        if CommandLine.arguments.count == 3 { try await exchangeFile() }
         else { try await verifyMessages() }
     }
     catch { fatalError("Swift messages failed: \(error)") }

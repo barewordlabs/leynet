@@ -120,6 +120,20 @@ public final class LeyNetHostHandle: @unchecked Sendable {
     }
 }
 
+/// Lend C copies of several optional strings for one call. A string with an
+/// embedded NUL would be cut short, so it is refused.
+private func withCStrings<T>(_ values: [String?], _ body: ([UnsafePointer<CChar>?]) throws -> T) throws -> T {
+    var copies: [UnsafeMutablePointer<CChar>?] = []
+    defer { copies.forEach { free($0) } }
+    for value in values {
+        guard let value else { copies.append(nil); continue }
+        guard !value.utf8.contains(0) else { throw LeyNetError.invalidArgument }
+        guard let copy = strdup(value) else { throw LeyNetError.internalError }
+        copies.append(copy)
+    }
+    return try body(copies.map { $0.map { UnsafePointer($0) } })
+}
+
 private func checked(_ status: LeyNetStatus) throws {
     if let error = LeyNetError(status: status) { throw error }
 }
@@ -173,7 +187,7 @@ public struct TransferReceipt: Equatable, Sendable {
     }
 }
 
-public enum DeploymentProfile: UInt8, Sendable { case constrained, mobile, desktop, server }
+public enum DeploymentProfile: UInt8, Sendable { case desktop, constrained, mobile, server }
 /// Application-owned X25519 slots. A nil salt selects the root. The
 /// agreement operation writes exactly 32 raw bytes and must verify the
 /// requested public key. Buffers are borrowed only during the call.
@@ -217,59 +231,54 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
     fileprivate let raw: OpaquePointer
     public enum Access: UInt8, Sendable { case full = 0, services = 1, packets = 2 }
 
-    public init(secret32: Data, namespace: String, directory: String? = nil, meeting: String? = nil, configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil) throws {
-        guard secret32.count == 32, !namespace.utf8.contains(0), configJSON?.utf8.contains(0) != true,
-              directory?.utf8.contains(0) != true, meeting?.utf8.contains(0) != true
-        else { throw LeyNetError.invalidArgument }
-        var created: OpaquePointer?
-        let status = secret32.withUnsafeBytes { buf in
-            LeyNetHostHandle.withOptionalCString(directory) { dir in
-                LeyNetHostHandle.withOptionalCString(meeting) { endpoint in
-                    LeyNetHostHandle.withOptionalCString(configJSON) { cfg in
-                        if let extensions {
-                            let adapter = ExtensionContext(extensions)
-                            var hooks = adapter.table()
-                            return withExtendedLifetime(adapter) {
-                                leynet_network_create_extended(buf.bindMemory(to: UInt8.self).baseAddress, nil, namespace, dir, endpoint, cfg, profile.rawValue, &hooks, &created)
-                            }
-                        }
-                        return leynet_network_create_profile(buf.bindMemory(to: UInt8.self).baseAddress, namespace, dir, endpoint, cfg, profile.rawValue, &created)
-                    }
-                }
+    public init(secret32: Data, namespace: String, directory: String? = nil, meeting: String? = nil,
+                configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil) throws {
+        guard secret32.count == 32 else { throw LeyNetError.invalidArgument }
+        raw = try secret32.withUnsafeBytes { buffer in
+            try Self.create([namespace, directory, meeting, configJSON], profile, extensions) {
+                $0.secret32 = buffer.bindMemory(to: UInt8.self).baseAddress
             }
         }
-        try checked(status)
-        guard let created else { throw LeyNetError.internalError }
-        raw = created
     }
 
-    public init(keyStore: any LeyNetStaticKeys, namespace: String, directory: String? = nil,
-                meeting: String? = nil, configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil) throws {
-        guard !namespace.utf8.contains(0), configJSON?.utf8.contains(0) != true,
-              directory?.utf8.contains(0) != true, meeting?.utf8.contains(0) != true
-        else { throw LeyNetError.invalidArgument }
+    public init(keyStore: any LeyNetStaticKeys, namespace: String, directory: String? = nil, meeting: String? = nil,
+                configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil) throws {
         let context = KeyContext(keyStore)
         var table = context.table()
-        var created: OpaquePointer?
-        let status = withExtendedLifetime(context) {
-            LeyNetHostHandle.withOptionalCString(directory) { dir in
-                LeyNetHostHandle.withOptionalCString(meeting) { endpoint in
-                    LeyNetHostHandle.withOptionalCString(configJSON) { cfg in
-                        if let extensions {
-                            let adapter = ExtensionContext(extensions)
-                            var hooks = adapter.table()
-                            return withExtendedLifetime(adapter) {
-                                leynet_network_create_extended(nil, &table, namespace, dir, endpoint, cfg, profile.rawValue, &hooks, &created)
-                            }
-                        }
-                        return leynet_network_create_hardware(&table, namespace, dir, endpoint, cfg, profile.rawValue, &created)
-                    }
-                }
+        raw = try withExtendedLifetime(context) {
+            try withUnsafePointer(to: &table) { keys in
+                try Self.create([namespace, directory, meeting, configJSON], profile, extensions) { $0.keys = keys }
             }
         }
-        try checked(status)
-        guard let created else { throw LeyNetError.internalError }
-        raw = created
+    }
+
+    private static func create(_ text: [String?], _ profile: DeploymentProfile, _ extensions: NetworkExtensions?,
+                               identity: (inout LeyNetOptions) -> Void) throws -> OpaquePointer {
+        try withCStrings(text) { strings in
+            var options = LeyNetOptions()
+            options.size = MemoryLayout<LeyNetOptions>.size
+            options.app_namespace = strings[0]
+            options.directory = strings[1]
+            options.meeting = strings[2]
+            options.config_json = strings[3]
+            options.profile = profile.rawValue
+            identity(&options)
+            var created: OpaquePointer?
+            if let extensions {
+                let adapter = ExtensionContext(extensions)
+                var hooks = adapter.table()
+                try withExtendedLifetime(adapter) {
+                    try withUnsafePointer(to: &hooks) {
+                        options.extensions = $0
+                        try checked(leynet_network_create(&options, &created))
+                    }
+                }
+            } else {
+                try checked(leynet_network_create(&options, &created))
+            }
+            guard let created else { throw LeyNetError.internalError }
+            return created
+        }
     }
 
     deinit { leynet_network_free(raw) }
@@ -303,44 +312,56 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
         try resultString { leynet_network_snapshot(raw, $0) }
     }
     public func open(_ name: String, peer: String, service: Bool = false) async throws -> LeyNetMessagesHandle {
-        guard !name.utf8.contains(0), !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
-            var handle: OpaquePointer?
-            try checked(leynet_messages_open(self.raw, peer, name, service, &handle))
-            guard let handle else { throw LeyNetError.internalError }
-            return LeyNetMessagesHandle(handle, self)
-        }
+        try await openMessages(name, peer) { $0.service = service }
     }
     public func openStream(_ name: String, peer: String, stream: UInt32) async throws -> LeyNetMessagesHandle {
-        guard !name.utf8.contains(0), !peer.utf8.contains(0), stream > 0 else { throw LeyNetError.invalidArgument }
-        return try await offload {
-            var handle: OpaquePointer?
-            try checked(leynet_stream_open(self.raw, peer, name, stream, &handle))
-            guard let handle else { throw LeyNetError.internalError }
-            return LeyNetMessagesHandle(handle, self)
+        guard stream > 0 else { throw LeyNetError.invalidArgument }
+        return try await openMessages(name, peer) { $0.stream = stream }
+    }
+    fileprivate func openMessages(_ name: String, _ peer: String,
+                                  configure: @escaping @Sendable (inout LeyNetChannelOptions) -> Void) async throws -> LeyNetMessagesHandle {
+        try await offload {
+            try withCStrings([peer, name]) { strings in
+                var options = LeyNetChannelOptions()
+                options.size = MemoryLayout<LeyNetChannelOptions>.size
+                options.peer = strings[0]
+                options.name = strings[1]
+                configure(&options)
+                var handle: OpaquePointer?
+                try checked(leynet_messages_open(self.raw, &options, &handle))
+                guard let handle else { throw LeyNetError.internalError }
+                return LeyNetMessagesHandle(handle, self)
+            }
         }
     }
     public func sendFile(_ name: String, peer: String, source: URL, control: TransferControl? = nil) async throws -> TransferReceipt {
-        guard source.isFileURL, !source.path.utf8.contains(0), !name.utf8.contains(0), !peer.utf8.contains(0)
-        else { throw LeyNetError.invalidArgument }
-        let transfer = try control ?? TransferControl()
-        return try await withTaskCancellationHandler {
-            try await offload {
-                var receipt = LeyNetTransferReceipt()
-                try checked(leynet_transfer_file(transfer.raw, self.raw, peer, name, source.path, false, 0, &receipt))
-                return TransferReceipt(receipt)
-            }
-        } onCancel: { try? transfer.cancel() }
+        try await transfer([peer, name, nil], source, control) { _ in }
     }
     public func receiveFile(_ name: String, peer: String, destination: URL, limit: UInt64, control: TransferControl? = nil) async throws -> TransferReceipt {
-        guard destination.isFileURL, !destination.path.utf8.contains(0), !name.utf8.contains(0), !peer.utf8.contains(0)
-        else { throw LeyNetError.invalidArgument }
+        try await transfer([peer, name, nil], destination, control) {
+            $0.receive = true
+            $0.limit = limit
+        }
+    }
+    /// Strings are the peer, the name and the recovery key.
+    fileprivate func transfer(_ text: [String?], _ file: URL, _ control: TransferControl?,
+                              configure: @escaping @Sendable (inout LeyNetTransferOptions) -> Void) async throws -> TransferReceipt {
+        guard file.isFileURL else { throw LeyNetError.invalidArgument }
         let transfer = try control ?? TransferControl()
         return try await withTaskCancellationHandler {
             try await offload {
-                var receipt = LeyNetTransferReceipt()
-                try checked(leynet_transfer_file(transfer.raw, self.raw, peer, name, destination.path, true, limit, &receipt))
-                return TransferReceipt(receipt)
+                try withCStrings(text + [file.path]) { strings in
+                    var options = LeyNetTransferOptions()
+                    options.size = MemoryLayout<LeyNetTransferOptions>.size
+                    options.peer = strings[0]
+                    options.name = strings[1]
+                    options.key = strings[2]
+                    options.path = strings[3]
+                    configure(&options)
+                    var receipt = LeyNetTransferReceipt()
+                    try checked(leynet_transfer_run(transfer.raw, self.raw, &options, &receipt))
+                    return TransferReceipt(receipt)
+                }
             }
         } onCancel: { try? transfer.cancel() }
     }
@@ -372,12 +393,26 @@ public final class LeyNetMessagesHandle: @unchecked Sendable {
     }
     deinit { leynet_messages_free(raw) }
 
-    public func send(_ data: Data, stream: UInt32 = 1) async throws {
+    /// Returns once the peer has the message. A timeout of 0 waits without a limit.
+    public func send(_ data: Data, stream: UInt32 = 1, timeoutMilliseconds: UInt32 = 0) async throws {
         try await offload {
             try data.withUnsafeBytes { buf in
-                try checked(leynet_messages_send(self.raw, stream, buf.bindMemory(to: UInt8.self).baseAddress, data.count))
+                try checked(leynet_messages_send(self.raw, stream, buf.bindMemory(to: UInt8.self).baseAddress,
+                                                 data.count, timeoutMilliseconds))
             }
         }
+    }
+    /// Send many messages without waiting a round trip for each. Call `flush`
+    /// to learn that the peer has them, and before releasing the channel.
+    public func queue(_ data: Data, stream: UInt32 = 1) async throws {
+        try await offload {
+            try data.withUnsafeBytes { buf in
+                try checked(leynet_messages_queue(self.raw, stream, buf.bindMemory(to: UInt8.self).baseAddress, data.count))
+            }
+        }
+    }
+    public func flush(timeoutMilliseconds: UInt32 = 0) async throws {
+        try await offload { try checked(leynet_messages_flush(self.raw, timeoutMilliseconds)) }
     }
     public func receive(timeoutMilliseconds: UInt32 = 30_000) async throws -> (stream: UInt32, data: Data) {
         try await pollRead(timeoutMilliseconds) { slice in
@@ -395,7 +430,7 @@ public final class LeyNetMessagesHandle: @unchecked Sendable {
 }
 
 public enum Delivery: UInt8, Sendable { case ordered, datagram, sequenced, latest }
-public enum ChannelPriority: UInt8, Sendable { case background, normal, interactive }
+public enum ChannelPriority: UInt8, Sendable { case normal, background, interactive }
 public enum NetworkOperation: UInt8, Sendable { case suspend, resume, rebind }
 public enum ChannelState: String, Decodable, Sendable {
     case opening, ready, reconnecting, denied, unavailable, closed
@@ -421,7 +456,7 @@ public struct ChannelStatistics: Decodable, Sendable {
     public let state: String
     public var channelState: ChannelState? { ChannelState(rawValue: state) }
     public let ready: Bool
-    public let channelRevision, queueCapacity, peerWindowBytes, pacingQueue: Int
+    public let queueCapacity, peerWindowBytes, pacingQueue: Int
     public let deliveredBytesPerSecond: UInt64
     public let observationId, fastRetransmittedFrames, pacingBytesPerSecond: UInt64?
 }
@@ -458,33 +493,21 @@ extension LeyNetNetworkHandle {
     public func lifecycle(_ operation: NetworkOperation) async throws {
         try await offload { try checked(leynet_network_lifecycle(self.raw, operation.rawValue)) }
     }
-    public func nextEvent(timeoutMilliseconds: UInt32 = 1000) async throws -> NetworkEvent {
-        try await pollRead(timeoutMilliseconds) { slice in try decode(resultString { leynet_network_event(self.raw, slice, $0) }) }
-    }
     public func connect(_ name: String, peer: String, delivery: Delivery = .ordered,
                         priority: ChannelPriority = .normal, expiryMilliseconds: UInt32 = 0,
                         passive: Bool = false, timeoutMilliseconds: UInt32 = 30000) async throws -> LeyNetMessagesHandle {
-        guard !name.utf8.contains(0), !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
-            var handle: OpaquePointer?
-            try checked(leynet_messages_connect(self.raw, peer, name, delivery.rawValue, priority.rawValue,
-                                                expiryMilliseconds, passive, timeoutMilliseconds, &handle))
-            guard let handle else { throw LeyNetError.internalError }
-            return LeyNetMessagesHandle(handle, self)
+        try await openMessages(name, peer) {
+            $0.mode = delivery.rawValue
+            $0.priority = priority.rawValue
+            $0.ttl_ms = expiryMilliseconds
+            $0.passive = passive
+            $0.timeout_ms = timeoutMilliseconds
         }
     }
 }
 
 extension LeyNetMessagesHandle {
     public func statistics() throws -> ChannelStatistics { try decode(statsJSON()) }
-    public func send(_ data: Data, timeoutMilliseconds: UInt32) async throws {
-        try await offload {
-            try data.withUnsafeBytes { buf in
-                try checked(leynet_messages_send_with_timeout(self.raw, buf.bindMemory(to: UInt8.self).baseAddress,
-                                                              data.count, timeoutMilliseconds))
-            }
-        }
-    }
 }
 
 public struct NearbyDevice: Codable, Equatable, Sendable {
@@ -646,10 +669,7 @@ extension LeyNetNetworkHandle {
         try await withTaskCancellationHandler {
             let pending = try await offload { try Approval(network: self) }
             guard try await decide(pending.enrollment) else { throw LeyNetError.denied }
-            return try await offload { try resultString { out in
-                if let previous { return leynet_approval_replace(pending.raw, previous, out) }
-                return leynet_approval_confirm(pending.raw, out)
-            } }
+            return try await offload { try resultString { leynet_approval_confirm(pending.raw, 0, previous, $0) } }
         } onCancel: { DispatchQueue.global().async { _ = leynet_network_cancel_invite(self.raw) } }
     }
     public func pendingEnrollments() throws -> [String] {
@@ -671,35 +691,15 @@ extension LeyNetNetworkHandle {
             return nil
         })
     }
-    public func transferJob(_ name: String, peer: String, file: URL, journal: URL,
-                            receiveLimit: UInt64? = nil, attempts: UInt8 = 3,
-                            reconcile: Bool = false, control: TransferControl? = nil) async throws -> TransferReceipt {
-        guard file.isFileURL, journal.isFileURL, ![file.path, journal.path, name, peer].contains(where: { $0.utf8.contains(0) })
-        else { throw LeyNetError.invalidArgument }
-        let transfer = try control ?? TransferControl()
-        return try await withTaskCancellationHandler {
-            try await offload {
-                var receipt = LeyNetTransferReceipt()
-                try checked(leynet_transfer_job(transfer.raw, self.raw, peer, name, file.path, receiveLimit != nil,
-                    receiveLimit ?? 0, journal.path, attempts, reconcile, &receipt))
-                return TransferReceipt(receipt)
-            }
-        } onCancel: { try? transfer.cancel() }
-    }
     public func transferJob(_ name: String, peer: String, file: URL, key: String,
                             receiveLimit: UInt64? = nil, attempts: UInt8 = 3,
                             reconcile: Bool = false, control: TransferControl? = nil) async throws -> TransferReceipt {
-        guard file.isFileURL, ![file.path, key, name, peer].contains(where: { $0.utf8.contains(0) })
-        else { throw LeyNetError.invalidArgument }
-        let transfer = try control ?? TransferControl()
-        return try await withTaskCancellationHandler {
-            try await offload {
-                var receipt = LeyNetTransferReceipt()
-                try checked(leynet_recovery_transfer(transfer.raw, self.raw, peer, name, file.path, receiveLimit != nil,
-                    receiveLimit ?? 0, key, attempts, reconcile, &receipt))
-                return TransferReceipt(receipt)
-            }
-        } onCancel: { try? transfer.cancel() }
+        try await transfer([peer, name, key], file, control) {
+            $0.receive = receiveLimit != nil
+            $0.limit = receiveLimit ?? 0
+            $0.attempts = attempts
+            $0.reconcile = reconcile
+        }
     }
 }
 
@@ -771,31 +771,6 @@ extension LeyNetNetworkHandle {
     }
 }
 
-extension LeyNetNetworkHandle {
-    public func stagePublication(_ name: String, peers: [String], data: Data, directory: String) async throws {
-        guard !directory.utf8.contains(0), !name.utf8.contains(0), peers.allSatisfy({ !$0.utf8.contains(0) && !$0.contains(",") }) else { throw LeyNetError.invalidArgument }
-        try await offload {
-            try data.withUnsafeBytes { buffer in
-                try checked(leynet_publication_stage(self.raw, peers.joined(separator: ","), name, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, directory))
-            }
-        }
-    }
-}
-extension LeyNetGroupHandle {
-    public func deliver(directory: String) async throws -> GroupReceipt {
-        guard !directory.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload { try decode(resultString { leynet_publication_deliver(self.raw, directory, $0) }) }
-    }
-    public static func receipt(directory: String) async throws -> GroupReceipt {
-        guard !directory.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload { try decode(resultString { leynet_publication_deliver(nil, directory, $0) }) }
-    }
-    public static func reconcile(directory: String, peer: String, received: Bool) async throws {
-        guard !directory.utf8.contains(0), !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_publication_reconcile(directory, peer, received ? 1 : 0)) }
-    }
-}
-
 public struct UnresolvedOperation: Decodable, Sendable {
     public let key, operation, retry, action: String
     public let epoch: UInt64?
@@ -824,14 +799,11 @@ public final class OrderedTopic: @unchecked Sendable {
         guard !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
         try await offload { try checked(leynet_topic_evict(self.raw, peer)) }
     }
-    public func advance(peers: [String]) async throws -> UInt64 {
-        try await advance(peers: peers, history: 8)
-    }
-    public func advance(peers: [String], history: UInt32) async throws -> UInt64 {
+    public func advance(peers: [String], history: UInt32 = 8) async throws -> UInt64 {
         guard peers.allSatisfy({ !$0.utf8.contains(0) && !$0.contains(",") }) else { throw LeyNetError.invalidArgument }
         return try await offload {
             var epoch: UInt64 = 0
-            try checked(leynet_topic_advance_with_history(self.raw, peers.joined(separator: ","), history, &epoch))
+            try checked(leynet_topic_advance(self.raw, peers.joined(separator: ","), history, &epoch))
             return epoch
         }
     }
@@ -851,20 +823,13 @@ public final class TopicClient: @unchecked Sendable {
         self.network = network
     }
     deinit { leynet_subscriber_free(raw) }
-    /// nil means definitive non-commit. Missing evidence throws.
-    public func reconcilePrevious(writer: String) async throws -> UInt64? {
-        guard !writer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
-            var position: UInt64 = 0
-            try checked(leynet_reconcile_previous(self.raw, writer, &position))
-            return position == 0 ? nil : position
-        }
-    }
+    /// Ask a later epoch about a send in an earlier one. nil means it was
+    /// definitely not committed. Missing evidence throws.
     public func reconcileEpoch(writer: String, epoch: UInt64) async throws -> UInt64? {
         guard !writer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
         return try await offload {
             var position: UInt64 = 0
-            try checked(leynet_reconcile_epoch(self.raw, writer, epoch, &position))
+            try checked(leynet_subscriber_reconcile(self.raw, writer, epoch, &position))
             return position == 0 ? nil : position
         }
     }
@@ -873,7 +838,7 @@ public final class TopicClient: @unchecked Sendable {
         return try await offload {
             var position: UInt64 = 0
             try data.withUnsafeBytes { buffer in
-                try checked(leynet_publish(self.raw, writer, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, &position))
+                try checked(leynet_subscriber_publish(self.raw, writer, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, &position))
             }
             return position
         }
@@ -884,7 +849,7 @@ public final class TopicClient: @unchecked Sendable {
             var author: UnsafeMutablePointer<CChar>?
             var bytes: UnsafeMutablePointer<UInt8>?
             var length = 0
-            let result = leynet_publication_next(self.raw, &position, &author, &sequence, &bytes, &length)
+            let result = leynet_subscriber_next(self.raw, &position, &author, &sequence, &bytes, &length)
             if result == LEYNET_EMPTY { return nil }
             try checked(result)
             defer { leynet_string_free(author); leynet_bytes_free(bytes, length) }
@@ -894,7 +859,7 @@ public final class TopicClient: @unchecked Sendable {
         }
     }
     public func acknowledge(_ position: UInt64) async throws {
-        try await offload { try checked(leynet_acknowledge(self.raw, position)) }
+        try await offload { try checked(leynet_subscriber_acknowledge(self.raw, position)) }
     }
 }
 
@@ -903,16 +868,16 @@ public final class ManagedTransport: @unchecked Sendable {
     fileprivate init(_ handle: OpaquePointer) { raw = handle }
     deinit { leynet_transport_free(raw) }
     public func update(_ link: UInt8, mtu: UInt16, rttMilliseconds: UInt32, lossPerMille: UInt16, metered: Bool) throws {
-        try checked(leynet_path(raw, link, mtu, rttMilliseconds, lossPerMille, metered))
+        try checked(leynet_transport_path(raw, link, mtu, rttMilliseconds, lossPerMille, metered))
     }
     public func ingest(_ data: Data, on link: UInt8) throws {
-        try data.withUnsafeBytes { try checked(leynet_ingest(raw, link, $0.bindMemory(to: UInt8.self).baseAddress, data.count)) }
+        try data.withUnsafeBytes { try checked(leynet_transport_ingest(raw, link, $0.bindMemory(to: UInt8.self).baseAddress, data.count)) }
     }
     public func egress(_ link: UInt8) throws -> (peer: String, data: Data)? {
         var peer: UnsafeMutablePointer<CChar>?
         var bytes: UnsafeMutablePointer<UInt8>?
         var length = 0
-        let result = leynet_egress(raw, link, &peer, &bytes, &length)
+        let result = leynet_transport_egress(raw, link, &peer, &bytes, &length)
         if result == LEYNET_EMPTY { return nil }
         try checked(result)
         defer { leynet_string_free(peer); leynet_bytes_free(bytes, length) }
@@ -924,12 +889,12 @@ public final class ManagedTransport: @unchecked Sendable {
 extension LeyNetNetworkHandle {
     public func transport(links: UInt8 = 1) throws -> ManagedTransport {
         var handle: OpaquePointer?
-        try checked(leynet_transport(raw, links, &handle))
+        try checked(leynet_transport_open(raw, links, &handle))
         guard let handle else { throw LeyNetError.internalError }
         return ManagedTransport(handle)
     }
     public func setRateLimit(_ bytesPerSecond: UInt32) throws {
-        try checked(leynet_rate_limit(raw, bytesPerSecond))
+        try checked(leynet_network_rate_limit(raw, bytesPerSecond))
     }
     public func realtime(_ name: String, peer: String, passive: Bool = false) async throws -> LeyNetMessagesHandle {
         try await connect(name, peer: peer, delivery: .sequenced, priority: .interactive, expiryMilliseconds: 150, passive: passive)
@@ -938,31 +903,31 @@ extension LeyNetNetworkHandle {
         try await connect(name, peer: peer, priority: .background, passive: passive)
     }
     public func unresolved() async throws -> [UnresolvedOperation] {
-        try await offload { try decode(resultString { leynet_unresolved(self.raw, $0) }) }
+        try await offload { try decode(resultString { leynet_network_unresolved(self.raw, $0) }) }
     }
     public func devices(_ account: String) throws -> [String] {
         guard !account.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try decode(resultString { leynet_devices(raw, account, $0) })
+        return try decode(resultString { leynet_network_devices(raw, account, $0) })
     }
     public func setInterests(_ pairs: [(String, String)]) async throws {
         let ids = pairs.flatMap { [$0.0, $0.1] }
         guard ids.allSatisfy({ !$0.utf8.contains(0) && !$0.contains(",") && !$0.isEmpty }) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_interests(self.raw, ids.joined(separator: ","))) }
+        try await offload { try checked(leynet_network_interests(self.raw, ids.joined(separator: ","))) }
     }
     public func bindDevice(_ peer: String, account: String, delegate: Bool = false) async throws {
         guard !peer.utf8.contains(0), !account.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_bind_device(self.raw, account, peer, delegate)) }
+        try await offload { try checked(leynet_network_bind_device(self.raw, account, peer, delegate)) }
     }
     public func delegated(threshold: UInt8, replacing: String? = nil) async throws -> String {
         guard replacing?.utf8.contains(0) != true else { throw LeyNetError.invalidArgument }
         return try await offload {
             let approval = try Approval(network: self)
-            return try resultString { leynet_approval_delegated(approval.raw, threshold, replacing, $0) }
+            return try resultString { leynet_approval_confirm(approval.raw, threshold, replacing, $0) }
         }
     }
     public func vote(owner: String, verifiedCard: String, access: Access, replacing: String? = nil, timeoutMilliseconds: UInt32 = 30000) async throws {
         guard !owner.utf8.contains(0), !verifiedCard.utf8.contains(0), replacing?.utf8.contains(0) != true else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_vote(self.raw, owner, verifiedCard, access.rawValue, replacing, timeoutMilliseconds)) }
+        try await offload { try checked(leynet_network_vote(self.raw, owner, verifiedCard, access.rawValue, replacing, timeoutMilliseconds)) }
     }
     public func broadcast(_ name: String, peers: [String], directory: URL, epoch: UInt64 = 0) async throws -> OrderedTopic {
         guard !name.utf8.contains(0), directory.isFileURL, !directory.path.utf8.contains(0),
@@ -978,7 +943,7 @@ extension LeyNetNetworkHandle {
         guard !name.utf8.contains(0), !owner.utf8.contains(0) else { throw LeyNetError.invalidArgument }
         return try await offload {
             var handle: OpaquePointer?
-            try checked(leynet_subscribe(self.raw, owner, name, epoch, &handle))
+            try checked(leynet_subscriber_open(self.raw, owner, name, epoch, &handle))
             guard let handle else { throw LeyNetError.internalError }
             return TopicClient(handle, self)
         }
@@ -1061,28 +1026,35 @@ public struct ResourcePressure: Decodable, Sendable {
 extension LeyNetNetworkHandle {
     public func diagnostics() throws -> NetworkDiagnostics { try decode(diagnosticsJSON()) }
     public func pressure() throws -> ResourcePressure {
-        try decode(resultString { leynet_pressure(raw, $0) })
+        try decode(resultString { leynet_network_pressure(raw, $0) })
     }
-    public func contactCard() throws -> String { try resultString { leynet_contact_card(raw, $0) } }
+    public func contactCard() throws -> String { try resultString { leynet_network_contact_card(raw, $0) } }
     public func accountPeer(_ account: String) throws -> String {
         guard !account.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try resultString { leynet_account_peer(raw, account, $0) }
+        return try resultString { leynet_network_account_peer(raw, account, $0) }
     }
     public func retireOwner(successor: String) async throws {
         guard !successor.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_retire_owner(self.raw, successor)) }
+        try await offload { try checked(leynet_network_retire_owner(self.raw, successor)) }
     }
     public func assumeOwnership(trustedDirectory: URL) async throws {
         guard trustedDirectory.isFileURL, !trustedDirectory.path.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_assume_ownership(self.raw, trustedDirectory.path)) }
+        try await offload { try checked(leynet_network_assume_ownership(self.raw, trustedDirectory.path)) }
     }
     public func followOwner(previous: String, verifiedCard: String) async throws {
         guard !previous.utf8.contains(0), !verifiedCard.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_follow_owner(self.raw, previous, verifiedCard)) }
+        try await offload { try checked(leynet_network_follow_owner(self.raw, previous, verifiedCard)) }
     }
 }
 
 
+public struct DirectoryStatus: Decodable, Equatable, Sendable {
+    /// `current` comes from the owner, `offline` is a saved copy that expires,
+    /// and `missing` means no other member can connect until the owner returns.
+    public enum State: String, Decodable, Sendable { case current, offline, missing }
+    public let state: State
+    public let remainingSeconds: UInt64?
+}
 public struct NetworkSnapshot: Decodable, Sendable {
     public struct Peer: Decodable, Sendable {
         public let id, name, state, access: String
@@ -1095,6 +1067,8 @@ public struct NetworkSnapshot: Decodable, Sendable {
     public let running, reconnecting, inviting: Bool
     public let forwarded, dropped: UInt64
     public let peers: [Peer]
+    /// How a member knows the other members. nil for an owner.
+    public let directory: DirectoryStatus?
 }
 
 /// Route masks use primary = 1, application carrier = 2 and direct = 4.
@@ -1121,7 +1095,7 @@ extension LeyNetNetworkHandle {
         let p = preferences
         guard p.costs.count == 3 else { throw LeyNetError.invalidArgument }
         try await offload {
-            try checked(leynet_path_preferences(self.raw, p.allowed, p.metered, p.lowPower ? 1 : 0,
+            try checked(leynet_network_path_preferences(self.raw, p.allowed, p.metered, p.lowPower ? 1 : 0,
                                                 p.history, p.costs[0], p.costs[1], p.costs[2]))
         }
     }
@@ -1250,23 +1224,23 @@ extension LeyNetNetworkHandle {
         return LeyNetEventSubscription(cursor)
     }
     public func inventory() async throws -> RecoveryInventory {
-        try await offload { try decode(resultString { leynet_inventory(self.raw, $0) }) }
+        try await offload { try decode(resultString { leynet_network_inventory(self.raw, $0) }) }
     }
     public func resources() async throws -> [ResourceUse] {
-        try await offload { try decode(resultString { leynet_resources(self.raw, $0) }) }
+        try await offload { try decode(resultString { leynet_network_resources(self.raw, $0) }) }
     }
     public func archive(key: String) async throws {
         guard !key.utf8.contains(0) else { throw LeyNetError.invalidArgument }
         try await offload { try checked(leynet_recovery_archive(self.raw, key)) }
     }
     public func setArchiveLimit(_ count: UInt32) async throws {
-        try await offload { try checked(leynet_archive_limit(self.raw, count)) }
+        try await offload { try checked(leynet_network_archive_limit(self.raw, count)) }
     }
     public func setConditions(_ value: NetworkConditions) async throws {
         guard value.weights.count == 3 else { throw LeyNetError.invalidArgument }
         let flags: UInt8 = (value.lowBattery ? 1 : 0) | (value.thermalPressure ? 2 : 0) | (value.background ? 4 : 0)
         try await offload {
-            try checked(leynet_conditions(self.raw, value.generation, value.metered, flags,
+            try checked(leynet_network_conditions(self.raw, value.generation, value.metered, flags,
                 value.weights[0], value.weights[1], value.weights[2], value.channelKinds))
         }
     }
@@ -1317,6 +1291,14 @@ extension ChannelKind {
 public protocol LeyNetProfileStore: AnyObject, Sendable {
     func load() throws -> Data?
     func commit(_ profile: Data) throws
+    /// A member's copy of the owner's directory, at most 4 MiB. Storing it
+    /// lets the member restart while the owner is away.
+    func loadDirectory() throws -> Data?
+    func commitDirectory(_ directory: Data) throws
+}
+extension LeyNetProfileStore {
+    public func loadDirectory() throws -> Data? { nil }
+    public func commitDirectory(_ directory: Data) throws {}
 }
 
 public struct NetworkExtensions: Sendable {
@@ -1337,34 +1319,44 @@ private final class ExtensionContext {
     static func context(_ p: UnsafeMutableRawPointer) -> Unmanaged<ExtensionContext> {
         Unmanaged<ExtensionContext>.fromOpaque(p)
     }
+    private static func read(_ p: UnsafeMutableRawPointer?, _ buffer: UnsafeMutablePointer<UInt8>?, _ length: Int,
+                             _ load: (any LeyNetProfileStore) throws -> Data?) -> Int64 {
+        guard let p else { return -1 }
+        let ctx = context(p).takeUnretainedValue()
+        if let buffer {
+            defer { ctx.pending = nil }
+            guard let data = ctx.pending, data.count == length else { return -1 }
+            data.copyBytes(to: buffer, count: length)
+            return Int64(length)
+        }
+        do {
+            guard let store = ctx.hooks.storage, let data = try load(store) else { return 0 }
+            guard !data.isEmpty else { return -1 }
+            ctx.pending = data
+            return Int64(data.count)
+        } catch { return -1 }
+    }
+    private static func write(_ p: UnsafeMutableRawPointer?, _ bytes: UnsafePointer<UInt8>?, _ length: Int,
+                              _ commit: (any LeyNetProfileStore, Data) throws -> Void) -> Bool {
+        guard let p, let bytes, let store = context(p).takeUnretainedValue().hooks.storage else { return false }
+        do {
+            try commit(store, Data(bytes: bytes, count: length))
+            return true
+        } catch { return false }
+    }
     func table() -> LeyNetExtensions {
         var table = LeyNetExtensions()
         table.context = Unmanaged.passUnretained(self).toOpaque()
         table.retain = { if let p = $0 { _ = ExtensionContext.context(p).retain() } }
         table.release = { if let p = $0 { ExtensionContext.context(p).release() } }
         if hooks.storage != nil {
-            table.load = { p, buffer, length in
-                guard let p else { return -1 }
-                let ctx = ExtensionContext.context(p).takeUnretainedValue()
-                if let buffer {
-                    defer { ctx.pending = nil }
-                    guard let data = ctx.pending, data.count == length else { return -1 }
-                    data.copyBytes(to: buffer, count: length)
-                    return Int64(length)
-                }
-                do {
-                    guard let data = try ctx.hooks.storage?.load() else { return 0 }
-                    guard !data.isEmpty else { return -1 }
-                    ctx.pending = data
-                    return Int64(data.count)
-                } catch { return -1 }
+            table.load = { p, buffer, length in ExtensionContext.read(p, buffer, length) { try $0.load() } }
+            table.commit = { p, bytes, length in ExtensionContext.write(p, bytes, length) { try $0.commit($1) } }
+            table.load_directory = { p, buffer, length in
+                ExtensionContext.read(p, buffer, length) { try $0.loadDirectory() }
             }
-            table.commit = { p, bytes, length in
-                guard let p, let bytes, let store = ExtensionContext.context(p).takeUnretainedValue().hooks.storage else { return false }
-                do {
-                    try store.commit(Data(bytes: bytes, count: length))
-                    return true
-                } catch { return false }
+            table.commit_directory = { p, bytes, length in
+                ExtensionContext.write(p, bytes, length) { try $0.commitDirectory($1) }
             }
         }
         if hooks.allow != nil {
@@ -1381,24 +1373,24 @@ private final class ExtensionContext {
 extension LeyNetNetworkHandle {
     public func connectivity(peer: String, kind: ChannelKind = .messages) async throws -> Connectivity {
         guard !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload { try decode(resultString { leynet_connectivity(self.raw, peer, kind.index, $0) }) }
+        return try await offload { try decode(resultString { leynet_network_connectivity(self.raw, peer, kind.index, $0) }) }
     }
     public func setLimits(_ limits: PeerLimits, peer: String) async throws {
         guard !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_peer_limits(self.raw, peer, limits.channelKinds, limits.bytesPerSecond)) }
+        try await offload { try checked(leynet_network_peer_limits(self.raw, peer, limits.channelKinds, limits.bytesPerSecond)) }
     }
     public func resumeSafe(timeoutMilliseconds: UInt32 = 5000) async throws -> [RecoveryResult] {
-        try await offload { try decode(resultString { leynet_resume_safe(self.raw, timeoutMilliseconds, $0) }) }
+        try await offload { try decode(resultString { leynet_network_resume_safe(self.raw, timeoutMilliseconds, $0) }) }
     }
     public func discover(using scan: () async throws -> [NearbyDevice]) async throws -> [NearbyDevice] {
         try Task.checkCancellation()
         var generation: UInt64 = 0
-        try checked(leynet_discovery_generation(raw, &generation))
+        try checked(leynet_network_discovery_generation(raw, &generation))
         let devices = try await scan()
         try Task.checkCancellation()
         guard devices.count <= 1024 else { throw LeyNetError.capacity }
         let json = String(decoding: try JSONEncoder().encode(devices), as: UTF8.self)
-        try checked(leynet_validate_discovery(raw, generation, json))
+        try checked(leynet_network_validate_discovery(raw, generation, json))
         return devices
     }
     /// Export local observations after a caller-owned cursor, outside the native lock.
@@ -1499,14 +1491,9 @@ extension LeyNetNetworkHandle {
     }
     public func reopenTransfer(key: String, file: URL, attempts: UInt8 = 3,
                                reconcile: Bool = false, control: TransferControl? = nil) async throws -> TransferReceipt {
-        guard file.isFileURL, !file.path.utf8.contains(0), !key.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        let transfer = try control ?? TransferControl()
-        return try await withTaskCancellationHandler {
-            try await offload {
-                var receipt = LeyNetTransferReceipt()
-                try checked(leynet_recovery_reopen_transfer(transfer.raw, self.raw, key, file.path, attempts, reconcile, &receipt))
-                return TransferReceipt(receipt)
-            }
-        } onCancel: { try? transfer.cancel() }
+        try await transfer([nil, nil, key], file, control) {
+            $0.attempts = attempts
+            $0.reconcile = reconcile
+        }
     }
 }

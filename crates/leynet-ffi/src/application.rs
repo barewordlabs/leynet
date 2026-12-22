@@ -6,8 +6,19 @@ use leynet_host::{
 };
 use std::future::Future;
 
-pub struct LeyNetNetwork(LeyNet, LeyNetEvents);
-pub struct LeyNetMessages(MessageChannel);
+pub struct LeyNetNetwork(LeyNet);
+type Pending = std::pin::Pin<Box<dyn Future<Output = leynet_host::Result<()>> + Send>>;
+/// Sends that [`leynet_messages_queue`] has not seen confirmed yet.
+const PENDING: usize = 256;
+pub struct LeyNetMessages(
+    MessageChannel,
+    tokio::sync::Mutex<std::collections::VecDeque<Pending>>,
+);
+impl LeyNetMessages {
+    fn new(channel: MessageChannel) -> *mut Self {
+        Box::into_raw(Box::new(Self(channel, Default::default())))
+    }
+}
 type Status = LeyNetStatus;
 type Call<T> = Result<T, Status>;
 
@@ -32,6 +43,36 @@ unsafe fn output<T>(out: *mut T, make: impl FnOnce() -> Call<T>) -> Status {
     status(make().map(|v| unsafe { out.write(v) }))
 }
 
+/// Every options structure starts with its size. Refuse any other size, so a
+/// field this library does not know is never ignored.
+unsafe fn options<'a, T>(value: *const T) -> Call<&'a T> {
+    if value.is_null() || unsafe { value.cast::<usize>().read() } != size_of::<T>() {
+        return Err(Status::InvalidArgument);
+    }
+    unsafe { value.as_ref() }.ok_or(Status::InvalidArgument)
+}
+fn flag(value: u8) -> Call<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Status::InvalidArgument),
+    }
+}
+/// Zero waits without a limit.
+fn deadline(ms: u32) -> Option<tokio::time::Instant> {
+    (ms != 0).then(|| tokio::time::Instant::now() + Duration::from_millis(ms.into()))
+}
+unsafe fn payload<'a>(data: *const u8, len: usize) -> Call<&'a [u8]> {
+    if len > leynet_host::MAX_MESSAGE || (data.is_null() && len != 0) {
+        return Err(Status::InvalidArgument);
+    }
+    Ok(if len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(data, len) }
+    })
+}
+
 unsafe fn network<'a>(n: *const LeyNetNetwork) -> Call<&'a LeyNet> {
     unsafe { n.as_ref() }
         .map(|n| &n.0)
@@ -41,125 +82,6 @@ unsafe fn channel<'a>(ch: *const LeyNetMessages) -> Call<&'a MessageChannel> {
     unsafe { ch.as_ref() }
         .map(|ch| &ch.0)
         .ok_or(Status::InvalidArgument)
-}
-
-/// # Safety
-/// Supply 32 readable key bytes, valid UTF-8 C strings and writable output.
-/// The directory and meeting strings may be NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_network_create(
-    key: *const u8,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    out: *mut *mut LeyNetNetwork,
-) -> Status {
-    unsafe { leynet_network_create_configured(key, ns, directory, meeting, ptr::null(), out) }
-}
-
-/// # Safety
-/// Same conditions as leynet_network_create. Configuration is a UTF-8 host
-/// configuration string or NULL. The supplied namespace must agree with it.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_network_create_configured(
-    key: *const u8,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    config_json: *const c_char,
-    out: *mut *mut LeyNetNetwork,
-) -> Status {
-    unsafe { leynet_network_create_profile(key, ns, directory, meeting, config_json, 2, out) }
-}
-
-/// # Safety
-/// Same contract as leynet_network_create_configured.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_network_create_profile(
-    key: *const u8,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    config_json: *const c_char,
-    profile: u8,
-    out: *mut *mut LeyNetNetwork,
-) -> Status {
-    if key.is_null() {
-        return Status::InvalidArgument;
-    }
-    let mut secret = Zeroizing::new([0; 32]);
-    secret.copy_from_slice(unsafe { slice::from_raw_parts(key, 32) });
-    let identity = match Identity::from_secret(*secret) {
-        Ok(id) => id,
-        Err(e) => return e.into(),
-    };
-    unsafe {
-        create(
-            LeyNet::builder().identity(identity),
-            ns,
-            directory,
-            meeting,
-            config_json,
-            profile,
-            out,
-        )
-    }
-}
-
-/// # Safety
-/// The table and strings must be readable during this call. All callbacks
-/// must obey the ownership, concurrency and buffer rules in leynet.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_network_create_hardware(
-    store: *const LeyNetKeyStore,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    config_json: *const c_char,
-    profile: u8,
-    out: *mut *mut LeyNetNetwork,
-) -> Status {
-    let Some(store) = (unsafe { store.as_ref() }) else {
-        return Status::InvalidArgument;
-    };
-    let Some(store) = (unsafe { store.acquire() }) else {
-        return Status::InvalidArgument;
-    };
-    unsafe {
-        create(
-            LeyNet::builder().key_store(store),
-            ns,
-            directory,
-            meeting,
-            config_json,
-            profile,
-            out,
-        )
-    }
-}
-
-unsafe fn create(
-    builder: leynet_host::Builder,
-    ns: *const c_char,
-    directory: *const c_char,
-    meeting: *const c_char,
-    config_json: *const c_char,
-    profile: u8,
-    out: *mut *mut LeyNetNetwork,
-) -> Status {
-    unsafe {
-        output(out, || {
-            extensions::construct(
-                builder,
-                ns,
-                directory,
-                meeting,
-                config_json,
-                profile,
-                None::<MemoryStorage>,
-            )
-        })
-    }
 }
 
 /// # Safety
@@ -329,29 +251,91 @@ pub unsafe extern "C" fn leynet_network_read(
     }))
 }
 
+#[repr(C)]
+pub struct LeyNetChannelOptions {
+    pub size: usize,
+    pub peer: *const c_char,
+    pub name: *const c_char,
+    pub stream: u32,
+    pub ttl_ms: u32,
+    pub timeout_ms: u32,
+    pub mode: u8,
+    pub priority: u8,
+    pub service: u8,
+    pub passive: u8,
+}
+
 /// # Safety
-/// Pass a live network, UTF-8 peer ID and channel name and writable output.
+/// Pass a live network, options that follow leynet.h and a writable output.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_messages_open(
     n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    service: bool,
+    options_in: *const LeyNetChannelOptions,
     out: *mut *mut LeyNetMessages,
 ) -> Status {
+    use leynet_host::Priority;
     unsafe {
         output(out, || {
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            let name = read_c_str(name)?;
-            let spec = if service {
-                peer.service(name)
-            } else {
-                peer.channel(name)
+            let o = options(options_in)?;
+            let peer = network(n)?.peer(Id::parse(read_c_str(o.peer)?)?)?;
+            let name = read_c_str(o.name)?;
+            let priority = match o.priority {
+                0 => Priority::Normal,
+                1 => Priority::Background,
+                2 => Priority::Interactive,
+                _ => return Err(Status::InvalidArgument),
             };
-            Ok(Box::into_raw(Box::new(LeyNetMessages(run(spec
-                .reliable()
-                .ordered()
-                .open())?))))
+            let (service, passive) = (flag(o.service)?, flag(o.passive)?);
+            let ordered = o.mode == 0;
+            // An independent stream has one fixed delivery and is symmetric.
+            let plain = !service && !passive && ordered && o.priority == 0;
+            if o.mode > 3
+                || (ordered && o.ttl_ms != 0)
+                || (!ordered && service)
+                || (o.stream != 0 && !plain)
+            {
+                return Err(Status::InvalidArgument);
+            }
+            let open = async {
+                if o.stream != 0 {
+                    return peer.open_stream(name, o.stream).await;
+                }
+                let spec = if service {
+                    peer.service(name)
+                } else {
+                    peer.channel(name)
+                }
+                .priority(priority);
+                if ordered {
+                    return if passive {
+                        spec.accept().await
+                    } else {
+                        spec.open().await
+                    };
+                }
+                let mut spec = spec.unreliable();
+                match o.mode {
+                    2 => spec = spec.sequenced(),
+                    3 => spec = spec.latest_only(),
+                    _ => {}
+                }
+                if o.ttl_ms != 0 {
+                    spec = spec.expires_after(Duration::from_millis(o.ttl_ms.into()));
+                }
+                if passive {
+                    spec.accept().await
+                } else {
+                    spec.open().await
+                }
+            };
+            let channel = run(async {
+                Ok(match deadline(o.timeout_ms) {
+                    Some(end) => tokio::time::timeout_at(end, open).await.ok(),
+                    None => Some(open.await),
+                })
+            })?
+            .ok_or(Status::Timeout)??;
+            Ok(LeyNetMessages::new(channel))
         })
     }
 }
@@ -364,16 +348,76 @@ pub unsafe extern "C" fn leynet_messages_send(
     stream: u32,
     data: *const u8,
     len: usize,
+    timeout_ms: u32,
 ) -> Status {
-    if len > leynet_host::MAX_MESSAGE || (data.is_null() && len != 0) {
-        return Status::InvalidArgument;
-    }
-    let bytes = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { slice::from_raw_parts(data, len) }
-    };
-    status(unsafe { channel(ch) }.and_then(|ch| run(ch.send_on(stream, bytes))))
+    status(unsafe { channel(ch) }.and_then(|ch| {
+        let data = unsafe { payload(data, len) }?;
+        run(async {
+            match deadline(timeout_ms) {
+                Some(end) => ch.send_on_with_deadline(stream, data, end).await,
+                None => ch.send_on(stream, data).await,
+            }
+        })
+    }))
+}
+
+/// # Safety
+/// Pass a live channel and len readable bytes. NULL is allowed for an empty message.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_messages_queue(
+    ch: *const LeyNetMessages,
+    stream: u32,
+    data: *const u8,
+    len: usize,
+) -> Status {
+    status((|| {
+        let ch = unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)?;
+        let data = unsafe { payload(data, len) }?;
+        run(async {
+            let mut pending = ch.1.lock().await;
+            // Receipts complete in order, so the oldest is the first to fail.
+            while pending.len() >= PENDING
+                && let Some(oldest) = pending.pop_front()
+            {
+                oldest.await?;
+            }
+            let receipt = ch.0.queue_on(stream, data).await?;
+            pending.push_back(Box::pin(receipt.delivered()));
+            Ok(())
+        })
+    })())
+}
+
+/// # Safety
+/// Pass a live channel.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_messages_flush(
+    ch: *const LeyNetMessages,
+    timeout_ms: u32,
+) -> Status {
+    status((|| {
+        let ch = unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)?;
+        run(async {
+            let end = deadline(timeout_ms);
+            let mut pending = ch.1.lock().await;
+            let mut first = Ok(());
+            while let Some(oldest) = pending.front_mut() {
+                let result = match end {
+                    // A receipt that is still waiting stays for the next flush.
+                    Some(end) => match tokio::time::timeout_at(end, oldest).await {
+                        Ok(result) => result,
+                        Err(_) => return Ok(false),
+                    },
+                    None => oldest.await,
+                };
+                pending.pop_front();
+                first = first.and(result);
+            }
+            first.map(|()| true)
+        })?
+        .then_some(())
+        .ok_or(Status::Timeout)
+    })())
 }
 
 /// # Safety
@@ -451,25 +495,6 @@ pub unsafe extern "C" fn leynet_network_free(n: *mut LeyNetNetwork) {
     }
 }
 
-/// # Safety
-/// Pass a live network, peer and name strings and a writable output.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_stream_open(
-    n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    stream: u32,
-    out: *mut *mut LeyNetMessages,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            let ch = run(peer.open_stream(read_c_str(name)?, stream))?;
-            Ok(Box::into_raw(Box::new(LeyNetMessages(ch))))
-        })
-    }
-}
-
 #[repr(C)]
 pub struct LeyNetTransferReceipt {
     pub bytes: u64,
@@ -486,59 +511,6 @@ impl From<leynet_host::TransferReceipt> for LeyNetTransferReceipt {
     }
 }
 
-/// # Safety
-/// Pass a live network, NUL-terminated UTF-8 strings and a writable output.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_send_file(
-    n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    path: *const c_char,
-    out: *mut LeyNetTransferReceipt,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            Ok(run(peer.send_file(read_c_str(name)?, read_c_str(path)?))?.into())
-        })
-    }
-}
-
-/// # Safety
-/// Pass a live network, NUL-terminated UTF-8 strings and a writable output.
-/// The embedding application must control the destination directory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_receive_file(
-    n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    path: *const c_char,
-    limit: u64,
-    out: *mut LeyNetTransferReceipt,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            Ok(run(peer.receive_file(read_c_str(name)?, read_c_str(path)?, limit))?.into())
-        })
-    }
-}
-
-/// # Safety
-/// Supply a live network and writable output. Read events in order from one consumer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_network_event(
-    n: *const LeyNetNetwork,
-    timeout_ms: u32,
-    out: *mut *mut c_char,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let events = &n.as_ref().ok_or(Status::InvalidArgument)?.1;
-            events.next(timeout_ms)
-        })
-    }
-}
 /// # Safety
 /// Pass a valid network for the duration of this call.
 #[unsafe(no_mangle)]
@@ -581,104 +553,13 @@ fn decode_code(value: &str) -> Call<PairCode> {
         Ok(PairCode::parse(value.into())?)
     }
 }
-/// # Safety
-/// Pass a live network, UTF-8 peer ID and name and a writable output.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_messages_connect(
-    n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    mode: u8,
-    priority: u8,
-    ttl_ms: u32,
-    passive: bool,
-    timeout_ms: u32,
-    out: *mut *mut LeyNetMessages,
-) -> Status {
-    use leynet_host::Priority;
-    unsafe {
-        output(out, || {
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            let name = read_c_str(name)?;
-            let priority = match priority {
-                0 => Priority::Background,
-                1 => Priority::Normal,
-                2 => Priority::Interactive,
-                _ => return Err(Status::InvalidArgument),
-            };
-            if mode > 3 || mode == 0 && ttl_ms != 0 {
-                return Err(Status::InvalidArgument);
-            }
-            let spec = peer.channel(name).priority(priority);
-            let ch = run(async {
-                Ok(
-                    tokio::time::timeout(Duration::from_millis(timeout_ms.into()), async {
-                        if mode == 0 {
-                            return if passive {
-                                spec.accept().await
-                            } else {
-                                spec.open().await
-                            };
-                        }
-                        let mut spec = spec.unreliable();
-                        if mode == 2 {
-                            spec = spec.sequenced()
-                        }
-                        if mode == 3 {
-                            spec = spec.latest_only()
-                        }
-                        if ttl_ms != 0 {
-                            spec = spec.expires_after(Duration::from_millis(ttl_ms.into()))
-                        }
-                        if passive {
-                            spec.accept().await
-                        } else {
-                            spec.open().await
-                        }
-                    })
-                    .await
-                    .ok(),
-                )
-            })?
-            .ok_or(Status::Timeout)??;
-            Ok(Box::into_raw(Box::new(LeyNetMessages(ch))))
-        })
-    }
-}
-/// # Safety
-/// Pass a live channel and len readable bytes, or NULL for zero length.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_messages_send_with_timeout(
-    ch: *const LeyNetMessages,
-    data: *const u8,
-    len: usize,
-    timeout_ms: u32,
-) -> Status {
-    if len > leynet_host::MAX_MESSAGE || data.is_null() && len != 0 {
-        return Status::InvalidArgument;
-    }
-    let data = if len == 0 {
-        &[][..]
-    } else {
-        unsafe { slice::from_raw_parts(data, len) }
-    };
-    status(unsafe { channel(ch) }.and_then(|ch| {
-        run(async {
-            ch.send_with_deadline(
-                data,
-                tokio::time::Instant::now() + Duration::from_millis(timeout_ms.into()),
-            )
-            .await
-        })
-    }))
-}
 pub struct LeyNetTransfer(leynet_host::TransferControl);
 #[unsafe(no_mangle)]
 pub extern "C" fn leynet_transfer_create() -> *mut LeyNetTransfer {
     Box::into_raw(Box::new(LeyNetTransfer(Default::default())))
 }
 /// # Safety
-/// Pass a live transfer handle. May run concurrently with leynet_transfer_file.
+/// Pass a live transfer handle. May run concurrently with leynet_transfer_run.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_transfer_command(t: *const LeyNetTransfer, op: u8) -> Status {
     let Some(t) = (unsafe { t.as_ref() }) else {
@@ -711,29 +592,78 @@ pub unsafe extern "C" fn leynet_transfer_progress(
         })
     }
 }
+#[repr(C)]
+pub struct LeyNetTransferOptions {
+    pub size: usize,
+    pub peer: *const c_char,
+    pub name: *const c_char,
+    pub path: *const c_char,
+    pub key: *const c_char,
+    pub limit: u64,
+    pub receive: u8,
+    pub attempts: u8,
+    pub reconcile: u8,
+}
+
 /// # Safety
-/// Pass a fresh transfer, live network, NUL-terminated UTF-8 inputs, and writable receipt.
-/// The application must control the destination directory.
+/// Pass a fresh transfer or NULL, a live network, options that follow leynet.h
+/// and a writable receipt. The application must control the destination.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_transfer_file(
+pub unsafe extern "C" fn leynet_transfer_run(
     t: *const LeyNetTransfer,
     n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    path: *const c_char,
-    receive: bool,
-    limit: u64,
+    options_in: *const LeyNetTransferOptions,
     out: *mut LeyNetTransferReceipt,
 ) -> Status {
     unsafe {
         output(out, || {
-            let control = &t.as_ref().ok_or(Status::InvalidArgument)?.0;
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            let (name, path) = (read_c_str(name)?, read_c_str(path)?);
-            Ok(if receive {
-                run(peer.receive_file_with(name, path, limit, control))?
+            let o = options(options_in)?;
+            let net = network(n)?;
+            let path = read_c_str(o.path)?;
+            let (receive, reconcile) = (flag(o.receive)?, flag(o.reconcile)?);
+            if !receive && o.limit != 0 {
+                return Err(Status::InvalidArgument);
+            }
+            let unattended = leynet_host::TransferControl::default();
+            let control = t.as_ref().map_or(&unattended, |t| &t.0);
+            if o.key.is_null() {
+                if o.attempts > 1 || reconcile {
+                    return Err(Status::InvalidArgument);
+                }
+                let peer = net.peer(Id::parse(read_c_str(o.peer)?)?)?;
+                let name = read_c_str(o.name)?;
+                return Ok(if receive {
+                    run(peer.receive_file_with(name, path, o.limit, control))?
+                } else {
+                    run(peer.send_file_with(name, path, control))?
+                }
+                .into());
+            }
+            let key = read_c_str(o.key)?;
+            let recovery = net.recovery();
+            let mut job = if o.peer.is_null() {
+                if !o.name.is_null() || receive {
+                    return Err(Status::InvalidArgument);
+                }
+                run(recovery.reopen_transfer(key, path))?
             } else {
-                run(peer.send_file_with(name, path, control))?
+                run(recovery.transfer(
+                    key,
+                    Id::parse(read_c_str(o.peer)?)?,
+                    read_c_str(o.name)?,
+                    path,
+                    receive.then_some(o.limit),
+                ))?
+            };
+            let attempts = match o.attempts {
+                0 => 3,
+                n @ 1..=10 => n,
+                _ => return Err(Status::InvalidArgument),
+            };
+            Ok(if reconcile {
+                run(job.reconcile(control, attempts))?
+            } else {
+                run(job.run(control, attempts))?
             }
             .into())
         })
@@ -849,14 +779,22 @@ pub unsafe extern "C" fn leynet_network_review(
     }
 }
 /// # Safety
-/// Pass one live approval and writable peer ID output. Consumes the decision.
+/// Pass one live approval, NULL or a previous peer ID, and a writable peer ID
+/// output. Consumes the decision.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_approval_confirm(
     a: *const LeyNetApproval,
+    threshold: u8,
+    previous: *const c_char,
     out: *mut *mut c_char,
 ) -> Status {
     unsafe {
         output(out, || {
+            let old = if previous.is_null() {
+                None
+            } else {
+                Some(Id::parse(read_c_str(previous)?)?)
+            };
             let pending = a
                 .as_ref()
                 .ok_or(Status::InvalidArgument)?
@@ -865,7 +803,12 @@ pub unsafe extern "C" fn leynet_approval_confirm(
                 .map_err(|_| Status::State)?
                 .take()
                 .ok_or(Status::State)?;
-            into_c_string(run(pending.approve())?.id().text())
+            let peer = match (threshold, old) {
+                (0, None) => run(pending.approve())?,
+                (0, Some(old)) => run(pending.replace(old))?,
+                (votes, old) => run(pending.delegated(votes.into(), old))?,
+            };
+            into_c_string(peer.id().text())
         })
     }
 }
@@ -910,88 +853,6 @@ pub unsafe extern "C" fn leynet_network_reconcile(
         ))
         .map(|_| ())
     }))
-}
-fn finish_transfer(
-    job: &mut leynet_host::TransferJob,
-    control: &leynet_host::TransferControl,
-    attempts: u8,
-    reconcile: bool,
-) -> Call<LeyNetTransferReceipt> {
-    Ok(if reconcile {
-        run(job.reconcile(control, attempts))?
-    } else {
-        run(job.run(control, attempts))?
-    }
-    .into())
-}
-
-/// # Safety
-/// Same as leynet_transfer_file. Supply a private job directory as a C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_transfer_job(
-    t: *const LeyNetTransfer,
-    n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    path: *const c_char,
-    receive: bool,
-    limit: u64,
-    directory: *const c_char,
-    attempts: u8,
-    reconcile: bool,
-    out: *mut LeyNetTransferReceipt,
-) -> Status {
-    unsafe {
-        output(out, || {
-            if !(1..=10).contains(&attempts) {
-                return Err(Status::InvalidArgument);
-            }
-            let control = &t.as_ref().ok_or(Status::InvalidArgument)?.0;
-            let peer = network(n)?.peer(Id::parse(read_c_str(id)?)?)?;
-            let mut job = run(leynet_host::TransferJob::open(
-                peer,
-                read_c_str(name)?,
-                read_c_str(path)?,
-                receive.then_some(limit),
-                read_c_str(directory)?,
-            ))?;
-            finish_transfer(&mut job, control, attempts, reconcile)
-        })
-    }
-}
-
-/// # Safety
-/// Same as leynet_transfer_file. Supply a profile job key as a C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_recovery_transfer(
-    t: *const LeyNetTransfer,
-    n: *const LeyNetNetwork,
-    id: *const c_char,
-    name: *const c_char,
-    path: *const c_char,
-    receive: bool,
-    limit: u64,
-    key: *const c_char,
-    attempts: u8,
-    reconcile: bool,
-    out: *mut LeyNetTransferReceipt,
-) -> Status {
-    unsafe {
-        output(out, || {
-            if !(1..=10).contains(&attempts) {
-                return Err(Status::InvalidArgument);
-            }
-            let control = &t.as_ref().ok_or(Status::InvalidArgument)?.0;
-            let mut job = run(network(n)?.recovery().transfer(
-                read_c_str(key)?,
-                Id::parse(read_c_str(id)?)?,
-                read_c_str(name)?,
-                read_c_str(path)?,
-                receive.then_some(limit),
-            ))?;
-            finish_transfer(&mut job, control, attempts, reconcile)
-        })
-    }
 }
 
 /// # Safety
@@ -1058,31 +919,6 @@ pub unsafe extern "C" fn leynet_network_revoked(
     }
 }
 
-/// # Safety
-/// Supply the previous peer ID as a NUL-terminated string.
-/// Pass one live approval and writable peer ID output. Consumes the decision.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_approval_replace(
-    a: *const LeyNetApproval,
-    previous: *const c_char,
-    out: *mut *mut c_char,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let old = Id::parse(read_c_str(previous)?)?;
-            let pending = a
-                .as_ref()
-                .ok_or(Status::InvalidArgument)?
-                .0
-                .lock()
-                .map_err(|_| Status::State)?
-                .take()
-                .ok_or(Status::State)?;
-            into_c_string(run(pending.replace(old))?.id().text())
-        })
-    }
-}
-
 pub struct LeyNetGroup(leynet_host::GroupChannel);
 /// # Safety
 /// Live network, comma-separated peer IDs, UTF-8 topic and writable output.
@@ -1141,76 +977,6 @@ pub unsafe extern "C" fn leynet_group_free(g: *mut LeyNetGroup) {
     if !g.is_null() {
         drop(unsafe { Box::from_raw(g) });
     }
-}
-
-/// # Safety
-/// Supply a network, comma-separated IDs, topic, readable payload and private directory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_publication_stage(
-    n: *const LeyNetNetwork,
-    ids: *const c_char,
-    name: *const c_char,
-    data: *const u8,
-    len: usize,
-    directory: *const c_char,
-) -> Status {
-    if len > leynet_host::MAX_MESSAGE || (len > 0 && data.is_null()) {
-        return Status::InvalidArgument;
-    }
-    status(unsafe { network(n) }.and_then(|net| unsafe {
-        let ids = managed::members(read_c_str(ids)?, leynet_host::GroupJob::MAX_RECIPIENTS)?;
-        let bytes = if len == 0 {
-            &[][..]
-        } else {
-            slice::from_raw_parts(data, len)
-        };
-        let store = FileStorage::open_publication(read_c_str(directory)?)?;
-        run(leynet_host::GroupJob::stage(
-            net,
-            read_c_str(name)?,
-            ids,
-            bytes,
-            store,
-        ))
-        .map(drop)
-    }))
-}
-/// # Safety
-/// Supply a live group or NULL for inspection only, directory and writable JSON output.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_publication_deliver(
-    g: *const LeyNetGroup,
-    directory: *const c_char,
-    out: *mut *mut c_char,
-) -> Status {
-    unsafe {
-        output(out, || {
-            let store = FileStorage::open_publication(read_c_str(directory)?)?;
-            let mut job = run(leynet_host::GroupJob::restore(store))?;
-            if let Some(group) = g.as_ref() {
-                job = run(job.deliver(&group.0))?;
-            }
-            into_c_string(serde_json::to_string(&job.receipt()).map_err(|_| Status::Internal)?)
-        })
-    }
-}
-/// # Safety
-/// Supply valid directory, peer ID and a confirmed outcome (0 or 1).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn leynet_publication_reconcile(
-    directory: *const c_char,
-    id: *const c_char,
-    received: u8,
-) -> Status {
-    if received > 1 {
-        return Status::InvalidArgument;
-    }
-    status(unsafe { read_c_str(directory) }.and_then(|dir| {
-        let job = run(leynet_host::GroupJob::restore(
-            FileStorage::open_publication(dir)?,
-        ))?;
-        run(job.reconcile(Id::parse(unsafe { read_c_str(id) }?)?, received == 1)).map(drop)
-    }))
 }
 
 /// # Safety

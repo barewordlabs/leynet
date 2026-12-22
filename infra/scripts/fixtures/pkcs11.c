@@ -9,6 +9,11 @@
 #include <stdatomic.h>
 #include <time.h>
 
+static LeyNetStatus create_software(const uint8_t *key, const char *domain, const char *directory, LeyNetNetwork **out) {
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain, .directory = directory};
+    return leynet_network_create(&options, out);
+}
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static EVP_PKEY *keys[2];
 static atomic_uint refs;
@@ -96,6 +101,10 @@ static void finish(void *p, LeyNetSlot *slot, bool drop) {
     pthread_mutex_unlock(&lock);
 }
 
+static LeyNetStatus open_channel(LeyNetNetwork *network, const char *peer, LeyNetMessages **out) {
+    LeyNetChannelOptions options = {.size = sizeof options, .peer = peer, .name = "documents"};
+    return leynet_messages_open(network, &options, out);
+}
 static LeyNetNetwork *guest;
 static char *code;
 static void *pair(void *arg) {
@@ -103,8 +112,8 @@ static void *pair(void *arg) {
     char *id = NULL;
     LeyNetMessages *tx = NULL;
     assert(leynet_network_pair(guest, code, &id) == LEYNET_OK);
-    assert(leynet_messages_open(guest, id, "documents", false, &tx) == LEYNET_OK);
-    assert(leynet_messages_send(tx, 1, (const uint8_t *)"test", 4) == LEYNET_OK);
+    assert(open_channel(guest, id, &tx) == LEYNET_OK);
+    assert(leynet_messages_send(tx, 1, (const uint8_t *)"test", 4, 0) == LEYNET_OK);
     leynet_string_free(id);
     leynet_messages_free(tx);
     return NULL;
@@ -112,8 +121,8 @@ static void *pair(void *arg) {
 static LeyNetStatus create(void) {
     static LeyNetPkcs11 token = {retain, release, resolve, finish};
     LeyNetKeyStore table = leynet_pkcs11_store(&token);
-    return leynet_network_create_hardware(&table, "org.example.token", NULL, NULL, NULL,
-                                           LEYNET_DESKTOP, &guest);
+    LeyNetOptions options = {.size = sizeof options, .keys = &table, .app_namespace = "org.example.token"};
+    return leynet_network_create(&options, &guest);
 }
 int main(void) {
     keys[0] = EVP_PKEY_Q_keygen(NULL, NULL, "X25519");
@@ -144,14 +153,14 @@ int main(void) {
     assert(create() == LEYNET_OK && refs == 1);
     LeyNetNetwork *owner = NULL;
     uint8_t local[32] = {33};
-    assert(leynet_network_create(local, "org.example.token", NULL, NULL, &owner) == LEYNET_OK);
+    assert(create_software(local, "org.example.token", NULL, &owner) == LEYNET_OK);
     assert(leynet_network_invite(owner, 0, &code) == LEYNET_OK);
     pthread_t t;
     assert(pthread_create(&t, NULL, pair, NULL) == 0);
     char *id = NULL;
     assert(leynet_network_accept(owner, &id) == LEYNET_OK);
     LeyNetMessages *rx = NULL;
-    assert(leynet_messages_open(owner, id, "documents", false, &rx) == LEYNET_OK);
+    assert(open_channel(owner, id, &rx) == LEYNET_OK);
     uint32_t stream;
     uint8_t *data;
     size_t n;

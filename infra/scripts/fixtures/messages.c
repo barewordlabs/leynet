@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+static LeyNetStatus create(const uint8_t *key, const char *domain, const char *directory, LeyNetNetwork **out) {
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain, .directory = directory};
+    return leynet_network_create(&options, out);
+}
+
 struct client {
     LeyNetNetwork *network;
     char *code;
@@ -17,11 +22,11 @@ struct client {
 
 static LeyNetTransport *attach(LeyNetNetwork *network) {
     LeyNetTransport *carrier = NULL;
-    assert(leynet_transport(network, 2, &carrier) == LEYNET_OK);
-    assert(leynet_path(carrier, 0, 1344, 1, 0, false) == LEYNET_OK);
-    assert(leynet_path(carrier, 1, 1344, 100, 0, true) == LEYNET_OK);
-    assert(leynet_path(carrier, 2, 1344, 1, 0, false) != LEYNET_OK);
-    assert(leynet_ingest(carrier, 0, (const uint8_t *)"invalid", 7) == LEYNET_PACKET);
+    assert(leynet_transport_open(network, 2, &carrier) == LEYNET_OK);
+    assert(leynet_transport_path(carrier, 0, 1344, 1, 0, false) == LEYNET_OK);
+    assert(leynet_transport_path(carrier, 1, 1344, 100, 0, true) == LEYNET_OK);
+    assert(leynet_transport_path(carrier, 2, 1344, 1, 0, false) != LEYNET_OK);
+    assert(leynet_transport_ingest(carrier, 0, (const uint8_t *)"invalid", 7) == LEYNET_PACKET);
     return carrier;
 }
 
@@ -31,13 +36,13 @@ static unsigned forward(LeyNetTransport *from, LeyNetTransport *to, const char *
         char *peer = NULL;
         uint8_t *packet = NULL;
         size_t len = 0;
-        LeyNetStatus result = leynet_egress(from, link, &peer, &packet, &len);
+        LeyNetStatus result = leynet_transport_egress(from, link, &peer, &packet, &len);
         if (result == LEYNET_EMPTY) {
             assert(!peer && !packet && !len);
             continue;
         }
         assert(result == LEYNET_OK && !strcmp(expected, peer));
-        assert(leynet_ingest(to, link, packet, len) == LEYNET_OK);
+        assert(leynet_transport_ingest(to, link, packet, len) == LEYNET_OK);
         seen |= 1u << link;
         leynet_bytes_free(packet, len);
         leynet_string_free(peer);
@@ -45,10 +50,16 @@ static unsigned forward(LeyNetTransport *from, LeyNetTransport *to, const char *
     return seen;
 }
 
+static LeyNetStatus open_channel(struct client *peer, uint32_t stream, bool passive) {
+    LeyNetChannelOptions options = {.size = sizeof options, .peer = peer->id, .name = "documents",
+        .stream = stream, .passive = passive, .timeout_ms = 30000};
+    return leynet_messages_open(peer->network, &options, &peer->channel);
+}
+
 static void *join(void *arg) {
     struct client *peer = arg;
     assert(leynet_network_pair(peer->network, peer->code, &peer->id) == LEYNET_OK);
-    assert(leynet_messages_open(peer->network, peer->id, "documents", false, &peer->channel) == LEYNET_OK);
+    assert(open_channel(peer, 0, false) == LEYNET_OK);
     return NULL;
 }
 
@@ -65,7 +76,7 @@ static void *open_client(void *arg) {
 
 static void *independent(void *arg) {
     struct client *peer = arg;
-    assert(leynet_stream_open(peer->network, peer->id, "documents", 70000, &peer->channel) == LEYNET_OK);
+    assert(open_channel(peer, 70000, false) == LEYNET_OK);
     return NULL;
 }
 
@@ -75,7 +86,7 @@ static int exchange_file(int fd, const char *destination) {
     uint8_t key[32];
     memset(key, 84, sizeof key);
     assert(fd > 2);
-    assert(leynet_network_create(key, "com.example.interop", NULL, NULL, &owner.network) == LEYNET_OK);
+    assert(create(key, "com.example.interop", NULL, &owner.network) == LEYNET_OK);
     assert(leynet_network_invite(owner.network, 1, &owner.code) == LEYNET_OK);
     size_t size = strlen(owner.code);
     assert(write(fd, owner.code, size) == (ssize_t)size);
@@ -83,8 +94,14 @@ static int exchange_file(int fd, const char *destination) {
     leynet_code_free(owner.code);
     assert(leynet_network_accept(owner.network, &owner.id) == LEYNET_OK);
     LeyNetTransferReceipt received, returned;
-    assert(leynet_receive_file(owner.network, owner.id, "upload", destination, 1048576, &received) == LEYNET_OK);
-    assert(leynet_send_file(owner.network, owner.id, "return", destination, &returned) == LEYNET_OK);
+    LeyNetTransferOptions file = {.size = sizeof file, .peer = owner.id, .name = "upload", .path = destination,
+        .receive = true, .limit = 1048576};
+    assert(leynet_transfer_run(NULL, owner.network, &file, &received) == LEYNET_OK);
+    file.receive = false;
+    assert(leynet_transfer_run(NULL, owner.network, &file, &returned) == LEYNET_INVALID_ARGUMENT); // stray limit
+    file.name = "return";
+    file.limit = 0;
+    assert(leynet_transfer_run(NULL, owner.network, &file, &returned) == LEYNET_OK);
     assert(received.bytes == returned.bytes && received.bytes > 65536);
     assert(received.resumed_from == 0 && returned.resumed_from == 0);
     assert(!memcmp(received.sha256, returned.sha256, sizeof received.sha256));
@@ -97,7 +114,7 @@ static void independent_event_lag(void) {
     uint8_t key[32] = {87};
     LeyNetNetwork *net = NULL;
     LeyNetEvents *fast = NULL, *slow = NULL;
-    assert(leynet_network_create(key, "com.example.observers", NULL, NULL, &net) == LEYNET_OK);
+    assert(create(key, "com.example.observers", NULL, &net) == LEYNET_OK);
     assert(leynet_events_open(net, &fast) == LEYNET_OK);
     assert(leynet_events_open(net, &slow) == LEYNET_OK);
     char *event = NULL;
@@ -146,18 +163,27 @@ static bool reject_write(void *ctx, const uint8_t *data, size_t length) {
 static void check_adapters(void) {
     uint8_t key[32] = {21};
     struct profile_adapter store = {0, INT64_MAX};
-    LeyNetExtensions hooks = {&store, retain_store, release_store, read_store, reject_write, NULL};
+    LeyNetExtensions hooks = {.context = &store, .retain = retain_store, .release = release_store,
+        .load = read_store, .commit = reject_write};
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = "com.example.c",
+        .extensions = &hooks};
     LeyNetNetwork *net = NULL;
-    assert(leynet_network_create_extended(key, NULL, "com.example.c", NULL, NULL, NULL,
-        2, &hooks, &net) == LEYNET_CAPACITY);
+    assert(leynet_network_create(&options, &net) == LEYNET_CAPACITY);
     assert(!net && store.references == 0);
     store.length = 9;
-    assert(leynet_network_create_extended(key, NULL, "com.example.c", NULL, NULL, NULL,
-        2, &hooks, &net) == LEYNET_UNAVAILABLE);
+    assert(leynet_network_create(&options, &net) == LEYNET_UNAVAILABLE);
     assert(!net && store.references == 0);
     hooks.commit = NULL;
-    assert(leynet_network_create_extended(key, NULL, "com.example.c", NULL, NULL, NULL,
-        2, &hooks, &net) == LEYNET_INVALID_ARGUMENT);
+    assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
+    hooks.commit = reject_write;
+    hooks.load_directory = read_store; // needs commit_directory
+    assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
+    options.extensions = NULL;
+    options.size -= sizeof(void *); // a header this library does not know
+    assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
+    options.size = sizeof options;
+    options.secret32 = NULL;
+    assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
     assert(!net && store.references == 0);
 }
 
@@ -169,36 +195,39 @@ int main(int argc, char **argv) {
     uint8_t key[32] = {0};
     struct client owner = {0}, guest = {0};
     memset(key, 7, sizeof key);
-    assert(leynet_network_create_configured(key, "com.example.c", NULL, NULL,
-        "{\"app_namespace\":\"wrong\"}", &owner.network) == LEYNET_CONFIGURATION);
-    assert(leynet_network_create_configured(key, "com.example.c", NULL, NULL,
-        "{\"local_discovery\":false}", &owner.network) == LEYNET_OK);
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = "com.example.c",
+        .config_json = "{\"app_namespace\":\"wrong\"}"};
+    assert(leynet_network_create(&options, &owner.network) == LEYNET_CONFIGURATION);
+    options.config_json = "{\"local_discovery\":false}";
+    assert(leynet_network_create(&options, &owner.network) == LEYNET_OK);
+    LeyNetEvents *events = NULL;
+    assert(leynet_events_open(owner.network, &events) == LEYNET_OK);
     memset(key, 8, sizeof key);
-    assert(leynet_network_create(key, "com.example.c", NULL, NULL, &guest.network) == LEYNET_OK);
+    assert(create(key, "com.example.c", NULL, &guest.network) == LEYNET_OK);
     LeyNetTransport *left = attach(owner.network);
     LeyNetTransport *right = attach(guest.network);
     assert(leynet_network_invite(owner.network, 1, &guest.code) == LEYNET_OK);
     pthread_t other;
     assert(pthread_create(&other, NULL, join, &guest) == 0);
     assert(leynet_network_accept(owner.network, &owner.id) == LEYNET_OK);
-    assert(leynet_messages_connect(owner.network, owner.id, "documents", LEYNET_ORDERED, LEYNET_NORMAL, 0, true, 30000, &owner.channel) == LEYNET_OK);
+    assert(open_channel(&owner, 0, true) == LEYNET_OK);
     char *event = NULL;
-    assert(leynet_network_event(owner.network, 1000, &event) == LEYNET_OK);
+    assert(leynet_events_next(events, 1000, &event) == LEYNET_OK);
     assert(strstr(event, "paired") && strstr(event, owner.id));
     leynet_string_free(event);
-    assert(leynet_messages_send_with_timeout(owner.channel, NULL, 0, 0) == LEYNET_EXPIRED);
+    leynet_events_free(events);
     assert(pthread_join(other, NULL) == 0);
     leynet_code_free(guest.code);
     char *jobs = NULL;
-    assert(leynet_unresolved(owner.network, &jobs) == LEYNET_OK && !strcmp(jobs, "[]"));
+    assert(leynet_network_unresolved(owner.network, &jobs) == LEYNET_OK && !strcmp(jobs, "[]"));
     leynet_string_free(jobs);
-    assert(leynet_rate_limit(owner.network, 1) == LEYNET_CONFIGURATION);
-    assert(leynet_bind_device(owner.network, "editor", owner.id, true) == LEYNET_OK);
+    assert(leynet_network_rate_limit(owner.network, 1) == LEYNET_CONFIGURATION);
+    assert(leynet_network_bind_device(owner.network, "editor", owner.id, true) == LEYNET_OK);
     char *devices = NULL;
-    assert(leynet_devices(owner.network, "editor", &devices) == LEYNET_OK);
+    assert(leynet_network_devices(owner.network, "editor", &devices) == LEYNET_OK);
     assert(strstr(devices, owner.id));
     leynet_string_free(devices);
-    assert(leynet_interests(owner.network, "") == LEYNET_OK);
+    assert(leynet_network_interests(owner.network, "") == LEYNET_OK);
     unsigned seen = 0;
     for (int attempt = 0; attempt < 800 && seen != 15; ++attempt) {
         seen |= forward(left, right, owner.id);
@@ -215,14 +244,25 @@ int main(int argc, char **argv) {
     size_t len;
     uint8_t *received;
     assert(leynet_messages_receive(owner.channel, 5, &stream, &received, &len) == LEYNET_TIMEOUT);
-    assert(leynet_messages_send(guest.channel, 11, data, sizeof data) == LEYNET_OK);
+    assert(leynet_messages_send(guest.channel, 11, data, sizeof data, 0) == LEYNET_OK);
     assert(leynet_messages_receive(owner.channel, 5000, &stream, &received, &len) == LEYNET_OK);
     assert(stream == 11 && len == sizeof data && !memcmp(received, data, len));
     leynet_bytes_free(received, len);
-    assert(leynet_messages_send(owner.channel, 1, NULL, 0) == LEYNET_OK);
+    assert(leynet_messages_send(owner.channel, 1, NULL, 0, 5000) == LEYNET_OK);
     assert(leynet_messages_receive(guest.channel, 5000, &stream, &received, &len) == LEYNET_OK);
     assert(stream == 1 && len == 0 && received == NULL);
     leynet_bytes_free(received, len);
+    // Queue ahead of the reader, then confirm everything at once.
+    for (uint32_t n = 0; n < 8; ++n)
+        assert(leynet_messages_queue(guest.channel, 1, (uint8_t *)&n, sizeof n) == LEYNET_OK);
+    assert(leynet_messages_queue(guest.channel, 0, data, 1) == LEYNET_PACKET);
+    for (uint32_t n = 0; n < 8; ++n) {
+        assert(leynet_messages_receive(owner.channel, 5000, &stream, &received, &len) == LEYNET_OK);
+        assert(len == sizeof n && !memcmp(received, &n, len));
+        leynet_bytes_free(received, len);
+    }
+    assert(leynet_messages_flush(guest.channel, 5000) == LEYNET_OK);
+    assert(leynet_messages_flush(guest.channel, 0) == LEYNET_OK);
     assert(leynet_network_set_member(owner.network, owner.id, "Editor", 1) == LEYNET_OK);
     char *snapshot;
     assert(leynet_network_snapshot(owner.network, &snapshot) == LEYNET_OK);
@@ -231,9 +271,9 @@ int main(int argc, char **argv) {
     leynet_messages_free(owner.channel);
     leynet_messages_free(guest.channel);
     assert(pthread_create(&other, NULL, independent, &guest) == 0);
-    assert(leynet_stream_open(owner.network, owner.id, "documents", 70000, &owner.channel) == LEYNET_OK);
+    assert(open_channel(&owner, 70000, false) == LEYNET_OK);
     assert(pthread_join(other, NULL) == 0);
-    assert(leynet_messages_send(owner.channel, 1, data, 1031) == LEYNET_OK);
+    assert(leynet_messages_send(owner.channel, 1, data, 1031, 0) == LEYNET_OK);
     assert(leynet_messages_receive(guest.channel, 5000, &stream, &received, &len) == LEYNET_OK);
     assert(len == 1031 && !memcmp(received, data, len));
     leynet_bytes_free(received, len);
