@@ -22,7 +22,7 @@ raft = ["dep:raft", "dep:prost", "dep:slog", "dep:snow"]
 
 [dependencies]
 sac = { git = "https://github.com/barewordlabs/sac", rev = "fe3630fde433c91c95d6a37bbfaf8c8f03ceea3a", default-features = false, features = ["native"] }
-raft = { version = "0.7", default-features = false, features = ["prost-codec"], optional = true }
+raft = { package = "hydra-raft", version = "=0.7.0-hydra.1", default-features = false, features = ["prost-codec"], optional = true }
 prost = { version = "0.11", optional = true }
 slog = { version = "2", optional = true }
 snow = { workspace = true, optional = true }
@@ -55,3 +55,6 @@ path = "src/bin/leynet-meet.rs"
 [[bin]]
 name = "leynetd"
 path = "src/bin/leynetd/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }

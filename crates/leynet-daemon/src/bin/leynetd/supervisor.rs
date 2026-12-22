@@ -62,6 +62,8 @@ fn prepare(cfg: &Config, state: &State) -> Result<Prepared> {
 
 pub async fn check(cfg: &Config) -> Result<()> {
     cfg.socket()?;
+    #[cfg(windows)]
+    let _directory = crate::windows::directory(&cfg.run_dir)?;
     let db = Store::connect(cfg).await?;
     prepare(cfg, &db.load().await?)?;
     Ok(())

@@ -17,6 +17,7 @@ Paths below are relative to `infra/` in a checkout. In a release archive the
 files are at the archive root. Use the included service definition and owner
 template for that platform. Run the commands with the corresponding service
 account and permissions. Install `leynetd` at `/usr/local/libexec/leynetd`.
+Keep `LICENSE` and `THIRD_PARTY_NOTICES.txt` with distributed binaries.
 
 ### Choose one storage backend
 
@@ -56,7 +57,7 @@ reconnecting clients. Do not use shared network filesystems for election.
 ### Embedded Raft (optional, experimental)
 
 Build with `cargo build --locked -p leynet-daemon --bin leynetd --features raft`.
-Install the protobuf compiler (`protoc`) on the build host. Add this top-level
+The build bundles `protoc`. Add this top-level
 field to each standalone template, using your own private TCP addresses.
 
 ```json
@@ -151,6 +152,31 @@ python3 -c 'import os, secrets; os.umask(0o077); open("wrapping.key", "xb").writ
 Set `app_namespace`, `invite_purpose`, `address_plan` and `port_plan` in
 the owner service block as needed. Replace the example meeting hostname.
 Initialize each cluster and role once. Standbys use the existing state.
+
+### Windows control directory
+
+Create a dedicated local `run_dir` under a trusted parent for each service.
+It must be separate from the persistent state directory. Only the service
+account, Local System and built-in Administrators may own it or receive
+access. Use simple allow entries inherited by files and subdirectories.
+The daemon checks the directory and the opened endpoint file, and rejects
+reparse points, missing ACLs and broader grants.
+
+For example, run these PowerShell commands as the service account with a
+new directory under a pre-provisioned private parent. Set the same absolute
+path as `run_dir` in the config.
+
+```powershell
+$dir = New-Item -ItemType Directory -Path 'C:\LeyNet\owner\run'
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls.exe $dir.FullName /inheritance:r /grant:r "*${sid}:(OI)(CI)F"
+if ($LASTEXITCODE -ne 0) { throw 'Could not restrict the control directory' }
+```
+
+Run `check` offline before `serve`. A running service owns `control.json`
+and Windows removes it when the handle closes. When upgrading an older
+installation, move any stale `control.json` out of the directory while the
+service is stopped. Treat it as confidential.
 
 ### Linux with systemd
 

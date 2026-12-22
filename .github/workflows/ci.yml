@@ -39,12 +39,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Raft build prerequisite
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
       - name: Ensure PostgreSQL server tools are available
         run: |
           if ! command -v pg_config >/dev/null || ! test -x "$(pg_config --bindir)/initdb"; then
+            sudo apt-get update
             sudo apt-get install -y postgresql libpq-dev
           fi
 
@@ -83,15 +81,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install protobuf compiler on macOS
-        if: runner.os == 'macOS'
-        run: command -v protoc || brew install protobuf
-
-      - name: Install protobuf compiler on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) { choco install protoc -y }
-
       - name: Check workspace (all features, all targets)
         run: cargo check --workspace --all-features --all-targets --locked
 
@@ -126,9 +115,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install Raft build prerequisite
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
       - name: Package and verify registry crates
         run: cargo package --workspace --exclude leynet-daemon --locked
 
@@ -136,4 +122,5 @@ jobs:
         run: |
           cargo build --release -p leynet-daemon --all-features --bins --locked --target x86_64-unknown-linux-gnu
           archive=$(./infra/scripts/package.sh x86_64-unknown-linux-gnu)
+          python3 infra/scripts/notices.py x86_64-unknown-linux-gnu "$archive"
           (cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256")

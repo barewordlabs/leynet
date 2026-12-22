@@ -25,6 +25,8 @@ use crate::config::Config;
 #[cfg(unix)]
 use crate::config::ReloadableCertResolver;
 use crate::{Command, Failure, Result};
+#[cfg(not(unix))]
+use zeroize::Zeroizing;
 
 pub type Job = (Command, oneshot::Sender<Result<Value>>);
 
@@ -283,28 +285,49 @@ async fn handle(mut stream: UnixStream, status: &Monitor) -> Result<()> {
 
 #[cfg(not(unix))]
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ControlEndpoint {
+#[serde(deny_unknown_fields)]
+struct ControlEndpoint<'a> {
     addr: std::net::SocketAddr,
-    token: String,
+    token: &'a str,
 }
 
 #[cfg(not(unix))]
 #[derive(serde::Serialize, serde::Deserialize)]
-struct AuthenticatedCommand {
-    token: String,
+#[serde(deny_unknown_fields)]
+struct AuthenticatedCommand<'a> {
+    token: &'a str,
     command: Command,
+}
+
+// Serialize into a fixed allocation. Growing a Vec containing a credential
+// could leave the old allocation behind without wiping it.
+#[cfg(not(unix))]
+fn protected_json(value: &impl serde::Serialize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut data = Zeroizing::new(vec![0; 4352]);
+    let mut writer = io::Cursor::new(data.as_mut_slice());
+    serde_json::to_writer(&mut writer, value).map_err(|_| Failure::Config)?;
+    let len = writer.position() as usize;
+    data.truncate(len);
+    Ok(data)
 }
 
 #[cfg(not(unix))]
 async fn handle_tcp(mut stream: TcpStream, expected_token: &str, status: &Monitor) -> Result<()> {
-    let mut bytes = Vec::new();
-    (&mut stream).take(4353).read_to_end(&mut bytes).await?;
-    if bytes.len() > 4352 {
-        return Err(Failure::Config);
+    let mut bytes = Zeroizing::new(vec![0; 4353]);
+    let mut used = 0;
+    loop {
+        let n = stream.read(&mut bytes[used..]).await?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+        if used == bytes.len() {
+            return Err(Failure::Config);
+        }
     }
     let envelope: AuthenticatedCommand =
-        serde_json::from_slice(&bytes).map_err(|_| Failure::Config)?;
-    if envelope.token.as_bytes().len() != expected_token.len()
+        serde_json::from_slice(&bytes[..used]).map_err(|_| Failure::Config)?;
+    if envelope.token.len() != expected_token.len()
         || envelope
             .token
             .as_bytes()
@@ -367,6 +390,8 @@ pub async fn run(cfg: Arc<Config>, monitor: Arc<Monitor>) -> Result<()> {
 
 #[cfg(not(unix))]
 pub async fn run(cfg: Arc<Config>, monitor: Arc<Monitor>) -> Result<()> {
+    #[cfg(windows)]
+    let _directory = crate::windows::directory(&cfg.run_dir)?;
     let control_path = cfg.socket()?;
     let lock_path = cfg.run_dir.join(".lock");
     let _lock = fs::OpenOptions::new()
@@ -375,17 +400,20 @@ pub async fn run(cfg: Arc<Config>, monitor: Arc<Monitor>) -> Result<()> {
         .open(&lock_path)?;
     _lock.try_lock().map_err(|_| Failure::Busy)?;
     let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let mut raw_token = [0u8; 32];
-    getrandom::fill(&mut raw_token).map_err(|_| Failure::Config)?;
-    let token = Arc::new(hex::encode(raw_token));
+    let token = {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        getrandom::fill(raw.as_mut_slice()).map_err(|_| Failure::Config)?;
+        Arc::new(Zeroizing::new(hex::encode(raw.as_slice())))
+    };
     let endpoint = ControlEndpoint {
         addr: control.local_addr()?,
-        token: (*token).clone(),
+        token: token.as_str(),
     };
-    fs::write(
-        &control_path,
-        serde_json::to_vec(&endpoint).map_err(|_| Failure::Config)?,
-    )?;
+    #[cfg(windows)]
+    let _endpoint_file =
+        crate::windows::publish(&control_path, protected_json(&endpoint)?.as_slice())?;
+    #[cfg(not(windows))]
+    fs::write(&control_path, protected_json(&endpoint)?.as_slice())?;
     let health = TcpListener::bind(cfg.health).await?;
     let http_slots = Arc::new(Semaphore::new(32));
     let ctl_slots = Arc::new(Semaphore::new(8));
@@ -422,7 +450,7 @@ pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
         .write_all(&serde_json::to_vec(&cmd).map_err(|_| Failure::Config)?)
         .await?;
     stream.shutdown().await?;
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65536));
     timeout(
         Duration::from_secs(31),
         stream.take(65536).read_to_end(&mut bytes),
@@ -441,9 +469,17 @@ pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
 
 #[cfg(not(unix))]
 pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
+    #[cfg(windows)]
+    let _directory = crate::windows::directory(&cfg.run_dir)?;
+    #[cfg(windows)]
+    let raw = crate::windows::read(&cfg.socket()?)?;
+    #[cfg(not(windows))]
     let raw = crate::config::private_file(&cfg.socket()?, 4096)?;
     let endpoint: ControlEndpoint = serde_json::from_slice(&raw).map_err(|_| Failure::Config)?;
-    if !endpoint.addr.ip().is_loopback() {
+    if !endpoint.addr.ip().is_loopback()
+        || endpoint.token.len() != 64
+        || !endpoint.token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(Failure::Permissions);
     }
     let mut stream = TcpStream::connect(endpoint.addr).await?;
@@ -452,10 +488,10 @@ pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
         command: cmd,
     };
     stream
-        .write_all(&serde_json::to_vec(&envelope).map_err(|_| Failure::Config)?)
+        .write_all(protected_json(&envelope)?.as_slice())
         .await?;
     stream.shutdown().await?;
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65536));
     timeout(
         Duration::from_secs(31),
         stream.take(65536).read_to_end(&mut bytes),

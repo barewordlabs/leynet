@@ -27,13 +27,19 @@ fi
 
 echo "==> 4. leynet-daemon and leynet-ffi must never pull tun"
 daemon_tree=$(cargo tree --locked -p leynet-daemon --prefix none)
-if printf '%s\n' "$daemon_tree" | grep -E '^(raft|tokio-postgres|tokio-postgres-rustls) '; then
+if printf '%s\n' "$daemon_tree" | grep -E '^(raft|hydra-raft|tokio-postgres|tokio-postgres-rustls) '; then
     echo "FAIL: HA dependency in standalone build" >&2
     exit 1
 fi
 daemon_tree=$(cargo tree --locked -p leynet-daemon --all-features --prefix none)
 if printf '%s\n' "$daemon_tree" | grep -E '^tun '; then
     echo "FAIL: tun crate leaked into leynet-daemon" >&2
+    exit 1
+fi
+# The Prost-only Raft graph must not bring back the legacy parser or fxhash.
+all_platforms=$(cargo tree --locked -p leynet-daemon --all-features --target all --prefix none)
+if grep -Eq '^(protobuf|fxhash) ' <<< "$all_platforms"; then
+    echo "FAIL: legacy Raft dependency in the daemon graph" >&2
     exit 1
 fi
 ffi_tree=$(cargo tree --locked -p leynet-ffi --all-features --prefix none)

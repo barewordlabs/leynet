@@ -34,8 +34,9 @@ test -x "$binaries/leynet-meet"
 out="${LEYNET_DIST_DIR:-$root/dist}"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/leynet-stage.XXXXXXXX")
-trap 'rm -f "$stage/archive"; rmdir "$stage"' EXIT
+trap 'rm -f "$stage/archive" "$stage/THIRD_PARTY_NOTICES.txt"; rmdir "$stage"' EXIT
 archive="$stage/archive"
+python3 "$root/infra/scripts/notices.py" "$target" > "$stage/THIRD_PARTY_NOTICES.txt"
 set --
 if [[ $(uname -s) == Darwin ]]; then
     set -- --no-xattrs --no-mac-metadata
@@ -48,6 +49,7 @@ COPYFILE_DISABLE=1 tar "$@" -czf "$archive" \
     -C "$root/infra/postgres" schema.sql access.sql \
     -C "$root/infra/monitoring" alerts.yml probe.py \
     -C "$root/infra" README.md \
+    -C "$stage" THIRD_PARTY_NOTICES.txt \
     -C "$root" LICENSE
 output="$out/leynet-$target.${stage##*.}.tar.gz"
 mv -n "$archive" "$output"

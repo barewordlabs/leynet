@@ -9,6 +9,8 @@ mod owner;
 mod postgres_tests;
 mod store;
 mod supervisor;
+#[cfg(windows)]
+mod windows;
 
 use std::path::PathBuf;
 use std::sync::Arc;

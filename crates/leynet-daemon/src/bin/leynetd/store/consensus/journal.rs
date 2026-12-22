@@ -173,3 +173,40 @@ impl Disk {
         self.publish(state)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_previous_prost_journal_and_voter_encoding() -> Result<()> {
+        // The previous schema encoded repeated voter IDs as packed varints.
+        // Both forms must remain readable during snapshot catch-up.
+        let packed = ConfState::decode(&[0x0a, 3, 1, 2, 3][..]).map_err(|_| Failure::Consensus)?;
+        assert_eq!(packed, voters(3));
+        assert_eq!(
+            ConfState::decode(packed.encode_to_vec().as_slice()).unwrap(),
+            packed
+        );
+
+        let log = Journal {
+            seed: [1; 16],
+            peers: (1..=3)
+                .map(|i| SocketAddr::from(([127, 0, 0, 1], i)))
+                .collect(),
+            id: 1,
+            term: 3,
+            vote: 1,
+            commit: 1,
+            applied_term: 2,
+            // EntryNormal, term 3, index 2, one data byte.
+            tail: vec!["10031802220161".into()],
+        };
+        let restored = log.restore()?;
+        assert_eq!(restored.term(1)?, 2);
+        let tail = entries(&restored, 2, 3)?;
+        assert_eq!(tail[0].term, 3);
+        assert_eq!(hex::encode(tail[0].encode_to_vec()), log.tail[0]);
+        Ok(())
+    }
+}

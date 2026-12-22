@@ -618,7 +618,9 @@ after replacing durable voter files.
 
 - Admin commands travel over a mode-`0600` Unix domain socket in the service
   account's `0700` `run_dir` on Unix, or a token-authenticated loopback endpoint
-  on Windows.
+  on Windows. The Windows service generates a fresh 32-byte token on startup,
+  stores the endpoint in a private delete-on-close file and checks both the
+  directory and endpoint ACLs. Control clients use the same account.
 - Loopback HTTP `/livez`, `/readyz`, and `/metrics` expose operational health
   and counters only — never join codes, room labels, addresses, peer
   identities, or application payloads.

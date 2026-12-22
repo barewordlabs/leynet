@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+#[cfg(windows)]
+#[path = "support/windows.rs"]
+mod windows;
+
 struct Replica {
     config: PathBuf,
     health: SocketAddr,
@@ -85,7 +89,11 @@ fn private(path: &Path) {
         )
         .unwrap();
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if path.is_dir() {
+        windows::private(path);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
 }
 
@@ -137,6 +145,8 @@ fn cluster(n: usize) {
     let first = wait_for(&mut nodes, 1).unwrap();
     assert!(nodes[first].command("status").status().unwrap().success());
     nodes[first].stop();
+    #[cfg(windows)]
+    assert!(!nodes[first].config.with_file_name("control.json").exists());
     if n == 1 {
         nodes[0].start();
         wait_for(&mut nodes, 1);
@@ -161,4 +171,29 @@ fn standalone_relay_survives_abrupt_restart() {
 #[test]
 fn raft_relays_fail_over_and_withdraw_readiness_without_quorum() {
     cluster(3);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_check_rejects_a_shared_run_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    private(temp.path());
+    let config = temp.path().join("relay.json");
+    let node = Replica {
+        config,
+        health: "127.0.0.1:9402".parse().unwrap(),
+        child: None,
+    };
+    fs::write(
+        &node.config,
+        json!({"cluster":"relay","health":node.health,
+            "run_dir":temp.path(),"service":{"role":"relay","listen":"127.0.0.1:9403"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(node.command("init").status().unwrap().success());
+    assert!(node.command("check").status().unwrap().success());
+    windows::public_read(temp.path());
+    assert!(!node.command("check").status().unwrap().success());
 }

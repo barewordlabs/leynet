@@ -13,7 +13,7 @@ Operational binaries for [LeyNet v1](https://github.com/barewordlabs/leynet):
 Default builds use an exclusive local SAC live store. The optional `postgres`
 feature accepts the existing `database` configuration. The optional `raft`
 feature adds fixed-membership consensus, authenticated voter connections and
-a durable SAC journal per voter. It requires `protoc` at build time.
+a durable SAC journal per voter. The Prost-only Raft dependency bundles `protoc`.
 Both features can be built together. Only one backend runs per service.
 
 ```sh

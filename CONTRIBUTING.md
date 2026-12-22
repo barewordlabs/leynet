@@ -18,8 +18,8 @@ specification and tests in the same pull request so code and specs never drift.
 - **Rust `1.97+`** (pinned via [`rust-toolchain.toml`](rust-toolchain.toml) with
   `rustfmt` and `clippy`)
 - **Node.js `22+`** (for `infra/cloudflare` switch parity tests)
-- **Python `3.10+`** (for `infra/monitoring/probe.py` checks)
-- **Protocol Buffers compiler** (`protoc` on PATH) for the `raft` feature and full gate
+- **Python `3.10+`** for monitoring checks and release notices
+- **C++ compiler and Make** for the bundled Raft build tools on Unix
 - **PostgreSQL server tools** for the full Unix gate (`initdb`, `pg_ctl`,
   `psql` and either `pg_config` on PATH or `PG_BINDIR` set to their directory)
 - **Optional:** `promtool` (to validate `infra/monitoring/alerts.test.yml`)
@@ -92,3 +92,19 @@ be licensed under the [MIT License](LICENSE).
 - For bugs and feature requests, use the GitHub issue templates.
 - For security vulnerabilities, follow the private reporting instructions in
   [`SECURITY.md`](SECURITY.md).
+
+
+## Release dependencies
+
+The experimental Raft backend pins the Prost-only `hydra-raft` fork of
+raft-rs. Keep the legacy `protobuf` and `fxhash` crates out of the dependency
+graph. Run `cargo audit` on the locked graph when updating it. Test journal
+recovery and snapshot compatibility before changing codecs.
+
+For Linux and macOS releases, build both daemon binaries with all features
+and run `infra/scripts/package.sh <target>` in the same checkout. The script
+collects license texts from Cargo's locked runtime dependencies for that
+target. The two objc2 framework packages omit their shared license files,
+so we select their Apache-2.0 option and provide the text in
+`infra/licenses/Apache-2.0.txt`. Missing notices stop packaging. Check an
+archive with `python3 infra/scripts/notices.py <target> <archive>`.

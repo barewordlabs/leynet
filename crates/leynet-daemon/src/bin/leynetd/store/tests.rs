@@ -21,7 +21,11 @@ fn private(dir: &Path) {
         )
         .unwrap();
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if dir.is_dir() {
+        crate::windows::tests::private(dir);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = dir;
 }
 
