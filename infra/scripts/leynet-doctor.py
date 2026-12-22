@@ -13,11 +13,16 @@ PEERS = {
     "awaiting_directory": "Restore owner connectivity and refresh the directory lease.",
     "online": "",
 }
+DIRECTORIES = {
+    "current": "",
+    "offline": "The owner is away. Members stay connected until the remaining time runs out.",
+    "missing": "Restore the owner. Other members are unreachable until it returns.",
+}
 CHANNELS = {
     "opening": "Check the authorized peer, channel name and delivery mode on both ends.",
     "ready": "",
     "reconnecting": "Wait for a fresh path and verify roster membership.",
-    "denied": "Check roster access, the application policy and negotiated revision.",
+    "denied": "Check roster access, and the application policy on both ends.",
     "unavailable": "Check peer reachability and inspect retry and queue counters.",
     "closed": "Open a fresh channel if the application still needs it.",
     "delivery_uncertain": "Check the remote receipt before retrying any mutation.",
@@ -86,6 +91,13 @@ def diagnose(view, selected=None, channel=None):
         if not isinstance(running, bool) or not isinstance(peers, list) or len(peers) > 256 * 254 - 1:
             raise ValueError
         summary = {"running": running, "peers": len(peers), "relayed": 0, "dropped": count(view["dropped"])}
+        if view.get("directory") is not None:
+            state = view["directory"]["state"]
+            if DIRECTORIES[state]:
+                actions.append(DIRECTORIES[state])
+            summary["directory"] = state
+            if state == "offline":
+                summary["remaining_seconds"] = count(view["directory"]["remaining_seconds"])
         if not running:
             actions.append("Start or resume this host before opening a channel.")
         if selected is not None and not 1 <= selected <= len(peers):
@@ -113,7 +125,7 @@ def diagnose(view, selected=None, channel=None):
         state = view["state"]
         advice = CHANNELS[state]
         summary = {field: count(view[field]) for field in (
-            "channel_revision", "waiting_writes", "unread_messages", "retransmitted_frames",
+            "waiting_writes", "unread_messages", "retransmitted_frames",
             "backpressure", "reconnects", "sent", "received", "dropped",
         )}
         summary["state"] = state
@@ -128,10 +140,6 @@ def diagnose(view, selected=None, channel=None):
             actions.append("Drain the receive queue concurrently with sends.")
         if summary["waiting_writes"] >= capacity:
             actions.append("Bound concurrent writes and check the remote reader.")
-        if summary["channel_revision"] in (1, 2):
-            actions.append("Use revision 3 or newer on both peers for datagrams or streaming RPC.")
-        if summary["channel_revision"] == 3:
-            actions.append("Use revision 4 for independent flow control on concurrent calls.")
     return {"summary": summary, "actions": list(dict.fromkeys(actions))}
 
 

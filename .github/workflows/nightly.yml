@@ -1,0 +1,68 @@
+name: Nightly
+
+# Checks that need hours: long fuzzing with a kept corpus, and a sustained
+# load that would show leaks, stalls or slow drift.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decoders, mesh, channel, saved]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-21
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - uses: actions/cache@v5
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+
+      - name: Fuzz for two hours
+        run: cargo +nightly-2026-09-21 fuzz run --fuzz-dir fuzz ${{ matrix.target == 'mesh' && '-s none' || '' }} ${{ matrix.target }} -- -max_total_time=7200 -max_len=8192
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+
+  soak:
+    name: Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Sustain bulk and interactive traffic for five hours
+        run: |
+          cargo build --locked --release -p leynet-host --features psk-gateway,simulation --examples
+          python3 infra/scripts/check-qualification.py --seconds 18000 --min-mib 1 --p99-ms 1500 --bin-dir target/release/examples

@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "THIRD_PARTY_NOTICES.txt"
+BILL = "sbom.cdx.json"
 PREFIXES = ("license", "copying", "notice", "copyright", "unlicense")
 
 
@@ -73,6 +75,23 @@ def collect(packages):
     for text, labels in texts.items():
         sections.append("\n".join(labels) + "\n\n" + text)
     return ("\n\n".join(sections) + "\n").encode()
+
+
+def bill(packages, crate, version):
+    """A CycloneDX list of the same packages, for vulnerability scanners."""
+    components = []
+    for package in packages:
+        entry = {"type": "library", "name": package["name"], "version": package["version"],
+                 "purl": f"pkg:cargo/{package['name']}@{package['version']}"}
+        if package["source"] and package["source"].startswith("git+"):
+            entry["purl"] += f"?vcs_url={quote(package['source'].partition('?')[0] + '@' + package['source'].rpartition('#')[2], safe='')}"
+        if package["license"]:
+            entry["licenses"] = [{"expression": package["license"].replace("/", " OR ")}]
+        components.append(entry)
+    document = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+                "metadata": {"component": {"type": "application", "name": crate, "version": version}},
+                "components": components}
+    return (json.dumps(document, indent=1) + "\n").encode()
 
 
 def main():

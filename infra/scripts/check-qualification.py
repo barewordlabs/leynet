@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def check_report(report, duration, minimum, maximum):
     n = report["samples"]
-    if (type(n) is not int or n < 1 or report["revision"] != 4 or report["messages"] != 4 * n
+    if (type(n) is not int or n < 1 or report["messages"] != 4 * n
             or report["verified_bytes"] != 65536 * 4 * n or not duration <= report["seconds"] <= duration + 45):
         raise ValueError("invalid delivery accounting")
     rate = report["verified_bytes"] / report["seconds"] / 1048576

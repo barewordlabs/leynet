@@ -569,3 +569,41 @@ pub async fn client(cfg: &Config, cmd: Command) -> Result<()> {
     stream.shutdown().await?;
     print(reply(stream).await?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leynet_core::mesh::{Access, DirectCheck, LIMIT, Status};
+
+    #[tokio::test]
+    async fn the_status_of_a_full_roster_fits_one_reply() -> Result<()> {
+        let member = Status {
+            id: "00112233445566ff".into(),
+            name: "x".repeat(64),
+            address: "10.244.255.254".into(),
+            ipv6: "fd4c:4559:0001:0000:0011:2233:4455:66ff".into(),
+            mac: "02:11:22:33:44:55".into(),
+            endpoint: Some(([255, 255, 255, 255], 65535).into()),
+            via: Some("00112233445566ff".into()),
+            meet: None,
+            online: true,
+            state: Default::default(),
+            gateway: false,
+            path_revision: u64::MAX,
+            service_grant: false,
+            automatic: false,
+            relayed: true,
+            direct_check: Some(DirectCheck::Local),
+            access: Access::Services,
+            latency_ms: Some(60_000),
+            negotiated: None,
+        };
+        let status = json!({"ready": true, "members": vec![member; LIMIT]});
+        let bytes = serde_json::to_vec(&status).map_err(|_| Failure::Config)?;
+        let received = reply(bytes.as_slice()).await?;
+        assert_eq!(received["members"].as_array().map(Vec::len), Some(LIMIT));
+        let endless = tokio::io::repeat(b' ');
+        assert!(matches!(reply(endless).await, Err(Failure::Full)));
+        Ok(())
+    }
+}

@@ -1,7 +1,10 @@
-//! C99/C11 ABI over [`leynet_host::Host`].
+//! C ABI for LeyNet, with Swift and Kotlin clients built on it.
 //!
-//! Designed for Swift (macOS/iOS `NEPacketTunnelProvider`), Kotlin/JNI
-//! (Android `VpnService`), C/C++, and other native host runtimes.
+//! `leynet_network_*` and the handles opened from it are the application
+//! layer, [`leynet_host::LeyNet`]. Start there. `leynet_host_*` is the packet
+//! layer, [`leynet_host::Host`], for VPN extensions such as
+//! `NEPacketTunnelProvider` and `VpnService`. `include/leynet.h` documents
+//! every call, its ownership rules and its limits.
 
 mod application;
 mod hardware;

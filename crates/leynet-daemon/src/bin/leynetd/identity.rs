@@ -242,6 +242,66 @@ pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leynet_core::identity::format_contact_card;
+    use leynet_core::mesh::{Access, Contact, LIMIT};
+
+    /// The owner's profile after approving this many members.
+    fn enroll(owner: &mut Owner, members: usize) -> Result<()> {
+        let roster: Vec<_> = (0..members)
+            .map(|n| Contact {
+                name: format!("Workspace {n:04x}"),
+                card: format_contact_card(&Sha256::digest(n.to_be_bytes()).into()),
+                endpoint: None,
+                access: Access::Services,
+                via: None,
+                meet: None,
+                automatic: false,
+            })
+            .collect();
+        let json = |e| Failure::Parse(e);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&owner.profiles.encode()?).map_err(json)?;
+        value["networks"][0]["peers"] = serde_json::to_value(roster).map_err(json)?;
+        owner.profiles = Profiles::decode(&serde_json::to_vec(&value).map_err(json)?)?;
+        assert_eq!(owner.profiles.peers().len(), members);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_network_survives_a_restart() -> Result<()> {
+        let mut vault = Vault {
+            key: Zeroizing::new([19; 32]),
+            cluster: "full".into(),
+            capacity: leynet_host::RESIDENT_BYTES,
+        };
+        let mut owner = Owner {
+            topic: None,
+            key: Identity::generate()?.storage_key(),
+            profiles: Profiles::resident("Workspace".into(), "meet.example.com".into())?,
+            moved: [0; 32],
+        };
+        enroll(&mut owner, LIMIT)?;
+        let state = State {
+            enabled: true,
+            epoch: 1,
+            revision: 2,
+            sealed: vault.seal(2, &owner, &owner.profiles)?,
+        };
+        let restored = vault.unseal(&state)?.profiles;
+        assert_eq!(restored.peers().len(), LIMIT);
+        assert!(restored.peers() == owner.profiles.peers());
+        // Raft copies the vault in one message. The documentation promises
+        // this many members, and more must fail before anything is stored.
+        vault.capacity = leynet_host::STORE_BYTES;
+        enroll(&mut owner, 1300)?;
+        assert!(vault.seal(2, &owner, &owner.profiles).is_ok());
+        enroll(&mut owner, LIMIT)?;
+        assert!(matches!(
+            vault.seal(2, &owner, &owner.profiles),
+            Err(Failure::Full)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn encrypted_state_binds_the_cluster_revision_and_key() -> Result<()> {

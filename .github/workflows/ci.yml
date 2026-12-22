@@ -23,8 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -62,8 +60,10 @@ jobs:
       - name: Run full boundary, purity, feature matrix, and test gate
         run: ./infra/scripts/check-boundaries.sh
 
-      - name: Exercise rolling Raft and wire compatibility against the v1 baseline
-        run: python3 infra/scripts/check-compatibility.py --pkcs11
+      - name: Verify C clients, a hardware key and a rolling relay restart
+        run: |
+          python3 infra/scripts/check-consumers.py --pkcs11
+          python3 infra/scripts/check-rollout.py
 
       - name: Verify Kotlin JVM against the current C library
         run: python3 infra/scripts/check-kotlin.py
@@ -121,11 +121,9 @@ jobs:
       - name: Check synthetic probe syntax
         run: python -B -m py_compile infra/monitoring/probe.py
 
-      - name: Verify Swift and C consumers across releases
+      - name: Verify Swift and C clients
         if: runner.os == 'macOS'
-        run: |
-          git fetch --no-tags --depth=1 origin 751db8b29ca7f6d15f34a0a645fec134d5c54cb7
-          python3 infra/scripts/check-compatibility.py --consumers-only
+        run: python3 infra/scripts/check-consumers.py
 
       - name: Verify iOS package across client restarts in Simulator
         if: runner.os == 'macOS'
@@ -133,14 +131,51 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           python3 infra/scripts/package-ios.py "$RUNNER_TEMP/LeyNet-iOS"
 
-      - name: Verify macOS release architecture and checksum
-        if: runner.os == 'macOS'
-        run: |
-          cargo build --release -p leynet-daemon --all-features --bins --locked
-          ./infra/scripts/check-macos-package.sh
+  packages:
+    name: Packages (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
 
-  packaging:
-    name: Crate & Release Packaging Check
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the static C library
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
+
+      - name: Package and verify
+        run: |
+          archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind tools)
+          python infra/scripts/check-package.py "$archive"
+
+      - name: Connect two devices behind separate routers
+        if: endsWith(matrix.target, '-musl')
+        run: python infra/scripts/check-nat.py target/${{ matrix.target }}/release
+
+  crates:
+    name: Registry crates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -148,17 +183,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.97"
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Package and verify registry crates
         run: cargo package --workspace --exclude leynet-daemon --locked
 
-      - name: Build and verify Linux release archive
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Check both locked graphs
         run: |
-          cargo build --release -p leynet-daemon --all-features --bins --locked --target x86_64-unknown-linux-gnu
-          archive=$(./infra/scripts/package.sh x86_64-unknown-linux-gnu)
-          python3 infra/scripts/notices.py x86_64-unknown-linux-gnu "$archive"
-          python3 infra/scripts/check-package.py x86_64-unknown-linux-gnu "$archive"
-          (cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256")
+          cargo audit --deny warnings
+          cargo audit --deny warnings --file fuzz/Cargo.lock
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decoders, mesh, channel, saved]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-21
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz for one minute
+        run: cargo +nightly-2026-09-21 fuzz run --fuzz-dir fuzz ${{ matrix.target == 'mesh' && '-s none' || '' }} ${{ matrix.target }} -- -max_total_time=60 -max_len=8192

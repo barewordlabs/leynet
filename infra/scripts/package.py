@@ -103,8 +103,14 @@ def contents(kind, target, binaries):
             raise ValueError(f"{name} was not built for {target}")
         result[name] = (data, program)
     result["LICENSE"] = ((ROOT / "LICENSE").read_bytes(), False)
-    result[notices.NAME] = (notices.collect(notices.dependencies(target, crate)), False)
+    result |= legal(target, crate)
     return result
+
+
+def legal(target, crate):
+    packages = notices.dependencies(target, crate)
+    return {notices.NAME: (notices.collect(packages), False),
+            notices.BILL: (notices.bill(packages, crate, version()), False)}
 
 
 def write(files, windows):

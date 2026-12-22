@@ -40,7 +40,7 @@ def check(path):
         raise ValueError("the digest does not match")
     files = read(path)
     expected = listing(target)
-    if sorted(files) != sorted([entry[0] for entry in expected] + ["LICENSE", notices.NAME]):
+    if sorted(files) != sorted([entry[0] for entry in expected] + ["LICENSE", notices.NAME, notices.BILL]):
         raise ValueError(f"unexpected contents {sorted(files)}")
     for entry, source, program in expected:
         data, executable = files[entry]
@@ -50,8 +50,9 @@ def check(path):
             raise ValueError(f"{entry} was not built for {target}")
         if program and not executable:
             raise ValueError(f"{entry} cannot run")
-    if files[notices.NAME][0] != notices.collect(notices.dependencies(target, crate)):
-        raise ValueError("the notices differ from the locked dependencies")
+    for entry, (data, _) in package.legal(target, crate).items():
+        if files[entry][0] != data:
+            raise ValueError(f"{entry} differs from the locked dependencies")
     if kind == "tools":
         guide(files, target)
         run(files, target)
