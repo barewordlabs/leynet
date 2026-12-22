@@ -5,6 +5,7 @@
 //! proof only after the caller has durably recorded the peer or opened the
 //! target session.
 
+use crate::network::Network;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -145,12 +146,31 @@ pub fn claim_invite(
     purpose: u8,
     local_public_key: [u8; 32],
 ) -> Result<Pairing> {
+    claim_invite_on(
+        endpoint,
+        app_domain,
+        code,
+        purpose,
+        local_public_key,
+        Network::default(),
+    )
+}
+
+pub(crate) fn claim_invite_on(
+    endpoint: &str,
+    app_domain: [u8; 8],
+    code: String,
+    purpose: u8,
+    local_public_key: [u8; 32],
+    network: Network,
+) -> Result<Pairing> {
     let text = Zeroizing::new(code);
     let code: &[u8; CODE] = text.as_bytes().try_into().map_err(|_| Error::WrongCode)?;
     if !code.iter().all(u8::is_ascii_digit) {
         return Err(Error::WrongCode);
     }
-    let mut wire = Wire::register_rendezvous(endpoint, app_domain, purpose, false, code)?;
+    let mut wire =
+        Wire::register_rendezvous_on(endpoint, app_domain, purpose, false, code, network)?;
     wire.matched(Instant::now() + STEP, &AtomicBool::new(false))?;
     wire.send(JOIN_MAGIC.to_vec())?;
     let input = wire.next::<66>(STEP)?;
@@ -201,11 +221,38 @@ impl Invitation {
         identity: Identity,
         ttl: Duration,
     ) -> Result<(Self, String)> {
+        Self::start_on(
+            endpoint,
+            app_domain,
+            purpose,
+            policy,
+            identity,
+            ttl,
+            Network::default(),
+        )
+    }
+
+    pub(crate) fn start_on(
+        endpoint: String,
+        app_domain: [u8; 8],
+        purpose: u8,
+        policy: SelectorPolicy,
+        identity: Identity,
+        ttl: Duration,
+        network: Network,
+    ) -> Result<(Self, String)> {
         if !(Duration::from_secs(5)..=Duration::from_secs(300)).contains(&ttl) {
             return Err(Error::Configuration);
         }
         let mut code = generate_code(policy)?;
-        let mut wire = Wire::reserve(&endpoint, app_domain, purpose, policy, &mut code)?;
+        let mut wire = Wire::reserve_on(
+            &endpoint,
+            app_domain,
+            purpose,
+            policy,
+            &mut code,
+            network.clone(),
+        )?;
         let text = String::from_utf8(code.to_vec()).map_err(|_| Error::Entropy)?;
         let stop = Arc::new(AtomicBool::new(false));
         let end = Instant::now() + ttl;
@@ -228,8 +275,14 @@ impl Invitation {
                         if attempt == 2 || Instant::now() >= end || flag.load(Ordering::Acquire) {
                             return Err(Error::CodeExpired);
                         }
-                        wire =
-                            Wire::register_rendezvous(&server, app_domain, purpose, true, &code)?;
+                        wire = Wire::register_rendezvous_on(
+                            &server,
+                            app_domain,
+                            purpose,
+                            true,
+                            &code,
+                            network.clone(),
+                        )?;
                     }
                     Err(Error::CodeExpired)
                 })();

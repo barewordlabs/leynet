@@ -86,7 +86,8 @@ impl Mesh {
     /// Update the live roster of a managed owner while preserving active Noise
     /// sessions and virtual interfaces for every unaffected member.
     pub fn replace_members(&mut self, mut next: Mesh) -> Result<()> {
-        if !matches!(self.directory, Directory::Owner { .. })
+        if self.policy != super::HostPolicy::Standard
+            || !matches!(self.directory, Directory::Owner { .. })
             || self.id() != next.id()
             || self.config.address_plan != next.config.address_plan
         {
@@ -126,6 +127,9 @@ impl Mesh {
     }
 
     pub(super) fn set_directory(&mut self, owner: Option<Id>) -> Result<()> {
+        if self.policy != super::HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.path_epoch = random()?;
         for entry in self.peers.values_mut() {
             entry.shortcut = Some(Box::new(Link::managed_path()));
@@ -151,6 +155,12 @@ impl Mesh {
         };
         let (&scope, body) = body.split_first().ok_or(Error::Packet)?;
         let role = grant(scope)?;
+        if self.policy != super::HostPolicy::Standard
+            && (role != Access::Packets || !body.is_empty())
+        {
+            self.directory = Directory::Member { owner, until: None };
+            return Err(Error::Denied);
+        }
         if from != owner || !body.len().is_multiple_of(33) || body.len() > 33 * (LIMIT - 1) {
             return Err(Error::Denied);
         }

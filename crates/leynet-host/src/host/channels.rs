@@ -5,10 +5,12 @@
 //! retried on disconnect; reconnects emit `Event::Reset(peer)` so `path_revision`
 //! advances and fences stale operations.
 
+use super::{HostConfig, HostPolicy};
+use crate::network::Network;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +25,10 @@ use crate::platform::LocalIpProvider;
 
 pub(super) struct Channels {
     pub(super) fence: Fence,
+    pub(super) network: Network,
+    policy: HostPolicy,
+    pub(super) relay_tx: Arc<AtomicU64>,
+    pub(super) scope_closed: Arc<AtomicBool>,
     pub(super) tx: SyncSender<Event>,
     pub(super) stun: Option<String>,
     pub(super) local_ip_provider: Arc<dyn LocalIpProvider>,
@@ -33,8 +39,24 @@ pub(super) struct Channels {
     outgoing: BTreeMap<Id, Channel>,
 }
 
+pub(super) enum Traffic {
+    Control,
+    Scope,
+    Ip(u64),
+}
+
+impl Traffic {
+    fn permitted(&self, policy: HostPolicy, closed: &AtomicBool) -> bool {
+        match self {
+            Self::Control => true,
+            Self::Scope => !closed.load(Ordering::Acquire),
+            Self::Ip(_) => policy.permits_ip(false),
+        }
+    }
+}
+
 struct Channel {
-    send: SyncSender<Vec<u8>>,
+    send: SyncSender<(Vec<u8>, Traffic)>,
     online: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
@@ -55,15 +77,11 @@ pub(super) enum Event {
 pub(super) type Inbox = Receiver<Event>;
 
 impl Channels {
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         id: &Identity,
         contacts: &[Contact],
         meeting: &str,
-        app_domain: [u8; 8],
-        switch_marker: SocketAddr,
-        stun: Option<String>,
-        local_ip_provider: Arc<dyn LocalIpProvider>,
+        config: &HostConfig,
         fence: Fence,
     ) -> Result<(Self, Inbox)> {
         let (tx, rx) = mpsc::sync_channel(128);
@@ -73,10 +91,14 @@ impl Channels {
             outgoing: BTreeMap::new(),
             tx,
             meeting: meeting.to_owned(),
-            app_domain,
-            switch_marker,
-            stun,
-            local_ip_provider,
+            app_domain: config.app_domain,
+            switch_marker: config.port_plan.switch_marker(),
+            stun: config.stun.clone(),
+            local_ip_provider: config.local_ip_provider.clone(),
+            network: Network(config.network.clone()),
+            policy: config.policy,
+            relay_tx: Arc::new(AtomicU64::new(0)),
+            scope_closed: Arc::new(AtomicBool::new(false)),
         };
         channels.update(id, contacts)?;
         Ok((channels, rx))
@@ -109,13 +131,23 @@ impl Channels {
             );
             let local = id.id;
             let fence = self.fence.clone();
+            let network = self.network.clone();
+            let policy = self.policy;
+            let relay_tx = self.relay_tx.clone();
+            let scope_closed = self.scope_closed.clone();
             thread::Builder::new()
                 .name("leynet-channel".into())
                 .spawn(move || {
                     let mut delay = 1u32;
-                    while !stop.load(Ordering::Acquire) && fence.valid() {
+                    while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                         let run = || -> Result<()> {
-                            let mut s = Wire::register_data(&endpoint, app_domain, host, &label)?;
+                            let mut s = Wire::register_data_on(
+                                &endpoint,
+                                app_domain,
+                                host,
+                                &label,
+                                network.clone(),
+                            )?;
                             s.matched(Instant::now() + Duration::from_secs(40), &stop)?;
                             if !fence.valid() || stop.load(Ordering::Acquire) {
                                 return Err(Error::State);
@@ -131,11 +163,17 @@ impl Channels {
                                 && fence.valid()
                                 && last.elapsed() < Duration::from_secs(48)
                             {
-                                for packet in receive.try_iter().take(32) {
+                                for (packet, traffic) in receive.try_iter().take(32) {
                                     if !fence.valid() || stop.load(Ordering::Acquire) {
                                         return Err(Error::State);
                                     }
+                                    if !traffic.permitted(policy, &scope_closed) {
+                                        continue;
+                                    }
                                     s.send(packet)?;
+                                    if let Traffic::Ip(bytes) = traffic {
+                                        relay_tx.fetch_add(bytes, Ordering::Relaxed);
+                                    }
                                 }
                                 if let Some(packet) = s.read_data()? {
                                     if !packet_addressed_to(peer, local, &packet) {
@@ -175,13 +213,19 @@ impl Channels {
         Ok(())
     }
 
-    pub fn send(&self, bytes: Vec<u8>) -> Result<()> {
+    pub fn send(&self, bytes: Vec<u8>, traffic: Traffic) -> Result<()> {
+        if !traffic.permitted(self.policy, &self.scope_closed) {
+            return Err(Error::Denied);
+        }
         let id = packet_destination(&bytes)?;
         let channel = self.outgoing.get(&id).ok_or(Error::Denied)?;
         if !channel.online.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
-        channel.send.try_send(bytes).map_err(|_| Error::Capacity)
+        channel
+            .send
+            .try_send((bytes, traffic))
+            .map_err(|_| Error::Capacity)
     }
 }
 

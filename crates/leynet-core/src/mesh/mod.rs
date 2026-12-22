@@ -284,9 +284,54 @@ pub enum Action {
     None,
 }
 
+/// Immutable authority for a managed pair. A scope is an upper bound,
+/// and still requires an explicit grant.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPolicy {
+    #[default]
+    Standard,
+    #[cfg(feature = "channel")]
+    Setup {
+        scope: crate::channel::AppScope,
+    },
+    #[cfg(feature = "channel")]
+    Verifying {
+        peer: [u8; 32],
+        direct_only: bool,
+        scope: crate::channel::AppScope,
+    },
+    Packets {
+        peer: [u8; 32],
+        direct_only: bool,
+    },
+}
+
+impl HostPolicy {
+    pub fn permits_ip(self, direct: bool) -> bool {
+        match self {
+            Self::Standard => true,
+            #[cfg(feature = "channel")]
+            Self::Setup { .. } => false,
+            #[cfg(feature = "channel")]
+            Self::Verifying { direct_only, .. } => direct || !direct_only,
+            Self::Packets { direct_only, .. } => direct || !direct_only,
+        }
+    }
+
+    #[cfg(feature = "channel")]
+    pub fn permits_scope(self, requested: crate::channel::AppScope) -> bool {
+        match self {
+            Self::Standard => true,
+            Self::Setup { scope } | Self::Verifying { scope, .. } => requested == scope,
+            Self::Packets { .. } => false,
+        }
+    }
+}
+
 /// Pure sans-I/O LeyNet v1 peer mesh state machine.
 pub struct Mesh {
     config: MeshConfig,
+    policy: HostPolicy,
     directory: Directory,
     identity: Identity,
     peers: BTreeMap<Id, Box<Entry>>,
@@ -334,6 +379,7 @@ impl Mesh {
         Ok(Self {
             config,
             identity,
+            policy: HostPolicy::Standard,
             directory: Directory::None,
             peers,
             gateway: false,
@@ -349,6 +395,31 @@ impl Mesh {
             #[cfg(feature = "channel")]
             app_scopes: BTreeMap::new(),
         })
+    }
+
+    /// Constrain a freshly configured managed node to one existing packet
+    /// contact. Reconfiguration and delegated roster expansion are forbidden.
+    pub fn restrict_pair(&mut self, policy: HostPolicy) -> Result<()> {
+        if self.policy != HostPolicy::Standard || !self.is_managed() || self.peers.len() != 1 {
+            return Err(Error::Denied);
+        }
+        let entry = self.peers.values().next().ok_or(Error::Denied)?;
+        let pinned = match policy {
+            HostPolicy::Standard => return Err(Error::Denied),
+            #[cfg(feature = "channel")]
+            HostPolicy::Setup { .. } => entry.peer.key,
+            #[cfg(feature = "channel")]
+            HostPolicy::Verifying { peer, .. } => peer,
+            HostPolicy::Packets { peer, .. } => peer,
+        };
+        if entry.peer.key != pinned || entry.peer.contact.access != Access::Packets {
+            return Err(Error::Denied);
+        }
+        #[cfg(feature = "channel")]
+        self.app_scopes.clear();
+        self.config.relay = false;
+        self.policy = policy;
+        Ok(())
     }
 
     pub const fn id(&self) -> Id {
@@ -504,7 +575,7 @@ impl Mesh {
 
     #[cfg(feature = "channel")]
     pub fn grant_app_scope(&mut self, peer: Id, scope: crate::channel::AppScope) -> Result<()> {
-        if !self.peers.contains_key(&peer) {
+        if !self.policy.permits_scope(scope) || !self.peers.contains_key(&peer) {
             return Err(Error::Denied);
         }
         self.app_scopes.entry(peer).or_default().insert(scope);
@@ -520,6 +591,9 @@ impl Mesh {
         card: &str,
         scope: crate::channel::AppScope,
     ) -> Result<Id> {
+        if self.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         let peer = Peer::parse(
             Contact {
                 name,
@@ -820,6 +894,9 @@ impl Mesh {
         if !self.directory.authorized(now) {
             return Vec::new();
         }
+        if layer != Layer::Ip && self.policy != HostPolicy::Standard {
+            return Vec::new();
+        }
         let tag = if layer == Layer::Ip { IP } else { ETHERNET };
         let plan = &self.config.address_plan;
         let targets: Vec<_> = self
@@ -827,6 +904,7 @@ impl Mesh {
             .iter()
             .filter_map(|(&id, p)| {
                 (p.peer.contact.access.packets()
+                    && self.policy.permits_ip(p.use_direct(now))
                     && p.selected(now).live(now)
                     && layer.permits(plan, data, self.identity.id, id))
                 .then_some(id)
@@ -904,6 +982,12 @@ impl Mesh {
         let (&kind, body) = data.split_first().ok_or(Error::Packet)?;
         if matches!(kind, IP | ETHERNET | REQUEST | RESPONSE | FORWARD | RELAY)
             && !self.directory.authorized(now)
+        {
+            return Err(Error::Denied);
+        }
+        if self.policy != HostPolicy::Standard
+            && (matches!(kind, FORWARD | RELAY | ETHERNET | REQUEST | RESPONSE)
+                || (kind == IP && !self.policy.permits_ip(direct)))
         {
             return Err(Error::Denied);
         }

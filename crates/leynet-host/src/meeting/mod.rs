@@ -4,11 +4,12 @@
 //! chosen forwarding destinations are accepted here. Multiple applications may
 //! safely share one switch via distinct 8-byte `app_domain` namespaces.
 
+use crate::network::Network;
 mod limits;
 mod switch;
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -62,7 +63,7 @@ fn frame<S: Read + Write>(s: &mut WebSocket<S>) -> Result<Option<Vec<u8>>> {
     }
 }
 
-pub struct Wire(WebSocket<MaybeTlsStream<TcpStream>>);
+pub struct Wire(WebSocket<MaybeTlsStream<TcpStream>>, Network);
 
 impl Wire {
     fn tcp(&self) -> Result<&TcpStream> {
@@ -80,6 +81,16 @@ impl Wire {
         offerer: bool,
         room: &[u8; 32],
     ) -> Result<Self> {
+        Self::register_data_on(endpoint, app_domain, offerer, room, Network::default())
+    }
+
+    pub(crate) fn register_data_on(
+        endpoint: &str,
+        app_domain: [u8; 8],
+        offerer: bool,
+        room: &[u8; 32],
+        network: Network,
+    ) -> Result<Self> {
         let reg = Registration {
             kind: KIND_DATA,
             role: if offerer { ROLE_OFFERER } else { ROLE_JOINER },
@@ -87,7 +98,7 @@ impl Wire {
             app_domain,
             room: *room,
         };
-        let mut connection = Self::open_raw(endpoint, &reg.encode()?)?;
+        let mut connection = Self::open_raw_on(endpoint, &reg.encode()?, network)?;
         if connection.next::<1>(Duration::from_secs(6))? != [1] {
             return Err(Error::CodeUnavailable);
         }
@@ -102,6 +113,24 @@ impl Wire {
         offerer: bool,
         code: &[u8; CODE],
     ) -> Result<Self> {
+        Self::register_rendezvous_on(
+            endpoint,
+            app_domain,
+            purpose,
+            offerer,
+            code,
+            Network::default(),
+        )
+    }
+
+    pub(crate) fn register_rendezvous_on(
+        endpoint: &str,
+        app_domain: [u8; 8],
+        purpose: u8,
+        offerer: bool,
+        code: &[u8; CODE],
+        network: Network,
+    ) -> Result<Self> {
         let reg = Registration {
             kind: KIND_RENDEZVOUS,
             role: if offerer { ROLE_OFFERER } else { ROLE_JOINER },
@@ -109,7 +138,7 @@ impl Wire {
             app_domain,
             room: join_room(code)?,
         };
-        let mut connection = Self::open_raw(endpoint, &reg.encode()?)?;
+        let mut connection = Self::open_raw_on(endpoint, &reg.encode()?, network)?;
         if connection.next::<1>(Duration::from_secs(6))? != [1] {
             return Err(Error::CodeUnavailable);
         }
@@ -126,6 +155,24 @@ impl Wire {
         policy: SelectorPolicy,
         code: &mut [u8; CODE],
     ) -> Result<Self> {
+        Self::reserve_on(
+            endpoint,
+            app_domain,
+            purpose,
+            policy,
+            code,
+            Network::default(),
+        )
+    }
+
+    pub(crate) fn reserve_on(
+        endpoint: &str,
+        app_domain: [u8; 8],
+        purpose: u8,
+        policy: SelectorPolicy,
+        code: &mut [u8; CODE],
+        network: Network,
+    ) -> Result<Self> {
         let reg = Registration {
             kind: KIND_RENDEZVOUS,
             role: ROLE_RESERVE,
@@ -133,7 +180,7 @@ impl Wire {
             app_domain,
             room: reserve_room(code, policy)?,
         };
-        let mut connection = Self::open_raw(endpoint, &reg.encode()?)?;
+        let mut connection = Self::open_raw_on(endpoint, &reg.encode()?, network)?;
         let [result, a, b] = connection.next::<3>(Duration::from_secs(6))?;
         if result == 0 {
             return Err(Error::Capacity);
@@ -149,27 +196,39 @@ impl Wire {
     /// binary frame (used by high-level registration methods and conformance
     /// tests).
     pub fn open_raw(endpoint: &str, initial_frame: &[u8]) -> Result<Self> {
+        Self::open_raw_on(endpoint, initial_frame, Network::default())
+    }
+
+    pub(crate) fn open_raw_on(
+        endpoint: &str,
+        initial_frame: &[u8],
+        network: Network,
+    ) -> Result<Self> {
         validate_endpoint(endpoint)?;
         let (addr, scheme) = if let Ok(addr) = endpoint.parse::<SocketAddr>() {
             (addr, "ws")
         } else {
-            let addr = (endpoint, 443)
-                .to_socket_addrs()
+            let addr = network
+                .resolve(endpoint, 443)
                 .map_err(|_| Error::Meeting)?
+                .into_iter()
                 // Select a single routable address in resolver order. A UDP
                 // connect checks the local route without sending any bytes.
                 .find(|addr| {
                     let any = if addr.is_ipv4() {
-                        "0.0.0.0:0"
+                        SocketAddr::from(([0; 4], 0))
                     } else {
-                        "[::]:0"
+                        SocketAddr::from(([0; 8], 0))
                     };
-                    UdpSocket::bind(any).and_then(|s| s.connect(addr)).is_ok()
+                    network
+                        .udp(any)
+                        .is_ok_and(|s| network.valid() && s.connect(addr).is_ok())
                 })
                 .ok_or(Error::Meeting)?;
             (addr, "wss")
         };
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(7))
+        let tcp = network
+            .tcp(addr, Duration::from_secs(7))
             .map_err(|_| Error::Meeting)?;
         tcp.set_nodelay(true)?;
         tcp.set_write_timeout(Some(Duration::from_secs(8)))?;
@@ -190,12 +249,13 @@ impl Wire {
             Some(tungstenite::Connector::Rustls(Arc::new(tls))),
         )
         .map_err(|_| Error::Meeting)?;
-        let mut connection = Self(ws);
+        let mut connection = Self(ws, network);
         connection.send(initial_frame.to_vec())?;
         Ok(connection)
     }
 
     pub fn send(&mut self, data: Vec<u8>) -> Result<()> {
+        self.1.check()?;
         self.0
             .send(Message::Binary(data.into()))
             .map_err(|_| Error::CodeUnavailable)
@@ -209,7 +269,7 @@ impl Wire {
                 return Err(Error::CodeUnavailable);
             }
             self.tcp()?.set_read_timeout(Some(left))?;
-            if let Some(bytes) = frame(&mut self.0)? {
+            if let Some(bytes) = self.read_data()? {
                 return bytes.try_into().map_err(|_| Error::Packet);
             }
         }
@@ -223,7 +283,7 @@ impl Wire {
                 return Err(Error::CodeUnavailable);
             }
             self.tcp()?.set_read_timeout(Some(left))?;
-            if let Some(bytes) = frame(&mut self.0)? {
+            if let Some(bytes) = self.read_data()? {
                 return Ok(bytes);
             }
         }
@@ -234,7 +294,7 @@ impl Wire {
             .set_read_timeout(Some(Duration::from_millis(300)))?;
         let mut ping = Instant::now();
         while !stop.load(Ordering::Acquire) && Instant::now() < end {
-            if let Some(bytes) = frame(&mut self.0)? {
+            if let Some(bytes) = self.read_data()? {
                 return if bytes == [2] {
                     Ok(())
                 } else {
@@ -242,6 +302,7 @@ impl Wire {
                 };
             }
             if ping.elapsed() >= Duration::from_secs(20) {
+                self.1.check()?;
                 self.0
                     .send(Message::Ping(Default::default()))
                     .map_err(|_| Error::Meeting)?;
@@ -252,7 +313,10 @@ impl Wire {
     }
 
     pub fn read_data(&mut self) -> Result<Option<Vec<u8>>> {
-        frame(&mut self.0)
+        self.1.check()?;
+        let result = frame(&mut self.0)?;
+        self.1.check()?;
+        Ok(result)
     }
 
     pub fn fast(&self) -> Result<()> {

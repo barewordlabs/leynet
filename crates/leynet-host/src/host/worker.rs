@@ -20,8 +20,9 @@ use leynet_core::{Error, Result};
 #[cfg(feature = "psk-gateway")]
 use zeroize::Zeroizing;
 
-use super::Options;
-use super::channels::{Channels, Event, Inbox};
+use super::channels::{Channels, Event, Inbox, Traffic};
+use super::{CarrierBytes, HostConfig, HostPolicy, Options};
+use crate::network::Network;
 use crate::platform::PacketDevice;
 #[cfg(feature = "psk-gateway")]
 use crate::platform::ServiceTransport;
@@ -77,14 +78,26 @@ impl ChannelHandle {
         let (dgram, _) =
             core.node
                 .send_channel_frame(self.peer, self.scope, frame, Instant::now())?;
-        core.send(dgram)
+        core.send_traffic(dgram, Traffic::Scope)
     }
 
     pub fn recv_timeout(
         &self,
         timeout: Duration,
     ) -> std::result::Result<ChannelInbound, mpsc::RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
+        let event = self.rx.recv_timeout(timeout)?;
+        let core = self
+            .core
+            .lock()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
+        if !core.authorized()
+            || !core.node.has_app_scope(self.peer, self.scope)
+            || (matches!(event, ChannelInbound::Frame { .. })
+                && core.node.peer_path_revision(self.peer) != Some(self.path_revision))
+        {
+            return Err(mpsc::RecvTimeoutError::Disconnected);
+        }
+        Ok(event)
     }
 }
 
@@ -222,6 +235,10 @@ impl Gateway {
 }
 
 struct Core {
+    stop: Arc<AtomicBool>,
+    policy: HostPolicy,
+    network: Network,
+    bytes: CarrierBytes,
     node: Mesh,
     socket: UdpSocket,
     switch_marker: SocketAddr,
@@ -241,27 +258,53 @@ struct Core {
 }
 
 impl Core {
-    fn authorized(&self) -> bool {
-        self.channels.as_ref().is_none_or(|c| c.fence.valid())
+    fn check_scope(&self, scope: AppScope) -> Result<()> {
+        if !self.policy.permits_scope(scope)
+            || self
+                .channels
+                .as_ref()
+                .is_some_and(|c| c.scope_closed.load(Ordering::Acquire))
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
     }
 
-    fn send(&mut self, Datagram(to, bytes): Datagram) -> Result<()> {
+    fn authorized(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self.network.valid()
+            && self.channels.as_ref().is_none_or(|c| c.fence.valid())
+    }
+
+    fn send(&mut self, datagram: Datagram) -> Result<()> {
+        self.send_traffic(datagram, Traffic::Control)
+    }
+
+    fn send_traffic(&mut self, Datagram(to, bytes): Datagram, traffic: Traffic) -> Result<()> {
         if !self.authorized() {
             return Err(Error::State);
         }
         if let Some(channels) = &self.channels
             && to == self.switch_marker
         {
-            return channels.send(bytes);
+            return channels.send(bytes, traffic);
         }
-        if self.socket.send_to(&bytes, to).is_err() {
+        if !matches!(self.socket.send_to(&bytes, to), Ok(n) if n == bytes.len()) {
             self.errors = self.errors.saturating_add(1);
             return Err(Error::Unavailable);
+        }
+        if let Traffic::Ip(n) = traffic {
+            self.bytes.direct_tx = self.bytes.direct_tx.saturating_add(n);
         }
         Ok(())
     }
 
     fn outbound(&mut self, layer: Layer, packet: &[u8]) -> Result<()> {
+        if !self.policy.permits_ip(true)
+            || (self.policy != HostPolicy::Standard && layer != Layer::Ip)
+        {
+            return Err(Error::Denied);
+        }
         let packets = self.node.transmit(layer, packet, Instant::now());
         if packets.is_empty() {
             self.errors = self.errors.saturating_add(1);
@@ -269,7 +312,12 @@ impl Core {
         }
         let mut result = Ok(());
         for bytes in packets {
-            if let Err(error) = self.send(bytes) {
+            let traffic = if layer == Layer::Ip {
+                Traffic::Ip(packet.len() as u64)
+            } else {
+                Traffic::Control
+            };
+            if let Err(error) = self.send_traffic(bytes, traffic) {
                 result = Err(error);
             }
         }
@@ -290,6 +338,21 @@ impl Core {
                 self.send(b)?;
             }
             Action::Frame(layer, bytes) => {
+                if !self.authorized() {
+                    return Err(Error::State);
+                }
+                if layer == Layer::Ip {
+                    let direct = self.channels.is_none() || from != self.switch_marker;
+                    if !self.policy.permits_ip(direct) {
+                        return Err(Error::Denied);
+                    }
+                    let counter = if direct {
+                        &mut self.bytes.direct_rx
+                    } else {
+                        &mut self.bytes.relay_rx
+                    };
+                    *counter = counter.saturating_add(bytes.len() as u64);
+                }
                 if let Some(sink) = self.ip_sink.as_ref() {
                     if layer != Layer::Ip || !sink(&bytes) {
                         return Err(Error::Denied);
@@ -378,17 +441,19 @@ impl Worker {
         self.switched
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         mut node: Mesh,
         mut options: Options,
         transport: Option<(Channels, Inbox)>,
         custom_device: Option<Box<dyn PacketDevice>>,
-        max_psk_body: usize,
-        max_psk_inflight: usize,
+        config: &HostConfig,
     ) -> Result<Self> {
-        #[cfg(not(feature = "psk-gateway"))]
-        let _ = (max_psk_body, max_psk_inflight);
+        let network = Network(config.network.clone());
+        if network.0.is_some() && options.gateway.is_some() {
+            return Err(Error::Denied);
+        }
+        #[cfg(feature = "psk-gateway")]
+        let (max_psk_body, max_psk_inflight) = (config.max_psk_body, config.max_psk_inflight);
 
         if options.ipv6
             && node.status(Instant::now()).iter().any(|p| {
@@ -406,7 +471,7 @@ impl Worker {
             return Err(Error::Configuration);
         }
 
-        let socket = UdpSocket::bind(SocketAddr::new(
+        let socket = network.udp(SocketAddr::new(
             if options.ipv6 {
                 std::net::Ipv6Addr::UNSPECIFIED.into()
             } else {
@@ -477,6 +542,10 @@ impl Worker {
         }
 
         let core = Arc::new(Mutex::new(Core {
+            policy: config.policy,
+            network,
+            stop: stop.clone(),
+            bytes: CarrierBytes::default(),
             node,
             socket,
             switch_marker,
@@ -637,7 +706,20 @@ impl Worker {
         if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
             return Err(Error::Unavailable);
         }
-        self.core.lock().map_err(|_| Error::State)
+        let core = self.core.lock().map_err(|_| Error::State)?;
+        if !core.authorized() {
+            return Err(Error::State);
+        }
+        Ok(core)
+    }
+
+    pub fn carrier_bytes(&self) -> Result<CarrierBytes> {
+        let core = self.core()?;
+        let mut bytes = core.bytes;
+        if let Some(channels) = &core.channels {
+            bytes.relay_tx = channels.relay_tx.load(Ordering::Relaxed);
+        }
+        Ok(bytes)
     }
 
     pub fn replace_members(&self, identity: Identity, contacts: &[Contact]) -> Result<()> {
@@ -809,6 +891,9 @@ impl Worker {
 
     pub fn attach(&self, sink: IpSink) -> Result<()> {
         let mut core = self.core()?;
+        if !core.policy.permits_ip(true) {
+            return Err(Error::Denied);
+        }
         if self.interface.is_some() || core.ip_sink.is_some() {
             return Err(Error::State);
         }
@@ -829,16 +914,27 @@ impl Worker {
     }
 
     pub fn grant_app_scope(&self, peer: Id, scope: AppScope) -> Result<()> {
-        self.core()?.node.grant_app_scope(peer, scope)
+        let mut core = self.core()?;
+        core.check_scope(scope)?;
+        core.node.grant_app_scope(peer, scope)
     }
 
     pub fn revoke_app_scope(&self, peer: Id, scope: AppScope) -> Result<()> {
-        self.core()?.node.revoke_app_scope(peer, scope);
+        let mut core = self.core()?;
+        if core.policy != HostPolicy::Standard
+            && core.node.has_app_scope(peer, scope)
+            && let Some(channels) = &core.channels
+        {
+            channels.scope_closed.store(true, Ordering::Release);
+        }
+        core.channel_inboxes.remove(&(peer, scope));
+        core.node.revoke_app_scope(peer, scope);
         Ok(())
     }
 
     pub fn open_channel(&self, local_id: Id, peer: Id, scope: AppScope) -> Result<ChannelHandle> {
         let mut core = self.core()?;
+        core.check_scope(scope)?;
         core.node.grant_app_scope(peer, scope)?;
         let path_revision = core
             .node
@@ -868,6 +964,7 @@ impl Worker {
         scope: AppScope,
     ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
         let mut core = self.core()?;
+        core.check_scope(scope)?;
         let revision = core
             .node
             .peer_path_revision(peer)
@@ -897,7 +994,7 @@ impl Worker {
         let (dgram, _) = core
             .node
             .send_channel_frame(peer, scope, frame, Instant::now())?;
-        core.send(dgram)
+        core.send_traffic(dgram, Traffic::Scope)
     }
 
     pub fn close_channel_inbox(&self, peer: Id, scope: AppScope) {
@@ -912,6 +1009,12 @@ impl Drop for Worker {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        if let Ok(mut core) = self.core.lock() {
+            core.channel_inboxes.clear();
+            core.channels = None;
+            core.ip_sink = None;
+            core.inbound.clear();
         }
     }
 }

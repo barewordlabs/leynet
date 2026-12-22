@@ -2,7 +2,7 @@
 //! and optionally runs RFC 8489 STUN Binding on the exact UDP socket carrying
 //! peer traffic.
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ impl Channels {
         let port = socket.local_addr()?.port();
         let fence = self.fence.clone();
         let switch_marker = self.switch_marker;
+        let network = self.network.clone();
         let ip_provider = self.local_ip_provider.clone();
         let (tx, stop, stun) = (self.tx.clone(), self.stop.clone(), self.stun.clone());
         thread::Builder::new()
@@ -35,14 +36,16 @@ impl Channels {
                 let mut hints = [0u8; 12];
                 let mut reported = [0u8; 12];
                 let mut expire = next;
-                while !stop.load(Ordering::Acquire) && fence.valid() {
+                while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                     let now = Instant::now();
                     if now >= next {
                         next = now + Duration::from_secs(3);
-                        let lan = ip_provider
-                            .local_ipv4()
-                            .map(|ip| encode_ipv4_hint(ip, port))
-                            .unwrap_or_default();
+                        let lan = match &network.0 {
+                            Some(net) => net.local_ipv4(),
+                            None => ip_provider.local_ipv4(),
+                        }
+                        .map(|ip| encode_ipv4_hint(ip, port))
+                        .unwrap_or_default();
                         if hints[..6] != lan {
                             hints[..6].copy_from_slice(&lan);
                             hints[6..].fill(0);
@@ -53,10 +56,13 @@ impl Channels {
                             && now >= refresh
                         {
                             if now >= resolve {
-                                server = resolver
-                                    .to_socket_addrs()
-                                    .ok()
-                                    .and_then(|mut addrs| addrs.find(SocketAddr::is_ipv4));
+                                server = resolver.rsplit_once(':').and_then(|(host, port)| {
+                                    network
+                                        .resolve(host, port.parse().ok()?)
+                                        .ok()?
+                                        .into_iter()
+                                        .find(SocketAddr::is_ipv4)
+                                });
                                 resolve = now
                                     + Duration::from_secs(if server.is_some() { 180 } else { 15 });
                             }
@@ -65,6 +71,8 @@ impl Channels {
                             if let Some(addr) = server
                                 && let Ok(nonce) = crate::random::<12>()
                                 && !stop.load(Ordering::Acquire)
+                                && fence.valid()
+                                && network.valid()
                                 && socket.send_to(&stun_request(nonce), addr).is_ok()
                             {
                                 pending = Some((addr, nonce, now + Duration::from_secs(5)));

@@ -26,7 +26,20 @@ use zeroize::Zeroizing;
 pub use worker::{ChannelHandle, ChannelInbound};
 
 use crate::Fence;
-use crate::invite::{DEFAULT_INVITE_TTL, Invitation, claim_invite};
+use crate::network::Network;
+pub use leynet_core::mesh::HostPolicy;
+
+/// IP payload bytes since this worker started, excluding transport overhead,
+/// handshakes, control traffic and application channels.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarrierBytes {
+    pub direct_tx: u64,
+    pub direct_rx: u64,
+    pub relay_tx: u64,
+    pub relay_rx: u64,
+}
+
+use crate::invite::{DEFAULT_INVITE_TTL, Invitation, claim_invite_on};
 use crate::meeting;
 use crate::platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
@@ -42,6 +55,8 @@ pub const DEFAULT_MAX_PSK_INFLIGHT: usize = 16;
 /// Application-supplied runtime configuration for [`Host`].
 #[derive(Clone)]
 pub struct HostConfig {
+    pub policy: HostPolicy,
+    pub network: Option<Arc<dyn crate::NetworkIo>>,
     pub address_plan: AddressPlan,
     pub port_plan: PortPlan,
     pub app_domain: [u8; 8],
@@ -55,6 +70,8 @@ pub struct HostConfig {
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
+            policy: HostPolicy::Standard,
+            network: None,
             address_plan: AddressPlan::default(),
             port_plan: PortPlan::default(),
             app_domain: [0u8; 8],
@@ -269,6 +286,9 @@ impl Host {
             validate_endpoint(endpoint)?;
             return Ok(endpoint.to_owned());
         }
+        if self.config.network.is_some() || self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         if self.station.is_none() {
             let port = self.config.port_plan.switch_ws;
             self.station = Some(meeting::Server::bind(([0, 0, 0, 0], port).into())?);
@@ -277,7 +297,7 @@ impl Host {
     }
 
     fn check_fence(&mut self) -> Result<()> {
-        if !self.fence.valid() {
+        if !self.fence.valid() || !Network(self.config.network.clone()).valid() {
             self.stop();
             return Err(Error::State);
         }
@@ -374,19 +394,15 @@ impl Host {
             let endpoint = self.ensure_meeting(&meeting)?;
             return self.start_switched_internal(options, &endpoint, Some(role), device);
         }
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         let node = Mesh::new(
             self.identity()?,
             self.profiles.peers().to_vec(),
             self.config.mesh_config(options.relay),
         )?;
-        self.running = Some(Worker::start(
-            node,
-            options,
-            None,
-            device,
-            self.config.max_psk_body,
-            self.config.max_psk_inflight,
-        )?);
+        self.running = Some(Worker::start(node, options, None, device, &self.config)?);
         Ok(())
     }
 
@@ -434,21 +450,25 @@ impl Host {
         {
             return Err(Error::Denied);
         }
+        if self.config.policy != HostPolicy::Standard {
+            let group = self.profiles.group().ok_or(Error::Denied)?;
+            if role.is_none()
+                || group.owner != is_owner
+                || group.meeting != endpoint
+                || options.relay
+                || options.layer.is_some()
+                || options.gateway.is_some()
+                || device.is_some()
+                || self.invitation.is_some()
+            {
+                return Err(Error::Denied);
+            }
+        }
         let switch_marker = self.config.port_plan.switch_marker();
-        let channels = channels::Channels::start(
-            &identity,
-            &contacts,
-            endpoint,
-            self.config.app_domain,
-            switch_marker,
-            self.config.stun.clone(),
-            self.config.local_ip_provider.clone(),
-            self.fence.clone(),
-        )?;
         for peer in &mut contacts {
             peer.endpoint = Some(switch_marker);
         }
-        options.relay = is_owner;
+        options.relay = is_owner && self.config.policy == HostPolicy::Standard;
         options.port = 0;
         let mut node = Mesh::new(identity, contacts, self.config.mesh_config(options.relay))?;
         match role {
@@ -459,15 +479,38 @@ impl Host {
             }
             None => {}
         }
+        if self.config.policy != HostPolicy::Standard {
+            node.restrict_pair(self.config.policy)?;
+        }
+        let channels = channels::Channels::start(
+            &self.identity()?,
+            self.profiles.peers(),
+            endpoint,
+            &self.config,
+            self.fence.clone(),
+        )?;
         self.running = Some(Worker::start(
             node,
             options,
             Some(channels),
             device,
-            self.config.max_psk_body,
-            self.config.max_psk_inflight,
+            &self.config,
         )?);
         Ok(())
+    }
+
+    /// Snapshot actual packet carrier totals for this worker.
+    pub fn carrier_bytes(&self) -> Result<CarrierBytes> {
+        self.running.as_ref().ok_or(Error::State)?.carrier_bytes()
+    }
+
+    /// True only for an authorized, live direct path to a pinned IP peer.
+    pub fn direct_ready(&self) -> Result<bool> {
+        let peers = self.running.as_ref().ok_or(Error::State)?.status()?.0;
+        Ok(matches!(
+            self.config.policy,
+            HostPolicy::Packets { .. } | HostPolicy::Verifying { .. }
+        ) && matches!(peers.as_slice(), [p] if p.online && !p.relayed && p.access == Access::Packets))
     }
 
     pub fn stop(&mut self) {
@@ -482,6 +525,9 @@ impl Host {
         create: bool,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.running.is_some() || self.invitation.is_some() {
             return Err(Error::State);
@@ -499,6 +545,9 @@ impl Host {
         &mut self,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.running.is_some() || self.invitation.is_some() || self.profiles.group().is_none() {
             return Err(Error::State);
@@ -549,6 +598,9 @@ impl Host {
         contact: Contact,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.profiles.group().is_some() {
             return Err(Error::Denied);
@@ -570,6 +622,9 @@ impl Host {
         access: Access,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.invitation.is_some() {
             return Err(Error::State);
@@ -593,6 +648,9 @@ impl Host {
         id: Id,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.invitation.is_some() {
             return Err(Error::State);
@@ -630,6 +688,14 @@ impl Host {
         policy: SelectorPolicy,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<(Snapshot, String)> {
+        if self.config.policy != HostPolicy::Standard
+            && (!matches!(self.config.policy, HostPolicy::Setup { .. })
+                || !self.profiles.peers().is_empty()
+                || default_access != Access::Packets
+                || self.profiles.group().is_some())
+        {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.running.is_some() || self.invitation.is_some() {
             return Err(Error::State);
@@ -639,13 +705,14 @@ impl Host {
         profiles.manage(true, meeting.clone());
         profiles.validate(&self.key, &self.config.mesh_config(false))?;
         let endpoint = self.ensure_meeting(&meeting)?;
-        let (invitation, code) = Invitation::start(
+        let (invitation, code) = Invitation::start_on(
             endpoint,
             self.config.app_domain,
             purpose,
             policy,
             profiles.identity(&self.key)?,
             DEFAULT_INVITE_TTL,
+            Network(self.config.network.clone()),
         )?;
         if let Err(err) = persist(&profiles) {
             self.maybe_release_station();
@@ -667,6 +734,13 @@ impl Host {
         purpose: u8,
         policy: SelectorPolicy,
     ) -> Result<(Snapshot, String)> {
+        if self.config.policy != HostPolicy::Standard
+            && (!matches!(self.config.policy, HostPolicy::Setup { .. })
+                || !self.profiles.peers().is_empty()
+                || access != Access::Packets)
+        {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.invitation.is_some() {
             return Err(Error::State);
@@ -677,13 +751,14 @@ impl Host {
         }
         let meeting = group.meeting.clone();
         let endpoint = self.ensure_meeting(&meeting)?;
-        let (invitation, code) = Invitation::start(
+        let (invitation, code) = Invitation::start_on(
             endpoint,
             self.config.app_domain,
             purpose,
             policy,
             self.identity()?,
             DEFAULT_INVITE_TTL,
+            Network(self.config.network.clone()),
         )?;
         self.invitation = Some(ActiveMemberInvite { invitation, access });
         Ok((self.snapshot()?, code))
@@ -738,6 +813,13 @@ impl Host {
         profile_name_prefix: &str,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        if self.config.policy != HostPolicy::Standard
+            && (!matches!(self.config.policy, HostPolicy::Setup { .. })
+                || !self.profiles.peers().is_empty()
+                || self.profiles.group().is_some())
+        {
+            return Err(Error::Denied);
+        }
         self.check_fence()?;
         if self.running.is_some() || self.invitation.is_some() {
             return Err(Error::State);
@@ -766,14 +848,23 @@ impl Host {
             .ok_or(Error::Capacity)?;
         profiles.select(name, true)?;
         let identity = profiles.identity(&self.key)?;
-        let pair = claim_invite(
+        let pair = claim_invite_on(
             &meeting,
             self.config.app_domain,
             code,
             purpose,
             identity.public_key(),
+            Network(self.config.network.clone()),
         )?;
-        profiles.set_peers(vec![default_contact(pair.peer, "Owner", Access::Services)]);
+        profiles.set_peers(vec![default_contact(
+            pair.peer,
+            "Owner",
+            if self.config.policy == HostPolicy::Standard {
+                Access::Services
+            } else {
+                Access::Packets
+            },
+        )]);
         profiles.manage(false, meeting);
         profiles.validate(&self.key, &self.config.mesh_config(false))?;
         persist(&profiles)?;
@@ -872,6 +963,9 @@ impl Host {
     /// (`psk-gateway` feature).
     #[cfg(feature = "psk-gateway")]
     pub fn share_service_udp(&self, target: Option<(Id, u16)>) -> Result<()> {
+        if self.config.policy != HostPolicy::Standard || self.config.network.is_some() {
+            return Err(Error::Denied);
+        }
         self.running.as_ref().ok_or(Error::State)?.share_udp(target)
     }
 
@@ -897,6 +991,9 @@ impl Host {
         grant: Option<[u8; 16]>,
         transport: Box<dyn ServiceTransport>,
     ) -> Result<()> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.running
             .as_ref()
             .ok_or(Error::State)?
@@ -913,6 +1010,9 @@ impl Host {
 
     #[cfg(feature = "psk-gateway")]
     pub fn set_fleet_service_grant(&self, grant: Option<[u8; 16]>) -> Result<()> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.running
             .as_ref()
             .ok_or(Error::State)?
@@ -921,6 +1021,9 @@ impl Host {
 
     #[cfg(feature = "psk-gateway")]
     pub fn peer_service_grant(&self, peer: Id) -> Result<Zeroizing<[u8; 16]>> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.running
             .as_ref()
             .ok_or(Error::State)?
@@ -935,6 +1038,9 @@ impl Host {
         body: &[u8],
         expected_revision: u64,
     ) -> Result<Vec<u8>> {
+        if self.config.policy != HostPolicy::Standard {
+            return Err(Error::Denied);
+        }
         self.running
             .as_ref()
             .ok_or(Error::State)?

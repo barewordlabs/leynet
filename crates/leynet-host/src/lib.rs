@@ -32,13 +32,18 @@ pub mod fence;
 pub mod host;
 pub mod invite;
 pub mod meeting;
+mod network;
+pub use network::NetworkIo;
 pub mod platform;
 pub mod profiles;
 
 pub use fence::{Fence, LeaseStart};
 #[cfg(feature = "psk-gateway")]
 pub use host::direct_psk_exchange;
-pub use host::{ChannelHandle, ChannelInbound, Host, HostConfig, ManagedRole, Options, Snapshot};
+pub use host::{
+    CarrierBytes, ChannelHandle, ChannelInbound, Host, HostConfig, HostPolicy, ManagedRole,
+    Options, Snapshot,
+};
 pub use invite::{DEFAULT_INVITE_TTL, Invitation, InviteSpec, Pairing, claim_invite};
 #[cfg(feature = "psk-gateway")]
 pub use leynet_core::psk_rpc;
