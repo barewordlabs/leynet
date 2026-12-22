@@ -95,11 +95,26 @@ enter either dependency graph unnoticed.
   `resident` and `psk-gateway` on `leynet-host`. It must never enable `tun`.
   Configuring a gateway at runtime is optional.
 - **Binaries:**
-  - `leynetd` — PostgreSQL-leased HA `owner` and `relay` service (with
+  - `leynetd` runs an `owner` or `relay` service (with
     zero-downtime `SIGHUP` TLS certificate reload on Unix and Prometheus
     `# HELP`/`# TYPE` metrics).
   - `leynet-meet` — standalone self-hosted `/v1/meet` WebSocket switch (with
     optional native TLS termination, configurable limits, and graceful drain).
+
+Storage lives entirely in the `leynetd` binary. The supervisor uses
+`Store` for initialization, activation, load, acquire, renew, save and
+release. All backends preserve the owner vault format and the private
+control interface.
+
+| Cargo configuration | Service state | Authority |
+|---|---|---|
+| Default | SAC `NativeStore` with one `LiveMap` record | Local writer lock and persisted epoch |
+| `postgres` | PostgreSQL row | Conditional SQL lease and revision updates |
+| `raft` | SAC per voter with committed state, hard state and log tail | Fixed-voter Raft with quorum reads and replicated writes |
+
+The optional features add capabilities. The config selects one of the
+compiled backends. The default dependency graph excludes both the PostgreSQL
+client and Raft. No storage backend changes the public mesh wire formats.
 
 ### 2.4 `leynet-ffi`
 
@@ -212,7 +227,11 @@ Its public fields are `peer` and `app_secret`.
      reservation, selector-policy, matching, and limit scenarios against both
      Rust `leynet-host::meeting::Switch` and `infra/cloudflare/src/switch.mjs`
      (Node test runner).
-4. **Live PostgreSQL tests** run via [`test-postgres.sh`](../infra/scripts/test-postgres.sh)
+4. **Daemon tests** exercise the default local writer, failed publication,
+   service restart and, with `raft`, quorum loss, snapshot catch-up and
+   leader replacement over authenticated TCP. The Unix script checks the
+   default and individual HA feature builds as well as the combined build.
+5. **Live PostgreSQL tests** run via [`test-postgres.sh`](../infra/scripts/test-postgres.sh)
    on Unix, including the Linux CI job. They exercise relay takeover after
    lease expiry, stale owner fencing and interrupted `move-owner` recovery
    with the deployed schema and restricted service logins. Plain Cargo test

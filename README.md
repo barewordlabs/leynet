@@ -66,7 +66,7 @@ colliding.
 |---|---|---|---|
 | [`leynet-core`](crates/leynet-core) | Pure sans-I/O protocol engine (`AddressPlan`, `PortPlan`, `Mesh`, `ChannelSession`, `join`, `rendezvous`, `stream_carrier`, `stun`, `psk_rpc`). Requires `std` and platform entropy. No async runtime, TLS, TUN or DB. | `channel`, `psk-rpc`, `serde` | Linux, macOS, Windows |
 | [`leynet-host`](crates/leynet-host) | Embeddable peer runtime (`Host`, `Profiles`, `ChannelHandle`, pluggable `LocalIpProvider` / `PacketDevice` / `ServiceTransport`) + Rust `/v1/meet` `Switch` & `Server`. | `tun`, `psk-gateway`, `resident` | Linux, macOS, Windows, iOS, Android |
-| [`leynet-daemon`](crates/leynet-daemon) | PostgreSQL-leased HA owner/relay daemon (`leynetd`, never pulls `tun`, zero-downtime `SIGHUP` TLS reload, Prometheus `/metrics`) and standalone switch (`leynet-meet`). | — | Linux, macOS, Windows |
+| [`leynet-daemon`](crates/leynet-daemon) | SAC-backed owner/relay daemon (`leynetd`, never pulls `tun`, zero-downtime `SIGHUP` TLS reload, Prometheus `/metrics`) and standalone switch (`leynet-meet`). | `postgres`, `raft` | Linux, macOS, Windows |
 | [`leynet-ffi`](crates/leynet-ffi) | Reusable C99/C11 ABI (`include/leynet.h`, `staticlib` + `cdylib`) and Swift Package (`crates/leynet-ffi/swift`) wrapping `leynet-host`. | `psk-gateway` | macOS, iOS, Linux, Windows, Android |
 
 ---
@@ -161,7 +161,20 @@ DNS clients connect on port 443. Forward that port to the TLS listener.
 ```
 
 - **Cloudflare Workers + SQLite Durable Object:** see [`infra/cloudflare/README.md`](infra/cloudflare/README.md)
-- **PostgreSQL-leased HA `leynetd`:** see [`infra/README.md`](infra/README.md)
+
+### 5. Unattended owner or relay
+
+`leynetd` uses a local SAC file by default. One machine can serve a network
+without running a database. For automatic failover, build with
+`--features postgres` for PostgreSQL leases or `--features raft` for an
+experimental three- or five-voter cluster with local SAC persistence.
+
+```sh
+cargo build --locked -p leynet-daemon --bin leynetd
+```
+
+See [Operating LeyNet](infra/README.md) for initialization, key handling,
+service templates and recovery limits.
 
 ---
 

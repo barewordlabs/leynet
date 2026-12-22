@@ -27,10 +27,35 @@ pub struct Config {
     pub cluster: String,
     pub health: SocketAddr,
     pub run_dir: PathBuf,
-    pub database: Database,
+    #[serde(default)]
+    pub state_file: PathBuf,
+    #[cfg(feature = "postgres")]
+    #[serde(default, deserialize_with = "present")]
+    pub database: Option<Database>,
+    #[cfg(feature = "raft")]
+    #[serde(default, deserialize_with = "present")]
+    pub raft: Option<Raft>,
     pub service: Service,
 }
 
+// Explicit null must never silently select standalone storage.
+#[cfg(any(feature = "postgres", feature = "raft"))]
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[cfg(feature = "raft")]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Raft {
+    pub id: u64,
+    pub peers: Vec<SocketAddr>,
+    pub key_file: PathBuf,
+}
+
+#[cfg(feature = "postgres")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
@@ -213,15 +238,44 @@ impl Config {
         if file.metadata()?.len() > 64 * 1024 {
             return Err(Failure::Config);
         }
-        let config: Self = serde_json::from_reader(file).map_err(|_| Failure::Config)?;
-        let db = &config.database;
+        let mut config: Self = serde_json::from_reader(file).map_err(|_| Failure::Config)?;
+        #[cfg(feature = "postgres")]
+        let postgres = config.database.is_some();
+        #[cfg(not(feature = "postgres"))]
+        let postgres = false;
+        #[cfg(feature = "postgres")]
+        if let Some(db) = &config.database
+            && (db.port == 0
+                || db.host.is_empty()
+                || db.name.is_empty()
+                || db.user.is_empty()
+                || !config.state_file.as_os_str().is_empty())
+        {
+            return Err(Failure::Config);
+        }
+        #[cfg(feature = "raft")]
+        if let Some(r) = &config.raft
+            && (postgres
+                || !matches!(r.peers.len(), 3 | 5)
+                || !(1..=r.peers.len() as u64).contains(&r.id)
+                || !r.key_file.is_absolute()
+                || r.peers.iter().enumerate().any(|(i, p)| {
+                    p.port() == 0 || p.ip().is_unspecified() || r.peers[..i].contains(p)
+                }))
+        {
+            return Err(Failure::Config);
+        }
+        if !postgres {
+            if config.state_file.as_os_str().is_empty() {
+                config.state_file = std::path::absolute(path)?.with_extension("sac");
+            }
+            if !config.state_file.is_absolute() || config.state_file == path {
+                return Err(Failure::Config);
+            }
+        }
         if !config.health.ip().is_loopback()
             || config.health.port() == 0
             || !config.run_dir.is_absolute()
-            || db.port == 0
-            || db.host.is_empty()
-            || db.name.is_empty()
-            || db.user.is_empty()
             || !(1..=63).contains(&config.cluster.len())
             || config.cluster.starts_with('-')
             || !config

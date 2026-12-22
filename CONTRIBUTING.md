@@ -19,6 +19,7 @@ specification and tests in the same pull request so code and specs never drift.
   `rustfmt` and `clippy`)
 - **Node.js `22+`** (for `infra/cloudflare` switch parity tests)
 - **Python `3.10+`** (for `infra/monitoring/probe.py` checks)
+- **Protocol Buffers compiler** (`protoc` on PATH) for the `raft` feature and full gate
 - **PostgreSQL server tools** for the full Unix gate (`initdb`, `pg_ctl`,
   `psql` and either `pg_config` on PATH or `PG_BINDIR` set to their directory)
 - **Optional:** `promtool` (to validate `infra/monitoring/alerts.test.yml`)
@@ -37,12 +38,19 @@ This enforces:
 2. Crate `LICENSE` parity against root `LICENSE`
 3. `leynet-core` sans-I/O purity (`cargo tree` verification)
 4. `!tun` isolation in `leynet-daemon` and `leynet-ffi`
-5. Core and host feature combinations plus the all-feature workspace
+5. Core, host and daemon feature combinations plus the all-feature workspace
 6. `cargo clippy --workspace --all-features --all-targets -- -D warnings`
 7. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features`
 8. Unit, integration, differential, FFI, and doc tests
 9. Live PostgreSQL daemon tests
 10. Synthetic probe syntax and Cloudflare switch unit tests
+
+The daemon tests exercise exclusive SAC publication, interrupted writes,
+restart, snapshot catch-up, failover and loss of quorum. Run the standalone
+and Raft cases with `cargo test --locked -p leynet-daemon --features raft --bins --tests`.
+The release workflow verifies the three registry crates separately and
+builds the daemon with both HA features because its SAC dependency is pinned
+directly to Git.
 
 Run `./infra/scripts/test-postgres.sh` as a non-root Unix user to run only
 the database tests. It starts a disposable cluster on a private Unix socket

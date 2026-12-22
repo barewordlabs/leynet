@@ -2,13 +2,7 @@
   "cluster": "meet-us",
   "health": "127.0.0.1:9401",
   "run_dir": "/run/leynet-relay",
-  "database": {
-    "host": "postgres.example.org",
-    "port": 5432,
-    "user": "leynet_relay",
-    "name": "leynet",
-    "password_file": "/etc/leynet/relay/postgres.password"
-  },
+  "state_file": "/var/lib/leynet-relay/state.sac",
   "service": {
     "role": "relay",
     "listen": "0.0.0.0:8443",

@@ -65,10 +65,11 @@ fn config(name: &str, relay: Option<std::net::SocketAddr>) -> Config {
 }
 
 async fn inject(cfg: &Config, sql: &str) -> TestResult {
+    let db = cfg.database.as_ref().unwrap();
     let (admin, connection) = tokio_postgres::Config::new()
-        .host(&cfg.database.host)
-        .port(cfg.database.port)
-        .dbname(&cfg.database.name)
+        .host(&db.host)
+        .port(db.port)
+        .dbname(&db.name)
         .user("admin")
         .connect(tokio_postgres::NoTls)
         .await?;

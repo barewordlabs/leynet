@@ -1,4 +1,4 @@
-//! One active data plane per row. A standby holds no live peer sockets.
+//! One active data plane per service. A standby holds no live peer sockets.
 //! Renewal runs separately from potentially blocking user invitations.
 
 use std::net::TcpListener;
@@ -181,7 +181,7 @@ async fn lead(
         process.task.abort();
         return Err(Failure::Fenced);
     }
-    // Only expedite a clean, quiesced handoff. On loss the DB timeout
+    // Only expedite a clean, quiesced handoff. On loss the backend
     // provides a safety interval before another process can take over.
     if shutting_down {
         db.release(&grant).await?
@@ -194,7 +194,7 @@ async fn compete(
     monitor: &Arc<Monitor>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let db = Arc::new(Store::connect(cfg).await?);
+    let db = Arc::new(Store::serving(cfg).await?);
     let mut state = db.load().await?;
     let mut prepared = prepare(cfg, &state)?;
     tracing::info!(event = "standby", role = cfg.role());
@@ -223,6 +223,14 @@ async fn compete(
     Ok(())
 }
 
+fn retryable(error: &Failure) -> bool {
+    #[cfg(feature = "postgres")]
+    if matches!(error, Failure::Database) {
+        return true;
+    }
+    matches!(error, Failure::Fenced)
+}
+
 pub async fn run(
     cfg: Arc<Config>,
     monitor: Arc<Monitor>,
@@ -234,7 +242,7 @@ pub async fn run(
         monitor.publish(None)?;
         match result {
             Ok(()) => return Ok(()),
-            Err(e @ (Failure::Database | Failure::Fenced)) => {
+            Err(e) if retryable(&e) => {
                 monitor.errors.fetch_add(1, Relaxed);
                 failures = failures.saturating_add(1);
                 if failures.is_power_of_two() {

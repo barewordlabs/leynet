@@ -45,7 +45,8 @@ following guarantees are strictly in scope:
   Rust/Cloudflare behavioral parity.
 - **Fencing & bounds:** `LNC1` `path_revision` reset enforcement, `LNF1`
   pre-allocation length validation, `LNS1` single-use PSK isolation, and
-  PostgreSQL RLS/lease-epoch fencing in `leynetd`.
+  SAC writer exclusion, PostgreSQL lease fencing and Raft quorum checks
+  in `leynetd`.
 - **Memory safety & secret handling:** Unsafe FFI boundaries in `leynet-ffi`,
   secret zeroization, and unintended secret leakage in logs or snapshots.
 
@@ -62,7 +63,7 @@ See [retention and logging](infra/cloudflare/README.md#what-the-switch-sees-and-
 
 Never include real static private keys, contact cards from production peers,
 active `LNJ1` join codes, profile store files, wrapping keys, TLS private keys,
-or PostgreSQL credentials in issues, pull requests, or advisory attachments.
+Raft group keys, SAC files or PostgreSQL credentials in issues, pull requests, or advisory attachments.
 Use synthetic keys and redact any diagnostic logs before sharing.
 
 ## Release Artifact Integrity

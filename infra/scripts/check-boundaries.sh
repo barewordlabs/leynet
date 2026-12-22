@@ -27,6 +27,11 @@ fi
 
 echo "==> 4. leynet-daemon and leynet-ffi must never pull tun"
 daemon_tree=$(cargo tree --locked -p leynet-daemon --prefix none)
+if printf '%s\n' "$daemon_tree" | grep -E '^(raft|tokio-postgres|tokio-postgres-rustls) '; then
+    echo "FAIL: HA dependency in standalone build" >&2
+    exit 1
+fi
+daemon_tree=$(cargo tree --locked -p leynet-daemon --all-features --prefix none)
 if printf '%s\n' "$daemon_tree" | grep -E '^tun '; then
     echo "FAIL: tun crate leaked into leynet-daemon" >&2
     exit 1
@@ -52,6 +57,9 @@ for f in "" "tun" "psk-gateway" "resident" "tun,psk-gateway" "psk-gateway,reside
         cargo check --locked -p leynet-host --no-default-features
     fi
 done
+cargo check --locked -p leynet-daemon --all-targets
+cargo check --locked -p leynet-daemon --all-targets --features postgres
+cargo check --locked -p leynet-daemon --all-targets --features raft
 cargo check --locked --workspace --all-features --all-targets
 
 echo "==> 6. Clippy (-D warnings)"

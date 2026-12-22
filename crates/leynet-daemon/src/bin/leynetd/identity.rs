@@ -1,4 +1,4 @@
-//! Seal just the resident key and its own roster. The database never needs
+//! Seal just the resident key and its own roster. The backend never needs
 //! the wrapping key, the original device root or any other network.
 
 use std::fs::{self, OpenOptions};
@@ -149,10 +149,6 @@ fn replace(directory: &Path, previous: &[u8], remaining: &[u8]) -> Result<()> {
         if private_file(&target, STORE_BYTES)?.as_slice() != previous {
             return Err(Failure::Conflict);
         }
-        #[cfg(windows)]
-        if target.exists() {
-            fs::remove_file(&target)?;
-        }
         fs::rename(&temp, &target)?;
         #[cfg(unix)]
         fs::File::open(directory)?.sync_all()?;
@@ -175,7 +171,7 @@ fn fingerprint(root: &[u8; 32], name: &str, remaining: &[u8]) -> Result<[u8; 32]
         .into())
 }
 
-/// Repeating the exact move after loss of the DB connection can complete
+/// Repeating the exact move after an interrupted publication can complete
 /// either side of the local rename. A different profile or directory fails.
 pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> Result<()> {
     let vault = Vault::open(cfg)?;

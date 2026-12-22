@@ -1,6 +1,6 @@
 [package]
 name = "leynet-daemon"
-description = "PostgreSQL-leased HA owner/relay daemon (leynetd) and standalone /v1/meet switch (leynet-meet)"
+description = "SAC-backed standalone and HA owner/relay daemon (leynetd) and standalone /v1/meet switch (leynet-meet)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,13 +12,24 @@ documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-
 readme = "README.md"
 keywords = ["p2p", "mesh", "relay", "daemon", "websocket"]
 categories = ["network-programming", "command-line-utilities"]
-publish.workspace = true
+# SAC is currently distributed from Git. Ship the daemon as release binaries.
+publish = false
+
+[features]
+default = []
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:webpki-roots"]
+raft = ["dep:raft", "dep:prost", "dep:slog", "dep:snow"]
 
 [dependencies]
+sac = { git = "https://github.com/barewordlabs/sac", rev = "fe3630fde433c91c95d6a37bbfaf8c8f03ceea3a", default-features = false, features = ["native"] }
+raft = { version = "0.7", default-features = false, features = ["prost-codec"], optional = true }
+prost = { version = "0.11", optional = true }
+slog = { version = "2", optional = true }
+snow = { workspace = true, optional = true }
 chacha20poly1305.workspace = true
 clap.workspace = true
 getrandom.workspace = true
-hex.workspace = true
+hex = { workspace = true, features = ["serde"] }
 leynet-core = { workspace = true, features = ["serde", "channel", "psk-rpc"] }
 leynet-host = { workspace = true, features = ["resident", "psk-gateway"] }
 rustls.workspace = true
@@ -27,12 +38,15 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "io-util"] }
-tokio-postgres.workspace = true
-tokio-postgres-rustls.workspace = true
+tokio-postgres = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-webpki-roots.workspace = true
+webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [[bin]]
 name = "leynet-meet"

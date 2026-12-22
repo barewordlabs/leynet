@@ -1,35 +1,31 @@
-//! PostgreSQL serializes lease changes and grants. Read only a complete
-//! committed generation. Never retry an ambiguous admission or revocation.
+//! Storage selection is explicit. Never fall back to local state on HA failure.
+#[cfg(feature = "raft")]
+mod consensus;
+mod local;
+#[cfg(feature = "postgres")]
+mod postgres;
+#[cfg(test)]
+mod tests;
 
-use std::sync::Arc;
-use std::time::Duration;
+use crate::{Config, Failure, Result};
+use leynet_host::Fence;
+use serde::{Deserialize, Serialize};
 
-use leynet_host::{Fence, LeaseStart};
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
-use tokio::time::timeout;
-use tokio_postgres::config::SslMode;
-use tokio_postgres::{Client, Row};
-use tokio_postgres_rustls::MakeRustlsConnect;
-
-use crate::config::{Config, private_file};
-use crate::{Failure, Result};
-
-const DATABASE_TIMEOUT: Duration = Duration::from_secs(2);
-// The DB owns eight seconds. Start the shorter service grant *before*
-// submitting SQL, so a late response can never extend the local deadline.
-const LOCAL_GRANT: Duration = Duration::from_secs(5);
-
-pub struct Store {
-    client: Client,
-    cluster: String,
-    role: &'static str,
+pub enum Store {
+    Local(local::Local),
+    #[cfg(feature = "postgres")]
+    Postgres(Box<postgres::Store>),
+    #[cfg(feature = "raft")]
+    Raft(consensus::Client),
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     pub epoch: i64,
     pub revision: i64,
     pub enabled: bool,
+    #[serde(with = "hex::serde")]
     pub sealed: Vec<u8>,
 }
 
@@ -44,170 +40,122 @@ impl Drop for Grant {
     }
 }
 
-async fn bounded<T>(
-    op: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
-) -> Result<T> {
-    timeout(DATABASE_TIMEOUT, op)
-        .await
-        .map_err(|_| Failure::Database)?
-        .map_err(|_| Failure::Database)
+impl State {
+    fn validate(&self, role: &str) -> Result<()> {
+        if self.epoch < 0
+            || self.revision < 0
+            || (!self.enabled && (self.revision != 0 || self.epoch != 0))
+            || !match role {
+                "owner" => (104..=leynet_host::STORE_BYTES + 104).contains(&self.sealed.len()),
+                "relay" => self.enabled && self.sealed.is_empty() && self.revision == 0,
+                _ => false,
+            }
+        {
+            return Err(Failure::Storage);
+        }
+        Ok(())
+    }
+
+    fn updated(&self, epoch: i64, revision: i64, sealed: &[u8]) -> Result<Self> {
+        if !self.enabled || self.revision != revision || self.epoch != epoch {
+            return Err(Failure::Fenced);
+        }
+        let next = Self {
+            epoch,
+            revision: revision.checked_add(1).ok_or(Failure::Fenced)?,
+            enabled: true,
+            sealed: sealed.to_vec(),
+        };
+        next.validate("owner")?;
+        Ok(next)
+    }
 }
 
 impl Store {
     pub async fn connect(cfg: &Config) -> Result<Self> {
-        let db = &cfg.database;
-        let mut config = tokio_postgres::Config::new();
-        config
-            .host(&db.host)
-            .port(db.port)
-            .user(&db.user)
-            .dbname(&db.name)
-            .application_name("leynetd")
-            .options("-c statement_timeout=1800 -c lock_timeout=1000 -c search_path=pg_catalog")
-            .connect_timeout(DATABASE_TIMEOUT);
-        if let Some(path) = &db.password_file {
-            let password = private_file(path, 4096)?;
-            config.password(password.strip_suffix(b"\n").unwrap_or(&password));
+        #[cfg(feature = "postgres")]
+        if cfg.database.is_some() {
+            return Ok(Self::Postgres(Box::new(
+                postgres::Store::connect(cfg).await?,
+            )));
         }
-        let mut roots = rustls::RootCertStore::empty();
-        if db.host.starts_with('/') {
-            if db.ca_file.is_some() {
-                return Err(Failure::Config);
-            }
-            config.ssl_mode(SslMode::Disable);
-        } else {
-            config.ssl_mode(SslMode::Require);
-            if let Some(file) = &db.ca_file {
-                for cert in CertificateDer::pem_file_iter(file).map_err(|_| Failure::Tls)? {
-                    roots
-                        .add(cert.map_err(|_| Failure::Tls)?)
-                        .map_err(|_| Failure::Tls)?;
-                }
-                if roots.is_empty() {
-                    return Err(Failure::Tls);
-                }
-            } else {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            }
+        Ok(Self::Local(local::Local::open(cfg)?))
+    }
+
+    pub async fn serving(cfg: &Config) -> Result<Self> {
+        #[cfg(feature = "raft")]
+        if let Some(options) = &cfg.raft {
+            return Ok(Self::Raft(consensus::start(cfg, options).await?));
         }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Failure::Tls)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let (client, connection) = bounded(config.connect(MakeRustlsConnect::new(tls))).await?;
-        tokio::spawn(async move {
-            if connection.await.is_err() {
-                tracing::warn!(event = "database_disconnected");
-            }
-        });
-        Ok(Self {
-            client,
-            cluster: cfg.cluster.clone(),
-            role: cfg.role(),
-        })
+        Self::connect(cfg).await
     }
 
     pub async fn insert(&self, sealed: &[u8], enabled: bool) -> Result<()> {
-        let changed = bounded(self.client.execute(
-            "INSERT INTO leynet.instances (cluster,role,sealed,enabled) VALUES ($1,$2,$3,$4)
-             ON CONFLICT (cluster,role) DO NOTHING",
-            &[&self.cluster, &self.role, &sealed, &enabled],
-        ))
-        .await?;
-        if changed != 1 {
-            return Err(Failure::Conflict);
+        match self {
+            Self::Local(db) => db.insert(sealed, enabled),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(db) => db.insert(sealed, enabled).await,
+            #[cfg(feature = "raft")]
+            Self::Raft(_) => Err(Failure::Conflict),
         }
-        Ok(())
-    }
-
-    pub async fn load(&self) -> Result<State> {
-        let row: Row = bounded(self.client.query_opt(
-            "SELECT epoch,revision,sealed,enabled FROM leynet.instances WHERE cluster=$1 AND role=$2",
-            &[&self.cluster, &self.role],
-        ))
-        .await?
-        .ok_or(Failure::Missing)?;
-        Ok(State {
-            epoch: row.try_get(0).map_err(|_| Failure::Database)?,
-            revision: row.try_get(1).map_err(|_| Failure::Database)?,
-            sealed: row.try_get(2).map_err(|_| Failure::Database)?,
-            enabled: row.try_get(3).map_err(|_| Failure::Database)?,
-        })
     }
 
     pub async fn activate(&self, state: &State) -> Result<()> {
-        let changed = bounded(self.client.execute(
-            "UPDATE leynet.instances SET enabled=true WHERE cluster=$1 AND role=$2 AND NOT enabled
-             AND sealed=$3 AND epoch=0 AND revision=0",
-            &[&self.cluster, &self.role, &state.sealed],
-        ))
-        .await?;
-        if changed != 1 {
-            return Err(Failure::Conflict);
+        match self {
+            Self::Local(db) => db.activate(state),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(db) => db.activate(state).await,
+            #[cfg(feature = "raft")]
+            Self::Raft(_) => Err(Failure::Conflict),
         }
-        Ok(())
+    }
+
+    pub async fn load(&self) -> Result<State> {
+        match self {
+            Self::Local(db) => db.load(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(db) => db.load().await,
+            #[cfg(feature = "raft")]
+            Self::Raft(db) => db.load().await,
+        }
     }
 
     pub async fn acquire(&self, state: &State) -> Result<Option<Grant>> {
-        let start = LeaseStart::now();
-        let row = bounded(self.client.query_opt(
-            "UPDATE leynet.instances SET epoch=epoch+1,expires=clock_timestamp()+interval '8 seconds'
-             WHERE cluster=$1 AND role=$2 AND epoch=$3 AND revision=$4 AND enabled
-             AND expires<=clock_timestamp() RETURNING epoch",
-            &[&self.cluster, &self.role, &state.epoch, &state.revision],
-        ))
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let epoch = row.try_get(0).map_err(|_| Failure::Database)?;
-        let fence = Fence::leased(start, LOCAL_GRANT);
-        if !fence.valid() {
-            return Err(Failure::Fenced);
+        match self {
+            Self::Local(db) => db.acquire(state),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(db) => db.acquire(state).await,
+            #[cfg(feature = "raft")]
+            Self::Raft(db) => db.acquire(state).await,
         }
-        Ok(Some(Grant { epoch, fence }))
     }
 
     pub async fn renew(&self, grant: &Grant) -> Result<()> {
-        if !grant.fence.valid() {
-            return Err(Failure::Fenced);
+        match self {
+            Self::Local(db) => db.renew(grant),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(db) => db.renew(grant).await,
+            #[cfg(feature = "raft")]
+            Self::Raft(db) => db.renew(grant).await,
         }
-        let start = LeaseStart::now();
-        let changed = bounded(self.client.execute(
-            "UPDATE leynet.instances SET expires=clock_timestamp()+interval '8 seconds'
-             WHERE cluster=$1 AND role=$2 AND epoch=$3 AND enabled AND expires>clock_timestamp()",
-            &[&self.cluster, &self.role, &grant.epoch],
-        ))
-        .await?;
-        if changed != 1 || !grant.fence.renew(start) {
-            return Err(Failure::Fenced);
-        }
-        Ok(())
     }
 
     pub async fn save(&self, epoch: i64, revision: i64, sealed: &[u8]) -> Result<()> {
-        let changed = bounded(self.client.execute(
-            "UPDATE leynet.instances SET revision=revision+1,sealed=$5
-             WHERE cluster=$1 AND role=$2 AND epoch=$3 AND revision=$4 AND enabled AND expires>clock_timestamp()",
-            &[&self.cluster, &self.role, &epoch, &revision, &sealed],
-        ))
-        .await?;
-        if changed != 1 {
-            return Err(Failure::Fenced);
+        match self {
+            Self::Local(db) => db.save(epoch, revision, sealed),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(db) => db.save(epoch, revision, sealed).await,
+            #[cfg(feature = "raft")]
+            Self::Raft(db) => db.save(epoch, revision, sealed).await,
         }
-        Ok(())
     }
 
     pub async fn release(&self, grant: &Grant) -> Result<()> {
         grant.fence.revoke();
-        bounded(self.client.execute(
-            "UPDATE leynet.instances SET expires='-infinity' WHERE cluster=$1 AND role=$2 AND epoch=$3",
-            &[&self.cluster, &self.role, &grant.epoch],
-        ))
-        .await?;
+        #[cfg(feature = "postgres")]
+        if let Self::Postgres(db) = self {
+            return db.release(grant).await;
+        }
         Ok(())
     }
 }

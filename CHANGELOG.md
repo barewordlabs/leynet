@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ServiceTransport`), optional `tun` / `psk-gateway` / `resident` features,
   in-process Rust `/v1/meet` `Switch` & `Server`, and runnable examples
   (`basic_mesh`, `reliable_channel`, `managed_group`).
-- **`leynet-daemon`**: PostgreSQL-leased HA owner/relay service (`leynetd`,
+- **`leynet-daemon`**: SAC-backed owner/relay service (`leynetd`,
   zero-downtime `SIGHUP` TLS certificate reload on Unix, Prometheus
   `# HELP`/`# TYPE` `/metrics`, cross-platform control channel) and standalone
   `/v1/meet` WebSocket switch binary (`leynet-meet`).
@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `systemd` and `launchd` service units, Prometheus alert rules + test suite,
   cross-platform synthetic WSS probe (`probe.py`), boundary verification script
   (`check-boundaries.sh`), and release archiver (`package.sh`).
+- Standalone SAC storage is the daemon default. Existing PostgreSQL
+  deployments must enable the `postgres` feature. The experimental `raft`
+  feature supports three or five voters and persists state on each host.
 - Live PostgreSQL tests for relay failover, stale owner fencing and interrupted
   owner migration in the Unix verification gate and Linux CI.
 - **`specs/`**: LeyNet v1 protocol and architecture specifications

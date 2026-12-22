@@ -532,12 +532,55 @@ meeting point.
 
 ---
 
-## 10. Unattended High-Availability Daemon (`leynetd`)
+## 10. Unattended Daemon (`leynetd`)
 
 `leynet-daemon` runs one role (`owner` or `relay`) per process and one active
-replica per `(cluster, role)` pair using PostgreSQL serializable leases.
+replica per authority. The default authority is a local SAC file. The
+`postgres` and `raft` features add mutually exclusive HA configurations.
+A service MUST reject missing support for its configured backend.
 
-### 10.1 Database Schema (`leynet.instances`)
+### 10.1 Storage and authority
+
+#### Standalone SAC
+
+A local writer exclusively holds a live SAC store. The `leynet-v1` map
+entry binds the service cluster and role to the enabled flag, epoch,
+revision and sealed bytes. Acquiring the service publishes an incremented
+epoch. Renewal checks the file identity and local fence. Saves require a
+live grant, matching epoch and expected revision. The daemon acknowledges
+a change only after durable publication and read-back. A failed publication
+invalidates that writer. Opening a damaged store must fail closed.
+Local locks coordinate one file on one machine. A copy is an independent
+authority and must never run concurrently with the original.
+
+#### Fixed-membership Raft
+
+Three or five trusted voters bootstrap from a single offline seed. The
+ordered TCP endpoint list gives each voter a one-based ID. Each durable
+SAC record additionally holds the seed, membership, bound voter ID,
+current term and vote, committed index and term, and uncommitted log tail.
+A voter persists these changes before releasing protocol responses. On
+restart the committed state forms the snapshot and the suffix restores
+the remaining log. Followers can install a committed snapshot when behind.
+
+The leader must have applied a current-term entry, waited seven seconds
+from leadership, and passed a quorum ReadIndex barrier to acquire service.
+The Raft term is the live fencing epoch. Each renewal uses a fresh barrier
+with a two-second timeout. A new leader waits out the prior five-second
+grant. Clocks must advance reliably, including across suspend. Membership
+writes use the expected revision and complete only when the proposed
+sealed state is committed and locally durable. A minority cannot grant
+service or acknowledge updates.
+
+Voters use one bounded protobuf message per `Noise_NNpsk0_25519_ChaChaPoly_SHA256`
+TCP session with a dedicated group key. The handshake binds the seed,
+ordered endpoints, role and cluster. The authenticated length limit is
+1 MiB and each encrypted chunk carries at most 60 KiB of plaintext.
+The protocol assumes trusted voters and stable local disks. It provides
+no Byzantine fault tolerance, online membership changes or rollback defense
+after replacing durable voter files.
+
+#### PostgreSQL database schema (`leynet.instances`)
 
 - Schema `leynet`, table `leynet.instances`:
   `(cluster text, role text CHECK (role IN ('owner', 'relay')), enabled boolean, epoch bigint, expires timestamptz, revision bigint, sealed bytea, PRIMARY KEY (cluster, role))`.
@@ -550,9 +593,9 @@ replica per `(cluster, role)` pair using PostgreSQL serializable leases.
 
 ### 10.2 Lease & Fencing Contract (`Fence`)
 
-- Database lease grant duration: `8 s`; renewal interval: `1 s`.
+- PostgreSQL grants last eight seconds. All backends renew once per second.
 - Local `Fence` duration: `5 s`, recording `LeaseStart(Instant::now(), SystemTime::now())`
-  strictly **before** submitting the SQL acquire/renew query.
+  before the SQL request or Raft quorum check for each HA acquisition and renewal.
 - `Fence::valid()` checks both monotonic elapsed time and wall-clock elapsed
   time; expiry or explicit revocation permanently invalidates all clones.
 - Every active `Worker` and `Switch` checks `fence.valid()` at point of use.
@@ -562,14 +605,14 @@ replica per `(cluster, role)` pair using PostgreSQL serializable leases.
   wrapping key file (`0400`/`0600`, no symlinks/hardlinks), and AAD binding
   `(format_version, revision_be, cluster)`.
 - **Atomic commits:** Every membership mutation persists at the expected
-  `(epoch, revision)` before returning confirmation. An ambiguous database
+  `(epoch, revision)` before returning confirmation. An ambiguous storage
   error revokes `Fence` immediately so a new leader reloads authoritative
   state.
 - **Offline owner migration (`move-owner`):** Acquires an exclusive lock on the
   source profile directory, exports only the chosen derived profile key +
   roster (preserving root secret and sibling profiles), stages an inactive
-  encrypted row, verifies it, removes the local profile atomically, and only
-  then enables the database row.
+  encrypted record, verifies it, removes the local profile atomically, and only
+  then enables the stored service. For Raft this precedes seed distribution.
 
 ### 10.3 Administration & Observability
 

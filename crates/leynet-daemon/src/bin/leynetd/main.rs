@@ -5,7 +5,7 @@ mod config;
 mod control;
 mod identity;
 mod owner;
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "postgres"))]
 mod postgres_tests;
 mod store;
 mod supervisor;
@@ -33,10 +33,18 @@ enum Failure {
         "A public listener needs a TLS certificate and matching private key. Check the configured trust roots."
     )]
     Tls,
+    #[cfg(feature = "postgres")]
     #[error(
         "Database operation failed or timed out. Check connectivity, TLS, permissions and the installed schema."
     )]
     Database,
+    #[error(
+        "Cannot verify or publish the local SAC state. Check the file and storage permissions."
+    )]
+    Storage,
+    #[cfg(feature = "raft")]
+    #[error("Raft state or replication failed. Check the voter configuration and local state.")]
+    Consensus,
     #[error("The stored network could not be authenticated. Check the owner key and cluster.")]
     Seal,
     #[error("This cluster is missing or awaiting completion of an offline move.")]
@@ -83,7 +91,7 @@ impl From<Role> for Access {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Run a redundant LeyNet owner or managed /v1/meet relay switch"
+    about = "Run a standalone or redundant LeyNet owner or managed /v1/meet relay switch"
 )]
 struct Options {
     #[arg(long)]

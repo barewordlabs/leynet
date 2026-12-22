@@ -13,3 +13,7 @@ dist/
 .env.*
 *.pem
 *.key
+
+# Local daemon state and SAC publication locks
+*.sac
+.sac1-*.lock
