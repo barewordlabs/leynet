@@ -32,7 +32,7 @@ leynet/
     ├── systemd/                       # `leynet@.service`, example configs
     ├── launchd/                       # macOS unattended owner plist example
     ├── monitoring/                    # `alerts.yml`, `alerts.test.yml`, `probe.py`
-    └── scripts/                       # `package.sh` and `check-boundaries.sh`
+    └── scripts/                       # Boundary checks, PostgreSQL tests and packaging
 ```
 
 ---
@@ -40,15 +40,15 @@ leynet/
 ## 2. Crate Dependency Graph & Feature Isolation
 
 ```text
-leynet-daemon  ──▶  leynet-host  ──▶  leynet-core
-leynet-ffi     ──▶  leynet-host  ──▶  leynet-core
+leynet-daemon ──▶ leynet-host ──▶ leynet-core
+leynet-ffi    ──▶ leynet-host
 ```
 
-Separating `leynet-core`, `leynet-host`, and `leynet-daemon` into distinct
-crates makes Cargo feature-unification leaks impossible by construction: an
-embedded or mobile consumer depending on `leynet-core` cannot accidentally pull
-`tokio`, `rustls`, `tun`, or `tokio-postgres` even when compiled inside a large
-workspace alongside desktop binaries.
+Both `leynet-daemon` and `leynet-ffi` also depend directly on `leynet-core`.
+Cargo can unify features when building multiple workspace members together.
+All core features remain sans-I/O. The boundary script checks the daemon and
+FFI dependency trees separately so the host's optional `tun` adapter cannot
+enter either dependency graph unnoticed.
 
 ### 2.1 `leynet-core`
 
@@ -56,11 +56,14 @@ workspace alongside desktop binaries.
 - **Default features:** `[]` (includes `config`, `identity`, `mesh`, `join`,
   `rendezvous`, `stun`, `stream_carrier`).
 - **Opt-in features:**
-  - `channel` — reliable ordered `LNC1` channels (`AppScope`, `ChannelProfile`,
-    `ChannelSession`, `Mesh::{grant_app_scope, send_channel_frame, ...}`).
-  - `psk-rpc` — single-shot ephemeral `Noise_NNpsk0` `LNS1` RPC (`psk_rpc::{Key, Responder, exchange}`).
-  - `serde` — `Serialize`/`Deserialize` derives for `Contact`, `Access`,
-    `AddressPlan`, `PortPlan`, `AppScope`, `Status`, `DirectCheck`.
+  - `channel` provides reliable ordered `LNC1` channels through
+    `channel::{AppScope, ChannelProfile, ChannelSession}` and
+    `mesh::Mesh::{grant_app_scope, revoke_app_scope, send_channel_frame}`.
+  - `psk-rpc` provides single-shot ephemeral `Noise_NNpsk0` `LNS1` RPC through
+    `psk_rpc::{Key, Responder, exchange}`.
+  - `serde` enables serialization of types including `Contact`, `Access`,
+    `AddressPlan`, `PortPlan`, `Status` and `DirectCheck`. With `channel` it
+    also enables serialization of `AppScope`.
 - **Allowed external deps:** `snow` (pure Rust `use-chacha20poly1305`,
   `use-sha2`, `use-curve25519`, `use-getrandom`), `x25519-dalek`, `curve25519-dalek` (security floor), `hkdf`,
   `hmac`, `sha2`, `spake2`, `zeroize`, `getrandom`, `hex`, `thiserror`,
@@ -74,23 +77,23 @@ workspace alongside desktop binaries.
 
 - **Allowed internal deps:** `["leynet-core"]` (enables `leynet-core/serde` and
   `leynet-core/channel`).
-- **Default features:** `[]` (includes `Host`, `Profiles`, `Worker`, `Fence`,
-  `ChannelHandle`, `meeting::{Switch, Server, Wire, Limits, Traffic}`, STUN
-  direct-path worker, managed groups, and `LNJ1` short-code invitations).
-- **Opt-in features:**
-  - `tun` — OS virtual interface adapter (`PacketDevice` backed by `tun` crate
-    on macOS, Linux, and Windows).
-  - `psk-gateway` — enables `leynet-core/psk-rpc` and bounded forwarding of
-    `LNS1` requests/replies to a caller-configured local UDP target or
-    in-process `ServiceTransport`.
-  - `resident` — enables `Host::resident` and `Profiles::{resident, take_owner}`
-    for leased unattended owners (never activated in desktop/mobile client roots).
+- **Default features** are empty. The public API includes `Host`, `Profiles`,
+  `Fence`, `ChannelHandle`, `meeting::{Switch, Server, Wire, Limits, Traffic}`,
+  managed groups and `LNJ1` invitations. `Host` manages its worker internally.
+- **Opt-in features**
+  - `tun` adds the `TunPacketDevice` implementation of `PacketDevice` on
+    macOS, Linux and Windows.
+  - `psk-gateway` enables `leynet-core/psk-rpc` and bounded forwarding of
+    `LNS1` requests and replies to a configured UDP target or in-process
+    `ServiceTransport`.
+  - `resident` enables `Host::resident` and `Profiles::{resident, take_owner}`
+    for leased unattended owners.
 
 ### 2.3 `leynet-daemon`
 
-- **Allowed internal deps:** `["leynet-core", "leynet-host"]` (activates
-  `leynet-host/resident` and optionally `leynet-host/psk-gateway`; MUST NEVER
-  activate `leynet-host/tun`).
+- The daemon enables `channel`, `serde` and `psk-rpc` on `leynet-core`, and
+  `resident` and `psk-gateway` on `leynet-host`. It must never enable `tun`.
+  Configuring a gateway at runtime is optional.
 - **Binaries:**
   - `leynetd` — PostgreSQL-leased HA `owner` and `relay` service (with
     zero-downtime `SIGHUP` TLS certificate reload on Unix and Prometheus
@@ -100,11 +103,11 @@ workspace alongside desktop binaries.
 
 ### 2.4 `leynet-ffi`
 
-- **Allowed internal deps:** `["leynet-core", "leynet-host"]` (default features
-  only — MUST NEVER activate `leynet-host/tun` or `leynet-host/resident`;
-  optional `psk-gateway` feature).
-- **Artifacts:** C99/C11 header (`include/leynet.h`), static/dynamic library
-  targets (`staticlib`, `cdylib`), and Swift Package (`swift/Package.swift`).
+- The FFI crate enables `channel` and `serde` on `leynet-core` and requests
+  no host features by default. Its optional `psk-gateway` feature forwards
+  to `leynet-host/psk-gateway`. It must never request `tun` or `resident`.
+- **Artifacts:** C99/C11 header (`include/leynet.h`), library
+  targets (`rlib`, `staticlib`, `cdylib`), and Swift Package (`swift/Package.swift`).
 
 ---
 
@@ -117,39 +120,76 @@ caller-provided packet I/O. Bare-metal `no_std` targets are unsupported.
 
 | Concern | Seam in `leynet-host` / `leynet-core` | Platform Implementations |
 |---|---|---|
-| Local LAN IPv4 hint discovery | `trait LocalIpProvider: Send + Sync` | Default UDP-route probe on desktop/Linux/Windows; caller-injected Wi-Fi interface provider on iOS/Android/ESP32 (no hardcoded `"en0"` in `leynet-host`). |
-| Virtual L2/L3 packet I/O | `trait PacketDevice: Send` + nonblocking `attach_ip` callback | Opt-in `tun` feature on macOS/Linux/Windows; `attach_ip` + `inject` for iOS `NEPacketTunnelProvider` and Android `VpnService`; in-memory channel for tests. |
-| In-process service responder | `trait ServiceTransport: Send` (framed `LNS1` datagram pair via Rust `mpsc` or socket) | Works identically on Unix, Windows, iOS NetworkExtension, and Android without requiring `UnixDatagram`. |
-| WebSocket switch dialer | Default `rustls`/`tungstenite` in `leynet-host`; sans-I/O `LNR1` framing in `leynet-core` | Desktop/mobile/server use `leynet-host`; embedded integrations can use `leynet-core::rendezvous` with board TLS (`mbedTLS`). |
-| Profile file locking | `std::fs::File::try_lock` / `try_lock_shared` (Rust 1.89+ stdlib) | Cross-platform across macOS, Linux, and Windows. |
-| Configuration & defaults | `HostConfig { address_plan, port_plan, app_domain, default_stun, ... }` | Every consuming app supplies its own subnet, ports, domain hash, and meeting-point/STUN defaults. |
+| LAN IPv4 hints | `LocalIpProvider: Send + Sync` | `HostConfig::local_ip_provider` defaults to `RouteTableIpProvider`. Applications can supply their own provider. |
+| Virtual L2/L3 packet I/O | `PacketDevice: Send` | Supply a device at startup or use `attach_ip` and `inject` with a platform tunnel provider. |
+| In-process services | `ServiceTransport: Send` with `psk-gateway` | `in_process_service_channel` connects a transport to a `LocalServiceEndpoint` without a Unix socket. |
+| WebSocket switch | `leynet_host::meeting::Wire` | Uses `rustls` and `tungstenite`. Integrations with their own I/O can use `leynet_core::rendezvous` framing. |
+| Profile locking | `lock_profiles(directory, moving)` | Local sessions use a shared file lock. Offline owner migration requires an exclusive lock. |
+| Host settings | `HostConfig` | Configure `address_plan`, `port_plan`, `app_domain`, `stun`, `local_discovery`, `local_ip_provider`, `max_psk_body` and `max_psk_inflight`. Pass meeting endpoints separately. |
 
 ---
 
-## 4. Clean `Host` Control Surface
+## 4. Rust host API
 
-`leynet-host` exposes **strongly typed Rust methods** on `Host` (with optional
-serde DTOs for IPC/RPC and FFI callers):
+The calls below follow [`Host`](../crates/leynet-host/src/host/mod.rs).
+Fallible calls use `leynet_host::Result<T>`. The table shows the success
+value. A `persist` callback has type `FnOnce(&Profiles) -> Result<()>`.
+It receives the proposed profiles and should report success only after
+durable storage succeeds.
 
-- **Profile & trust management:** `select_profile`, `create_profile`,
-  `leave_profile`, `trust_contact`, `set_member`, `forget_peer`, `snapshot`.
-- **Lifecycle:** `start(options)`, `stop()`, `start_switched(options, meeting, role)`.
-- **Managed groups & short-code rendezvous:**
-  - `create_managed_network(name, meeting, default_access, persist)`
-  - `issue_invite(InviteSpec { purpose, selector_policy, meeting, ephemeral_identity, ... })`
-  - `poll_invite(persist)` → `Option<InviteClaim { peer_pk, app_secret, confirm_handle }>`
-  - `cancel_invite()`
-  - `claim_invite(meeting, code, purpose)` → `ClaimedPairing`
-- **Virtual packets & LAN sightings:** `inject`, `read`, `attach_ip`, `nearby`.
-- **Reliable channels (`LNC1`):** `grant_app_scope`, `revoke_app_scope`,
-  `open_channel(peer, scope)` → `ChannelHandle`.
-- **Optional PSK service gateway (`psk-gateway` feature):** `set_service_gateway`,
-  `attach_local_service`, `exchange_psk(peer, key, body, expected_revision)`,
-  `peer_service_grant(peer)`.
+### 4.1 Profiles and lifecycle
 
-Applications that want a domain-specific command protocol, custom telemetry, or
-user-facing onboarding and recovery workflows implement that layer in their own
-adapter crate on top of these typed methods.
+Construct a host with `Host::new(key, contacts)`, supply settings with
+`Host::with_config(key, contacts, config)`, or load saved profiles with
+`Host::restore(key, profiles, config)`. Use `snapshot()` to read a `Snapshot`.
+
+- On an idle host, `select_profile(name, create, persist)` creates a new
+  profile when `create` is true and selects an existing one when false.
+  Use `leave_profile(persist)` to leave a managed profile.
+- `trust_contact(contact, persist)`, `set_member(id, name, access, persist)`
+  and `forget_peer(id, persist)` update the roster and return a snapshot.
+- Start with `start(options)` or `start_switched(options, endpoint, role)`.
+  The switched role is `Option<ManagedRole>`. The corresponding
+  `start_with_device` and `start_switched_with_device` methods take an extra
+  `Box<dyn PacketDevice>` as their final argument. Call `stop()` to shut down.
+
+### 4.2 Managed networks and invitations
+
+| Host method | Success value |
+|---|---|
+| `create_managed_network(name, meeting, default_access, purpose, policy, persist)` | `(Snapshot, String)` with the first invitation code |
+| `issue_member_invite(access, purpose, policy)` | `(Snapshot, String)` with a new code |
+| `poll_member_invite(persist)` | `(Snapshot, bool)` with completion true after persistence and confirmation |
+| `join_managed_network(meeting, code, purpose, profile_name_prefix, persist)` | `Snapshot` for the new member profile |
+
+The owner chooses an `Access`, a `u8` purpose and a `SelectorPolicy`.
+Use `cancel_invite()` to withdraw an outstanding invitation.
+
+The [lower-level API](../crates/leynet-host/src/invite.rs) takes the
+invitation parameters individually. `Invitation::start(endpoint, app_domain,
+purpose, policy, identity, ttl)` returns an invitation and code.
+`Invitation::poll()` yields `Option<Pairing>`. The offerer calls
+`Pairing::confirm()` after persisting the pairing or establishing the session.
+On the joiner, the free function `leynet_host::claim_invite(endpoint,
+app_domain, code, purpose, local_public_key)` returns a verified `Pairing`.
+Its public fields are `peer` and `app_secret`.
+
+### 4.3 Packets, channels and services
+
+- Send and receive packets with `inject(layer, bytes)` and `read()`.
+  `attach_ip(sink)` installs a nonblocking IP callback. Report a LAN hint
+  with `nearby(peer, address)`.
+- For `LNC1`, use `grant_app_scope(peer, scope)` and
+  `revoke_app_scope(peer, scope)`. `open_channel(peer, scope)` returns a
+  `ChannelHandle`. Its `path_revision()` identifies the channel's path.
+- With `psk-gateway`, set `Options::gateway` at startup or share a loopback
+  target with `share_service_udp(Some((peer, port)))`. For in-process
+  handling use `attach_local_service(peer, grant)` or
+  `attach_service_transport(peer, grant, transport)`. Remove the shared
+  service with `detach_shared_service()`.
+- The same feature provides `peer_service_grant(peer)` and
+  `exchange_psk(peer, key, body, expected_revision)`. Use `path_revision(peer)`
+  to bind an exchange to the expected path.
 
 ---
 
@@ -172,5 +212,8 @@ adapter crate on top of these typed methods.
      reservation, selector-policy, matching, and limit scenarios against both
      Rust `leynet-host::meeting::Switch` and `infra/cloudflare/src/switch.mjs`
      (Node test runner).
-   - PostgreSQL lease failover, stale-epoch fencing, and atomic `move-owner`
-     tests for `leynet-daemon`.
+4. **Live PostgreSQL tests** run via [`test-postgres.sh`](../infra/scripts/test-postgres.sh)
+   on Unix, including the Linux CI job. They exercise relay takeover after
+   lease expiry, stale owner fencing and interrupted `move-owner` recovery
+   with the deployed schema and restricted service logins. Plain Cargo test
+   runs leave these tests ignored until the script provisions the database.

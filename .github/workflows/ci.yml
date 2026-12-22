@@ -39,6 +39,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Ensure PostgreSQL server tools are available
+        run: |
+          if ! command -v pg_config >/dev/null || ! test -x "$(pg_config --bindir)/initdb"; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql libpq-dev
+          fi
+
       - name: Run full boundary, purity, feature matrix, and test gate
         run: ./infra/scripts/check-boundaries.sh
 

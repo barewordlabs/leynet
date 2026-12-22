@@ -5,6 +5,8 @@ mod config;
 mod control;
 mod identity;
 mod owner;
+#[cfg(all(test, unix))]
+mod postgres_tests;
 mod store;
 mod supervisor;
 

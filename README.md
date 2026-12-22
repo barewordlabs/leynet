@@ -204,9 +204,8 @@ To report a security issue privately, see [`SECURITY.md`](SECURITY.md).
 
 ## Verification
 
-Run the full formatting, sans-I/O graph purity, feature-matrix, Clippy,
-Rustdoc, Rust/FFI/differential/doc-test, probe, and Cloudflare switch test
-suite:
+The full Unix verification gate includes live PostgreSQL daemon tests.
+Install the [prerequisites](CONTRIBUTING.md#prerequisites), then run
 
 ```sh
 ./infra/scripts/check-boundaries.sh

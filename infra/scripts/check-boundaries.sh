@@ -64,14 +64,17 @@ echo "==> 8. Rust unit, integration, differential, FFI, and doc tests"
 cargo test --workspace --all-features --locked --lib --bins --tests
 cargo test --workspace --all-features --locked --doc
 
-echo "==> 9. Synthetic monitoring probe syntax"
+echo "==> 9. PostgreSQL daemon integration tests"
+./infra/scripts/test-postgres.sh
+
+echo "==> 10. Synthetic monitoring probe syntax"
 python3 -B -m py_compile infra/monitoring/probe.py
 
-echo "==> 10. Cloudflare Worker switch tests"
+echo "==> 11. Cloudflare Worker switch tests"
 (cd infra/cloudflare && node --test test/switch.test.mjs)
 
 if command -v promtool >/dev/null 2>&1; then
-    echo "==> 11. Prometheus alert rules"
+    echo "==> 12. Prometheus alert rules"
     promtool test rules infra/monitoring/alerts.test.yml
 fi
 

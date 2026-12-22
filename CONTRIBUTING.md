@@ -19,6 +19,8 @@ specification and tests in the same pull request so code and specs never drift.
   `rustfmt` and `clippy`)
 - **Node.js `22+`** (for `infra/cloudflare` switch parity tests)
 - **Python `3.10+`** (for `infra/monitoring/probe.py` checks)
+- **PostgreSQL server tools** for the full Unix gate (`initdb`, `pg_ctl`,
+  `psql` and either `pg_config` on PATH or `PG_BINDIR` set to their directory)
 - **Optional:** `promtool` (to validate `infra/monitoring/alerts.test.yml`)
 
 ## Local Verification
@@ -35,11 +37,18 @@ This enforces:
 2. Crate `LICENSE` parity against root `LICENSE`
 3. `leynet-core` sans-I/O purity (`cargo tree` verification)
 4. `!tun` isolation in `leynet-daemon` and `leynet-ffi`
-5. Full 13-combination Cargo feature matrix
+5. Core and host feature combinations plus the all-feature workspace
 6. `cargo clippy --workspace --all-features --all-targets -- -D warnings`
 7. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features`
 8. Unit, integration, differential, FFI, and doc tests
-9. Synthetic probe syntax and Cloudflare switch unit tests
+9. Live PostgreSQL daemon tests
+10. Synthetic probe syntax and Cloudflare switch unit tests
+
+Run `./infra/scripts/test-postgres.sh` as a non-root Unix user to run only
+the database tests. It starts a disposable cluster on a private Unix socket
+with TCP disabled, installs the production schema and access policies, and
+removes the cluster on exit. No existing database or credentials are needed.
+Plain `cargo test` leaves those cases ignored. Linux CI runs the full gate.
 
 ## Architectural Guidelines
 

@@ -32,5 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `systemd` and `launchd` service units, Prometheus alert rules + test suite,
   cross-platform synthetic WSS probe (`probe.py`), boundary verification script
   (`check-boundaries.sh`), and release archiver (`package.sh`).
+- Live PostgreSQL tests for relay failover, stale owner fencing and interrupted
+  owner migration in the Unix verification gate and Linux CI.
 - **`specs/`**: LeyNet v1 protocol and architecture specifications
   (`specs/leynet-v1.md`, `specs/architecture-and-boundaries.md`).
