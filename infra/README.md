@@ -101,8 +101,12 @@ reconnecting clients. Do not use shared network filesystems for election.
 ### Embedded Raft (optional, experimental)
 
 Build with `cargo build --locked -p leynet-daemon --bin leynetd --features raft`.
-The build bundles `protoc`. Add this top-level
-field to each standalone template, using your own private TCP addresses.
+The build bundles `protoc`. The Raft library is `hydra-raft`, a third-party fork
+of TiKV's `raft`. The [audit guide](https://github.com/barewordlabs/leynet/blob/main/docs/AUDIT-SCOPE.md#3-dependencies-that-need-extra-review)
+explains what differs and what to review.
+
+Add this top-level field to each standalone template, using your own private TCP
+addresses.
 
 ```json
 {
@@ -385,14 +389,14 @@ to `/usr/local/etc/leynet/owner.json`. Set up the credentials in
 `/usr/local/etc/leynet/owner/`, the state directory
 `/usr/local/var/lib/leynet-owner/`, and the control socket directory
 `/usr/local/var/leynet/owner/`, all owned by `_leynetowner` with mode `0700`.
-Install `dev.leynet.owner.plist` in `/Library/LaunchDaemons/` as
+Install `dev.bareword.leynet.owner.plist` in `/Library/LaunchDaemons/` as
 `root:wheel` with mode `0644`. This template runs only the owner. Provision a
 meeting switch separately.
 
 ```sh
 sudo -u _leynetowner env HOME=/usr/local/var/lib/leynet-owner /usr/local/libexec/leynetd --config /usr/local/etc/leynet/owner.json init --name "Field lab" --meeting meet.example.org
 sudo -u _leynetowner env HOME=/usr/local/var/lib/leynet-owner /usr/local/libexec/leynetd --config /usr/local/etc/leynet/owner.json check
-sudo launchctl bootstrap system /Library/LaunchDaemons/dev.leynet.owner.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.bareword.leynet.owner.plist
 ```
 
 ## Settings for the owner

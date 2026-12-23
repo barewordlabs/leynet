@@ -2,8 +2,14 @@
 
 ## Supported Versions
 
-During initial review, security fixes target `main`. Include the exact commit
-hash and platform when reporting an issue.
+| Version | Security fixes |
+|---|---|
+| Latest release | Yes |
+| `main` | Yes. Fixes land here first |
+| Older releases and commits | No. Upgrade to the latest release |
+
+LeyNet is before version 1.0, so fixes ship in a new release and are not
+backported. LeyNet has not had an independent security review yet.
 
 ## Reporting a Vulnerability
 
@@ -34,9 +40,10 @@ released without advance public notice.
 
 LeyNet's wire and runtime security invariants are specified in
 [`specs/leynet-v1.md`](specs/leynet-v1.md). A full threat model, cryptographic
-inventory, unsafe-code map, and high-priority review checklist for external
-auditors is maintained in [`docs/AUDIT-SCOPE.md`](docs/AUDIT-SCOPE.md). Issues
-that violate any of the following guarantees are strictly in scope:
+inventory, unsafe-code map, list of dependencies that need extra review, and
+high-priority review checklist for external auditors is maintained in
+[`docs/AUDIT-SCOPE.md`](docs/AUDIT-SCOPE.md). Issues that violate any of the
+following guarantees are strictly in scope:
 
 - **Mutual peer authentication (`LNM1`):** `Noise_KK_25519_ChaChaPoly_SHA256`
   handshake authenticity, rejection of noncanonical or low-order public keys,

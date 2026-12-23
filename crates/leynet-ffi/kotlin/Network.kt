@@ -1,5 +1,5 @@
 // Application-layer LeyNet network handle for Kotlin/JVM and Android.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.ByteByReference

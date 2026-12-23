@@ -23,23 +23,59 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
 | C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,677 | C ABI pointer validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
 | Node.js C11 Node-API addon | `crates/leynet-ffi/node/src/addon.c` | 1 | 4,935 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), libuv worker pool handle refcounting, TSFN `KeyStore`/`Extensions` bridges |
 | Python `ctypes` bindings | `crates/leynet-ffi/python/leynet` | 7 | 3,512 | `ctypes` struct layouts & global refcounted callback registry |
-| CLI & production daemons | `crates/leynet-daemon/src` | 36 | 21,514 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags) |
+| CLI & production daemons | `crates/leynet-daemon/src` | 36 | 21,587 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags) |
 | Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,100 | N/A (JavaScript, differential-tested against Rust `Switch`) |
 
 ## 2. Cryptographic Primitives & Key Management
 
 | Purpose | Primitive / Construction | Primary Source |
 |---|---|---|
-| Static & ephemeral DH | X25519 (`x25519-dalek` / `snow`) with canonical & low-order key rejection | `crates/leynet-core/src/identity.rs`, `crates/leynet-core/src/session.rs` |
-| Peer transport (`LNM1`) | `Noise_KK_25519_ChaChaPoly_SHA256`, replay window, time/counter rekey | `crates/leynet-core/src/session.rs`, `crates/leynet-core/src/mesh/` |
+| Static & ephemeral DH | X25519 (`x25519-dalek` / `snow`) with canonical & low-order key rejection | `crates/leynet-core/src/identity.rs`, `crates/leynet-core/src/identity/handle.rs` |
+| Peer transport (`LNM1`) | `Noise_KK_25519_ChaChaPoly_SHA256`, 128-packet replay window, sessions replaced before a 5-minute limit | `crates/leynet-core/src/mesh/link.rs`, `crates/leynet-core/src/mesh/` |
 | Short-code pairing (`LNJ1`) | SPAKE2 over Ed25519 group (`spake2`), 8-digit code (2 public selector + 6 secret), explicit key confirmation & reflection prevention | `crates/leynet-core/src/join.rs`, `crates/leynet-host/src/invite.rs` |
 | Key derivation & domain separation | HKDF-SHA256 / SHA-256 (`app_domain` 8-byte namespace isolation, bilateral `KIND_DATA` room keys) | `crates/leynet-core/src/config.rs`, `crates/leynet-core/src/identity.rs` |
 | Single-use PSK RPC (`LNS1`) | AEAD ChaCha20-Poly1305 with single-use session keys | `crates/leynet-core/src/psk_rpc.rs` |
-| Verified file/blob transfers (`LNF1`) | SHA-256 prefix & full-stream integrity verification, pre-allocation bounds | `crates/leynet-host/src/files.rs`, `crates/leynet-wasm/ts/services.ts` |
+| Verified file/blob transfers | SHA-256 prefix & full-stream integrity verification, pre-allocation bounds | `crates/leynet-host/src/transfer.rs`, `crates/leynet-wasm/ts/services.ts` |
 | CLI encrypted identity at rest (`LNK2`) | PBKDF2-HMAC-SHA256 (600,000 default iterations) + XChaCha20-Poly1305 with authenticated header | `crates/leynet-daemon/src/bin/leynet/keyfile.rs` |
 | Secret zeroization | `zeroize::Zeroizing` on private keys, join codes, shared secrets, and passphrases | Workspace-wide |
 
-## 3. Trust Boundaries & Adversarial Threat Model
+## 3. Dependencies That Need Extra Review
+
+`cargo audit` reports no advisory for either of these, but both carry risk that
+an advisory scan does not show. `Cargo.lock` pins their versions and checksums.
+
+### `spake2` 0.5.0-pre.0
+
+- **Used for:** `LNJ1` pairing, in every LeyNet build.
+- **Risk:** This is a RustCrypto pre-release. Its documentation says that it has
+  never had an independent audit, is probably not constant-time and does not
+  protect against timing attacks. Pairing codes are random and single-use, which
+  limits what an attacker can learn from timing one attempt.
+- **Why it is pinned:** The last stable release, 0.4.0, needs
+  `curve25519-dalek` 4.x, which is in the affected range of RUSTSEC-2026-0620.
+  The pre-release works with the patched 5.1.
+- **Review target:** `crates/leynet-core/src/join.rs`, including how long each
+  side takes to answer.
+
+### `hydra-raft` and `hydra-raft-proto` 0.7.0-hydra.1
+
+- **Used for:** The experimental Raft store in `leynetd`. Released `leynetd`
+  programs contain it, because they are built with every feature. It runs only
+  when the configuration has a `raft` section. A default source build leaves it
+  out.
+- **Risk:** This is a [fork](https://github.com/javaquasar/raft-rs) of TiKV's
+  `raft` 0.7.0. One outside maintainer publishes it and describes it as
+  temporary. Neither TiKV nor Bareword Labs controls it. The build script of
+  `hydra-raft-proto` runs a bundled `protoc` program.
+- **Why it is used:** Upstream 0.7.0 always pulls in the old `protobuf` and
+  `fxhash` crates. The fork can use `prost` alone.
+- **What differs:** Outside its tests, the `hydra-raft` source changes only the
+  codec imports and the hash crate. The consensus logic matches upstream 0.7.0.
+  `hydra-raft-proto` adds the `prost` codec and keeps repeated fields unpacked.
+- **Review target:** The difference from upstream, and
+  `crates/leynet-daemon/src/bin/leynetd/store/consensus/`.
+
+## 4. Trust Boundaries & Adversarial Threat Model
 
 1. **Untrusted WAN / NAT / Switch Network (`LNM1`, `LNJ1`, `LNR1`, STUN):**
    - Attackers can forge, replay, reorder, truncate, or flood UDP datagrams and WebSocket frames.
@@ -62,27 +98,29 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
    - SAC writer exclusion, PostgreSQL lease fencing, Raft quorum & epoch fencing, and TLS termination.
    - Review target: `crates/leynet-daemon/src/`.
 
-## 4. High-Priority Audit Checklist
+## 5. High-Priority Audit Checklist
 
-- [ ] **Noise KK & Rekey State Machine** (`crates/leynet-core/src/session.rs`, `crates/leynet-core/src/mesh/`): handshake state transitions, replay window boundary conditions, non-canonical X25519 keys, rekey nonce wrap limits, path-revision fencing.
+- [ ] **Noise KK & Rekey State Machine** (`crates/leynet-core/src/mesh/link.rs`, `crates/leynet-core/src/identity/handle.rs`, `crates/leynet-core/src/mesh/`): handshake state transitions, replay window boundary conditions, non-canonical X25519 keys, session expiry and counter exhaustion, path-revision fencing.
 - [ ] **SPAKE2 Pairing (`LNJ1`)** (`crates/leynet-core/src/join.rs`, `crates/leynet-wasm/src/pairing.rs`): reflection attacks, role confusion, transcript binding of `app_domain` and `purpose`, confirmation timing before persistent commit.
 - [ ] **Rust vs. Cloudflare Switch Parity** (`crates/leynet-host/src/meeting/switch.rs`, `infra/cloudflare/src/switch.mjs`): rate-limit evasion, room collision, memory exhaustion, WebSocket frame bounds.
 - [ ] **Reliable Channel Framing (`LNC1`)** (`crates/leynet-core/src/channel/`): fragmentation reassembly bounds, credit accounting, `path_revision` reset fencing, duplicate delivery prevention.
+- [ ] **Stream Record Framing (`LNF1`)** (`crates/leynet-core/src/stream_carrier.rs`): length checks before allocation, split and coalesced reads.
 - [ ] **Gateway Port-Mapping Parsers** (`crates/leynet-host/src/host/portmap.rs`): SSRF bypasses, chunked transfer smuggling, XML scanner edge cases, PCP nonce spoofing.
 - [ ] **FFI & Scripting Lifetime Safety** (`crates/leynet-ffi/src/`, `crates/leynet-ffi/node/src/addon.c`, `crates/leynet-ffi/python/leynet/callbacks.py`): concurrent close/shutdown races, callback `retain`/`release` leaks or double-frees.
 - [ ] **CLI Host-Side Surfaces** (`crates/leynet-daemon/src/bin/leynet/`): `keyfile.rs` AEAD/PBKDF2 handling, `sync.rs` symlink/path-traversal/APFS case-collision safety, `discovery.rs` HTTP header smuggling & CSP/XSS safety, `grants.rs` owner-policy authenticity.
 
-## 5. Existing Automated Verification & Fuzzing Corpus
+## 6. Existing Automated Verification & Fuzzing Corpus
 
 Auditors can reproduce every automated invariant locally:
 
 ```sh
-./infra/scripts/check-boundaries.sh        # 11-gate architecture, clippy, unit/integration, differential switch, audit
+./infra/scripts/check-boundaries.sh        # Crate boundaries, clippy, rustdoc, unit/integration, PostgreSQL, differential switch
 cargo audit --deny warnings
 cargo audit --deny warnings --file fuzz/Cargo.lock
 python3 infra/scripts/check-wasm.py        # Wasm import audit + live leynet-meet, Cloudflare switch, and Rust Host interop
 python3 infra/scripts/check-scripting.py   # Python + Node.js C-API suites + live Python <-> Node interop
-python3 infra/scripts/check-consumers.py   # C, Swift, Kotlin, pkg-config, and PKCS#11 consumer checks
+python3 infra/scripts/check-consumers.py   # C and Swift (macOS) consumers; add --pkcs11 for a software hardware key
+python3 infra/scripts/check-kotlin.py      # Kotlin JVM consumer, after `cargo build --locked -p leynet-ffi`
 ```
 
 Continuous nightly libFuzzer targets live in `fuzz/fuzz_targets/` (`.github/workflows/nightly.yml`):

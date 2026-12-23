@@ -1,5 +1,5 @@
 // Key protection, hardware key slots, and custom storage/admission adapters.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import com.sun.jna.Callback
 import com.sun.jna.CallbackReference

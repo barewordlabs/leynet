@@ -1,5 +1,5 @@
 // Ordered broadcast topics and custom bounded application carriers.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.LongByReference

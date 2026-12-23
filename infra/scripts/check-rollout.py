@@ -144,9 +144,7 @@ def main():
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     sp.run(["cargo", "build", "--locked", "-p", "leynet-daemon", "--features", "raft", "--bin", "leynetd"],
            cwd=ROOT, check=True)
-    parent = Path.home() / "Documents/Developer/leynet"
-    parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=parent) as folder:
+    with tempfile.TemporaryDirectory(prefix="leynet-rollout-") as folder:
         current = Path(folder) / "leynetd"
         shutil.copy2(target / "debug/leynetd", current)
         rollout(Path(folder), args.previous.resolve() if args.previous else current, current)

@@ -709,7 +709,9 @@ fn folders_profiles_protected_keys_service_and_completions() -> Result<()> {
         "--share",
         "ssh=127.0.0.1:22",
     ])?;
-    assert!(plist.contains("dev.leynet.client.work") && plist.contains("ssh=127.0.0.1:22"));
+    assert!(
+        plist.contains("dev.bareword.leynet.client.work") && plist.contains("ssh=127.0.0.1:22")
+    );
     let unit = base.ok(&[
         "--profile",
         "work",

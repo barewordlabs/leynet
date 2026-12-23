@@ -163,9 +163,7 @@ def main():
     parser.add_argument("--round-trips", type=int, default=512)
     args = parser.parse_args()
     os.umask(0o077)
-    parent = Path.home() / "Documents/Developer/leynet"
-    parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=parent) as folder:
+    with tempfile.TemporaryDirectory(prefix="leynet-consumers-") as folder:
         run = Consumers(Path(folder), build(args.profile))
         checks = [
             (run.messages,), (run.inventory,), (run.isolation,),

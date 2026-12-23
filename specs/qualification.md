@@ -134,8 +134,7 @@ column of `leynet status`.
 or launches anything there.
 
 ```sh
-python3 infra/scripts/check-ios.py "$HOME/Documents/Developer/leynet/LeyNet-iOS" \
-  --device-app "$HOME/Documents/Developer/leynet/Smoke.app"
+python3 infra/scripts/check-ios.py dist/LeyNet-iOS --device-app dist/Smoke.app
 ```
 
 Sign and install it with your own profile, then run it with the argument

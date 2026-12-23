@@ -6,7 +6,7 @@ Needs the Android NDK in ANDROID_NDK_HOME, Java 17 and these Rust targets:
     rustup target add aarch64-linux-android x86_64-linux-android
 
 Writes a small Maven repository. Point Gradle at it and depend on
-labs.bareword:leynet:VERSION@aar plus the dependencies in the POM.
+dev.bareword:leynet:VERSION@aar plus the dependencies in the POM.
 """
 import argparse
 import os
@@ -24,8 +24,8 @@ import package
 ROOT = package.ROOT
 API = 26
 ABIS = {"aarch64-linux-android": "arm64-v8a", "x86_64-linux-android": "x86_64"}
-GROUP, NAME = "labs.bareword", "leynet"
-MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="labs.bareword.leynet">
+GROUP, NAME = "dev.bareword", "leynet"
+MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.bareword.leynet">
     <uses-sdk android:minSdkVersion="{API}"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
@@ -33,7 +33,7 @@ MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/andro
 """
 # JNA finds these classes and callbacks by name.
 KEEP = """-keep class com.sun.jna.** { *; }
--keep class labs.bareword.leynet.** { *; }
+-keep class dev.bareword.leynet.** { *; }
 -dontwarn java.awt.**
 """
 DEPENDENCIES = [("net.java.dev.jna", "jna", "5.16.0", "aar"),

@@ -173,8 +173,8 @@ fn forward_spec(forward: &Forward) -> String {
 
 fn launchd_label(home: &Home) -> String {
     match home.profile_name() {
-        Some(profile) => format!("dev.leynet.client.{profile}"),
-        None => "dev.leynet.client".into(),
+        Some(profile) => format!("dev.bareword.leynet.client.{profile}"),
+        None => "dev.bareword.leynet.client".into(),
     }
 }
 
@@ -509,7 +509,7 @@ mod tests {
         ];
 
         let plist = render(Target::Launchd, &home, &exe, &args)?;
-        assert!(plist.contains("<string>dev.leynet.client.work</string>"));
+        assert!(plist.contains("<string>dev.bareword.leynet.client.work</string>"));
         assert!(plist.contains("/tmp/a &amp; b/100% $inbox"));
         assert!(plist.contains("<key>KeepAlive</key>"));
 

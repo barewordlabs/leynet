@@ -1,4 +1,4 @@
-import labs.bareword.leynet.*
+import dev.bareword.leynet.*
 import java.util.concurrent.CompletableFuture
 import java.nio.file.Files
 import java.nio.file.Path

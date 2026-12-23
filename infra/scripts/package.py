@@ -64,7 +64,7 @@ def tools(target):
     suffix = ".exe" if name == "windows" else ""
     files = [(tool + suffix, None, True) for tool in TOOLS]
     unit = {"linux": ["systemd/leynet@.service", "systemd/owner.json"],
-            "macos": ["launchd/dev.leynet.owner.plist", "launchd/owner.json"],
+            "macos": ["launchd/dev.bareword.leynet.owner.plist", "launchd/owner.json"],
             "windows": ["systemd/owner.json"]}[name]
     for asset in [*unit, "systemd/relay.json", "postgres/schema.sql", "postgres/access.sql",
                   "monitoring/alerts.yml", "monitoring/alerts.test.yml", "monitoring/probe.py", "README.md"]:

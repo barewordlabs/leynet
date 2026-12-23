@@ -20,11 +20,9 @@ def main():
     args = parser.parse_args()
     if args.jar and args.jar.exists():
         parser.error("use a new file for the jar")
-    base = Path.home() / "Documents/Developer/leynet"
-    base.mkdir(parents=True, exist_ok=True)
     folder = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / (args.target or "") / args.profile
     native = {"darwin": "libleynet_ffi.dylib", "win32": "leynet_ffi.dll"}.get(sys.platform, "libleynet_ffi.so")
-    with tempfile.TemporaryDirectory(dir=base) as directory:
+    with tempfile.TemporaryDirectory(prefix="leynet-kotlin-") as directory:
         work = Path(directory)
         cp = kotlin.classpath(work)
         library, consumer = work / "leynet.jar", work / "consumer.jar"

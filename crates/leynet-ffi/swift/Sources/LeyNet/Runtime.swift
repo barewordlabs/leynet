@@ -159,7 +159,7 @@ private final class LastErrorStore: @unchecked Sendable {
 internal enum LeyNetWorker {
     private static let queue: OperationQueue = {
         let q = OperationQueue()
-        q.name = "labs.bareword.leynet.worker"
+        q.name = "dev.bareword.leynet.worker"
         q.qualityOfService = .userInitiated
         q.maxConcurrentOperationCount = 64
         return q

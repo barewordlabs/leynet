@@ -1,5 +1,5 @@
 // Streaming RPC services, durable commands, and resumable file transfers.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import com.sun.jna.Memory
 import com.sun.jna.Pointer

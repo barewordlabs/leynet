@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>dev.leynet.owner</string>
+    <string>dev.bareword.leynet.owner</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/libexec/leynetd</string>

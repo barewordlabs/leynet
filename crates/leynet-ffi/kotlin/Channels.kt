@@ -1,5 +1,5 @@
 // Peers, listeners, channels, groups, and event subscriptions.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.IntByReference

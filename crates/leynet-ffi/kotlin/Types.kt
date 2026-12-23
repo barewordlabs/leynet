@@ -1,5 +1,5 @@
 // Typed data models and JSON decoders for LeyNet JVM/Android bindings.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import org.json.JSONObject
 

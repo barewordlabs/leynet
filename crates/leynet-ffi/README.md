@@ -279,7 +279,7 @@ simulator runtime, run these from the repository root.
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-python3 infra/scripts/package-ios.py "$HOME/Documents/Developer/leynet/LeyNet-iOS"
+python3 infra/scripts/package-ios.py dist/LeyNet-iOS
 ```
 
 Add the folder in Xcode as a local package, select the `LeyNet` product and
@@ -293,10 +293,10 @@ Set `ANDROID_NDK_HOME` and use Java 17.
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
-python3 infra/scripts/package-android.py "$HOME/Documents/Developer/leynet/maven"
+python3 infra/scripts/package-android.py dist/maven
 ```
 
-The output is a Maven repository with `labs.bareword:leynet` as an AAR for
+The output is a Maven repository with `dev.bareword:leynet` as an AAR for
 64-bit ARM and x86, from Android 8. Its libraries support 16 KiB pages. This
 package has not been tested on a device yet.
 

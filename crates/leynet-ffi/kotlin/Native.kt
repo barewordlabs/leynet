@@ -1,5 +1,5 @@
 // JVM/Android JNA bridge and coroutine helpers for the LeyNet C ABI.
-package labs.bareword.leynet
+package dev.bareword.leynet
 
 import com.sun.jna.Library
 import com.sun.jna.Memory
