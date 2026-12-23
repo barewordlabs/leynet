@@ -704,6 +704,8 @@ async fn extension_policy_controls_real_opens_and_admission() -> Result<()> {
     )?;
     tx.send([7; 4096]).await?;
     assert_eq!(rx.receive().await?, [7; 4096]);
+    // Four seconds of paced work ahead, however slow this machine is.
+    let busy = tx.queue([8; 4096]).await?;
     assert!(matches!(
         tx.send_with_deadline(
             b"late",
@@ -712,7 +714,9 @@ async fn extension_policy_controls_real_opens_and_admission() -> Result<()> {
         .await,
         Err(Error::Expired)
     ));
-    assert_eq!(tx.stats()?.sent, 1);
+    assert_eq!(rx.receive().await?, [8; 4096]);
+    busy.delivered().await?;
+    assert_eq!(tx.stats()?.sent, 2, "the late message was never sent");
     Ok(())
 }
 

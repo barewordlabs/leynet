@@ -17,9 +17,9 @@ use tokio::{
 };
 
 use crate::home::Home;
-use crate::jobs::file_channel;
+use crate::jobs::{Console, file_channel};
 #[cfg(unix)]
-use crate::jobs::{Console, Event, Job, answer, perform, show};
+use crate::jobs::{Event, Job, answer, perform, show};
 use crate::node::{Node, control};
 use crate::{Failure, Result, transfers, tunnel};
 
