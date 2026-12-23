@@ -26,7 +26,7 @@ simulation = ["leynet-core/simulation", "tokio/test-util"]
 
 [dependencies]
 chacha20poly1305.workspace = true
-qrcode = {version = "0.14",default-features=false,features=["svg"]}
+qrcode = {version = "0.15",default-features=false,features=["svg"]}
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
