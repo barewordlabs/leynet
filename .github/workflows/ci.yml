@@ -46,10 +46,9 @@ jobs:
             sudo apt-get install -y postgresql libpq-dev
           fi
 
-      - name: Install the alert rule tester for the boundary suite
+      - name: Install the alert rule tester
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libp11-kit-dev libssl-dev
           if apt-cache show promtool >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends promtool
           else
@@ -60,15 +59,41 @@ jobs:
       - name: Run full boundary, purity, feature matrix, and test gate
         run: ./infra/scripts/check-boundaries.sh
 
-      - name: Verify C clients, a hardware key and a rolling relay restart
+  clients:
+    name: Clients & Examples (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the software hardware-key headers
         run: |
-          python3 infra/scripts/check-consumers.py --pkcs11
-          python3 infra/scripts/check-rollout.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libp11-kit-dev libssl-dev
+
+      # Each check runs even if an earlier one failed, so one run shows them all.
+      - name: Verify C clients and a hardware key
+        run: python3 infra/scripts/check-consumers.py --pkcs11
 
       - name: Verify Kotlin JVM against the current C library
+        if: "!cancelled()"
         run: python3 infra/scripts/check-kotlin.py
 
+      - name: Restart a relay cluster one node at a time
+        if: "!cancelled()"
+        run: python3 infra/scripts/check-rollout.py
+
       - name: Run the loopback examples
+        if: "!cancelled()"
         run: |
           cargo build --locked -p leynet-host --features psk-gateway,simulation --examples
           ./target/debug/examples/documents

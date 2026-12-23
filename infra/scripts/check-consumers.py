@@ -34,11 +34,12 @@ class Consumers:
         self.tmp = tmp
         self.library = library
 
-    def compile(self, name, *flags, output=None):
+    def compile(self, name, *flags, output=None, libraries=()):
         binary = self.tmp / (output or name)
         sp.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", *flags,
                 "-I", FFI / "include", FIXTURES / f"{name}.c", "-L", self.library, "-lleynet_ffi",
-                "-Wl,-rpath," + str(self.library), "-o", binary], check=True)
+                # GNU ld only looks in libraries that come after their users.
+                *libraries, "-Wl,-rpath," + str(self.library), "-o", binary], check=True)
         return binary
 
     def messages(self):
@@ -69,9 +70,9 @@ class Consumers:
         print(f"Verified one durable stream after {generations} epochs and owner succession")
 
     def pkcs11(self):
-        flags = sp.check_output(["pkg-config", "--cflags", "--libs", "p11-kit-1", "openssl"],
-                                text=True).split()
-        sp.run([self.compile("pkcs11", *flags)], check=True, timeout=75)
+        flags, libraries = (sp.check_output(["pkg-config", kind, "p11-kit-1", "openssl"], text=True).split()
+                            for kind in ("--cflags", "--libs"))
+        sp.run([self.compile("pkcs11", *flags, libraries=libraries)], check=True, timeout=75)
         print("Verified PKCS #11 adapter with a software token double")
 
     def host(self, round_trips):
