@@ -474,17 +474,28 @@ function loadAddon(): NativeAddon {
     return cachedAddon;
   }
 
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  // Published packages hold one folder per platform. A local build.py run
+  // writes straight into build/. Never search the working directory: that
+  // would run native code from whatever folder the program was started in.
+  const platform = `${process.platform}-${process.arch}`;
+  const build = resolve(dirname(fileURLToPath(import.meta.url)), "..", "build");
   const candidates = [
-    resolve(moduleDir, "..", "build", "leynet_node.node"),
-    resolve(moduleDir, "build", "leynet_node.node"),
-    resolve(process.cwd(), "build", "leynet_node.node"),
-    resolve(process.cwd(), "crates", "leynet-ffi", "node", "build", "leynet_node.node"),
+    resolve(build, platform, "leynet_node.node"),
+    resolve(build, "leynet_node.node"),
   ];
 
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
-      cachedAddon = req(candidate) as NativeAddon;
+      try {
+        cachedAddon = req(candidate) as NativeAddon;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new LeyNetError(
+          Status.IO,
+          "io",
+          `The native addon for ${platform} did not load. Linux needs glibc 2.35 or newer. ${reason}`,
+        );
+      }
       return cachedAddon;
     }
   }
@@ -492,7 +503,7 @@ function loadAddon(): NativeAddon {
   throw new LeyNetError(
     Status.IO,
     "io",
-    "Unable to locate leynet_node.node. Run `python3 crates/leynet-ffi/node/build.py` or set LEYNET_NODE_ADDON.",
+    `No native addon for ${platform}. Build one with crates/leynet-ffi/node/build.py from the LeyNet repository and set LEYNET_NODE_ADDON to its path.`,
   );
 }
 

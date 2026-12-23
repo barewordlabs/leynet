@@ -27,7 +27,8 @@ declare namespace NodeJS {
   }
   interface Process {
     readonly env: ProcessEnv;
-    cwd(): string;
+    readonly platform: string;
+    readonly arch: string;
   }
 }
 

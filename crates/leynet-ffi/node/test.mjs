@@ -6,11 +6,12 @@ import {
   diffieHellman,
   randomBytes,
 } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const moduleSpecifier = process.env.LEYNET_NODE_MODULE
   ? pathToFileURL(process.env.LEYNET_NODE_MODULE).href
@@ -34,6 +35,55 @@ const {
   validateContactCard,
   version,
 } = await import(moduleSpecifier);
+
+test("the addon loads for this platform and never from the working directory", () => {
+  const dir = mkdtempSync(join(tmpdir(), "leynet-node-load-"));
+  try {
+    const platform = `${process.platform}-${process.arch}`;
+    const native = join(dir, "package", "build", platform);
+    const elsewhere = join(dir, "elsewhere");
+    mkdirSync(join(dir, "package", "dist"), { recursive: true });
+    mkdirSync(join(elsewhere, "build"), { recursive: true });
+    writeFileSync(join(dir, "package", "package.json"), '{"type":"module"}');
+    writeFileSync(join(elsewhere, "build", "leynet_node.node"), "decoy");
+    const entry = join(dir, "package", "dist", "index.js");
+    copyFileSync(fileURLToPath(moduleSpecifier), entry);
+
+    const env = { ...process.env };
+    delete env.LEYNET_NODE_ADDON;
+    const script = `
+      const { LeyNetError, version } = await import(${JSON.stringify(pathToFileURL(entry).href)});
+      try {
+        console.log(version());
+      } catch (err) {
+        console.log(err instanceof LeyNetError, err.statusName, err.detail);
+      }`;
+    const load = () => {
+      const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+        cwd: elsewhere,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(run.status, 0, run.stderr);
+      return run.stdout.trim();
+    };
+
+    assert.match(load(), new RegExp(`^true io No native addon for ${platform}\\.`));
+
+    mkdirSync(native, { recursive: true });
+    writeFileSync(join(native, "leynet_node.node"), "broken");
+    assert.match(load(), new RegExp(`^true io The native addon for ${platform} did not load\\.`));
+
+    if (process.env.LEYNET_NODE_ADDON) {
+      // The platform folder wins over a local build.
+      writeFileSync(join(dir, "package", "build", "leynet_node.node"), "broken");
+      copyFileSync(process.env.LEYNET_NODE_ADDON, join(native, "leynet_node.node"));
+      assert.equal(load(), "leynet/v1");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("version, statusName, invalid config, and redacted error details", async () => {
   assert.equal(version(), "leynet/v1");

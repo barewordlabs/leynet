@@ -112,6 +112,10 @@ def verify_archive(node: str, archive_path: Path, expected_version: str) -> None
         assert entry.is_file(), "missing package/dist/index.js"
         assert (pkg / "THIRD_PARTY_NOTICES.txt").is_file()
         assert (pkg / "sbom.cdx.json").is_file()
+        for path in (pkg / "dist").glob("*.map"):
+            for source in json.loads(path.read_text(encoding="utf-8"))["sources"]:
+                assert (path.parent / source).resolve().parent == (pkg / "ts").resolve(), (
+                    f"{path.name} points outside the package: {source}")
         script = f"""
 import assert from "node:assert/strict";
 import {{ readFile }} from "node:fs/promises";
@@ -160,12 +164,18 @@ def main() -> None:
     audit_wasm(node, wasm_path)
 
     with tempfile.TemporaryDirectory(prefix="leynet-wasm-tsc-") as tsc_tmp:
-        dist_dir = Path(tsc_tmp) / "dist"
+        # Compile a copy, so source maps point at the packaged ts/ folder and
+        # not at a path on this machine.
+        stage = Path(tsc_tmp)
+        dist_dir = stage / "dist"
+        shutil.copytree(WASM_CRATE / "ts", stage / "ts")
+        for item in ("package.json", "tsconfig.json"):
+            shutil.copy2(WASM_CRATE / item, stage / item)
         subprocess.run(
             [
                 tsc,
                 "-p",
-                str(WASM_CRATE / "tsconfig.json"),
+                str(stage / "tsconfig.json"),
                 "--strict",
                 "--outDir",
                 str(dist_dir),

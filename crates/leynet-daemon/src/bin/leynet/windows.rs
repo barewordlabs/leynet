@@ -13,8 +13,8 @@ use windows_sys::Win32::{
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-        GetTokenInformation, InitializeAcl, IsValidAcl, IsValidSid, IsWellKnownSid,
+        CONTAINER_INHERIT_ACE, CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
+        GetAce, GetTokenInformation, InitializeAcl, IsValidAcl, IsValidSid, IsWellKnownSid,
         OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
@@ -43,21 +43,32 @@ impl Drop for Descriptor {
     }
 }
 
-#[repr(C)]
-struct User {
-    info: TOKEN_USER,
-    storage: [u8; SECURITY_MAX_SID_SIZE as usize],
+/// The current user's SID, copied out of the token. Windows returns a pointer
+/// into the caller's own buffer, which would dangle once that buffer moved.
+#[repr(C, align(4))]
+struct User([u8; SECURITY_MAX_SID_SIZE as usize]);
+
+impl User {
+    fn sid(&self) -> PSID {
+        self.0.as_ptr().cast_mut().cast()
+    }
 }
 
 fn current_user() -> Result<User> {
+    #[repr(C)]
+    struct Token {
+        info: TOKEN_USER,
+        storage: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
     let mut handle = null_mut();
-    let mut user = User {
+    let mut buffer = Token {
         info: TOKEN_USER::default(),
         storage: [0; SECURITY_MAX_SID_SIZE as usize],
     };
+    let mut user = User([0; SECURITY_MAX_SID_SIZE as usize]);
     let mut len = 0;
-    // SAFETY: current-process pseudo-handle is valid; User remains pinned while
-    // GetTokenInformation writes into its trailing SID storage.
+    // SAFETY: current-process pseudo-handle is valid. The SID pointer refers to
+    // buffer, which stays in place until CopySid has checked and copied it.
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) == 0 {
             return Err(Failure::from("Could not inspect Windows user permissions."));
@@ -66,10 +77,15 @@ fn current_user() -> Result<User> {
         if GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
-            addr_of_mut!(user).cast(),
-            size_of::<User>() as u32,
+            addr_of_mut!(buffer).cast(),
+            size_of::<Token>() as u32,
             &mut len,
         ) == 0
+            || CopySid(
+                user.0.len() as u32,
+                user.0.as_mut_ptr().cast(),
+                buffer.info.User.Sid,
+            ) == 0
         {
             return Err(Failure::from("Could not inspect Windows user permissions."));
         }
@@ -121,13 +137,7 @@ pub fn restrict(path: &Path) -> Result<()> {
         let acl = acl_buf.0.as_mut_ptr().cast::<ACL>();
         let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
         if InitializeAcl(acl, acl_buf.0.len() as u32, ACL_REVISION) == 0
-            || AddAccessAllowedAceEx(
-                acl,
-                ACL_REVISION,
-                inherit,
-                FILE_ALL_ACCESS,
-                user.info.User.Sid,
-            ) == 0
+            || AddAccessAllowedAceEx(acl, ACL_REVISION, inherit, FILE_ALL_ACCESS, user.sid()) == 0
             || AddAccessAllowedAceEx(
                 acl,
                 ACL_REVISION,
@@ -195,7 +205,7 @@ pub fn private(file: &File) -> Result<()> {
         let trusted = |sid: PSID| {
             !sid.is_null()
                 && IsValidSid(sid) != 0
-                && (EqualSid(sid, user.info.User.Sid) != 0
+                && (EqualSid(sid, user.sid()) != 0
                     || IsWellKnownSid(sid, WinLocalSystemSid) != 0
                     || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0)
         };
@@ -278,4 +288,28 @@ pub fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         used += n;
     }
     Err(Failure::from("Invalid LeyNet control file."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_user_sid_survives_a_move() {
+        let user = Box::new(current_user().unwrap());
+        let sid = user.sid() as usize;
+        let start = std::ptr::from_ref(&*user) as usize;
+        assert!((start..start + size_of::<User>()).contains(&sid));
+        // SAFETY: user owns the SID and outlives the call.
+        assert_ne!(unsafe { IsValidSid(user.sid()) }, 0);
+    }
+
+    #[test]
+    fn a_restricted_folder_is_private() {
+        let path = std::env::temp_dir().join(format!("leynet-acl-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let result = restrict(&path).and_then(|()| directory(&path).map(drop));
+        std::fs::remove_dir(&path).unwrap();
+        assert!(result.is_ok());
+    }
 }

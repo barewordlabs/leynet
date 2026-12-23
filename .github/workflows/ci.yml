@@ -116,6 +116,7 @@ jobs:
           python3 infra/scripts/check-scripting.py
           python3 infra/scripts/package-python-wheel.py --profile debug --verify --out "$RUNNER_TEMP/dist-py"
           python3 infra/scripts/package-node.py --profile debug --verify --out "$RUNNER_TEMP/dist-node"
+          python3 infra/scripts/test-package-node.py
 
       - name: Run the loopback examples
         if: "!cancelled()"

@@ -7,6 +7,21 @@ Zero-npm-dependency native Node.js C Node-API (`NAPI_VERSION 8`) addon + strict 
 - All thrown/rejected errors are `LeyNetError` instances with `.status`, `.statusName`, and redacted `.detail` from `leynet_last_error()`.
 - Full `leynet.h` application parity: every native handle (`Network`, `Channel`, `Listener`, `Service`, `Call`, `Events`, `Group`, `Topic`, `Subscriber`, `Approval`, `RecoveryWatch`, `TransferControl`, `Transport`) supports idempotent `close()` plus GC finalization with active-operation guards to prevent double-free or use-after-free.
 
+## Install
+
+```bash
+npm install @barewordlabs/leynet
+```
+
+The package has prebuilt native code for these platforms and needs Node.js 20 or newer:
+
+| Platform | Processors |
+|---|---|
+| macOS 12 or newer | Apple silicon |
+| Linux with glibc 2.35 or newer | x86-64, ARM64 |
+
+Anywhere else the first call throws a `LeyNetError` that names the platform. On Windows and Intel Macs, [build the addon](#build) from a checkout and set `LEYNET_NODE_ADDON`. Alpine Linux and other musl systems are not supported.
+
 ## Build
 
 ```bash

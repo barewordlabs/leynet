@@ -48,7 +48,8 @@ Initial public release of LeyNet v1.
   `.github/workflows/release.yml` (with SHA-256 verification and SLSA
   attestation): `infra/scripts/package-wasm.py`, zero-dependency PEP 427 binary
   wheel builder (`infra/scripts/package-python-wheel.py`), relocatable Node.js
-  npm tarball builder (`infra/scripts/package-node.py`, `build.py --relocatable`),
+  npm tarball builder (`infra/scripts/package-node.py`, `build.py --relocatable`)
+  that joins macOS and Linux into one installable package,
   Homebrew formula generator (`infra/scripts/homebrew-formula.py`), Scoop
   manifest generator (`infra/scripts/scoop-manifest.py`), and external
   audit scope guide (`docs/AUDIT-SCOPE.md`).

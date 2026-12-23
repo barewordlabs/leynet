@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Zero-dependency relocatable npm tarball packager for `@barewordlabs/leynet` (Node.js).
 
-Compiles `leynet_node.node` with relocatable rpath (`@loader_path` on macOS,
-`$ORIGIN` on Linux), bundles `libleynet_ffi.{dylib,so}` right beside it in
-`package/build/`, emits strict TypeScript `dist/*.js` + `dist/*.d.ts`, and
-writes deterministic `leynet-node-<version>-<target>.tar.gz` + `.sha256`.
+npm accepts one tarball per version, so the published package holds the native
+code of every released platform. Each platform builds a part first:
+
+    python3 infra/scripts/package-node.py --target TARGET --out parts
+
+A part has `leynet_node.node` with a relocatable rpath (`@loader_path` on macOS,
+`$ORIGIN` on Linux), `libleynet_ffi` and their notices in `build/<platform>/`.
+Parts are marked private, so npm refuses to publish one by itself. Then join
+them into the deterministic `leynet-node-<version>.tar.gz`:
+
+    python3 infra/scripts/package-node.py --merge parts/*.tar.gz
+
+`--check ARCHIVE` installs an archive with npm and pairs two devices.
 """
 
 from __future__ import annotations
@@ -28,6 +37,18 @@ import notices
 
 ROOT = Path(__file__).resolve().parents[2]
 NODE_DIR = ROOT / "crates/leynet-ffi/node"
+PACKAGE = "@barewordlabs/leynet"
+
+# Folder names follow Node's `${process.platform}-${process.arch}`.
+PLATFORMS = {
+    "aarch64-apple-darwin": "darwin-arm64",
+    "x86_64-apple-darwin": "darwin-x64",
+    "aarch64-unknown-linux-gnu": "linux-arm64",
+    "x86_64-unknown-linux-gnu": "linux-x64",
+    "x86_64-pc-windows-msvc": "win32-x64",
+}
+# Every platform that `.github/workflows/release.yml` builds and checks.
+RELEASED = {"darwin-arm64", "linux-arm64", "linux-x64"}
 
 
 def detect_host_target() -> str:
@@ -93,22 +114,85 @@ def write_deterministic_tgz(files: dict[str, tuple[bytes, bool]]) -> bytes:
     return buf.getvalue()
 
 
+def read_archive(path: Path) -> dict[str, tuple[bytes, bool]]:
+    files: dict[str, tuple[bytes, bool]] = {}
+    with tarfile.open(path, "r:gz") as tar:
+        for info in tar:
+            parts = info.name.split("/")
+            if not info.isfile() or parts[0] != "package" or ".." in parts:
+                raise SystemExit(f"FAIL: unexpected entry {info.name} in {path.name}")
+            if info.name in files:
+                raise SystemExit(f"FAIL: {info.name} appears twice in {path.name}")
+            files[info.name] = (tar.extractfile(info).read(), bool(info.mode & 0o100))
+    return files
+
+
+def merge_parts(parts: list[dict[str, tuple[bytes, bool]]]) -> dict[str, tuple[bytes, bool]]:
+    """Join one part per released platform. Everything else must be identical."""
+    shared: dict[str, tuple[bytes, bool]] | None = None
+    native: dict[str, tuple[bytes, bool]] = {}
+    seen: set[str] = set()
+    for part in parts:
+        own = {name: data for name, data in part.items() if name.startswith("package/build/")}
+        platforms = {name.split("/")[2] for name in own}
+        if len(platforms) != 1:
+            raise SystemExit(f"FAIL: expected one platform in a part, found {sorted(platforms)}")
+        if platforms & seen:
+            raise SystemExit(f"FAIL: two parts for {platforms.pop()}")
+        seen |= platforms
+        native |= own
+        rest = {name: data for name, data in part.items() if name not in own}
+        if shared is None:
+            shared = rest
+        elif rest != shared:
+            differ = sorted(n for n in rest.keys() | shared.keys() if rest.get(n) != shared.get(n))
+            raise SystemExit(f"FAIL: parts disagree about {', '.join(differ)}")
+    if shared is None or seen != RELEASED:
+        raise SystemExit(f"FAIL: need parts for {sorted(RELEASED)}, found {sorted(seen)}")
+    manifest = json.loads(shared["package/package.json"][0])
+    if manifest.pop("private", None) is not True:
+        raise SystemExit("FAIL: a part is not marked private")
+    shared["package/package.json"] = ((json.dumps(manifest, indent=2) + "\n").encode("utf-8"), False)
+    return shared | native
+
+
+def write_archive(out: Path, name: str, files: dict[str, tuple[bytes, bool]]) -> Path:
+    archive_bytes = write_deterministic_tgz(files)
+    out.mkdir(parents=True, exist_ok=True)
+    archive_path = out / name
+    with archive_path.open("xb") as f:
+        f.write(archive_bytes)
+    digest = hashlib.sha256(archive_bytes).hexdigest()
+    with (out / f"{name}.sha256").open("x", encoding="utf-8") as f:
+        f.write(f"{digest}  {name}\n")
+    return archive_path
+
+
 def verify_archive(node: str, archive_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="leynet-node-verify-") as tmp:
         tmp_path = Path(tmp)
-        with tarfile.open(archive_path, "r:gz") as tar:
-            tar.extractall(tmp_path, filter="data")
-        pkg = tmp_path / "package"
-        entry = pkg / "dist/index.js"
-        assert entry.is_file(), "missing package/dist/index.js"
-        assert (pkg / "build/leynet_node.node").is_file(), "missing package/build/leynet_node.node"
-        assert (pkg / "THIRD_PARTY_NOTICES.txt").is_file()
-        assert (pkg / "sbom.cdx.json").is_file()
+        (tmp_path / "package.json").write_text('{"private": true}\n', encoding="utf-8")
+        subprocess.run(
+            [find_tool("npm"), "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+             str(archive_path.resolve())],
+            cwd=tmp_path,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        pkg = tmp_path / "node_modules" / PACKAGE
+        native = pkg / "build" / PLATFORMS[detect_host_target()]
+        for path in (pkg / "dist/index.js", native / "leynet_node.node",
+                     native / notices.NAME, native / notices.BILL):
+            assert path.is_file(), f"missing {path.relative_to(pkg)}"
+        for path in (pkg / "dist").glob("*.map"):
+            for source in json.loads(path.read_text(encoding="utf-8"))["sources"]:
+                assert (path.parent / source).resolve().parent == (pkg / "ts").resolve(), (
+                    f"{path.name} points outside the package: {source}")
 
         script = f"""
 import assert from "node:assert/strict";
 import {{ randomBytes }} from "node:crypto";
-import {{ Access, Network, version }} from {json.dumps(entry.as_uri())};
+import {{ Access, Network, version }} from {json.dumps(PACKAGE)};
 
 assert.equal(version(), "leynet/v1");
 const a = new Network({{ secret32: randomBytes(32), namespace: "com.example.node.pkg" }});
@@ -146,10 +230,28 @@ def main() -> None:
     parser.add_argument("--lib-dir", type=Path, default=None, help="Directory holding libleynet_ffi")
     parser.add_argument("--profile", choices=("release", "debug"), default="release")
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
-    parser.add_argument("--verify", action="store_true", help="Extract and smoke-test the tarball")
+    parser.add_argument("--verify", action="store_true", help="Install and smoke-test the tarball")
+    parser.add_argument("--merge", nargs="+", type=Path, metavar="PART",
+                        help="Join the parts of every released platform")
+    parser.add_argument("--check", type=Path, metavar="ARCHIVE",
+                        help="Only install and smoke-test an existing tarball")
     args = parser.parse_args()
 
+    if args.check:
+        verify_archive(find_tool("node"), args.check)
+        print(f"OK: {args.check.name} works on {PLATFORMS[detect_host_target()]}")
+        return
+    if args.merge:
+        files = merge_parts([read_archive(path) for path in args.merge])
+        archive_path = write_archive(args.out, f"leynet-node-{workspace_version()}.tar.gz", files)
+        if args.verify:
+            verify_archive(find_tool("node"), archive_path)
+        print(archive_path)
+        return
+
     target = args.target or detect_host_target()
+    if target not in PLATFORMS:
+        raise SystemExit(f"FAIL: no Node platform for {target}")
     is_macos = "apple-darwin" in target
     is_windows = "windows" in target
     lib_name = (
@@ -167,6 +269,11 @@ def main() -> None:
         build_dir = stage / "build"
         dist_dir = stage / "dist"
         build_dir.mkdir()
+        # Compile a copy, so source maps point at the packaged ts/ folder and
+        # not at a path on this machine.
+        shutil.copytree(NODE_DIR / "ts", stage / "ts")
+        for item in ("package.json", "tsconfig.json"):
+            shutil.copy2(NODE_DIR / item, stage / item)
         staged_lib = build_dir / lib_name
         shutil.copy2(lib_path, staged_lib)
         if is_windows:
@@ -195,7 +302,7 @@ def main() -> None:
             [
                 tsc,
                 "-p",
-                str(NODE_DIR / "tsconfig.json"),
+                str(stage / "tsconfig.json"),
                 "--strict",
                 "--outDir",
                 str(dist_dir),
@@ -206,20 +313,22 @@ def main() -> None:
 
         pkg_json = json.loads((NODE_DIR / "package.json").read_text(encoding="utf-8"))
         pkg_json["version"] = ver
+        pkg_json["private"] = True
         files_field = list(pkg_json.get("files", []))
-        for item in ("build", "LICENSE", "THIRD_PARTY_NOTICES.txt", "sbom.cdx.json"):
+        for item in ("build", "LICENSE"):
             if item not in files_field:
                 files_field.append(item)
         pkg_json["files"] = files_field
 
+        native = f"package/build/{PLATFORMS[target]}"
         files: dict[str, tuple[bytes, bool]] = {
             "package/package.json": ((json.dumps(pkg_json, indent=2) + "\n").encode("utf-8"), False),
             "package/README.md": ((NODE_DIR / "README.md").read_bytes(), False),
             "package/LICENSE": ((ROOT / "LICENSE").read_bytes(), False),
             "package/build.py": ((NODE_DIR / "build.py").read_bytes(), True),
             "package/src/addon.c": ((NODE_DIR / "src/addon.c").read_bytes(), False),
-            "package/build/leynet_node.node": (addon_path.read_bytes(), True),
-            f"package/build/{lib_name}": (staged_lib.read_bytes(), True),
+            f"{native}/leynet_node.node": (addon_path.read_bytes(), True),
+            f"{native}/{lib_name}": (staged_lib.read_bytes(), True),
         }
 
         for path in sorted(dist_dir.rglob("*")):
@@ -231,19 +340,10 @@ def main() -> None:
             files[f"package/ts/{path.name}"] = (path.read_bytes(), False)
 
         deps = notices.dependencies(target, "leynet-ffi")
-        files[f"package/{notices.NAME}"] = (notices.collect(deps), False)
-        files[f"package/{notices.BILL}"] = (notices.bill(deps, "leynet-ffi", ver), False)
+        files[f"{native}/{notices.NAME}"] = (notices.collect(deps), False)
+        files[f"{native}/{notices.BILL}"] = (notices.bill(deps, "leynet-ffi", ver), False)
 
-        archive_bytes = write_deterministic_tgz(files)
-
-    args.out.mkdir(parents=True, exist_ok=True)
-    name = f"leynet-node-{ver}-{target}.tar.gz"
-    archive_path = args.out / name
-    with archive_path.open("xb") as f:
-        f.write(archive_bytes)
-    digest = hashlib.sha256(archive_bytes).hexdigest()
-    with (args.out / f"{name}.sha256").open("x", encoding="utf-8") as f:
-        f.write(f"{digest}  {name}\n")
+    archive_path = write_archive(args.out, f"leynet-node-{ver}-{target}.tar.gz", files)
 
     if args.verify:
         verify_archive(node, archive_path)

@@ -195,8 +195,11 @@ to the crates on crates.io.
    - `CARGO_REGISTRY_TOKEN` (crates.io publish token)
    Each target skips cleanly with a notice if its secret is unset, so any
    target can still be published manually.
-5. Optionally publish the Python wheel (`leynet-*.whl`) to PyPI and the npm
-   tarballs (`@barewordlabs/leynet`, `@barewordlabs/leynet-wasm`) to npm.
+5. Publish the npm packages from the release, `leynet-node-VERSION.tar.gz`
+   (`@barewordlabs/leynet`) and `leynet-wasm-VERSION.tar.gz`
+   (`@barewordlabs/leynet-wasm`), with `npm publish ./FILE`. npm reads a path
+   without the leading `./` as a GitHub repository. Optionally publish the
+   Python wheels (`leynet-*.whl`) to PyPI.
 
 macOS signing needs the secrets `APPLE_CERTIFICATE_P12`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_P8`,
