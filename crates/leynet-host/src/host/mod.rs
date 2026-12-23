@@ -6,6 +6,7 @@
 mod channels;
 mod directory;
 mod paths;
+pub mod portmap;
 mod worker;
 pub use directory::{DIRECTORY_BYTES, SavedDirectory};
 pub use worker::DatagramCarrier;
@@ -79,6 +80,9 @@ pub struct HostConfig {
     /// Match the meeting switch's per-leg wire budget. Direct UDP is unaffected.
     pub relay_bytes_per_second: u32,
     pub local_discovery: bool,
+    /// Probe the local LAN gateway using PCP, NAT-PMP, or UPnP-IGD to map the
+    /// managed UDP port for direct paths. Disabled by default.
+    pub port_mapping: bool,
     /// Owner setting. How long members keep the last directory, their direct
     /// paths and their own meeting rooms after losing this owner. Zero ends a
     /// managed network with its owner. See [`MeshConfig::offline_window`].
@@ -103,6 +107,7 @@ impl Default for HostConfig {
             relay_fallback: None,
             relay_bytes_per_second: crate::meeting::Limits::default().bytes_per_second,
             local_discovery: false,
+            port_mapping: false,
             offline_window: Duration::ZERO,
             local_ip_provider: Arc::new(RouteTableIpProvider),
             max_psk_body: DEFAULT_MAX_PSK_BODY,

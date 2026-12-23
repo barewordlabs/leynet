@@ -30,6 +30,7 @@ fuzz_target!(|bytes: &[u8]| {
     if let Some((policy, _)) = bytes.split_first_chunk() {
         let _ = SelectorPolicy::decode_bytes(*policy);
     }
+    leynet_host::host::portmap::fuzz_parsers(bytes);
     if let Ok(text) = std::str::from_utf8(bytes) {
         let _ = identity::parse_contact_card(text);
         let _ = identity::Id::parse(text);

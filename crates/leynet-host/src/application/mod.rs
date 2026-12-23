@@ -66,6 +66,9 @@ pub struct Builder {
     namespace: String,
     storage: Option<Box<dyn Storage>>,
     meeting: Option<String>,
+    relay_fallback: Option<String>,
+    network_io: Option<Arc<dyn crate::NetworkIo>>,
+    port_mapping: Option<bool>,
     config: HostConfig,
     interests: Option<Arc<crate::mesh::Interests>>,
     transport: Option<Arc<dyn crate::DatagramCarrier>>,
@@ -143,7 +146,12 @@ impl Builder {
         self
     }
     pub fn network_io(mut self, io: Arc<dyn crate::NetworkIo>) -> Self {
-        self.config.network = Some(io);
+        self.network_io = Some(io);
+        self
+    }
+    /// Enable optional LAN gateway port mapping (PCP / NAT-PMP / UPnP-IGD).
+    pub fn port_mapping(mut self, enabled: bool) -> Self {
+        self.port_mapping = Some(enabled);
         self
     }
     pub fn namespace(mut self, name: impl Into<String>) -> Self {
@@ -157,7 +165,7 @@ impl Builder {
     /// Use a second data relay if members cannot meet on the primary.
     /// Supply the same fallback on each open, including after a restart.
     pub fn relay_fallback(mut self, endpoint: impl Into<String>) -> Self {
-        self.config.relay_fallback = Some(endpoint.into());
+        self.relay_fallback = Some(endpoint.into());
         self
     }
     /// Pin an external meeting point for both invitations and joins.
@@ -190,6 +198,15 @@ impl Builder {
             || self.namespace.bytes().any(|c| !c.is_ascii_graphic())
         {
             return Err(Error::Configuration);
+        }
+        if let Some(fallback) = self.relay_fallback {
+            self.config.relay_fallback = Some(fallback);
+        }
+        if let Some(io) = self.network_io {
+            self.config.network = Some(io);
+        }
+        if let Some(enabled) = self.port_mapping {
+            self.config.port_mapping = enabled;
         }
         if let Some(m) = &self.meeting {
             self.config.validate_meeting(m)?;
@@ -369,6 +386,15 @@ impl PairCode {
         let code = qrcode::QrCode::new(self.deep_link().as_bytes()).map_err(|_| Error::Capacity)?;
         Ok(Zeroizing::new(
             code.render::<qrcode::render::svg::Color>().build(),
+        ))
+    }
+    /// Compact Unicode QR code for a terminal. Contains the one-time code.
+    pub fn qr_unicode(&self) -> Result<Zeroizing<String>> {
+        let code = qrcode::QrCode::new(self.deep_link().as_bytes()).map_err(|_| Error::Capacity)?;
+        Ok(Zeroizing::new(
+            code.render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build(),
         ))
     }
     pub fn expose(&self) -> &str {
@@ -1220,6 +1246,46 @@ impl Peer {
         let reply = f(channel.receive().await?).await?;
         channel.send(reply).await?;
         channel.close().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn builder_preserves_relay_fallback_before_config() -> Result<()> {
+        let bad = LeyNet::builder()
+            .identity(Identity::generate()?)
+            .namespace("com.example.order")
+            .storage(MemoryStorage::default())
+            .meeting("meet.example.com")
+            .relay_fallback("127.0.0.1:48774")
+            .config(HostConfig::default())
+            .build()
+            .await;
+        assert!(matches!(bad, Err(Error::Configuration)));
+
+        let ok = LeyNet::builder()
+            .identity(Identity::generate()?)
+            .namespace("com.example.order")
+            .storage(MemoryStorage::default())
+            .meeting("meet.example.com")
+            .relay_fallback("backup.example.com")
+            .config(HostConfig::default())
+            .build()
+            .await?;
+        ok.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn pair_code_renders_unicode_qr() -> Result<()> {
+        let code = PairCode::parse("lyn1/meet.example.com/12345678".into())?;
+        let qr = code.qr_unicode()?;
+        assert!(qr.lines().count() >= 15);
+        assert!(qr.chars().any(|c| matches!(c, '▀' | '▄' | '█')));
         Ok(())
     }
 }

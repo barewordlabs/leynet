@@ -46,3 +46,10 @@ path = "fuzz_targets/saved.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "portmap"
+path = "fuzz_targets/portmap.rs"
+test = false
+doc = false
+bench = false

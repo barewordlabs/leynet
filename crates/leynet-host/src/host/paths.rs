@@ -36,7 +36,12 @@ impl Channels {
         let switch_marker = self.switch_marker;
         let network = self.network.clone();
         let ip_provider = self.local_ip_provider.clone();
-        let (tx, stop, stun) = (self.tx.clone(), self.stop.clone(), self.stun.clone());
+        let (tx, stop, stun, port_mapping) = (
+            self.tx.clone(),
+            self.stop.clone(),
+            self.stun.clone(),
+            self.port_mapping,
+        );
         self.direct_task = Some(runtime.spawn(async move {
             let mut buffer = [0u8; DATAGRAM + 1];
             let mut buffer_ipv6 = [0u8; DATAGRAM + 1];
@@ -49,19 +54,21 @@ impl Channels {
             let mut global = None;
             let mut reported = ([0u8; 12], None);
             let mut expire = next;
+            let mut mapper = (port_mapping && network.0.is_none())
+                .then(|| super::portmap::PortMapper::new(port));
             while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                 let now = Instant::now();
                 if now >= next {
                     next = now + Duration::from_secs(3);
                     let local = network.clone();
                     let provider = ip_provider.clone();
-                    let Ok((lan, address)) = tokio::task::spawn_blocking(move || {
+                    let Ok((local_v4, lan, address)) = tokio::task::spawn_blocking(move || {
                         let (ip, ipv6) = match &local.0 {
                             Some(net) => (net.local_ipv4(), net.local_ipv6()),
                             None => (provider.local_ipv4(), provider.local_ipv6()),
                         };
                         let lan = ip.map(|ip| encode_ipv4_hint(ip, port));
-                        (lan.unwrap_or_default(), ipv6.zip(port_ipv6))
+                        (ip, lan.unwrap_or_default(), ipv6.zip(port_ipv6))
                     })
                     .await
                     else {
@@ -73,6 +80,15 @@ impl Channels {
                         hints[6..].fill(0);
                         pending = None;
                         refresh = now;
+                    }
+                    if let Some(ref mut port_mapper) = mapper
+                        && let Some(lease) = port_mapper.poll(now, local_v4).await
+                    {
+                        hints[6..].copy_from_slice(&encode_ipv4_hint(
+                            *lease.external.ip(),
+                            lease.external.port(),
+                        ));
+                        expire = lease.expires_at;
                     }
                     if let Some(ref resolver) = stun
                         && now >= refresh
@@ -158,6 +174,9 @@ impl Channels {
                     }
                     _ => {}
                 }
+            }
+            if let Some(ref mut port_mapper) = mapper {
+                port_mapper.release().await;
             }
         }));
         Ok(())
