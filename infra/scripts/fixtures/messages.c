@@ -160,6 +160,37 @@ static bool reject_write(void *ctx, const uint8_t *data, size_t length) {
     assert(ctx && data && length);
     return false;
 }
+
+struct io_adapter {
+    unsigned references;
+    bool ok;
+};
+
+static void retain_io(void *ctx) { ++((struct io_adapter *)ctx)->references; }
+static void release_io(void *ctx) {
+    struct io_adapter *io = ctx;
+    assert(io->references > 0);
+    --io->references;
+}
+static bool valid_io(void *ctx) { return ((struct io_adapter *)ctx)->ok; }
+static int64_t resolve_io(void *ctx, const char *host, uint16_t port, char *out, size_t cap) {
+    (void)ctx; (void)host; (void)port; (void)out; (void)cap;
+    return -1;
+}
+static intptr_t bind_udp_io(void *ctx, const char *addr) { (void)ctx; (void)addr; return -1; }
+static intptr_t connect_tcp_io(void *ctx, const char *addr, uint32_t ms) {
+    (void)ctx; (void)addr; (void)ms;
+    return -1;
+}
+static int64_t local_ipv4_io(void *ctx, char *out, size_t cap) {
+    (void)ctx;
+    const char *ip = "127.0.0.1";
+    size_t n = strlen(ip);
+    if (n > cap) return -1;
+    memcpy(out, ip, n);
+    return (int64_t)n;
+}
+
 static void check_adapters(void) {
     uint8_t key[32] = {21};
     struct profile_adapter store = {0, INT64_MAX};
@@ -179,6 +210,28 @@ static void check_adapters(void) {
     hooks.load_directory = read_store; // needs commit_directory
     assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
     options.extensions = NULL;
+    struct io_adapter io1 = {0, true}, io2 = {0, true};
+    LeyNetNetworkIo table1 = {.size = sizeof table1, .context = &io1, .retain = retain_io, .release = release_io,
+        .valid = valid_io, .resolve = resolve_io, .bind_udp = bind_udp_io, .connect_tcp = connect_tcp_io,
+        .local_ipv4 = local_ipv4_io};
+    LeyNetNetworkIo table2 = table1;
+    table2.context = &io2;
+    LeyNetNetworkIo bad_io = table1;
+    bad_io.bind_udp = NULL;
+    options.network_io = &bad_io;
+    assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
+    assert(!net && io1.references == 0);
+    options.network_io = &table1;
+    options.config_json = "{\"local_discovery\":false}";
+    assert(leynet_network_create(&options, &net) == LEYNET_OK);
+    assert(net && io1.references == 1);
+    assert(leynet_network_migrate(net, &table2) == LEYNET_OK);
+    assert(io1.references == 0 && io2.references == 1);
+    leynet_network_free(net);
+    net = NULL;
+    assert(io2.references == 0);
+    options.network_io = NULL;
+    options.config_json = NULL;
     options.size -= sizeof(void *); // a header this library does not know
     assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
     options.size = sizeof options;
@@ -198,8 +251,12 @@ int main(int argc, char **argv) {
     LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = "com.example.c",
         .config_json = "{\"app_namespace\":\"wrong\"}"};
     assert(leynet_network_create(&options, &owner.network) == LEYNET_CONFIGURATION);
+    assert(strcmp(leynet_status_name(LEYNET_CONFIGURATION), "configuration") == 0);
+    assert(strcmp(leynet_status_name((LeyNetStatus)999), "unknown") == 0);
+    assert(strstr(leynet_last_error(), "app_namespace") != NULL);
     options.config_json = "{\"local_discovery\":false}";
     assert(leynet_network_create(&options, &owner.network) == LEYNET_OK);
+    assert(leynet_last_error()[0] == '\0');
     LeyNetEvents *events = NULL;
     assert(leynet_events_open(owner.network, &events) == LEYNET_OK);
     memset(key, 8, sizeof key);
@@ -207,6 +264,10 @@ int main(int argc, char **argv) {
     LeyNetTransport *left = attach(owner.network);
     LeyNetTransport *right = attach(guest.network);
     assert(leynet_network_invite(owner.network, 1, &guest.code) == LEYNET_OK);
+    char *qr_unicode = NULL;
+    assert(leynet_code_format(guest.code, LEYNET_QR_UNICODE, &qr_unicode) == LEYNET_OK && qr_unicode != NULL);
+    assert(strlen(qr_unicode) > 0);
+    leynet_code_free(qr_unicode);
     pthread_t other;
     assert(pthread_create(&other, NULL, join, &guest) == 0);
     assert(leynet_network_accept(owner.network, &owner.id) == LEYNET_OK);
@@ -218,6 +279,10 @@ int main(int argc, char **argv) {
     leynet_events_free(events);
     assert(pthread_join(other, NULL) == 0);
     leynet_code_free(guest.code);
+    char *owner_id = NULL;
+    assert(leynet_network_owner(owner.network, &owner_id) == LEYNET_EMPTY && owner_id == NULL);
+    assert(leynet_network_owner(guest.network, &owner_id) == LEYNET_OK && !strcmp(owner_id, guest.id));
+    leynet_string_free(owner_id);
     char *jobs = NULL;
     assert(leynet_network_unresolved(owner.network, &jobs) == LEYNET_OK && !strcmp(jobs, "[]"));
     leynet_string_free(jobs);
@@ -313,7 +378,11 @@ int main(int argc, char **argv) {
     leynet_service_free(guest.client);
     leynet_string_free(owner.id);
     leynet_string_free(guest.id);
+    assert(leynet_network_shutdown(guest.network) == LEYNET_OK);
+    assert(leynet_network_shutdown(guest.network) == LEYNET_OK);
+    assert(leynet_last_error()[0] == '\0');
     leynet_network_free(guest.network);
+    assert(leynet_network_shutdown(owner.network) == LEYNET_OK);
     leynet_network_free(owner.network);
     return 0;
 }

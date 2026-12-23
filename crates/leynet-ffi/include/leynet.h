@@ -92,6 +92,24 @@ typedef struct LeyNetExtensions {
     int64_t (*load_directory)(void *, uint8_t *out, size_t capacity);
     bool (*commit_directory)(void *, const uint8_t *data, size_t length);
 } LeyNetExtensions;
+/* Externally scoped network generation (e.g. iOS NEPacketTunnelProvider or
+ * Android VpnService). Copy the table, retain once, and release after the last
+ * worker. resolve writes newline-separated "ip:port" UTF-8 entries into out_buf
+ * and returns the length (or -1 on error). bind_udp and connect_tcp return an
+ * owned OS socket handle (fd on Unix, SOCKET on Windows), or -1 on error;
+ * ownership transfers to LeyNet on success. local_ipv4/6 are optional. */
+typedef struct LeyNetNetworkIo {
+    size_t size;
+    void *context;
+    void (*retain)(void *);
+    void (*release)(void *);
+    bool (*valid)(void *);
+    int64_t (*resolve)(void *, const char *host, uint16_t port, char *out_buf, size_t capacity);
+    intptr_t (*bind_udp)(void *, const char *local_addr);
+    intptr_t (*connect_tcp)(void *, const char *remote_addr, uint32_t timeout_ms);
+    int64_t (*local_ipv4)(void *, char *out_buf, size_t capacity);
+    int64_t (*local_ipv6)(void *, char *out_buf, size_t capacity);
+} LeyNetNetworkIo;
 enum { LEYNET_DESKTOP, LEYNET_CONSTRAINED, LEYNET_MOBILE, LEYNET_SERVER };
 typedef struct LeyNetOptions {
     size_t size;
@@ -102,6 +120,7 @@ typedef struct LeyNetOptions {
     const char *meeting;         /* host:port or URL, or NULL to host on loopback */
     const char *config_json;     /* same settings as leynet_host_create */
     const LeyNetExtensions *extensions;
+    const LeyNetNetworkIo *network_io; /* optional interface-scoped socket provider */
     uint8_t profile;             /* resource budget, LEYNET_DESKTOP by default */
     bool wrapped;                /* secret32 is stored encrypted by a platform key */
     uint8_t require_protection;  /* refuse weaker keys with LEYNET_DENIED */
@@ -256,8 +275,15 @@ LeyNetStatus leynet_events_next(const LeyNetEvents *, uint32_t timeout_ms, char 
 void leynet_events_free(LeyNetEvents *);
 enum { LEYNET_SUSPEND, LEYNET_RESUME, LEYNET_REBIND };
 LeyNetStatus leynet_network_lifecycle(const LeyNetNetwork *, uint8_t operation);
-enum { LEYNET_CODE, LEYNET_LINK, LEYNET_SVG };
+/* Replace the managed network generation after an interface change.
+ * On failure the network remains suspended. */
+LeyNetStatus leynet_network_migrate(const LeyNetNetwork *, const LeyNetNetworkIo *);
+enum { LEYNET_CODE, LEYNET_LINK, LEYNET_SVG, LEYNET_QR_UNICODE };
 LeyNetStatus leynet_code_format(const char *code, uint8_t format, char **out_secret);
+/* The device that owns this network. Returns LEYNET_EMPTY (and sets out_peer_id
+ * to NULL) when this device owns the network or has not joined one. Free with
+ * leynet_string_free. */
+LeyNetStatus leynet_network_owner(const LeyNetNetwork *, char **out_peer_id);
 /* Reusable listener for peer_ids, or for every present and future member when
  * peer_ids is NULL. Waiting devices use no channel. Open one listener per
  * name. One accept at a time. wait=true waits through temporary pauses and
@@ -353,11 +379,21 @@ LeyNetStatus leynet_call_cancel(const LeyNetCall *);
 void leynet_call_free(LeyNetCall *);
 void leynet_service_free(LeyNetService *);
 void leynet_messages_free(LeyNetMessages *);
+/* Gracefully flush and stop the network without freeing the handle.
+ * Idempotent; subsequent leynet_network_free returns immediately. */
+LeyNetStatus leynet_network_shutdown(const LeyNetNetwork *);
 void leynet_network_free(LeyNetNetwork *);
 
 typedef bool (*LeyNetPacketCallback)(void *user_data, const uint8_t *data, size_t len);
 
 const char *leynet_version(void);
+/* Static ASCII name for a LeyNetStatus code (e.g. "ok", "configuration"), or
+ * "unknown" for an unrecognized value. Never freed. */
+const char *leynet_status_name(LeyNetStatus status);
+/* Redacted explanation of the last failure on this thread, or "" after
+ * LEYNET_OK or LEYNET_EMPTY. Never contains keys, codes or payloads.
+ * Valid until the next leynet_* call on the same thread; do not free. */
+const char *leynet_last_error(void);
 void leynet_string_free(char *ptr);
 void leynet_bytes_free(uint8_t *ptr, size_t len);
 LeyNetStatus leynet_contact_validate(const char *card);

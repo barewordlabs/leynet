@@ -157,6 +157,8 @@ func verifyAdapters(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     } catch LeyNetError.denied {}
     _ = try await a.discover(using: { [] })
     try await a.stagePublication("auto", peers: [second], data: Data([8]), key: "automatic")
+    let openListener = try await b.listen("open-default")
+    withExtendedLifetime(openListener) {}
     let listener = try await b.listen("auto", allow: [first])
     do {
         _ = try await listener.accept(timeoutMilliseconds: 30)
@@ -199,7 +201,28 @@ func verifyAdapters(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     precondition(seq > 0)
 }
 
+final class TestNetworkIo: LeyNetNetworkIo, @unchecked Sendable {
+    var isValid: Bool { true }
+    func resolve(host: String, port: UInt16) throws -> [String] { throw LeyNetError.unavailable }
+    func bindUDP(localAddress: String) throws -> Int32 { throw LeyNetError.unavailable }
+    func connectTCP(remoteAddress: String, timeoutMilliseconds: UInt32) throws -> Int32 { throw LeyNetError.unavailable }
+    func localIPv4() -> String? { "127.0.0.1" }
+}
+
 func verifyEvents() async throws {
+    do {
+        _ = try LeyNetNetworkHandle(secret32: Data(repeating: 53, count: 32), namespace: "com.example.observer",
+                                    configJSON: #"{"unknown_option":1}"#)
+        preconditionFailure()
+    } catch let err as LeyNetError where err == .configuration {
+        precondition(err.code == .configuration && err.statusName == "configuration" && err.detail.contains("unknown_option"))
+        precondition(err.localizedDescription.contains("unknown_option"))
+        precondition(LeyNetError.lastDetail.contains("unknown_option"))
+    }
+    let ioNet = try LeyNetNetworkHandle(secret32: Data(repeating: 54, count: 32), namespace: "com.example.io",
+                                        configJSON: #"{"local_discovery":false}"#, networkIo: TestNetworkIo())
+    try await ioNet.migrate(networkIo: TestNetworkIo())
+    await ioNet.shutdown()
     let observer = try LeyNetNetworkHandle(secret32: Data(repeating: 53, count: 32), namespace: "com.example.observer")
     let eventCursor = try observer.eventSubscription()
     var events = observer.events.makeAsyncIterator()
@@ -217,6 +240,10 @@ func verifyEvents() async throws {
         _ = try await wait.value
         preconditionFailure()
     } catch is CancellationError {}
+    await observer.shutdown()
+    await observer.shutdown()
+    let closed = try await eventCursor.next()
+    precondition(closed.event == .shutdown)
     withExtendedLifetime(observer) {}
 }
 
@@ -235,10 +262,15 @@ func verifyMessages() async throws {
     try b.setOnDemand(true)
     let events = try a.eventSubscription()
     let code = try await a.invite()
+    let qrText = try LeyNetNetworkHandle.qrUnicode(code)
+    precondition(!qrText.isEmpty)
     async let accepted = a.accept { $0.card.hasPrefix("lyn1-") && $0.access == .services }
     let remote = try await b.pairPeer(LeyNetNetworkHandle.invitation(code))
     let first = remote.id
     let second = try await accepted
+    let ownerOfA = try a.owner()
+    let ownerOfB = try b.owner()
+    precondition(ownerOfA == nil && ownerOfB?.id == first)
     let pending = try a.pendingEnrollments()
     precondition(pending.isEmpty)
     try await a.reconcile(second)
@@ -389,6 +421,9 @@ func verifyFiles(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     else { throw LeyNetError.authentication }
     let unwrapped = try LeyNetNetworkHandle(wrappedIdentity: wrapped as Data, wrappingKey: key,
         namespace: "com.example.swift", directory: root.appendingPathComponent("keys").path)
+    let wrappedWithIo = try LeyNetNetworkHandle(wrappedIdentity: wrapped as Data, wrappingKey: key,
+        namespace: "com.example.swift.io", configJSON: #"{"local_discovery":false}"#, networkIo: TestNetworkIo())
+    await wrappedWithIo.shutdown()
     let protection = try await unwrapped.health().keyProtection
     precondition(protection == .wrapped)
     do {

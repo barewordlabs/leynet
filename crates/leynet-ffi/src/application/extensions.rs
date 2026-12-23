@@ -97,6 +97,7 @@ impl leynet_host::Storage for Hooks {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct LeyNetOptions {
     pub size: usize,
     pub secret32: *const u8,
@@ -106,6 +107,7 @@ pub struct LeyNetOptions {
     pub meeting: *const c_char,
     pub config_json: *const c_char,
     pub extensions: *const LeyNetExtensions,
+    pub network_io: *const LeyNetNetworkIo,
     pub profile: u8,
     pub wrapped: u8,
     pub require_protection: u8,
@@ -128,28 +130,47 @@ pub unsafe extern "C" fn leynet_network_create(
                 1 => Constrained,
                 2 => Mobile,
                 3 => Server,
-                _ => return Err(Status::InvalidArgument),
+                _ => {
+                    return Err(fail(
+                        Status::InvalidArgument,
+                        "Unknown deployment profile value.",
+                    ));
+                }
             };
             let required = match o.require_protection {
                 0 => KeyProtection::Software,
                 1 => KeyProtection::Wrapped,
                 2 => KeyProtection::Delegated,
                 3 => KeyProtection::Hardware,
-                _ => return Err(Status::InvalidArgument),
+                _ => {
+                    return Err(fail(
+                        Status::InvalidArgument,
+                        "Unknown key protection requirement value.",
+                    ));
+                }
             };
             let wrapped = flag(o.wrapped)?;
             let hooks = o.extensions.as_ref().copied();
-            if o.secret32.is_null() == o.keys.is_null()
-                || (wrapped && o.secret32.is_null())
-                || hooks.is_some_and(|h| {
-                    h.release.is_none()
-                        || h.load.is_some() != h.commit.is_some()
-                        || h.load_directory.is_some() != h.commit_directory.is_some()
-                        || (h.load_directory.is_some() && h.load.is_none())
-                        || (h.load.is_some() && !o.directory.is_null())
-                })
-            {
-                return Err(Status::InvalidArgument);
+            if o.secret32.is_null() == o.keys.is_null() {
+                return Err(fail(
+                    Status::InvalidArgument,
+                    "Supply exactly one of secret32 or keys.",
+                ));
+            }
+            if wrapped && o.secret32.is_null() {
+                return Err(fail(Status::InvalidArgument, "wrapped requires secret32."));
+            }
+            if hooks.is_some_and(|h| {
+                h.release.is_none()
+                    || h.load.is_some() != h.commit.is_some()
+                    || h.load_directory.is_some() != h.commit_directory.is_some()
+                    || (h.load_directory.is_some() && h.load.is_none())
+                    || (h.load.is_some() && !o.directory.is_null())
+            }) {
+                return Err(fail(
+                    Status::InvalidArgument,
+                    "Invalid extensions callback table or conflict with directory.",
+                ));
             }
             let namespace = read_c_str(o.app_namespace)?;
             let config = parse_host_config(o.config_json, Some(namespace))?;
@@ -173,6 +194,9 @@ pub unsafe extern "C" fn leynet_network_create(
             if !o.meeting.is_null() {
                 builder = builder.meeting(read_c_str(o.meeting)?);
             }
+            if !o.network_io.is_null() {
+                builder = builder.network_io(LeyNetNetworkIo::acquire(o.network_io)?);
+            }
             let mut storage = None;
             if let Some(hooks) = hooks {
                 (hooks.retain.ok_or(Status::InvalidArgument)?)(hooks.context);
@@ -189,9 +213,9 @@ pub unsafe extern "C" fn leynet_network_create(
             } else {
                 builder.storage(FileStorage::open(read_c_str(o.directory)?)?)
             };
-            Ok(Box::into_raw(Box::new(LeyNetNetwork(
-                run(builder.build())?,
-            ))))
+            Ok(Box::into_raw(Box::new(LeyNetNetwork::new(run(
+                builder.build()
+            )?))))
         })
     }
 }

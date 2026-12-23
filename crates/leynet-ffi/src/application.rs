@@ -6,7 +6,12 @@ use leynet_host::{
 };
 use std::future::Future;
 
-pub struct LeyNetNetwork(LeyNet);
+pub struct LeyNetNetwork(LeyNet, std::sync::atomic::AtomicBool);
+impl LeyNetNetwork {
+    pub(crate) fn new(net: LeyNet) -> Self {
+        Self(net, std::sync::atomic::AtomicBool::new(false))
+    }
+}
 type Pending = std::pin::Pin<Box<dyn Future<Output = leynet_host::Result<()>> + Send>>;
 /// Sends that [`leynet_messages_queue`] has not seen confirmed yet.
 const PENDING: usize = 256;
@@ -24,21 +29,25 @@ type Call<T> = Result<T, Status>;
 
 fn run<T>(future: impl Future<Output = leynet_host::Result<T>>) -> Call<T> {
     if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(Status::State);
+        return Err(fail(
+            Status::State,
+            "Cannot call blocking LeyNet FFI functions from a Tokio runtime thread.",
+        ));
     }
     let rt = leynet_host::meeting::runtime()?;
     rt.block_on(future).map_err(Into::into)
 }
 
 fn status(res: Call<()>) -> Status {
-    res.err().unwrap_or(Status::Ok)
+    finish(res.err().unwrap_or(Status::Ok))
 }
 
 // SAFETY: each exported call requires valid, nonoverlapping inputs and writable
 // outputs for its duration. Handles must not be freed concurrently.
 unsafe fn output<T>(out: *mut T, make: impl FnOnce() -> Call<T>) -> Status {
+    clear_last_error();
     if out.is_null() {
-        return Status::InvalidArgument;
+        return fail(Status::InvalidArgument, "Output pointer is null.");
     }
     status(make().map(|v| unsafe { out.write(v) }))
 }
@@ -46,10 +55,17 @@ unsafe fn output<T>(out: *mut T, make: impl FnOnce() -> Call<T>) -> Status {
 /// Every options structure starts with its size. Refuse any other size, so a
 /// field this library does not know is never ignored.
 unsafe fn options<'a, T>(value: *const T) -> Call<&'a T> {
-    if value.is_null() || unsafe { value.cast::<usize>().read() } != size_of::<T>() {
-        return Err(Status::InvalidArgument);
+    if value.is_null() {
+        return Err(fail(Status::InvalidArgument, "Options pointer is null."));
     }
-    unsafe { value.as_ref() }.ok_or(Status::InvalidArgument)
+    if unsafe { value.cast::<usize>().read() } != size_of::<T>() {
+        return Err(fail(
+            Status::InvalidArgument,
+            "Options struct size does not match this LeyNet library.",
+        ));
+    }
+    unsafe { value.as_ref() }
+        .ok_or_else(|| fail(Status::InvalidArgument, "Options pointer is null."))
 }
 fn flag(value: u8) -> Call<bool> {
     match value {
@@ -486,12 +502,35 @@ pub unsafe extern "C" fn leynet_messages_free(ch: *mut LeyNetMessages) {
 }
 
 /// # Safety
+/// Pass a live network with no concurrent calls that depend on active sockets.
+/// Idempotent; safe to call before `leynet_network_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_network_shutdown(n: *const LeyNetNetwork) -> Status {
+    clear_last_error();
+    let Some(net) = (unsafe { n.as_ref() }) else {
+        return fail(Status::InvalidArgument, "Network handle is null.");
+    };
+    if net.1.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Status::Ok;
+    }
+    match run(net.0.shutdown()) {
+        Ok(()) | Err(Status::State) => {
+            clear_last_error();
+            Status::Ok
+        }
+        Err(other) => finish(other),
+    }
+}
+
+/// # Safety
 /// Pass a live network exactly once, with no outstanding calls, or NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_network_free(n: *mut LeyNetNetwork) {
     if !n.is_null() {
         let n = unsafe { Box::from_raw(n) };
-        let _ = run(n.0.shutdown());
+        if !n.1.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = run(n.0.shutdown());
+        }
     }
 }
 
@@ -540,10 +579,40 @@ pub unsafe extern "C" fn leynet_code_format(
                 0 => code.expose().to_string(),
                 1 => code.deep_link().to_string(),
                 2 => code.qr_svg()?.to_string(),
+                3 => code.qr_unicode()?.to_string(),
                 _ => return Err(Status::InvalidArgument),
             };
             into_c_string(text)
         })
+    }
+}
+/// # Safety
+/// Pass a live network and writable output. Returns `LEYNET_EMPTY` (and NULL)
+/// when this device owns the network or has not joined one. Free with `leynet_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_network_owner(
+    n: *const LeyNetNetwork,
+    out: *mut *mut c_char,
+) -> Status {
+    clear_last_error();
+    let Some(slot) = (unsafe { out.as_mut() }) else {
+        return fail(Status::InvalidArgument, "Output pointer is null.");
+    };
+    *slot = ptr::null_mut();
+    let net = match unsafe { network(n) } {
+        Ok(net) => net,
+        Err(code) => return finish(code),
+    };
+    match net.owner() {
+        Ok(Some(peer)) => match into_c_string(peer.id().text()) {
+            Ok(ptr) => {
+                *slot = ptr;
+                Status::Ok
+            }
+            Err(code) => finish(code),
+        },
+        Ok(None) => Status::Empty,
+        Err(err) => finish(Status::from(err)),
     }
 }
 fn decode_code(value: &str) -> Call<PairCode> {
@@ -1000,3 +1069,5 @@ mod integration;
 pub use integration::*;
 mod managed;
 pub use managed::*;
+mod network_io;
+pub use network_io::*;

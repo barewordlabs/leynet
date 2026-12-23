@@ -39,7 +39,33 @@ private class TestStore : ProfileStore {
     override fun commit(profile: ByteArray) { record = profile.clone() }
 }
 
+private class TestNetworkIo : NetworkIo {
+    override fun isValid() = true
+    override fun resolve(host: String, port: Int): List<String> = emptyList()
+    override fun bindUdp(localAddress: String) = -1L
+    override fun connectTcp(remoteAddress: String, timeoutMs: Int) = -1L
+    override fun localIpv4() = "127.0.0.1"
+}
+
 fun main(args: Array<String>) = runBlocking {
+    val badConfig = runCatching {
+        Network(ByteArray(32) { 92 }, "org.example.badcfg", config = "{\"unknown_option\":1}")
+    }.exceptionOrNull() as? LeyNetException
+    check(badConfig?.status == Status.CONFIGURATION && badConfig.detail.contains("unknown_option"))
+    check(Network.statusName(Status.CONFIGURATION) == "configuration")
+    val unwrapped = runCatching {
+        Network(ByteArray(32) { 92 }, "org.example.wrapped", requiring = KeyProtection.WRAPPED)
+    }.exceptionOrNull() as? LeyNetException
+    check(unwrapped?.status == Status.DENIED && unwrapped.detail.isNotEmpty())
+    Network(ByteArray(32) { 92 }, "org.example.wrapped", requiring = KeyProtection.WRAPPED, wrapped = true).use { wrapped ->
+        check(wrapped.health().keyProtection == KeyProtection.WRAPPED)
+        wrapped.shutdown()
+        wrapped.shutdown()
+    }
+    Network(ByteArray(32) { 93 }, "org.example.io", config = "{\"local_discovery\":false}", networkIo = TestNetworkIo()).use { ioNet ->
+        ioNet.migrate(TestNetworkIo())
+        ioNet.shutdown()
+    }
     Network(ByteArray(32) { 92 }, "org.example.observers").use { net ->
         val loaded = com.sun.jna.NativeLibrary.getInstance("leynet_ffi",
             mapOf(com.sun.jna.Library.OPTION_STRING_ENCODING to "UTF-8"))
@@ -79,11 +105,14 @@ fun main(args: Array<String>) = runBlocking {
         Network(slots, "org.example.kotlin", extensions = NetworkExtensions(allow = { _, _, _ -> true })).use { b ->
             b.setOnDemand(true)
             val events = a.eventSubscription()
-            val link = Network.invitation(a.invite())
+            val rawCode = a.invite()
+            check(Network.qrUnicode(rawCode).isNotEmpty())
+            val link = Network.invitation(rawCode)
             val accepted = async { a.acceptAsync { it.access == Access.SERVICES && it.card.startsWith("lyn1-") } }
             val remote = b.pairPeer(link)
             val owner = remote.id
             val guest = accepted.await()
+            check(a.owner() == null && b.owner()?.id == owner)
             check(a.pendingEnrollments() == "[]")
             a.reconcile(guest)
             check(events.use { it.nextAsync() }.peer == guest && a.pendingDevices().isEmpty())

@@ -41,11 +41,12 @@ def classpath(work):
 
 
 def build(cp, output, source, *extra):
+    sources = [str(source)] if isinstance(source, (str, Path)) else [str(s) for s in source]
     subprocess.run(["java", "-cp", cp, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
                     "-no-stdlib", "-no-reflect", "-Werror", "-jvm-target", "17",
-                    "-cp", os.pathsep.join([*map(str, extra), cp]), "-d", output, source],
+                    "-cp", os.pathsep.join([*map(str, extra), cp]), "-d", output, *sources],
                    check=True, timeout=180)
 
 
 def client(cp, output):
-    build(cp, output, ROOT / "crates/leynet-ffi/kotlin/LeyNet.kt")
+    build(cp, output, sorted((ROOT / "crates/leynet-ffi/kotlin").glob("*.kt")))
