@@ -1,0 +1,69 @@
+# LeyNet for Node.js & TypeScript (`@bareword/leynet`)
+
+Zero-npm-dependency native Node.js C Node-API (`NAPI_VERSION 8`) addon + strict TypeScript/ESM bindings over LeyNet's application C ABI (`crates/leynet-ffi/include/leynet.h`).
+
+- Zero external npm packages (`node-gyp`, `ffi-napi`, and `@types/node` are NOT required).
+- All blocking FFI operations run off the JavaScript event loop via `napi_create_async_work` on libuv's worker pool, so concurrent `Promise.all([...])` across opposite peers never blocks or deadlocks Node.js.
+- All thrown/rejected errors are `LeyNetError` instances with `.status`, `.statusName`, and redacted `.detail` from `leynet_last_error()`.
+- Full `leynet.h` application parity: every native handle (`Network`, `Channel`, `Listener`, `Service`, `Call`, `Events`, `Group`, `Topic`, `Subscriber`, `Approval`, `RecoveryWatch`, `TransferControl`, `Transport`) supports idempotent `close()` plus GC finalization with active-operation guards to prevent double-free or use-after-free.
+
+## Build
+
+```bash
+# 1. Build the Rust C ABI shared library
+cargo build --locked -p leynet-ffi
+
+# 2. Build the native Node-API addon (uses your local C compiler and Node's bundled headers)
+python3 crates/leynet-ffi/node/build.py
+
+# 3. Compile the strict TypeScript wrapper to ESM
+tsc -p crates/leynet-ffi/node/tsconfig.json --strict
+
+# 4. Run the Node.js test suite
+node --test crates/leynet-ffi/node/test.mjs
+```
+
+Set `LEYNET_NODE_ADDON=/path/to/leynet_node.node` to load a compiled addon from a custom path.
+
+## TypeScript / ESM Quickstart
+
+```ts
+import { randomBytes } from "node:crypto";
+import { Access, Network } from "@bareword/leynet";
+
+const owner = new Network({
+  secret32: randomBytes(32),
+  namespace: "com.example.demo",
+});
+const guest = new Network({
+  secret32: randomBytes(32),
+  namespace: "com.example.demo",
+});
+
+// Treat invitation codes, deep links, and QR strings as secrets — never log them.
+const code = await owner.invite(Access.FULL);
+const link = Network.invitation(code);
+
+const [guestId, ownerId] = await Promise.all([
+  owner.accept(),
+  guest.pair(link),
+]);
+
+const listener = owner.listen("chat", [guestId]);
+const [serverCh, clientCh] = await Promise.all([
+  listener.accept(),
+  guest.peer(ownerId).channel("chat"),
+]);
+
+await Promise.all([
+  clientCh.send(new TextEncoder().encode("hello from node")),
+  serverCh.receive().then((msg) => console.log("received bytes:", msg.data.byteLength)),
+]);
+
+serverCh.close();
+clientCh.close();
+listener.close();
+await Promise.all([owner.shutdown(), guest.shutdown()]);
+owner.close();
+guest.close();
+```

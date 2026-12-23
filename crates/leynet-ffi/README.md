@@ -7,7 +7,9 @@ Use the client and the native library from the same package.
 | | Client | Get it |
 |---|---|---|
 | Swift | [`swift`](swift) | [Build the iOS package](#build-an-ios-swift-package) or use the desktop SDK |
-| Kotlin | [`LeyNet.kt`](kotlin/LeyNet.kt) | [Build the Android library](#build-an-android-library) or use the desktop SDK |
+| Kotlin | [`kotlin`](kotlin) | [Build the Android library](#build-an-android-library) or use the desktop SDK |
+| Python | [`python`](python) | Zero-dependency `ctypes` package + `KeyStore`/`Extensions` callbacks ([guide](python/README.md)) or relocatable wheel (`infra/scripts/package-python-wheel.py`) |
+| Node.js / TypeScript | [`node`](node) | Zero-dependency Node-API addon + `KeyStore`/`Extensions` callbacks & ESM SDK ([guide](node/README.md)) or relocatable tarball (`infra/scripts/package-node.py`) |
 | C | [`leynet.h`](include/leynet.h) | [Desktop SDK](#build-a-desktop-sdk) |
 
 ## Pair and send
@@ -72,6 +74,21 @@ Complete programs: [Swift](../../infra/scripts/fixtures/main.swift),
   handle that is in use.
 - Free returned strings, bytes and codes with the function that the header
   names. Never log a code.
+- Call `leynet_last_error()` immediately after a non-`LEYNET_OK` return on the
+  same thread for a redacted explanation (never contains keys, codes or
+  payloads), and `leynet_status_name(status)` for a stable ASCII status name.
+  Do not free either returned pointer. In Swift every thrown `LeyNetError`
+  carries its own race-free `detail` (and `localizedDescription`, `statusName`)
+  while `catch LeyNetError.configuration` continues to match by `code`; in
+  Kotlin read `LeyNetException.detail` or `Network.statusName(status)`.
+- Call `leynet_network_shutdown`, Swift `await network.shutdown()` or Kotlin
+  `network.shutdown()` to flush relays off the UI thread before freeing the
+  handle. It is idempotent.
+- Supply `LeyNetOptions.network_io` (Swift `LeyNetNetworkIo`, Kotlin
+  `NetworkIo`) to bind DNS, UDP and TCP sockets to a specific platform
+  interface generation (such as iOS `NEPacketTunnelProvider` or Android
+  `VpnService`), and call `leynet_network_migrate` / `migrate(networkIo:)` /
+  `migrate(networkIo)` on interface change.
 - A timeout of zero means no limit unless the header says otherwise.
 - A failed send that had started may still have arrived. Check before you
   repeat something with an effect.
@@ -155,6 +172,8 @@ let receipt = try await network.receiveFile(
 | Operation | C | Swift | Kotlin/JVM |
 |---|---|---|---|
 | Deployment | `LeyNetOptions.profile` | `DeploymentProfile` | `DeploymentProfile` |
+| Network owner | `leynet_network_owner` | `owner()` | `owner()` |
+| Terminal QR code | `leynet_code_format(..., LEYNET_QR_UNICODE, ...)` | `LeyNetNetworkHandle.qrUnicode(_:)` | `Network.qrUnicode(code)` |
 | Interactive approval | `leynet_network_review`, `leynet_approval_confirm` | `accept(approving:)` | `acceptAsync` |
 | Recovery | `leynet_network_pending`, `leynet_network_reconcile` | `pendingEnrollments`, `reconcile` | `pendingEnrollments`, `reconcile` |
 | Durable file | `leynet_transfer_run` with a key | `transferJob(..., key:)` | `Transfer.job` |
@@ -244,8 +263,10 @@ cargo build --release --locked -p leynet-ffi --target "$target"
 python3 infra/scripts/package.py "$target" --kind sdk
 ```
 
-The archive in `dist` has the header, the static and shared libraries, the
-Swift package sources, the Kotlin source, notices and a bill of materials.
+The archive in `dist` has `include/leynet.h`, `include/leynet_pkcs11.h`, the
+static and shared libraries, a relocatable `lib/pkgconfig/leynet.pc` file, the
+Swift package sources, the Kotlin sources, the Python `ctypes` package, the
+Node.js/TypeScript Node-API binding, notices and a bill of materials.
 Targets are Linux (glibc), macOS and Windows, on x86-64 and ARM64. On macOS the
 shared library is found through `@rpath`. Compile the Kotlin source into your
 app, or run `python3 infra/scripts/check-kotlin.py --jar leynet.jar` for a
@@ -293,6 +314,9 @@ has been freed. Keep the context and callback code alive through release.
 - Kotlin/JVM applications implement `StaticKeys` and call
   `Network(keyStore = device, namespace = namespace)`. Return a fresh array
   for each agreement. The adapter overwrites it after copying the result.
+- Set `wrapped: true` in Swift or `wrapped = true` in Kotlin (or
+  `LeyNetOptions.wrapped` in C) when a software root is encrypted at rest by a
+  platform key such as Secure Enclave or Android Keystore.
 - The existing `wrappedIdentity` Swift constructor still decrypts a software
   root. Use the slot API when the static key must stay on the device.
 
@@ -492,6 +516,7 @@ weights and channel masks. The platform adaptation closures run outside Rust loc
 | Narrow admission and cap a live peer | `leynet_network_peer_limits` | `setLimits` with `PeerLimits` |
 | Run one bounded recovery pass | `leynet_network_resume_safe` | `resumeSafe` |
 | Install storage and admission callbacks | `LeyNetOptions.extensions` | `NetworkExtensions` |
+| Scope DNS/UDP/TCP to an interface generation | `LeyNetOptions.network_io`, `leynet_network_migrate` | `LeyNetNetworkIo` / `NetworkIo`, `migrate` |
 | Validate an app scan against lifecycle changes | `leynet_network_discovery_generation`, `leynet_network_validate_discovery` | `discover` with a scan closure |
 | Read observations after a sequence | Filter the diagnostics snapshot | `exportTelemetry` |
 

@@ -1,0 +1,32 @@
+{
+  "name": "@bareword/leynet",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js C Node-API + strict TypeScript/ESM bindings for LeyNet's application FFI",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "ts",
+    "src",
+    "build.py",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:addon": "python3 build.py",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "python3 build.py && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test.mjs"
+  }
+}
