@@ -4,6 +4,7 @@ members = [
     "crates/leynet-host",
     "crates/leynet-daemon",
     "crates/leynet-ffi",
+    "crates/leynet-wasm",
 ]
 resolver = "2"
 

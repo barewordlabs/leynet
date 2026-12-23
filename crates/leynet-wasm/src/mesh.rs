@@ -1,0 +1,1262 @@
+//! Authenticated Noise KK mesh (`LNM1`), bilateral `/v1/meet` data-channel
+//! registration (`LNR1`), and reliable ordered `LNC1` channel session driver
+//! for WebAssembly hosts (browsers, Node.js, Deno, Bun, Cloudflare Workers).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+use leynet_core::Instant;
+use leynet_core::channel::{
+    AppScope, ChannelEvent, ChannelFrame, ChannelProfile, ChannelResetInfo, ChannelSession,
+    FrameKind, MAX_WINDOW,
+};
+use leynet_core::config::{AddressPlan, MeshConfig, PortPlan, app_domain_from_namespace};
+use leynet_core::identity::{Id, Identity, parse_contact_card};
+use leynet_core::mesh::{
+    Access, Action, Contact, DATAGRAM, Mesh, Status, packet_addressed_to, packet_destination,
+};
+use leynet_core::rendezvous::{KIND_DATA, ROLE_JOINER, ROLE_OFFERER, Registration};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::clock::instant_from_ms;
+use crate::error::{AbiErrorCode, WasmError, WasmResult};
+use crate::identity::{decode_app_domain_hex, decode_secret_hex};
+
+/// Maximum contacts held by a single `WasmMesh` instance.
+pub const MAX_WASM_CONTACTS: usize = 1024;
+/// Maximum simultaneous `LNC1` channels held by a single `WasmMesh` instance.
+pub const MAX_WASM_CHANNELS: usize = 128;
+/// Maximum queued outbound encrypted `LNM1` datagrams before backpressure rejects.
+pub const MAX_OUTBOUND_DATAGRAMS: usize = 2048;
+/// Maximum queued completed inbound `LNC1` messages before backpressure rejects.
+pub const MAX_INBOUND_MESSAGES: usize = 512;
+/// Maximum permitted single `LNC1` channel message size in `WasmMesh` (1 MiB).
+pub const MAX_CHANNEL_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Default `LNC1` maximum message size (256 KiB).
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// Default `LNC1` initial receive credit window (frames).
+pub const DEFAULT_INITIAL_CREDIT: u16 = 64;
+/// Default `LNC1` outbound fragment queue capacity.
+pub const DEFAULT_MAX_OUTBOUND_QUEUE: usize = 512;
+/// Default `LNC1` retransmit interval in milliseconds.
+pub const DEFAULT_RETRANSMIT_INTERVAL_MS: u64 = 250;
+/// Default `LNC1` maximum retransmits before stall.
+pub const DEFAULT_MAX_RETRANSMITS: u8 = 12;
+
+const STATE_FORMAT_VERSION: u32 = 1;
+
+/// Serializable channel profile overrides.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelProfileConfig {
+    /// Maximum reassembled message size in bytes (`1..=1_048_576`).
+    #[serde(default = "default_max_message_bytes")]
+    pub max_message_bytes: usize,
+    /// Receiver-advertised credit window in frames (`1..=1024`).
+    #[serde(default = "default_initial_credit")]
+    pub initial_credit: u16,
+    /// Maximum queued unsent fragments (`1..=4096`).
+    #[serde(default = "default_max_outbound_queue")]
+    pub max_outbound_queue: usize,
+    /// Initial retransmit interval in milliseconds (`50..=30_000`).
+    #[serde(default = "default_retransmit_interval_ms")]
+    pub retransmit_interval_ms: u64,
+    /// Maximum retransmit attempts (`1..=64`).
+    #[serde(default = "default_max_retransmits")]
+    pub max_retransmits: u8,
+}
+
+const fn default_max_message_bytes() -> usize {
+    DEFAULT_MAX_MESSAGE_BYTES
+}
+
+const fn default_initial_credit() -> u16 {
+    DEFAULT_INITIAL_CREDIT
+}
+
+const fn default_max_outbound_queue() -> usize {
+    DEFAULT_MAX_OUTBOUND_QUEUE
+}
+
+const fn default_retransmit_interval_ms() -> u64 {
+    DEFAULT_RETRANSMIT_INTERVAL_MS
+}
+
+const fn default_max_retransmits() -> u8 {
+    DEFAULT_MAX_RETRANSMITS
+}
+
+impl Default for ChannelProfileConfig {
+    fn default() -> Self {
+        Self {
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            initial_credit: DEFAULT_INITIAL_CREDIT,
+            max_outbound_queue: DEFAULT_MAX_OUTBOUND_QUEUE,
+            retransmit_interval_ms: DEFAULT_RETRANSMIT_INTERVAL_MS,
+            max_retransmits: DEFAULT_MAX_RETRANSMITS,
+        }
+    }
+}
+
+impl ChannelProfileConfig {
+    /// Validate bounds and convert into a [`ChannelProfile`].
+    pub fn to_profile(self) -> WasmResult<ChannelProfile> {
+        if self.max_message_bytes == 0 || self.max_message_bytes > MAX_CHANNEL_MESSAGE_BYTES {
+            return Err(WasmError::invalid_arg(
+                "max_message_bytes must be within 1..=1048576",
+            ));
+        }
+        if !(1..=MAX_WINDOW).contains(&self.initial_credit) {
+            return Err(WasmError::invalid_arg(
+                "initial_credit must be within 1..=1024",
+            ));
+        }
+        if self.max_outbound_queue == 0 || self.max_outbound_queue > 4096 {
+            return Err(WasmError::invalid_arg(
+                "max_outbound_queue must be within 1..=4096",
+            ));
+        }
+        if !(50..=30_000).contains(&self.retransmit_interval_ms) {
+            return Err(WasmError::invalid_arg(
+                "retransmit_interval_ms must be within 50..=30000",
+            ));
+        }
+        if self.max_retransmits == 0 || self.max_retransmits > 64 {
+            return Err(WasmError::invalid_arg(
+                "max_retransmits must be within 1..=64",
+            ));
+        }
+        Ok(ChannelProfile {
+            max_message_bytes: self.max_message_bytes,
+            initial_credit: self.initial_credit,
+            max_outbound_queue: self.max_outbound_queue,
+            retransmit_interval: Duration::from_millis(self.retransmit_interval_ms),
+            max_retransmits: self.max_retransmits,
+        })
+    }
+}
+
+/// Contact entry accepted when creating/updating a [`WasmMesh`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmContactInput {
+    /// Human-readable display label (1..=64 non-control characters).
+    pub name: String,
+    /// Pinned `lyn1-<64hex>` public contact card.
+    pub card: String,
+    /// Base access mode (`"full"`, `"services"`, or `"packets"`).
+    #[serde(default)]
+    pub access: Access,
+}
+
+/// JSON configuration for creating a [`WasmMesh`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshCreateConfig {
+    /// 64-char hex X25519 secret key.
+    pub secret_hex: String,
+    /// Optional human-readable app namespace (hashed with SHA-256 to 8 bytes).
+    #[serde(default)]
+    pub app_namespace: Option<String>,
+    /// Optional explicit 16-char hex 8-byte `app_domain` (mutually exclusive with `app_namespace`).
+    #[serde(default)]
+    pub app_domain_hex: Option<String>,
+    /// Optional initial contact roster.
+    #[serde(default)]
+    pub contacts: Vec<WasmContactInput>,
+    /// Optional custom virtual `AddressPlan`.
+    #[serde(default)]
+    pub address_plan: Option<AddressPlan>,
+    /// Optional default profile for auto-accepted inbound `LNC1` channels.
+    #[serde(default)]
+    pub default_channel_profile: Option<ChannelProfileConfig>,
+}
+
+/// JSON configuration for opening an outbound `LNC1` channel.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenChannelConfig {
+    /// Target peer 16-char hex ID.
+    pub peer_id: String,
+    /// Non-zero `AppScope` tag (`1..=255`).
+    pub scope: u8,
+    /// Non-zero logical `LNC1` channel ID.
+    pub channel_id: u32,
+    /// Optional profile overrides.
+    #[serde(flatten)]
+    pub profile: ChannelProfileConfig,
+}
+
+/// Persisted JSON snapshot for [`WasmMesh::export_state_json`] / [`WasmMesh::import_state_json`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedMeshState {
+    /// State format version (`1`).
+    pub format_version: u32,
+    /// Optional 64-char hex secret key (present when exported with `include_secret = true`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_zeroizing::option"
+    )]
+    pub secret_hex: Option<Zeroizing<String>>,
+    /// Public contact card (`lyn1-<64hex>`).
+    pub card: String,
+    /// 16-char hex local peer ID.
+    pub id: String,
+    /// 16-char hex 8-byte `app_domain`.
+    pub app_domain_hex: String,
+    /// Validated `AddressPlan`.
+    pub address_plan: AddressPlan,
+    /// Default `LNC1` channel profile.
+    pub default_channel_profile: ChannelProfileConfig,
+    /// Pinned contacts.
+    pub contacts: Vec<WasmContactInput>,
+    /// Explicitly granted `AppScope` tags keyed by peer ID hex.
+    #[serde(default)]
+    pub app_scopes: BTreeMap<String, Vec<u8>>,
+}
+
+/// Bilateral `/v1/meet` `LNR1` `KIND_DATA` registration frame metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataRegistrationInfo {
+    /// Target peer 16-char hex ID.
+    pub peer_id: String,
+    /// Wire role (`1` = `ROLE_OFFERER` when `local_id < peer_id`, `0` = `ROLE_JOINER` otherwise).
+    pub role: u8,
+    /// `true` when this peer has the numerically lower ID and registers as Offerer/Host.
+    pub is_offerer: bool,
+    /// 64-char hex 32-byte bilateral room label.
+    pub room_hex: String,
+    /// 96-char hex 48-byte `LNR1` binary registration frame ready to send on `/v1/meet`.
+    pub frame_hex: String,
+}
+
+/// One outbound encrypted `LNM1` datagram destined for `peer_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundDatagram {
+    /// Target peer identifier extracted from the outer `LNM1` header.
+    pub peer_id: Id,
+    /// Complete encrypted `LNM1` wire frame (`53..=1690` bytes).
+    pub bytes: Vec<u8>,
+}
+
+/// One complete ordered inbound `LNC1` application message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundChannelMessage {
+    /// Authenticated sender peer ID.
+    pub peer_id: Id,
+    /// Authorized `AppScope`.
+    pub scope: AppScope,
+    /// Logical `LNC1` channel ID.
+    pub channel_id: u32,
+    /// Logical message stream ID.
+    pub stream_id: u32,
+    /// Whether the sender marked the message as a non-idempotent mutation.
+    pub is_mutation: bool,
+    /// Reassembled message payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// In-flight stream summary included in [`MeshEvent::ChannelReset`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResetStreamInfo {
+    /// Logical stream ID that was in flight during path reset.
+    pub stream_id: u32,
+    /// Whether the stream carried a non-idempotent mutation (must not be auto-replayed).
+    pub is_mutation: bool,
+}
+
+/// Structured protocol events produced by [`WasmMesh::ingest_datagram`] and [`WasmMesh::tick`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MeshEvent {
+    /// Remote peer opened an `LNC1` channel.
+    ChannelOpened {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+        path_revision: u64,
+    },
+    /// Remote peer cancelled a logical stream on an `LNC1` channel.
+    StreamCancelled {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+        stream_id: u32,
+    },
+    /// An `LNC1` channel closed cleanly.
+    ChannelClosed {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+    },
+    /// Remote peer sent an `LNC1` error and closed the channel.
+    ChannelRemoteError {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+        code: u16,
+        detail: String,
+    },
+    /// Underlying `path_revision` changed; channel was fenced and torn down.
+    ChannelReset {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+        old_revision: u64,
+        new_revision: u64,
+        inflight_streams: Vec<ResetStreamInfo>,
+    },
+    /// Retransmit budget expired and the `LNC1` channel stalled.
+    ChannelStalled {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+    },
+}
+
+/// Summary returned by [`WasmMesh::ingest_datagram`] and [`WasmMesh::tick`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepSummary {
+    /// Total pending outbound encrypted `LNM1` datagrams currently queued for draining.
+    pub outbound_count: usize,
+    /// Total completed inbound `LNC1` messages currently queued for receiving.
+    pub inbound_messages: usize,
+    /// Events produced during this step.
+    pub events: Vec<MeshEvent>,
+}
+
+/// Summary returned by [`WasmMesh::status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeshStatusJson {
+    /// Local peer 16-char hex ID.
+    pub id: String,
+    /// Local `lyn1-<64hex>` contact card.
+    pub card: String,
+    /// Local 16-char hex `app_domain`.
+    pub app_domain_hex: String,
+    /// Per-peer live status entries.
+    pub peers: Vec<Status>,
+}
+
+/// Summary returned by [`WasmMesh::send_message`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SendMessageSummary {
+    /// Number of fragments currently queued awaiting credit/congestion window.
+    pub frames_queued: usize,
+    /// Number of fragments currently in flight awaiting ACK.
+    pub inflight: usize,
+    /// Total pending outbound encrypted `LNM1` datagrams queued for draining.
+    pub outbound_count: usize,
+}
+
+/// Summary returned by [`WasmMesh::open_channel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenChannelSummary {
+    /// Target peer 16-char hex ID.
+    pub peer_id: String,
+    /// Non-zero `AppScope` wire tag.
+    pub scope: u8,
+    /// Logical `LNC1` channel ID.
+    pub channel_id: u32,
+    /// Bound monotonic `path_revision`.
+    pub path_revision: u64,
+    /// Total pending outbound encrypted `LNM1` datagrams queued for draining.
+    pub outbound_count: usize,
+}
+
+type ChannelKey = (Id, AppScope, u32);
+
+struct ManagedChannel {
+    session: ChannelSession,
+    retransmit_interval: Duration,
+    max_retransmits: u8,
+    /// Cached initiator `OPEN` frame bytes until peer acknowledges or sends data.
+    pending_open: Option<PendingOpen>,
+}
+
+struct PendingOpen {
+    frame: Vec<u8>,
+    last_sent: Instant,
+    retransmits: u8,
+}
+
+/// Sans-I/O WebAssembly mesh and reliable `LNC1` channel controller.
+pub struct WasmMesh {
+    secret: Zeroizing<[u8; 32]>,
+    identity_card: String,
+    identity_id: Id,
+    config: MeshConfig,
+    default_profile_cfg: ChannelProfileConfig,
+    default_profile: ChannelProfile,
+    contacts: BTreeMap<Id, WasmContactInput>,
+    app_scopes: BTreeMap<Id, BTreeSet<AppScope>>,
+    mesh: Mesh,
+    /// Monotonic epoch added to `Mesh::peer_path_revision` whenever the
+    /// underlying `Mesh` is rebuilt for roster changes, ensuring `path_revision`
+    /// never regresses across rebuilds.
+    revision_offset: u64,
+    channels: BTreeMap<ChannelKey, ManagedChannel>,
+    pending_outbound: VecDeque<OutboundDatagram>,
+    inbound_messages: VecDeque<InboundChannelMessage>,
+}
+
+impl WasmMesh {
+    /// Create a new [`WasmMesh`] from JSON configuration.
+    pub fn from_config(cfg: MeshCreateConfig) -> WasmResult<Self> {
+        if cfg.app_namespace.is_some() && cfg.app_domain_hex.is_some() {
+            return Err(WasmError::invalid_arg(
+                "specify at most one of app_namespace or app_domain_hex",
+            ));
+        }
+        let secret = decode_secret_hex(&cfg.secret_hex)?;
+        let app_domain = match (cfg.app_namespace.as_deref(), cfg.app_domain_hex.as_deref()) {
+            (Some(ns), None) => {
+                if ns.is_empty() || ns.len() > crate::identity::MAX_NAMESPACE_LEN {
+                    return Err(WasmError::invalid_arg(
+                        "app_namespace must be between 1 and 512 bytes",
+                    ));
+                }
+                app_domain_from_namespace(ns)
+            }
+            (None, Some(hex_str)) => decode_app_domain_hex(hex_str)?,
+            (None, None) => [0u8; 8],
+            (Some(_), Some(_)) => {
+                return Err(WasmError::invalid_arg(
+                    "specify at most one of app_namespace or app_domain_hex",
+                ));
+            }
+        };
+        let address_plan = cfg.address_plan.unwrap_or_default();
+        let default_profile_cfg = cfg.default_channel_profile.unwrap_or_default();
+        Self::new(
+            *secret,
+            app_domain,
+            cfg.contacts,
+            address_plan,
+            default_profile_cfg,
+        )
+    }
+
+    /// Create a new [`WasmMesh`] directly from Rust types.
+    pub fn new(
+        secret: [u8; 32],
+        app_domain: [u8; 8],
+        contacts: Vec<WasmContactInput>,
+        address_plan: AddressPlan,
+        default_profile_cfg: ChannelProfileConfig,
+    ) -> WasmResult<Self> {
+        if contacts.len() > MAX_WASM_CONTACTS {
+            return Err(WasmError::capacity("contact limit exceeded"));
+        }
+        let default_profile = default_profile_cfg.to_profile()?;
+        let secret_buf = Zeroizing::new(secret);
+        let identity = Identity::from_secret(*secret_buf)?;
+        let identity_card = identity.contact();
+        let identity_id = identity.id;
+
+        let config = MeshConfig {
+            address_plan,
+            port_plan: PortPlan::default(),
+            app_domain,
+            relay: false,
+            local_discovery: false,
+            offline_window: Duration::ZERO,
+        };
+        config.validate()?;
+
+        let mut contact_map = BTreeMap::new();
+        for item in contacts {
+            let normalized = normalize_contact_input(item)?;
+            let pk = parse_contact_card(&normalized.card)?;
+            let peer_id = Id::of_public_key(&pk);
+            if peer_id == identity_id {
+                return Err(WasmError::from(leynet_core::Error::Configuration));
+            }
+            if contact_map.insert(peer_id, normalized).is_some() {
+                return Err(WasmError::from(leynet_core::Error::Configuration));
+            }
+        }
+
+        let mesh = build_core_mesh(*secret_buf, &config, &contact_map, &BTreeMap::new())?;
+
+        Ok(Self {
+            secret: secret_buf,
+            identity_card,
+            identity_id,
+            config,
+            default_profile_cfg,
+            default_profile,
+            contacts: contact_map,
+            app_scopes: BTreeMap::new(),
+            mesh,
+            revision_offset: 0,
+            channels: BTreeMap::new(),
+            pending_outbound: VecDeque::new(),
+            inbound_messages: VecDeque::new(),
+        })
+    }
+
+    /// Restore a [`WasmMesh`] from a previously exported [`ExportedMeshState`] JSON string.
+    ///
+    /// The state MUST contain `secret_hex` (exported with `include_secret = true`).
+    pub fn import_state_json(json: &str) -> WasmResult<Self> {
+        let state: ExportedMeshState = serde_json::from_str(json)
+            .map_err(|_| WasmError::invalid_arg("invalid mesh state JSON"))?;
+        if state.format_version != STATE_FORMAT_VERSION {
+            return Err(WasmError::new(
+                AbiErrorCode::Configuration,
+                "configuration",
+                "unsupported mesh state format_version",
+            ));
+        }
+        let secret_hex = state
+            .secret_hex
+            .as_deref()
+            .ok_or_else(|| WasmError::invalid_arg("imported mesh state requires secret_hex"))?;
+        let secret = decode_secret_hex(secret_hex)?;
+        let app_domain = decode_app_domain_hex(&state.app_domain_hex)?;
+
+        let mut mesh = Self::new(
+            *secret,
+            app_domain,
+            state.contacts,
+            state.address_plan,
+            state.default_channel_profile,
+        )?;
+        if mesh.identity_card != state.card || mesh.identity_id.text() != state.id {
+            return Err(WasmError::from(leynet_core::Error::Configuration));
+        }
+        for (peer_hex, scopes) in state.app_scopes {
+            let peer_id = Id::parse(&peer_hex)?;
+            for raw_scope in scopes {
+                let scope = AppScope::from_wire_tag(raw_scope)?;
+                mesh.grant_app_scope(peer_id, scope)?;
+            }
+        }
+        Ok(mesh)
+    }
+
+    /// Export this mesh's roster and configuration as JSON (optionally including
+    /// the private key in a zeroized buffer).
+    pub fn export_state_json(&self, include_secret: bool) -> WasmResult<Zeroizing<String>> {
+        let app_scopes = self
+            .app_scopes
+            .iter()
+            .map(|(id, scopes)| {
+                (
+                    id.text(),
+                    scopes
+                        .iter()
+                        .map(|scope| scope.wire_tag())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let state = ExportedMeshState {
+            format_version: STATE_FORMAT_VERSION,
+            secret_hex: include_secret.then(|| Zeroizing::new(hex::encode(self.secret.as_slice()))),
+            card: self.identity_card.clone(),
+            id: self.identity_id.text(),
+            app_domain_hex: hex::encode(self.config.app_domain),
+            address_plan: self.config.address_plan.clone(),
+            default_channel_profile: self.default_profile_cfg,
+            contacts: self.contacts.values().cloned().collect(),
+            app_scopes,
+        };
+        let encoded = serde_json::to_string(&state)
+            .map_err(|_| WasmError::internal("failed to serialize mesh state"))?;
+        Ok(Zeroizing::new(encoded))
+    }
+
+    /// Local 8-byte peer identifier.
+    pub const fn id(&self) -> Id {
+        self.identity_id
+    }
+
+    /// Local `lyn1-<64hex>` contact card.
+    pub fn card(&self) -> &str {
+        &self.identity_card
+    }
+
+    /// Active 8-byte `app_domain`.
+    pub const fn app_domain(&self) -> [u8; 8] {
+        self.config.app_domain
+    }
+
+    /// Add or update a pinned contact in the roster.
+    ///
+    /// If the exact same contact is already present, returns its [`Id`] without
+    /// disrupting live Noise sessions.
+    pub fn add_contact(&mut self, input: WasmContactInput) -> WasmResult<Id> {
+        let normalized = normalize_contact_input(input)?;
+        let pk = parse_contact_card(&normalized.card)?;
+        let peer_id = Id::of_public_key(&pk);
+        if peer_id == self.identity_id {
+            return Err(WasmError::from(leynet_core::Error::Configuration));
+        }
+        if self.contacts.get(&peer_id) == Some(&normalized) {
+            return Ok(peer_id);
+        }
+        if !self.contacts.contains_key(&peer_id) && self.contacts.len() >= MAX_WASM_CONTACTS {
+            return Err(WasmError::capacity("contact limit exceeded"));
+        }
+
+        let mut next_contacts = self.contacts.clone();
+        next_contacts.insert(peer_id, normalized);
+        let next_mesh =
+            build_core_mesh(*self.secret, &self.config, &next_contacts, &self.app_scopes)?;
+        self.contacts = next_contacts;
+        self.mesh = next_mesh;
+        self.revision_offset = self.revision_offset.saturating_add(1);
+        Ok(peer_id)
+    }
+
+    /// Remove a contact from the roster, revoking its app scopes and closing its channels.
+    pub fn remove_contact(&mut self, peer_id: Id) -> WasmResult<bool> {
+        if !self.contacts.contains_key(&peer_id) {
+            return Ok(false);
+        }
+        let mut next_contacts = self.contacts.clone();
+        next_contacts.remove(&peer_id);
+        let mut next_scopes = self.app_scopes.clone();
+        next_scopes.remove(&peer_id);
+
+        let next_mesh = build_core_mesh(*self.secret, &self.config, &next_contacts, &next_scopes)?;
+        self.contacts = next_contacts;
+        self.app_scopes = next_scopes;
+        self.mesh = next_mesh;
+        self.revision_offset = self.revision_offset.saturating_add(1);
+        self.channels.retain(|&(id, _, _), _| id != peer_id);
+        self.pending_outbound.retain(|d| d.peer_id != peer_id);
+        Ok(true)
+    }
+
+    /// Compute the bilateral `/v1/meet` `LNR1` `KIND_DATA` registration frame
+    /// for a pinned peer contact.
+    ///
+    /// Polarity matches `leynet-host` and `specs/leynet-v1.md` §7.2: the peer
+    /// with numerically lower [`Id`] registers as `ROLE_OFFERER` (`1`); the peer
+    /// with higher [`Id`] registers as `ROLE_JOINER` (`0`).
+    pub fn data_registration(&self, peer_id: Id) -> WasmResult<DataRegistrationInfo> {
+        let contact = self
+            .contacts
+            .get(&peer_id)
+            .ok_or_else(|| WasmError::from(leynet_core::Error::NoRoute))?;
+        let identity = Identity::from_secret(*self.secret)?;
+        let room = identity.channel_room(&contact.card, self.config.app_domain)?;
+        let is_offerer = self.identity_id < peer_id;
+        let role = if is_offerer {
+            ROLE_OFFERER
+        } else {
+            ROLE_JOINER
+        };
+        let reg = Registration {
+            kind: KIND_DATA,
+            role,
+            purpose: 0,
+            app_domain: self.config.app_domain,
+            room,
+        };
+        let frame = reg.encode()?;
+        Ok(DataRegistrationInfo {
+            peer_id: peer_id.text(),
+            role,
+            is_offerer,
+            room_hex: hex::encode(room),
+            frame_hex: hex::encode(frame),
+        })
+    }
+
+    /// Grant an explicit non-zero [`AppScope`] for `peer_id`.
+    pub fn grant_app_scope(&mut self, peer_id: Id, scope: AppScope) -> WasmResult<()> {
+        self.mesh.grant_app_scope(peer_id, scope)?;
+        self.app_scopes.entry(peer_id).or_default().insert(scope);
+        Ok(())
+    }
+
+    /// Revoke an [`AppScope`] for `peer_id`.
+    pub fn revoke_app_scope(&mut self, peer_id: Id, scope: AppScope) {
+        self.mesh.revoke_app_scope(peer_id, scope);
+        if let Some(scopes) = self.app_scopes.get_mut(&peer_id) {
+            scopes.remove(&scope);
+            if scopes.is_empty() {
+                self.app_scopes.remove(&peer_id);
+            }
+        }
+        self.channels
+            .retain(|&(id, sc, _), _| !(id == peer_id && sc == scope));
+    }
+
+    /// Return current peer statuses at `now_ms`.
+    pub fn status(&self, now_ms: u64) -> MeshStatusJson {
+        let now = instant_from_ms(now_ms);
+        let mut peers = self.mesh.status(now);
+        for peer in &mut peers {
+            peer.path_revision = peer.path_revision.saturating_add(self.revision_offset);
+        }
+        MeshStatusJson {
+            id: self.identity_id.text(),
+            card: self.identity_card.clone(),
+            app_domain_hex: hex::encode(self.config.app_domain),
+            peers,
+        }
+    }
+
+    /// Whether `peer_id` currently has a live Noise KK bidirectional session.
+    pub fn is_peer_live(&self, peer_id: Id, now_ms: u64) -> bool {
+        self.mesh.is_peer_live(peer_id, instant_from_ms(now_ms))
+    }
+
+    /// Effective monotonic `path_revision` for `peer_id`.
+    pub fn effective_path_revision(&self, peer_id: Id) -> Option<u64> {
+        self.mesh
+            .peer_path_revision(peer_id)
+            .map(|rev| rev.saturating_add(self.revision_offset))
+    }
+
+    /// Ingest one incoming encrypted `LNM1` datagram from `/v1/meet` or WebRTC.
+    ///
+    /// When `expected_peer` is `Some(peer)`, validates the outer `LNM1` header
+    /// matches `from == peer && to == self.id()` before decrypting.
+    pub fn ingest_datagram(
+        &mut self,
+        expected_peer: Option<Id>,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> WasmResult<StepSummary> {
+        if bytes.len() > DATAGRAM {
+            return Err(WasmError::from(leynet_core::Error::Packet));
+        }
+        if let Some(peer) = expected_peer
+            && !packet_addressed_to(peer, self.identity_id, bytes)
+        {
+            return Err(WasmError::from(leynet_core::Error::Denied));
+        }
+        let now = instant_from_ms(now_ms);
+        let switch_marker = self.config.port_plan.switch_marker();
+        let is_handshake_response = bytes.len() > 36 && bytes[36] == 1;
+        let action = self.mesh.receive(switch_marker, bytes, now)?;
+        let mut events = Vec::new();
+
+        match action {
+            Action::Send(datagram) => {
+                self.push_outbound_datagram(datagram.1)?;
+            }
+            Action::Introduce(first, second) => {
+                self.push_outbound_datagram(first.1)?;
+                self.push_outbound_datagram(second.1)?;
+            }
+            Action::Channel {
+                from,
+                scope,
+                path_revision,
+                body,
+            } => {
+                let effective_rev = path_revision.saturating_add(self.revision_offset);
+                self.handle_inbound_channel_frame(
+                    from,
+                    scope,
+                    effective_rev,
+                    &body,
+                    now,
+                    &mut events,
+                )?;
+            }
+            Action::None
+            | Action::PathSample { .. }
+            | Action::Frame(_, _)
+            | Action::Service { .. } => {}
+        }
+
+        // Immediately emit the confirming heartbeat after accepting a Noise KK
+        // handshake response so handshakes settle in 1 RTT without waiting for
+        // the next periodic tick timer.
+        if is_handshake_response {
+            for datagram in self.mesh.tick(now) {
+                self.push_outbound_datagram(datagram.1)?;
+            }
+        }
+
+        Ok(StepSummary {
+            outbound_count: self.pending_outbound.len(),
+            inbound_messages: self.inbound_messages.len(),
+            events,
+        })
+    }
+
+    /// Drive Noise KK timers, keepalives, `LNC1` path-revision fencing, `OPEN`
+    /// retries, and frame retransmissions at `now_ms`.
+    pub fn tick(&mut self, now_ms: u64) -> WasmResult<StepSummary> {
+        let now = instant_from_ms(now_ms);
+        let mut events = Vec::new();
+
+        for datagram in self.mesh.tick(now) {
+            self.push_outbound_datagram(datagram.1)?;
+        }
+
+        let keys: Vec<ChannelKey> = self.channels.keys().copied().collect();
+        let mut to_seal: Vec<(Id, AppScope, Vec<u8>)> = Vec::new();
+        let mut remove_keys: Vec<ChannelKey> = Vec::new();
+
+        for key in keys {
+            let (peer_id, scope, channel_id) = key;
+            let Some(current_rev) = self.effective_path_revision(peer_id) else {
+                remove_keys.push(key);
+                continue;
+            };
+            let peer_live = self.mesh.is_peer_live(peer_id, now);
+            let Some(ch) = self.channels.get_mut(&key) else {
+                continue;
+            };
+
+            if let Some(reset) = ch.session.on_path_revision(current_rev) {
+                events.push(reset_to_event(peer_id, scope, channel_id, reset));
+                remove_keys.push(key);
+                continue;
+            }
+            if !ch.session.is_active() {
+                remove_keys.push(key);
+                continue;
+            }
+            if !peer_live {
+                continue;
+            }
+
+            if let Some(open) = ch.pending_open.as_mut()
+                && now.saturating_duration_since(open.last_sent) >= ch.retransmit_interval
+            {
+                if open.retransmits >= ch.max_retransmits {
+                    events.push(MeshEvent::ChannelStalled {
+                        peer_id: peer_id.text(),
+                        scope: scope.wire_tag(),
+                        channel_id,
+                    });
+                    remove_keys.push(key);
+                    continue;
+                }
+                open.retransmits = open.retransmits.saturating_add(1);
+                open.last_sent = now;
+                to_seal.push((peer_id, scope, open.frame.clone()));
+            }
+
+            match ch.session.poll_retransmits(now) {
+                Ok(frames) => {
+                    for frame in frames {
+                        to_seal.push((peer_id, scope, frame));
+                    }
+                }
+                Err(leynet_core::Error::Unavailable) => {
+                    events.push(MeshEvent::ChannelStalled {
+                        peer_id: peer_id.text(),
+                        scope: scope.wire_tag(),
+                        channel_id,
+                    });
+                    remove_keys.push(key);
+                }
+                Err(_) => {}
+            }
+        }
+
+        for key in remove_keys {
+            self.channels.remove(&key);
+        }
+        for (peer_id, scope, frame) in to_seal {
+            if let Ok((datagram, _)) = self.mesh.send_channel_frame(peer_id, scope, &frame, now) {
+                self.push_outbound_datagram(datagram.1)?;
+            }
+        }
+
+        Ok(StepSummary {
+            outbound_count: self.pending_outbound.len(),
+            inbound_messages: self.inbound_messages.len(),
+            events,
+        })
+    }
+
+    /// Open a reliable ordered `LNC1` channel with CUBIC congestion control and
+    /// enqueue the initial `OPEN` frame.
+    pub fn open_channel(
+        &mut self,
+        peer_id: Id,
+        scope: AppScope,
+        channel_id: u32,
+        profile_cfg: ChannelProfileConfig,
+        now_ms: u64,
+    ) -> WasmResult<OpenChannelSummary> {
+        if channel_id == 0 {
+            return Err(WasmError::invalid_arg("channel_id must be non-zero"));
+        }
+        if !self.mesh.has_app_scope(peer_id, scope) {
+            return Err(WasmError::from(leynet_core::Error::Denied));
+        }
+        let key = (peer_id, scope, channel_id);
+        if self.channels.contains_key(&key) {
+            return Err(WasmError::from(leynet_core::Error::State));
+        }
+        if self.channels.len() >= MAX_WASM_CHANNELS {
+            return Err(WasmError::capacity("channel limit exceeded"));
+        }
+        let profile = profile_cfg.to_profile()?;
+        let now = instant_from_ms(now_ms);
+        let path_revision = self
+            .effective_path_revision(peer_id)
+            .ok_or_else(|| WasmError::from(leynet_core::Error::NoRoute))?;
+
+        let mut session = ChannelSession::new(peer_id, scope, path_revision, channel_id, profile)?
+            .with_congestion_control();
+        let open_frame = session.open_frame()?;
+        let (datagram, _) = self
+            .mesh
+            .send_channel_frame(peer_id, scope, &open_frame, now)?;
+        self.push_outbound_datagram(datagram.1)?;
+
+        self.channels.insert(
+            key,
+            ManagedChannel {
+                session,
+                retransmit_interval: profile.retransmit_interval,
+                max_retransmits: profile.max_retransmits,
+                pending_open: Some(PendingOpen {
+                    frame: open_frame,
+                    last_sent: now,
+                    retransmits: 0,
+                }),
+            },
+        );
+
+        Ok(OpenChannelSummary {
+            peer_id: peer_id.text(),
+            scope: scope.wire_tag(),
+            channel_id,
+            path_revision,
+            outbound_count: self.pending_outbound.len(),
+        })
+    }
+
+    /// Send a reliable ordered message on an open `LNC1` channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_message(
+        &mut self,
+        peer_id: Id,
+        scope: AppScope,
+        channel_id: u32,
+        stream_id: u32,
+        payload: &[u8],
+        is_mutation: bool,
+        now_ms: u64,
+    ) -> WasmResult<SendMessageSummary> {
+        if payload.len() > MAX_CHANNEL_MESSAGE_BYTES {
+            return Err(WasmError::from(leynet_core::Error::Packet));
+        }
+        let key = (peer_id, scope, channel_id);
+        let now = instant_from_ms(now_ms);
+        let current_rev = self
+            .effective_path_revision(peer_id)
+            .ok_or_else(|| WasmError::from(leynet_core::Error::NoRoute))?;
+
+        let (frames, frames_queued, inflight) = {
+            let ch = self
+                .channels
+                .get_mut(&key)
+                .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
+            if ch.session.on_path_revision(current_rev).is_some() {
+                self.channels.remove(&key);
+                return Err(WasmError::from(leynet_core::Error::State));
+            }
+            let frames = ch
+                .session
+                .send_message(stream_id, payload, is_mutation, now)?;
+            (
+                frames,
+                ch.session.queued_count(),
+                ch.session.inflight_count(),
+            )
+        };
+
+        for frame in frames {
+            let (datagram, _) = self.mesh.send_channel_frame(peer_id, scope, &frame, now)?;
+            self.push_outbound_datagram(datagram.1)?;
+        }
+
+        Ok(SendMessageSummary {
+            frames_queued,
+            inflight,
+            outbound_count: self.pending_outbound.len(),
+        })
+    }
+
+    /// Pop the next complete ordered inbound `LNC1` message, if any.
+    pub fn recv_message(&mut self) -> Option<InboundChannelMessage> {
+        self.inbound_messages.pop_front()
+    }
+
+    /// Gracefully close an `LNC1` channel and queue its `CLOSE` frame.
+    pub fn close_channel(
+        &mut self,
+        peer_id: Id,
+        scope: AppScope,
+        channel_id: u32,
+        now_ms: u64,
+    ) -> WasmResult<usize> {
+        let key = (peer_id, scope, channel_id);
+        let Some(mut ch) = self.channels.remove(&key) else {
+            return Ok(self.pending_outbound.len());
+        };
+        let now = instant_from_ms(now_ms);
+        if let Ok(close_frame) = ch.session.close_frame()
+            && let Ok((datagram, _)) =
+                self.mesh
+                    .send_channel_frame(peer_id, scope, &close_frame, now)
+        {
+            self.push_outbound_datagram(datagram.1)?;
+        }
+        Ok(self.pending_outbound.len())
+    }
+
+    /// Explicitly reset a peer's transport path at `now_ms`, advancing its
+    /// `path_revision` and fencing all active channels for that peer.
+    pub fn reset_peer_path(&mut self, peer_id: Id, now_ms: u64) -> Vec<MeshEvent> {
+        let now = instant_from_ms(now_ms);
+        self.mesh.reset_peer_path_at(peer_id, now);
+        let new_rev = self.effective_path_revision(peer_id).unwrap_or(0);
+        let mut events = Vec::new();
+        let keys: Vec<ChannelKey> = self
+            .channels
+            .keys()
+            .copied()
+            .filter(|&(id, _, _)| id == peer_id)
+            .collect();
+        for key in keys {
+            if let Some(mut ch) = self.channels.remove(&key)
+                && let Some(reset) = ch.session.on_path_revision(new_rev)
+            {
+                events.push(reset_to_event(key.0, key.1, key.2, reset));
+            }
+        }
+        events
+    }
+
+    /// Emit `BYE` frames for all connected peers and reset sessions cleanly.
+    pub fn farewell(&mut self, now_ms: u64) -> WasmResult<usize> {
+        let now = instant_from_ms(now_ms);
+        for datagram in self.mesh.farewell(now) {
+            self.push_outbound_datagram(datagram.1)?;
+        }
+        self.channels.clear();
+        Ok(self.pending_outbound.len())
+    }
+
+    /// Drain all pending outbound encrypted `LNM1` datagrams.
+    pub fn drain_outbound(&mut self) -> Vec<OutboundDatagram> {
+        self.pending_outbound.drain(..).collect()
+    }
+
+    /// Number of currently queued outbound datagrams.
+    pub fn pending_outbound_len(&self) -> usize {
+        self.pending_outbound.len()
+    }
+
+    fn push_outbound_datagram(&mut self, bytes: Vec<u8>) -> WasmResult<()> {
+        if self.pending_outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
+            return Err(WasmError::capacity("outbound datagram queue is full"));
+        }
+        let peer_id = packet_destination(&bytes)?;
+        self.pending_outbound
+            .push_back(OutboundDatagram { peer_id, bytes });
+        Ok(())
+    }
+
+    fn handle_inbound_channel_frame(
+        &mut self,
+        from: Id,
+        scope: AppScope,
+        path_revision: u64,
+        body: &[u8],
+        now: Instant,
+        events: &mut Vec<MeshEvent>,
+    ) -> WasmResult<()> {
+        let frame = ChannelFrame::decode(body)?;
+        let channel_id = frame.channel_id;
+        let key = (from, scope, channel_id);
+
+        if !self.channels.contains_key(&key) {
+            if frame.kind != FrameKind::Open {
+                return Err(WasmError::from(leynet_core::Error::State));
+            }
+            if self.channels.len() >= MAX_WASM_CHANNELS {
+                return Err(WasmError::capacity("channel limit exceeded"));
+            }
+            let session =
+                ChannelSession::new(from, scope, path_revision, channel_id, self.default_profile)?
+                    .with_congestion_control();
+            self.channels.insert(
+                key,
+                ManagedChannel {
+                    session,
+                    retransmit_interval: self.default_profile.retransmit_interval,
+                    max_retransmits: self.default_profile.max_retransmits,
+                    pending_open: None,
+                },
+            );
+        }
+
+        let is_ack_or_data = matches!(frame.kind, FrameKind::Ack | FrameKind::Data);
+        let event = {
+            let ch = self
+                .channels
+                .get_mut(&key)
+                .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
+            if is_ack_or_data {
+                ch.pending_open = None;
+            }
+            ch.session.receive_decoded(frame, path_revision, now)?
+        };
+
+        match event {
+            ChannelEvent::Opened { ack_frame } => {
+                let (datagram, _) = self.mesh.send_channel_frame(from, scope, &ack_frame, now)?;
+                self.push_outbound_datagram(datagram.1)?;
+                events.push(MeshEvent::ChannelOpened {
+                    peer_id: from.text(),
+                    scope: scope.wire_tag(),
+                    channel_id,
+                    path_revision,
+                });
+            }
+            ChannelEvent::Messages {
+                messages,
+                ack_frame,
+            } => {
+                if self.inbound_messages.len().saturating_add(messages.len()) > MAX_INBOUND_MESSAGES
+                {
+                    return Err(WasmError::capacity("inbound channel message queue is full"));
+                }
+                for msg in messages {
+                    self.inbound_messages.push_back(InboundChannelMessage {
+                        peer_id: from,
+                        scope,
+                        channel_id,
+                        stream_id: msg.stream_id,
+                        is_mutation: msg.is_mutation,
+                        payload: msg.payload,
+                    });
+                }
+                let (datagram, _) = self.mesh.send_channel_frame(from, scope, &ack_frame, now)?;
+                self.push_outbound_datagram(datagram.1)?;
+            }
+            ChannelEvent::AckOnly { ack_frame } => {
+                let (datagram, _) = self.mesh.send_channel_frame(from, scope, &ack_frame, now)?;
+                self.push_outbound_datagram(datagram.1)?;
+            }
+            ChannelEvent::OutboundReady { frames } => {
+                for out_frame in frames {
+                    let (datagram, _) =
+                        self.mesh.send_channel_frame(from, scope, &out_frame, now)?;
+                    self.push_outbound_datagram(datagram.1)?;
+                }
+            }
+            ChannelEvent::StreamCancelled { stream_id } => {
+                events.push(MeshEvent::StreamCancelled {
+                    peer_id: from.text(),
+                    scope: scope.wire_tag(),
+                    channel_id,
+                    stream_id,
+                });
+            }
+            ChannelEvent::Closed => {
+                self.channels.remove(&key);
+                events.push(MeshEvent::ChannelClosed {
+                    peer_id: from.text(),
+                    scope: scope.wire_tag(),
+                    channel_id,
+                });
+            }
+            ChannelEvent::RemoteError { code, detail } => {
+                self.channels.remove(&key);
+                events.push(MeshEvent::ChannelRemoteError {
+                    peer_id: from.text(),
+                    scope: scope.wire_tag(),
+                    channel_id,
+                    code,
+                    detail,
+                });
+            }
+            ChannelEvent::ChannelReset(reset) => {
+                self.channels.remove(&key);
+                events.push(reset_to_event(from, scope, channel_id, reset));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn normalize_contact_input(input: WasmContactInput) -> WasmResult<WasmContactInput> {
+    let trimmed_name = input.name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > 64
+        || trimmed_name.chars().any(char::is_control)
+    {
+        return Err(WasmError::from(leynet_core::Error::Configuration));
+    }
+    let validated = crate::identity::validate_contact_card(&input.card)?;
+    Ok(WasmContactInput {
+        name: trimmed_name.to_owned(),
+        card: validated.card,
+        access: input.access,
+    })
+}
+
+fn build_core_mesh(
+    secret: [u8; 32],
+    config: &MeshConfig,
+    contacts: &BTreeMap<Id, WasmContactInput>,
+    app_scopes: &BTreeMap<Id, BTreeSet<AppScope>>,
+) -> WasmResult<Mesh> {
+    let identity = Identity::from_secret(secret)?;
+    let switch_marker = config.port_plan.switch_marker();
+    let core_contacts: Vec<Contact> = contacts
+        .values()
+        .map(|c| Contact {
+            name: c.name.clone(),
+            card: c.card.clone(),
+            access: c.access,
+            automatic: false,
+            endpoint: Some(switch_marker),
+            via: None,
+            meet: None,
+        })
+        .collect();
+    let mut mesh = Mesh::new(identity, core_contacts, config.clone())?;
+    for (&peer_id, scopes) in app_scopes {
+        for &scope in scopes {
+            mesh.grant_app_scope(peer_id, scope)?;
+        }
+    }
+    Ok(mesh)
+}
+
+fn reset_to_event(
+    peer_id: Id,
+    scope: AppScope,
+    channel_id: u32,
+    reset: ChannelResetInfo,
+) -> MeshEvent {
+    MeshEvent::ChannelReset {
+        peer_id: peer_id.text(),
+        scope: scope.wire_tag(),
+        channel_id,
+        old_revision: reset.old_revision,
+        new_revision: reset.new_revision,
+        inflight_streams: reset
+            .inflight_streams
+            .into_iter()
+            .map(|s| ResetStreamInfo {
+                stream_id: s.stream_id,
+                is_mutation: s.is_mutation,
+            })
+            .collect(),
+    }
+}

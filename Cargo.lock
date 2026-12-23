@@ -1228,6 +1228,7 @@ dependencies = [
  "hydra-raft",
  "leynet-core",
  "leynet-host",
+ "libc",
  "prost",
  "rustls",
  "sac",
@@ -1282,6 +1283,18 @@ dependencies = [
  "tungstenite",
  "webpki-roots 1.0.12",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "leynet-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "hex",
+ "leynet-core",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

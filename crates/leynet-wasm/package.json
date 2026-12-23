@@ -1,0 +1,29 @@
+{
+  "name": "@leynet/wasm",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript/ESM WebAssembly SDK for LeyNet's sans-I/O protocol core (SPAKE2 pairing, Noise KK mesh, LNR1 rendezvous, LNC1 reliable channels, WebRTC DataChannel carrier)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test ts/test.mjs"
+  }
+}

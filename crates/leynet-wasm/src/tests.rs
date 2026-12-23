@@ -1,0 +1,446 @@
+use leynet_core::channel::AppScope;
+use leynet_core::config::{AddressPlan, app_domain_from_namespace};
+use leynet_core::identity::{Identity, format_contact_card};
+use leynet_core::mesh::Access;
+use leynet_core::rendezvous::{
+    KIND_DATA, KIND_RENDEZVOUS, ROLE_JOINER, ROLE_OFFERER, ROLE_RESERVE, Registration,
+    SelectorParity, SelectorPolicy,
+};
+
+use crate::abi;
+use crate::identity::{
+    derive_app_domain, derive_profile_identity, generate_identity, identity_from_secret_bytes,
+    validate_contact_card,
+};
+use crate::mesh::{ChannelProfileConfig, MeshEvent, WasmContactInput, WasmMesh};
+use crate::pairing::{PairingStep, WasmJoiner, WasmOfferer, format_pair_code, parse_pair_code};
+
+fn exchange_all_datagrams(a: &mut WasmMesh, b: &mut WasmMesh, now_ms: u64) -> Vec<MeshEvent> {
+    let mut events = Vec::new();
+    for _ in 0..128 {
+        let out_a = a.drain_outbound();
+        let out_b = b.drain_outbound();
+        if out_a.is_empty() && out_b.is_empty() {
+            break;
+        }
+        for d in out_a {
+            assert_eq!(d.peer_id, b.id());
+            let step = b.ingest_datagram(Some(a.id()), &d.bytes, now_ms).unwrap();
+            events.extend(step.events);
+        }
+        for d in out_b {
+            assert_eq!(d.peer_id, a.id());
+            let step = a.ingest_datagram(Some(b.id()), &d.bytes, now_ms).unwrap();
+            events.extend(step.events);
+        }
+    }
+    events
+}
+
+#[test]
+fn identity_generation_derivation_and_card_validation() {
+    let generated = generate_identity().unwrap();
+    let secret = hex::decode(generated.secret_hex.as_str()).unwrap();
+    let loaded = identity_from_secret_bytes(&secret).unwrap();
+    assert_eq!(loaded.card, generated.card);
+    assert_eq!(loaded.id, generated.id);
+    assert_eq!(loaded.public_key_hex, generated.public_key_hex);
+
+    let validated = validate_contact_card(&format!("  {} \n", generated.card)).unwrap();
+    assert_eq!(validated.card, generated.card);
+    assert_eq!(validated.id, generated.id);
+
+    // Reject noncanonical >= 2^255 - 19 and zero keys.
+    let mut modulus = [0xffu8; 32];
+    modulus[31] = 0x7f;
+    modulus[0] = 0xed;
+    assert!(validate_contact_card(&format_contact_card(&modulus)).is_err());
+    assert!(validate_contact_card(&format_contact_card(&[0u8; 32])).is_err());
+    assert!(validate_contact_card("bad1-0000").is_err());
+    assert!(validate_contact_card(&"a".repeat(200)).is_err());
+
+    // Profile derivation isolates keys by salt.
+    let p1 = derive_profile_identity(&secret, &[1u8; 16]).unwrap();
+    let p2 = derive_profile_identity(&secret, &[2u8; 16]).unwrap();
+    assert_ne!(p1.id, generated.id);
+    assert_ne!(p1.id, p2.id);
+    assert_eq!(
+        p1.card,
+        derive_profile_identity(&secret, &[1u8; 16]).unwrap().card
+    );
+
+    assert!(derive_app_domain("").is_err());
+    assert_eq!(
+        derive_app_domain("example.org/app/v1").unwrap(),
+        app_domain_from_namespace("example.org/app/v1")
+    );
+}
+
+#[test]
+fn pair_code_and_deep_link_roundtrip_and_rejection() {
+    let formatted = format_pair_code("meet.example.org", "47981234").unwrap();
+    assert_eq!(
+        formatted.pair_code.as_str(),
+        "lyn1/meet.example.org/47981234"
+    );
+    assert!(formatted.deep_link.starts_with("leynet://pair/"));
+
+    let from_code = parse_pair_code(&formatted.pair_code).unwrap();
+    assert_eq!(from_code.endpoint, "meet.example.org");
+    assert_eq!(from_code.digits.as_str(), "47981234");
+
+    let from_link = parse_pair_code(&formatted.deep_link).unwrap();
+    assert_eq!(from_link.endpoint, "meet.example.org");
+    assert_eq!(from_link.digits.as_str(), "47981234");
+    assert_eq!(from_link.pair_code.as_str(), formatted.pair_code.as_str());
+
+    // Local loopback private endpoint is permitted; public IP literal is rejected.
+    assert!(format_pair_code("127.0.0.1:48774", "12345678").is_ok());
+    assert!(format_pair_code("203.0.113.10:48774", "12345678").is_err());
+    assert!(format_pair_code("meet.example.org", "1234567x").is_err());
+    assert!(parse_pair_code("leynet://pair/zzzz").is_err());
+    assert!(parse_pair_code(&"x".repeat(5000)).is_err());
+}
+
+#[test]
+fn full_spake2_pairing_and_retry_budget() {
+    let alice = Identity::generate().unwrap();
+    let bob = Identity::generate().unwrap();
+    let domain = app_domain_from_namespace("example.org/wasm-pair/v1");
+    let policy = SelectorPolicy::new(b'2', b'7', SelectorParity::Odd).unwrap();
+
+    let mut offerer = WasmOfferer::new(alice.public_key(), domain, 5, policy).unwrap();
+    let reserve_frame = offerer.reserve_registration_frame().unwrap();
+    let decoded_reserve = Registration::decode(&reserve_frame).unwrap();
+    assert_eq!(decoded_reserve.kind, KIND_RENDEZVOUS);
+    assert_eq!(decoded_reserve.role, ROLE_RESERVE);
+    assert_eq!(decoded_reserve.purpose, 5);
+    assert_eq!(decoded_reserve.app_domain, domain);
+
+    // Switch assigns selector slot "49" (matches 2..=7 and odd).
+    let step = offerer.step(&[1, b'4', b'9']).unwrap();
+    let final_code = match step {
+        PairingStep::Reserved { code } => code,
+        _ => panic!("expected Reserved step"),
+    };
+    assert!(final_code.starts_with("49"));
+
+    let mut code_bytes = [0u8; 8];
+    code_bytes.copy_from_slice(final_code.as_bytes());
+    let mut joiner = WasmJoiner::new(bob.public_key(), domain, 5, code_bytes).unwrap();
+    let join_frame = joiner.registration_frame().unwrap();
+    let decoded_join = Registration::decode(&join_frame).unwrap();
+    assert_eq!(decoded_join.kind, KIND_RENDEZVOUS);
+    assert_eq!(decoded_join.role, ROLE_JOINER);
+    assert_eq!(&decoded_join.room[..2], b"49");
+
+    // Switch acknowledges joiner and sends [2] match to both sides.
+    assert!(matches!(
+        joiner.step(&[1]).unwrap(),
+        PairingStep::Registered
+    ));
+    assert!(matches!(offerer.step(&[2]).unwrap(), PairingStep::Matched));
+    let magic_out = match joiner.step(&[2]).unwrap() {
+        PairingStep::Send {
+            outbound_hex,
+            matched,
+        } => {
+            assert!(matched);
+            hex::decode(outbound_hex).unwrap()
+        }
+        _ => panic!("expected Send(LNJ1)"),
+    };
+    assert_eq!(magic_out, b"LNJ1");
+
+    // Step 2: Offerer receives LNJ1, emits 66-byte offerer_hello.
+    let offerer_hello = match offerer.step(&magic_out).unwrap() {
+        PairingStep::Send { outbound_hex, .. } => hex::decode(outbound_hex).unwrap(),
+        _ => panic!("expected offerer hello"),
+    };
+    assert_eq!(offerer_hello.len(), 66);
+
+    // Step 3: Joiner receives offerer_hello, emits 98-byte joiner_hello || joiner_proof.
+    let joiner_response = match joiner.step(&offerer_hello).unwrap() {
+        PairingStep::Send { outbound_hex, .. } => hex::decode(outbound_hex).unwrap(),
+        _ => panic!("expected joiner response"),
+    };
+    assert_eq!(joiner_response.len(), 98);
+
+    // Step 4: Offerer verifies joiner proof FIRST, then releases 32-byte offerer_proof on confirm().
+    let (offerer_peer_card, offerer_secret) = match offerer.step(&joiner_response).unwrap() {
+        PairingStep::Verified {
+            peer_card,
+            app_secret_hex,
+            ..
+        } => (peer_card, app_secret_hex),
+        _ => panic!("expected Verified"),
+    };
+    assert_eq!(offerer_peer_card, bob.contact());
+
+    let offerer_proof = offerer.confirm().unwrap();
+    assert_eq!(offerer_proof.len(), 32);
+
+    // Joiner verifies offerer_proof and completes with matching app_secret.
+    let (joiner_peer_card, joiner_secret) = match joiner.step(&offerer_proof).unwrap() {
+        PairingStep::Complete {
+            peer_card,
+            app_secret_hex,
+            ..
+        } => (peer_card, app_secret_hex),
+        _ => panic!("expected Complete"),
+    };
+    assert_eq!(joiner_peer_card, alice.contact());
+    assert_eq!(offerer_secret.as_str(), joiner_secret.as_str());
+
+    // Wrong code fails verification and enforces 3-attempt offer retry ceiling.
+    let mut retry_offerer = WasmOfferer::new(
+        alice.public_key(),
+        domain,
+        1,
+        SelectorPolicy::unrestricted(),
+    )
+    .unwrap();
+    let _ = retry_offerer.step(&[1, b'1', b'2']).unwrap();
+    let r2 = retry_offerer.reset_for_retry().unwrap();
+    assert_eq!(Registration::decode(&r2).unwrap().role, ROLE_OFFERER);
+    let r3 = retry_offerer.reset_for_retry().unwrap();
+    assert_eq!(Registration::decode(&r3).unwrap().role, ROLE_OFFERER);
+    // 4th attempt is rejected with CodeExpired.
+    assert!(retry_offerer.reset_for_retry().is_err());
+}
+
+#[test]
+fn full_noise_kk_mesh_bilateral_lnr1_and_lnc1_large_messages_with_loss_and_reset() {
+    let alice_id = Identity::generate().unwrap();
+    let bob_id = Identity::generate().unwrap();
+    let domain = app_domain_from_namespace("example.org/wasm-mesh/v1");
+    let scope = AppScope::try_new(7).unwrap();
+
+    let mut alice = WasmMesh::new(
+        *alice_id.storage_key(),
+        domain,
+        vec![WasmContactInput {
+            name: "Bob".into(),
+            card: bob_id.contact(),
+            access: Access::Full,
+        }],
+        AddressPlan::default(),
+        ChannelProfileConfig::default(),
+    )
+    .unwrap();
+    let mut bob = WasmMesh::new(
+        *bob_id.storage_key(),
+        domain,
+        vec![WasmContactInput {
+            name: "Alice".into(),
+            card: alice_id.contact(),
+            access: Access::Full,
+        }],
+        AddressPlan::default(),
+        ChannelProfileConfig::default(),
+    )
+    .unwrap();
+
+    // Verify bilateral LNR1 KIND_DATA registration frames share exact room and opposite polarities.
+    let reg_a = alice.data_registration(bob.id()).unwrap();
+    let reg_b = bob.data_registration(alice.id()).unwrap();
+    assert_eq!(reg_a.room_hex, reg_b.room_hex);
+    assert_ne!(reg_a.role, reg_b.role);
+    assert_ne!(reg_a.is_offerer, reg_b.is_offerer);
+    let decoded_a = Registration::decode(&hex::decode(&reg_a.frame_hex).unwrap()).unwrap();
+    let decoded_b = Registration::decode(&hex::decode(&reg_b.frame_hex).unwrap()).unwrap();
+    assert_eq!(decoded_a.kind, KIND_DATA);
+    assert_eq!(decoded_b.kind, KIND_DATA);
+    assert_eq!(decoded_a.room, decoded_b.room);
+    assert_eq!(decoded_a.role + decoded_b.role, ROLE_OFFERER + ROLE_JOINER);
+
+    // Establish Noise KK bidirectional sessions via tick + datagram exchange.
+    let mut now = 1_766_000_000_000u64;
+    let _ = alice.tick(now).unwrap();
+    let _ = bob.tick(now).unwrap();
+    exchange_all_datagrams(&mut alice, &mut bob, now);
+    assert!(alice.is_peer_live(bob.id(), now));
+    assert!(bob.is_peer_live(alice.id(), now));
+
+    // Fail closed: opening channel without AppScope grant is denied.
+    assert!(
+        alice
+            .open_channel(bob.id(), scope, 1, ChannelProfileConfig::default(), now)
+            .is_err()
+    );
+
+    // Grant matching AppScope on both peers and open reliable LNC1 channel.
+    alice.grant_app_scope(bob.id(), scope).unwrap();
+    bob.grant_app_scope(alice.id(), scope).unwrap();
+
+    let open_summary = alice
+        .open_channel(bob.id(), scope, 42, ChannelProfileConfig::default(), now)
+        .unwrap();
+    assert_eq!(open_summary.channel_id, 42);
+    let events = exchange_all_datagrams(&mut alice, &mut bob, now);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        MeshEvent::ChannelOpened {
+            channel_id: 42,
+            scope: 7,
+            ..
+        }
+    )));
+
+    // Send a 40 KiB multi-fragment message (35 fragments) from Alice -> Bob and verify exact reassembly.
+    let large_payload: Vec<u8> = (0..(40 * 1024))
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let _ = alice
+        .send_message(bob.id(), scope, 42, 1, &large_payload, true, now)
+        .unwrap();
+    exchange_all_datagrams(&mut alice, &mut bob, now);
+
+    let received = bob
+        .recv_message()
+        .expect("bob should receive 40 KiB message");
+    assert_eq!(received.peer_id, alice.id());
+    assert_eq!(received.scope, scope);
+    assert_eq!(received.channel_id, 42);
+    assert_eq!(received.stream_id, 1);
+    assert!(received.is_mutation);
+    assert_eq!(received.payload, large_payload);
+
+    // 1) Verify SACK fast-retransmit: drop fragment 1 of 5 (3+ later frames trigger immediate SACK repair).
+    let fast_reply_payload: Vec<u8> = (0..6000).map(|i| ((i * 13) & 0xff) as u8).collect();
+    let _ = bob
+        .send_message(alice.id(), scope, 42, 2, &fast_reply_payload, false, now)
+        .unwrap();
+    let mut bob_dgrams = bob.drain_outbound();
+    assert!(bob_dgrams.len() >= 4);
+    bob_dgrams.remove(0);
+    for d in bob_dgrams {
+        let _ = alice
+            .ingest_datagram(Some(bob.id()), &d.bytes, now)
+            .unwrap();
+    }
+    exchange_all_datagrams(&mut alice, &mut bob, now);
+    let fast_reply = alice
+        .recv_message()
+        .expect("alice should receive fast-retransmitted reply via SACK");
+    assert_eq!(fast_reply.stream_id, 2);
+    assert!(!fast_reply.is_mutation);
+    assert_eq!(fast_reply.payload, fast_reply_payload);
+
+    // 2) Verify RTO timeout retransmit via tick(): drop fragment 1 of 2 (fewer than 3 SACKs).
+    let rto_payload: Vec<u8> = (0..1800).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+    let _ = bob
+        .send_message(alice.id(), scope, 42, 3, &rto_payload, false, now)
+        .unwrap();
+    let mut rto_dgrams = bob.drain_outbound();
+    assert_eq!(rto_dgrams.len(), 2);
+    rto_dgrams.remove(0);
+    for d in rto_dgrams {
+        let _ = alice
+            .ingest_datagram(Some(bob.id()), &d.bytes, now)
+            .unwrap();
+    }
+    exchange_all_datagrams(&mut alice, &mut bob, now);
+    assert!(alice.recv_message().is_none());
+
+    // Advance time past retransmit interval -> Bob retransmits missing fragment -> Alice completes!
+    now += 350;
+    let _ = bob.tick(now).unwrap();
+    exchange_all_datagrams(&mut alice, &mut bob, now);
+    let rto_reply = alice
+        .recv_message()
+        .expect("alice should receive RTO-retransmitted reply");
+    assert_eq!(rto_reply.stream_id, 3);
+    assert!(!rto_reply.is_mutation);
+    assert_eq!(rto_reply.payload, rto_payload);
+
+    // Queue an unacknowledged mutation, then trigger explicit path reset -> ChannelReset reports stream 4.
+    let _ = alice
+        .send_message(bob.id(), scope, 42, 4, b"mutating-op", true, now)
+        .unwrap();
+    let _ = alice.drain_outbound(); // Drop on wire so stream 4 remains in flight.
+    let reset_events = alice.reset_peer_path(bob.id(), now);
+    assert_eq!(reset_events.len(), 1);
+    match &reset_events[0] {
+        MeshEvent::ChannelReset {
+            channel_id,
+            old_revision,
+            new_revision,
+            inflight_streams,
+            ..
+        } => {
+            assert_eq!(*channel_id, 42);
+            assert!(*new_revision > *old_revision);
+            assert_eq!(inflight_streams.len(), 1);
+            assert_eq!(inflight_streams[0].stream_id, 4);
+            assert!(inflight_streams[0].is_mutation);
+        }
+        other => panic!("expected ChannelReset, got {other:?}"),
+    }
+
+    // Export & import full state JSON roundtrip preserves identity, contacts, and scopes.
+    let exported = alice.export_state_json(true).unwrap();
+    let restored = WasmMesh::import_state_json(&exported).unwrap();
+    assert_eq!(restored.id(), alice.id());
+    assert_eq!(restored.card(), alice.card());
+    assert_eq!(restored.app_domain(), alice.app_domain());
+    assert_eq!(restored.status(now).peers.len(), 1);
+
+    // Public-only export omits secret_hex and cannot be imported directly.
+    let public_only = alice.export_state_json(false).unwrap();
+    assert!(!public_only.contains("secret_hex"));
+    assert!(WasmMesh::import_state_json(&public_only).is_err());
+
+    // Removing contact drops peer from roster cleanly.
+    assert!(alice.remove_contact(bob.id()).unwrap());
+    assert!(alice.status(now).peers.is_empty());
+}
+
+#[test]
+fn c_abi_allocator_handles_errors_and_roundtrip() {
+    // Version query via both null and output buffer.
+    let ver_len = unsafe { abi::leynet_wasm_version(std::ptr::null_mut(), 0) };
+    assert!(ver_len > 0);
+    let mut ver_buf = vec![0u8; ver_len as usize];
+    let written = unsafe { abi::leynet_wasm_version(ver_buf.as_mut_ptr(), ver_buf.len()) };
+    assert_eq!(written, ver_len);
+    assert_eq!(
+        std::str::from_utf8(&ver_buf).unwrap(),
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // Allocator bounds and safe double-free handling.
+    assert!(abi::wasm_alloc(0).is_null());
+    assert!(abi::wasm_alloc(abi::MAX_ALLOC_BYTES + 1).is_null());
+    let ptr = abi::wasm_alloc(32);
+    assert!(!ptr.is_null());
+    unsafe {
+        std::ptr::write_bytes(ptr, 0xaa, 32);
+        abi::wasm_dealloc(ptr, 32);
+        // Second dealloc is a safe no-op.
+        abi::wasm_dealloc(ptr, 32);
+    }
+
+    // Invalid handle fails cleanly and records redacted error message.
+    assert!(abi::leynet_wasm_mesh_destroy(999_999) < 0);
+    let err_len = unsafe { abi::leynet_wasm_last_error(std::ptr::null_mut(), 0) };
+    assert!(err_len > 0);
+    let mut err_buf = vec![0u8; err_len as usize];
+    let err_written = unsafe { abi::leynet_wasm_last_error(err_buf.as_mut_ptr(), err_buf.len()) };
+    assert_eq!(err_written, err_len);
+    let err_text = std::str::from_utf8(&err_buf).unwrap();
+    assert!(err_text.contains("invalid_handle"));
+
+    // Generate identity via C-ABI and clear result buffer afterward.
+    let res_len = abi::leynet_wasm_identity_generate();
+    assert!(res_len > 0);
+    let result_bytes = unsafe {
+        std::slice::from_raw_parts(abi::leynet_wasm_result_ptr(), abi::leynet_wasm_result_len())
+            .to_vec()
+    };
+    abi::leynet_wasm_clear_result();
+    assert_eq!(abi::leynet_wasm_result_len(), 0);
+    let parsed: serde_json::Value = serde_json::from_slice(&result_bytes).unwrap();
+    assert!(parsed["card"].as_str().unwrap().starts_with("lyn1-"));
+    assert_eq!(parsed["id"].as_str().unwrap().len(), 16);
+}
