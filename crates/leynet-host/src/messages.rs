@@ -462,6 +462,9 @@ impl MessageChannel {
         let task = tokio::spawn(async move {
             let leases = (slots, peer_slot);
             let result = pump.run().await;
+            // Closed before anyone hears of it, so that whoever tries again at
+            // once opens a new channel instead of using this one.
+            pump.writes.close();
             if let Ok(mut stats) = pump.stats.lock() {
                 stats.ready = false;
                 stats.state = match &result {

@@ -61,6 +61,8 @@ The first release, 0.1.0, will contain what is listed here.
   same meeting point runs on Cloudflare Workers.
 
 ### Fixed
+- After a connection breaks, an immediate retry opens a new channel. It could
+  reach the one that was closing and fail a second time.
 - Sending several files through a running `leynet up` no longer reports a file as
   failed because the running client had started it.
 - Cancelling a file frees its space on the receiver. Abandoned incoming files go

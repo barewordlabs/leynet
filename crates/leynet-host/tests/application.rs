@@ -3374,9 +3374,18 @@ async fn listening_serves_every_member() -> Result<()> {
         }
         for round in 0..2 {
             for (_, id, client, n) in &clients {
-                let mut replies = client.call([*n], Duration::from_secs(20)).await?;
+                let ask = || async {
+                    let mut replies = client.call([*n], Duration::from_secs(20)).await?;
+                    replies.next().await
+                };
+                let answer = match ask().await {
+                    // Submitted before this client noticed the pause, so its
+                    // outcome is unknown. Repeating an echo is harmless.
+                    Err(Error::DeliveryUncertain) if round == 1 => ask().await,
+                    other => other,
+                };
                 let expected = [id.text().as_bytes(), &[*n]].concat();
-                assert_eq!(replies.next().await?, Some(expected));
+                assert_eq!(answer?, Some(expected));
             }
             if round == 0 {
                 assert_eq!(owner.pressure()?.active_channels, clients.len());
