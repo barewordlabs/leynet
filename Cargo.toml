@@ -24,7 +24,7 @@ clap = { version = "4.5.60", features = ["derive", "env"] }
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 hex = "0.4"
-hkdf = "0.12"
+hkdf = "0.13"
 hmac = "0.12"
 leynet-core = { version = "0.1.0", path = "crates/leynet-core", default-features = false }
 leynet-host = { version = "0.1.0", path = "crates/leynet-host", default-features = false }
