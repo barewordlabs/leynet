@@ -1428,11 +1428,17 @@ public final class LeyNetListenerHandle: @unchecked Sendable {
     private let network: LeyNetNetworkHandle
     private let raw: OpaquePointer
 
-    fileprivate init(network: LeyNetNetworkHandle, name: String, peers: [String]) throws {
-        guard !name.utf8.contains(0), !peers.isEmpty, peers.allSatisfy({ $0.utf8.count == 16 && !$0.utf8.contains(0) && !$0.contains(",") })
-        else { throw LeyNetError.invalidArgument }
+    fileprivate init(network: LeyNetNetworkHandle, name: String, peers: [String]?) throws {
+        let valid = peers.map { ids in
+            !ids.isEmpty && ids.allSatisfy { $0.utf8.count == 16 && !$0.utf8.contains(0) && !$0.contains(",") }
+        }
+        guard !name.utf8.contains(0), valid ?? true else { throw LeyNetError.invalidArgument }
         var ptr: OpaquePointer?
-        try checked(leynet_listener_open(network.raw, name, peers.joined(separator: ","), &ptr))
+        if let peers {
+            try checked(leynet_listener_open(network.raw, name, peers.joined(separator: ","), &ptr))
+        } else {
+            try checked(leynet_listener_open(network.raw, name, nil, &ptr))
+        }
         guard let ptr else { throw LeyNetError.internalError }
         self.raw = ptr
         self.network = network
@@ -1461,7 +1467,8 @@ extension LeyNetNetworkHandle {
         LeyNetPeer(network: self, id: try await pair(code))
     }
     public func peer(_ id: String) -> LeyNetPeer { LeyNetPeer(network: self, id: id) }
-    public func listen(_ name: String, allow peers: [String]) async throws -> LeyNetListenerHandle {
+    /// Allow the given devices, or every present and future member if nil.
+    public func listen(_ name: String, allow peers: [String]?) async throws -> LeyNetListenerHandle {
         try await offload { try LeyNetListenerHandle(network: self, name: name, peers: peers) }
     }
     /// Checks the root and existing salts without starting a network.

@@ -2,10 +2,10 @@
 //! `leynet up` that reports back over its private socket.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use leynet_host::{DirectoryStatus, Error, PairCode, TransferControl};
+use leynet_host::{DirectoryStatus, Error, PairCode};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::mpsc};
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::home::Home;
 use crate::node::{ACCESS, Node};
-use crate::serve::Call;
+use crate::transfers::{self, Sending};
 use crate::{Failure, Result};
 
 #[derive(Serialize, Deserialize)]
@@ -24,6 +24,9 @@ pub enum Job {
     Rename { peer: String, name: String },
     Remove { peer: String, yes: bool },
     Send { peer: String, files: Vec<PathBuf> },
+    Transfers,
+    Resume { ids: Vec<String> },
+    Cancel { id: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +80,8 @@ async fn line() -> Option<Zeroizing<String>> {
 
 pub enum Console {
     Terminal,
+    /// Work that nobody is watching.
+    Quiet,
     #[cfg(unix)]
     Remote(OwnedWriteHalf, mpsc::Receiver<bool>),
 }
@@ -84,6 +89,7 @@ impl Console {
     pub async fn emit(&mut self, event: Event) -> Result<()> {
         match self {
             Self::Terminal => show(&event),
+            Self::Quiet => {}
             #[cfg(unix)]
             Self::Remote(out, _) => {
                 let mut line = Zeroizing::new(serde_json::to_vec(&event)?);
@@ -97,6 +103,7 @@ impl Console {
         self.emit(Event::Confirm(question)).await?;
         Ok(match self {
             Self::Terminal => answer().await,
+            Self::Quiet => false,
             #[cfg(unix)]
             Self::Remote(_, answers) => answers.recv().await.unwrap_or(false),
         })
@@ -143,7 +150,28 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
                 .emit(Event::Note(format!("{} was removed.", status.name)))
                 .await
         }
-        Job::Send { peer, files } => send(node, &peer, &files, console).await,
+        Job::Send { peer, files } => {
+            let (_, status) = node.find(&peer)?;
+            let plan = |file: &PathBuf| node.transfers.plan(&status, file);
+            let entries = files.iter().map(plan).collect::<Result<_>>()?;
+            deliver(node, entries, console).await
+        }
+        Job::Transfers => console.emit(Event::Output(waiting(node)?)).await,
+        Job::Resume { ids } => {
+            let entries = node.transfers.select(&ids)?;
+            if entries.is_empty() {
+                return console.emit(Event::Note("Nothing to resume.".into())).await;
+            }
+            deliver(node, entries, console).await
+        }
+        Job::Cancel { id } => {
+            for entry in node.transfers.select(&[id])? {
+                transfers::cancel(node, &entry).await?;
+                let text = format!("{} will not be sent.", entry.name());
+                console.emit(Event::Note(text)).await?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -300,71 +328,58 @@ fn status(node: &Node) -> Result<String> {
     Ok(text)
 }
 
-async fn send(node: &Node, peer: &str, files: &[PathBuf], console: &mut Console) -> Result<()> {
-    let (peer, status) = node.find(peer)?;
-    for path in files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("This file name cannot be sent.")?;
-        let size = tokio::fs::metadata(path).await?.len();
-        let mut token = [0u8; 16];
-        getrandom::fill(&mut token).map_err(|_| Error::Entropy)?;
-        let token = hex::encode(token);
-        // One token names every attempt, so a retry resumes where it stopped.
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let offer = Call::Offer {
-                name: name.into(),
-                size,
-                token: token.clone(),
-            };
-            let result = async {
-                node.ask(&peer, &status, &offer).await?;
-                transfer(&peer, &token, path, name, console).await
-            }
-            .await;
-            match result {
-                Ok(()) => break,
-                Err(e) if e.passing() && attempt < 5 => {
-                    tokio::time::sleep(Duration::from_secs(1)).await
-                }
-                Err(e) => return Err(e),
-            }
+/// Work through a list of files. One that fails stays on the list, and the
+/// others still go.
+async fn deliver(node: &Node, entries: Vec<Sending>, console: &mut Console) -> Result<()> {
+    let mut failed = None;
+    for entry in entries {
+        if let Err(e) = transfers::deliver(node, &entry, console).await {
+            let text = format!("\r{} was not sent: {e}", entry.name());
+            console.emit(Event::Note(text)).await?;
+            failed = Some(entry);
         }
-        console
-            .emit(Event::Note(format!("\rSent {name} to {}.", status.name)))
-            .await?;
     }
-    Ok(())
+    match failed {
+        None => Ok(()),
+        Some(_) => Err("Unfinished files are kept. Run leynet resume to continue them.".into()),
+    }
 }
 
-async fn transfer(
-    peer: &leynet_host::Peer,
-    token: &str,
-    path: &Path,
-    name: &str,
-    console: &mut Console,
-) -> Result<()> {
-    let control = TransferControl::default();
-    let mut progress = control.progress();
-    let channel = file_channel(token);
-    let work = peer.send_file_with(&channel, path, &control);
-    tokio::pin!(work);
-    let mut timer = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        tokio::select! {
-            result = &mut work => return result.map(drop).map_err(Into::into),
-            _ = timer.tick() => {
-                if progress.has_changed().unwrap_or(false) {
-                    let now = *progress.borrow_and_update();
-                    console.emit(Event::Progress { name: name.into(), bytes: now.bytes, total: now.total }).await?;
-                }
-            }
-        }
+fn waiting(node: &Node) -> Result<String> {
+    let (sending, incoming) = (node.transfers.sending()?, node.transfers.incoming()?);
+    if sending.is_empty() && incoming.is_empty() {
+        return Ok("No unfinished transfers.".into());
+    }
+    let mut text = format!("{:<10}{:<12}{:<24}FILE", "ID", "SIZE", "DEVICE");
+    for s in sending {
+        text.push_str(&format!(
+            "\n{:<10}{:<12}{:<24}{}",
+            s.short(),
+            size(s.size),
+            format!("to {}", s.device),
+            s.path.display()
+        ));
+    }
+    for r in incoming {
+        let from = "incoming";
+        text.push_str(&format!(
+            "\n{:<10}{:<12}{from:<24}{}",
+            "-",
+            size(r.size),
+            r.path.display()
+        ));
+    }
+    Ok(text)
+}
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KiB", bytes / 1024),
+        1_048_576..1_073_741_824 => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+        _ => format!("{:.1} GiB", bytes as f64 / 1_073_741_824.0),
     }
 }
+
 pub fn file_channel(token: &str) -> String {
     format!("leynet.file.{token}")
 }

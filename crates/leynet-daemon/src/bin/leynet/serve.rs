@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,10 +21,8 @@ use crate::jobs::file_channel;
 #[cfg(unix)]
 use crate::jobs::{Console, Event, Job, answer, perform, show};
 use crate::node::{Node, control};
-use crate::{Failure, Result, tunnel};
+use crate::{Failure, Result, transfers, tunnel};
 
-/// Each device needs one channel for requests. Keep room for real work.
-const SERVED: usize = 96;
 const REQUEST: usize = 4096;
 
 #[derive(Clone)]
@@ -155,49 +153,12 @@ fn file_name(name: &str) -> Option<&str> {
     .then_some(name)
 }
 
-#[derive(Default)]
-struct Arrivals {
-    /// Where each offer goes, so a repeated offer resumes the same file.
-    targets: BTreeMap<(Id, String), PathBuf>,
-    running: HashMap<PathBuf, tokio::task::AbortHandle>,
-}
-impl Arrivals {
-    fn target(&mut self, inbox: &Path, id: Id, token: &str, name: &str) -> Result<PathBuf> {
-        let key = (id, token.to_owned());
-        if let Some(path) = self.targets.get(&key) {
-            return Ok(path.clone());
-        }
-        if self.targets.len() >= 1024 {
-            // Finished offers are only kept for late retries.
-            let running = &self.running;
-            self.targets
-                .retain(|_, path| running.get(path).is_some_and(|t| !t.is_finished()));
-            self.running.retain(|_, t| !t.is_finished());
-        }
-        let (stem, extension) = match name.rsplit_once('.') {
-            Some((stem, extension)) => (stem, format!(".{extension}")),
-            None => (name, String::new()),
-        };
-        for n in 1..1000 {
-            let path = inbox.join(if n == 1 {
-                name.to_owned()
-            } else {
-                format!("{stem} ({n}){extension}")
-            });
-            if !self.targets.values().any(|p| p == &path) && path.symlink_metadata().is_err() {
-                self.targets.insert(key, path.clone());
-                return Ok(path);
-            }
-        }
-        Err("Too many files have this name.".into())
-    }
-}
-
 struct Server {
     node: Node,
     up: Up,
     allowed: BTreeSet<Id>,
-    arrivals: Mutex<Arrivals>,
+    /// Running receives by destination. A repeated offer replaces one.
+    arrivals: Mutex<HashMap<PathBuf, tokio::task::AbortHandle>>,
 }
 
 impl Server {
@@ -225,21 +186,31 @@ impl Server {
                     return Err(Error::Packet.into());
                 }
                 let name = file_name(&name).ok_or("That file name is not accepted.")?;
-                let mut arrivals = self.arrivals.lock().map_err(|_| Error::State)?;
-                let path = arrivals.target(inbox, peer.id(), &token, name)?;
+                let path = self
+                    .node
+                    .transfers
+                    .target(inbox, peer.id(), &token, name, size)?;
                 let task = tokio::spawn({
-                    let (peer, path) = (peer.clone(), path.clone());
+                    let (server, peer, path) = (self.clone(), peer.clone(), path.clone());
                     async move {
                         let from = peer.status().map(|s| s.name).unwrap_or_default();
-                        match peer.receive_file(&file_channel(&token), &path, size).await {
-                            Ok(_) => eprintln!("Received {} from {from}.", path.display()),
+                        let result = peer.receive_file(&file_channel(&token), &path, size).await;
+                        match result {
+                            Ok(_) => {
+                                eprintln!("Received {} from {from}.", path.display());
+                                if let Err(e) = server.node.transfers.received(peer.id(), &token) {
+                                    eprintln!("Could not record it: {e}");
+                                }
+                            }
                             Err(e) => {
-                                eprintln!("Receiving {} from {from} stopped: {e}", path.display())
+                                eprintln!("Receiving {} from {from} stopped: {e}", path.display());
                             }
                         }
                     }
                 });
-                if let Some(old) = arrivals.running.insert(path, task.abort_handle()) {
+                let mut arrivals = self.arrivals.lock().map_err(|_| Error::State)?;
+                arrivals.retain(|_, task| !task.is_finished());
+                if let Some(old) = arrivals.insert(path, task.abort_handle()) {
                     old.abort();
                 }
                 Ok(0)
@@ -268,63 +239,94 @@ impl Server {
             }
         }
     }
-    /// Answer one device for as long as it belongs to the network.
-    async fn attend(self: Arc<Self>, peer: Peer, name: String) {
-        while peer.status().is_ok() {
-            if let Ok(mut listener) = peer.listen_service(&name).await {
-                while let Ok(request) = listener.accept().await {
-                    let (server, peer) = (self.clone(), peer.clone());
-                    tokio::spawn(async move {
-                        let reply = match server.answer(&peer, &request.body).await {
-                            Ok(stream) => Reply::Ready { stream },
-                            Err(e) => Reply::Refused {
-                                reason: e.to_string(),
-                            },
-                        };
-                        if let Ok(data) = serde_json::to_vec(&reply) {
-                            let _ = request.respond(data).await;
-                        }
-                    });
-                }
+    /// Answer requests from every device that is allowed, now or later.
+    async fn attend(self: Arc<Self>) -> Result<()> {
+        // A device that joins a network learns its own ID from the first list.
+        let own = loop {
+            let snapshot = self.node.snapshot()?;
+            if snapshot.owner.is_some() {
+                break snapshot.id;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let services = self.node.net.serve(&control(&own));
+        let mut services = if self.allowed.is_empty() {
+            services.allow_members()
+        } else {
+            services.allow(self.allowed.iter().copied())
+        };
+        loop {
+            let request = match services.accept().await {
+                Ok(request) => request,
+                // Every allowed device can be away or removed for a while.
+                Err(_) => {
+                    self.node.net.snapshot()?;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            let server = self.clone();
+            tokio::spawn(async move {
+                let reply = match server.answer(request.peer(), &request.body).await {
+                    Ok(stream) => Reply::Ready { stream },
+                    Err(e) => Reply::Refused {
+                        reason: e.to_string(),
+                    },
+                };
+                if let Ok(data) = serde_json::to_vec(&reply) {
+                    let _ = request.respond(data).await;
+                }
+            });
         }
     }
-    /// Follow the roster: new devices are answered without a restart.
+    /// Say when a device connects, changes its path or leaves.
     async fn follow(self: Arc<Self>) -> Result<()> {
-        let mut attended = HashMap::<Id, tokio::task::JoinHandle<()>>::new();
         let mut online = BTreeMap::new();
-        let mut full = false;
         loop {
-            attended.retain(|_, task| !task.is_finished());
-            let own = self.node.snapshot()?.id;
             for device in self.node.devices()? {
-                let id = Id::parse(&device.id)?;
                 let path = device
                     .online
                     .then_some(if device.relayed { "relay" } else { "direct" });
-                if online.insert(id, path).flatten() != path {
+                if online.insert(device.id, path).flatten() != path {
                     match path {
                         Some(path) => eprintln!("{} is connected ({path}).", device.name),
                         None => eprintln!("{} is offline.", device.name),
                     }
                 }
-                if !self.admits(id) || attended.contains_key(&id) {
-                    continue;
-                }
-                if attended.len() >= SERVED {
-                    if !std::mem::replace(&mut full, true) {
-                        eprintln!(
-                            "Answering the first {SERVED} devices. Choose others with --allow."
-                        );
-                    }
-                    continue;
-                }
-                if let Ok(peer) = self.node.net.peer(id) {
-                    attended.insert(id, tokio::spawn(self.clone().attend(peer, control(&own))));
-                }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    /// Continue files that an earlier run could not finish.
+    async fn resume(self: Arc<Self>) -> Result<()> {
+        let mut wait = BTreeMap::<String, tokio::time::Instant>::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let online: BTreeSet<_> = self
+                .node
+                .devices()?
+                .into_iter()
+                .filter(|d| d.online)
+                .map(|d| d.id)
+                .collect();
+            for entry in self.node.transfers.sending()? {
+                let now = tokio::time::Instant::now();
+                if !online.contains(&entry.peer) || wait.get(&entry.token).is_some_and(|t| now < *t)
+                {
+                    continue;
+                }
+                match transfers::deliver(&self.node, &entry, &mut Console::Quiet).await {
+                    Ok(()) => eprintln!("Sent {} to {}.", entry.name(), entry.device),
+                    // Say it once. The list keeps it, and this keeps trying.
+                    Err(e) => {
+                        if !wait.contains_key(&entry.token) {
+                            eprintln!("{} is waiting: {e}", entry.name());
+                        }
+                        let later = tokio::time::Instant::now() + Duration::from_secs(60);
+                        wait.insert(entry.token, later);
+                    }
+                }
+            }
         }
     }
     async fn forward(self: Arc<Self>, listener: TcpListener, forward: Forward) -> Result<()> {
@@ -401,6 +403,8 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     });
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(server.clone().follow());
+    tasks.spawn(server.clone().attend());
+    tasks.spawn(server.clone().resume());
     for (listener, forward) in listeners {
         tasks.spawn(server.clone().forward(listener, forward));
     }
@@ -547,26 +551,6 @@ mod tests {
             assert_eq!(file_name(name), None, "{name:?}");
         }
         assert_eq!(file_name(&"x".repeat(201)), None);
-    }
-    #[test]
-    fn repeated_offers_resume_and_new_ones_never_overwrite() -> Result<()> {
-        let inbox = tempfile::tempdir()?;
-        std::fs::write(inbox.path().join("a.txt"), "kept")?;
-        let mut arrivals = Arrivals::default();
-        let id = Id::from_bytes([1; 8]);
-        let first = arrivals.target(inbox.path(), id, "one", "a.txt")?;
-        assert_eq!(first, inbox.path().join("a (2).txt"));
-        assert_eq!(arrivals.target(inbox.path(), id, "one", "a.txt")?, first);
-        assert_eq!(
-            arrivals.target(inbox.path(), id, "two", "a.txt")?,
-            inbox.path().join("a (3).txt")
-        );
-        // Another device cannot claim an offer by repeating its token.
-        assert_ne!(
-            arrivals.target(inbox.path(), Id::from_bytes([2; 8]), "one", "a.txt")?,
-            first
-        );
-        Ok(())
     }
     #[test]
     fn options_are_checked_before_anything_starts() {

@@ -441,6 +441,8 @@ pub struct Mesh {
     relay_requests: BTreeMap<(Id, Id), Instant>,
     #[cfg(feature = "channel")]
     app_scopes: BTreeMap<Id, std::collections::BTreeSet<crate::channel::AppScope>>,
+    #[cfg(feature = "channel")]
+    listening: std::collections::BTreeSet<crate::channel::AppScope>,
 }
 
 impl Mesh {
@@ -502,6 +504,8 @@ impl Mesh {
             relay_requests: BTreeMap::new(),
             #[cfg(feature = "channel")]
             app_scopes: BTreeMap::new(),
+            #[cfg(feature = "channel")]
+            listening: Default::default(),
         })
     }
 
@@ -525,6 +529,8 @@ impl Mesh {
         }
         #[cfg(feature = "channel")]
         self.app_scopes.clear();
+        #[cfg(feature = "channel")]
+        self.listening.clear();
         self.config.relay = false;
         self.policy = policy;
         Ok(())
@@ -769,6 +775,30 @@ impl Mesh {
         }
         self.app_scopes.entry(id).or_default().insert(scope);
         Ok(id)
+    }
+
+    /// Pass on frames in `scope` from peers without a grant, so that the caller
+    /// can decide who may open a channel. It grants nothing: replies need
+    /// [`Self::grant_app_scope`].
+    #[cfg(feature = "channel")]
+    pub fn listen_scope(&mut self, scope: crate::channel::AppScope, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.listening.remove(&scope);
+        } else if self.policy.permits_scope(scope) {
+            self.listening.insert(scope);
+        } else {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    pub fn peer_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.peers.keys().copied()
+    }
+
+    /// What this node lets `id` do. Does not wake a dormant contact.
+    pub fn peer_access(&self, id: Id) -> Option<Access> {
+        Some(self.peers.get(&id)?.peer.contact.access)
     }
 
     #[cfg(feature = "channel")]
@@ -1447,7 +1477,9 @@ impl Mesh {
             CHANNEL if self.directory.authorized(now) => {
                 let (&scope_tag, frame_bytes) = body.split_first().ok_or(Error::Packet)?;
                 let scope = crate::channel::AppScope::from_wire_tag(scope_tag)?;
-                if !self.has_app_scope(from, scope) || !Self::valid_channel(frame_bytes) {
+                if !(self.has_app_scope(from, scope) || self.listening.contains(&scope))
+                    || !Self::valid_channel(frame_bytes)
+                {
                     return Err(Error::Denied);
                 }
                 let path_revision = self.peer_path_revision(from).ok_or(Error::Denied)?;

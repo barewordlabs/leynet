@@ -17,6 +17,8 @@ const WINDOW: usize = 2 << 20;
 const CHUNK: usize = 32 << 10;
 /// Give up on a peer that stays unreachable this long.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// Time for a last message to arrive.
+const FAREWELL: Duration = Duration::from_secs(2);
 
 const RESUME: u8 = 1; // offset received so far, please answer with yours
 const RESUMED: u8 = 2; // offset received so far
@@ -43,6 +45,8 @@ struct State {
     resume: bool,
     reply: bool,
     abort: bool,
+    /// The peer was told. It may close before this side hears back.
+    told: bool,
 }
 
 enum Step {
@@ -210,11 +214,16 @@ async fn carry(state: &Shared, channel: &MessageChannel) -> Result<(), Error> {
                 Step::Send(data, confirm) => {
                     let abort = data[0] == ABORT;
                     let receipt = channel.queue(data).await?;
+                    if abort {
+                        state.send_if_modified(|s| {
+                            s.told = true;
+                            false
+                        });
+                        let _ = tokio::time::timeout(FAREWELL, receipt.delivered()).await;
+                        return Err(Error::Cancelled);
+                    }
                     if confirm {
                         receipt.delivered().await?;
-                    }
-                    if abort {
-                        return Err(Error::Cancelled);
                     }
                 }
             }
@@ -228,9 +237,13 @@ async fn carry(state: &Shared, channel: &MessageChannel) -> Result<(), Error> {
             result?;
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = send => result,
         result = receive => result,
+    };
+    match state.borrow().told {
+        true => Err(Error::Cancelled),
+        false => result,
     }
 }
 

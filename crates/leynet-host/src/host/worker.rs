@@ -85,6 +85,89 @@ impl ChannelInbox {
     }
 }
 
+/// Devices that may open a name. The roster still decides who can connect.
+#[derive(Clone)]
+pub(crate) enum Allowed {
+    Members,
+    Only(Arc<std::collections::BTreeSet<Id>>),
+}
+impl Allowed {
+    fn admits(&self, id: Id) -> bool {
+        match self {
+            Self::Members => true,
+            Self::Only(ids) => ids.contains(&id),
+        }
+    }
+}
+
+/// A peer's first frame. Openers repeat it every 250 ms.
+struct Opening {
+    revision: u64,
+    body: Vec<u8>,
+    at: Instant,
+    queued: bool,
+}
+/// A name that this host accepts channels for. Waiting costs no channel: one is
+/// opened for a peer only when its first frame arrives.
+struct Listening {
+    allowed: Allowed,
+    signal: Arc<tokio::sync::Notify>,
+    queue: VecDeque<Id>,
+    openings: BTreeMap<Id, Opening>,
+}
+const OPENING_LIFE: Duration = Duration::from_secs(2);
+
+/// Reports peers that open the name it was created for.
+pub(crate) struct Doorbell {
+    key: (AppScope, Route),
+    signal: Arc<tokio::sync::Notify>,
+    core: std::sync::Weak<Mutex<Core>>,
+}
+impl Doorbell {
+    pub(crate) async fn rung(&self) {
+        self.signal.notified().await
+    }
+    /// The next peer that is still trying. Fails once its worker has stopped.
+    pub(crate) fn next(&self) -> Result<Option<Id>> {
+        let core = self.core.upgrade().ok_or(Error::State)?;
+        let mut core = core.lock().map_err(|_| Error::State)?;
+        let now = core.now();
+        let listening = core
+            .listeners
+            .get_mut(&self.key)
+            .filter(|l| Arc::ptr_eq(&l.signal, &self.signal))
+            .ok_or(Error::State)?;
+        while let Some(id) = listening.queue.pop_front() {
+            let Some(opening) = listening.openings.get_mut(&id) else {
+                continue;
+            };
+            opening.queued = false;
+            if now.saturating_duration_since(opening.at) < OPENING_LIFE {
+                return Ok(Some(id));
+            }
+            listening.openings.remove(&id);
+        }
+        Ok(None)
+    }
+}
+impl Drop for Doorbell {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.upgrade()
+            && let Ok(mut core) = core.lock()
+            && core
+                .listeners
+                .get(&self.key)
+                .is_some_and(|l| Arc::ptr_eq(&l.signal, &self.signal))
+        {
+            core.listeners.remove(&self.key);
+            let scope = self.key.0;
+            if !core.listeners.keys().any(|(s, _)| *s == scope) {
+                let _ = core.node.listen_scope(scope, false);
+            }
+        }
+    }
+}
+
 impl ChannelHandle {
     fn owns(&self, core: &Core) -> bool {
         core.channel_inboxes
@@ -441,6 +524,7 @@ struct Core {
     #[cfg(feature = "psk-gateway")]
     waiting: Vec<PendingPsk>,
     channel_inboxes: BTreeMap<InboxKey, ChannelInbox>,
+    listeners: BTreeMap<(AppScope, Route), Listening>,
 }
 
 struct Paths {
@@ -701,17 +785,26 @@ impl Core {
         }
         let (tx, rx) = mpsc::sync_channel(depth);
         let moved = Arc::new(AtomicBool::new(false));
-        self.channel_inboxes.insert(
-            key,
-            ChannelInbox {
-                revision,
-                tx,
-                owner,
-                moved: moved.clone(),
-                fenced: false,
-                temporary,
-            },
-        );
+        let inbox = ChannelInbox {
+            revision,
+            tx,
+            owner,
+            moved: moved.clone(),
+            fenced: false,
+            temporary,
+        };
+        // Answer the frame that rang instead of waiting for the peer's next one.
+        if let Some(route) = route
+            && let Some(listening) = self.listeners.get_mut(&(scope, route))
+            && let Some(opening) = listening.openings.remove(&peer)
+            && opening.revision == revision
+        {
+            inbox.push(ChannelInbound::Frame {
+                path_revision: revision,
+                body: opening.body,
+            });
+        }
+        self.channel_inboxes.insert(key, inbox);
         Ok((revision, rx, moved))
     }
 
@@ -751,6 +844,7 @@ impl Core {
             #[cfg(feature = "psk-gateway")]
             waiting: Vec::new(),
             channel_inboxes: BTreeMap::new(),
+            listeners: BTreeMap::new(),
         }
     }
     fn now(&self) -> Instant {
@@ -964,18 +1058,36 @@ impl Core {
                 path_revision,
                 body,
             } => {
-                let route = if body.starts_with(routed::PREFIX) {
-                    Some(routed::Packet::decode(&body)?.route)
+                let (route, opens) = if body.starts_with(routed::PREFIX) {
+                    let packet = routed::Packet::decode(&body)?;
+                    (Some(packet.route), packet.opens())
                 } else {
-                    None
+                    (None, false)
                 };
-                if let Some(inbox) = self.channel_inboxes.get(&(from, scope, route))
-                    && !inbox.push(ChannelInbound::Frame {
+                if let Some(inbox) = self.channel_inboxes.get(&(from, scope, route)) {
+                    if !inbox.push(ChannelInbound::Frame {
                         path_revision,
                         body,
-                    })
+                    }) {
+                        self.errors = self.errors.saturating_add(1);
+                    }
+                } else if opens
+                    && self.node.peer_access(from).is_some_and(|a| a.service())
+                    && let Some(route) = route
+                    && let Some(listening) = self.listeners.get_mut(&(scope, route))
+                    && listening.allowed.admits(from)
                 {
-                    self.errors = self.errors.saturating_add(1);
+                    let opening = listening.openings.entry(from).or_insert(Opening {
+                        revision: 0,
+                        body: Vec::new(),
+                        at: now,
+                        queued: false,
+                    });
+                    (opening.revision, opening.body, opening.at) = (path_revision, body, now);
+                    if !std::mem::replace(&mut opening.queued, true) {
+                        listening.queue.push_back(from);
+                        listening.signal.notify_one();
+                    }
                 }
             }
             Action::None => {}
@@ -1734,6 +1846,46 @@ impl Worker {
         })
     }
 
+    pub(crate) fn listen(
+        &self,
+        scope: AppScope,
+        route: Route,
+        allowed: Allowed,
+    ) -> Result<Doorbell> {
+        let mut core = self.core()?;
+        core.check_scope(scope)?;
+        let key = (scope, route);
+        if core.listeners.contains_key(&key) {
+            return Err(Error::State);
+        }
+        core.node.listen_scope(scope, true)?;
+        let signal = Arc::new(tokio::sync::Notify::new());
+        core.listeners.insert(
+            key,
+            Listening {
+                allowed,
+                signal: signal.clone(),
+                queue: VecDeque::new(),
+                openings: BTreeMap::new(),
+            },
+        );
+        Ok(Doorbell {
+            key,
+            signal,
+            core: Arc::downgrade(&self.core),
+        })
+    }
+
+    /// The allowed devices that are known here, without waking any of them.
+    pub(crate) fn known(&self, allowed: &Allowed) -> Result<Vec<Id>> {
+        let core = self.core()?;
+        let service = |id: &Id| core.node.peer_access(*id).is_some_and(|a| a.service());
+        Ok(match allowed {
+            Allowed::Members => core.node.peer_ids().filter(service).collect(),
+            Allowed::Only(ids) => ids.iter().copied().filter(service).collect(),
+        })
+    }
+
     pub fn open_channel_inbox(
         &self,
         peer: Id,
@@ -1786,6 +1938,9 @@ impl Drop for Worker {
         }
         if let Ok(mut core) = self.core.lock() {
             core.channel_inboxes.clear();
+            for listening in std::mem::take(&mut core.listeners).into_values() {
+                listening.signal.notify_one();
+            }
             core.channels = None;
             core.ip_sink = None;
             core.inbound.clear();

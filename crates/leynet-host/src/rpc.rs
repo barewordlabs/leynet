@@ -213,6 +213,10 @@ pub struct Request {
     completed: bool,
 }
 impl Request {
+    /// The device that is asking.
+    pub fn peer(&self) -> &Peer {
+        self.channel.peer()
+    }
     pub async fn cancelled(&mut self) {
         let _ = self.cancelled.wait_for(|v| *v).await;
     }
@@ -392,6 +396,63 @@ impl Peer {
             rx,
             _worker: Worker(worker),
         })
+    }
+}
+/// Answers calls to one service from any number of devices. A device uses a
+/// channel only while it has a client open. See [`crate::LeyNet::serve`].
+pub struct Services {
+    door: crate::application::Door,
+    tx: mpsc::Sender<Request>,
+    rx: mpsc::Receiver<Request>,
+    sessions: tokio::task::JoinSet<()>,
+}
+impl crate::LeyNet {
+    /// Serve calls from the devices that you allow. They call it with
+    /// [`Peer::service_client`]. Use one of these per name.
+    pub fn serve(&self, name: &str) -> Services {
+        let (tx, rx) = mpsc::channel(CALLS);
+        Services {
+            door: crate::application::Door::new(self, name, ChannelKind::Rpc),
+            tx,
+            rx,
+            sessions: Default::default(),
+        }
+    }
+}
+impl Services {
+    /// Add devices by ID.
+    pub fn allow(mut self, ids: impl IntoIterator<Item = crate::identity::Id>) -> Self {
+        self.door.allow(ids);
+        self
+    }
+    /// Allow every device in this network that may use services, including
+    /// those that join later.
+    pub fn allow_members(mut self) -> Self {
+        self.door.allow_members();
+        self
+    }
+    /// Check the name and that every allowed device is in the roster.
+    pub fn validate(&self) -> Result<()> {
+        self.door.validate()
+    }
+    /// The next call from any device. Waits through full budgets and pauses.
+    /// Calls that are already running continue while nobody waits here.
+    pub async fn accept(&mut self) -> Result<Request> {
+        loop {
+            tokio::select! {
+                Some(request) = self.rx.recv() => {
+                    if !request.cancelled.has_changed().unwrap_or(true) {
+                        return Ok(request);
+                    }
+                }
+                channel = self.door.next(true) => {
+                    let (channel, tx) = (Arc::new(channel?), self.tx.clone());
+                    let name = self.door.name.clone();
+                    self.sessions.spawn(async move { serve(channel, &tx, &name).await });
+                }
+                Some(_) = self.sessions.join_next(), if !self.sessions.is_empty() => {}
+            }
+        }
     }
 }
 async fn serve(channel: Arc<MessageChannel>, tx: &mpsc::Sender<Request>, name: &str) {

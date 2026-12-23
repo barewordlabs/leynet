@@ -749,7 +749,8 @@ pub unsafe extern "C" fn leynet_network_follow_owner(
 pub struct LeyNetListener(tokio::sync::Mutex<leynet_host::Listener>);
 
 /// # Safety
-/// Supply a live network, valid name, comma-separated roster IDs and writable output.
+/// Supply a live network, valid name, comma-separated roster IDs or null for every
+/// member, and writable output.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_listener_open(
     n: *const LeyNetNetwork,
@@ -761,8 +762,12 @@ pub unsafe extern "C" fn leynet_listener_open(
         output(out, || {
             let net = network(n)?;
             let name = read_c_str(name)?;
-            let ids = members(read_c_str(ids)?, net.resource_budget().channels)?;
-            let listener = net.listen(name).allow(ids);
+            let listener = net.listen(name);
+            let listener = if ids.is_null() {
+                listener.allow_members()
+            } else {
+                listener.allow(members(read_c_str(ids)?, leynet_host::mesh::LIMIT)?)
+            };
             listener.validate()?;
             Ok(Box::into_raw(Box::new(LeyNetListener(
                 tokio::sync::Mutex::new(listener),

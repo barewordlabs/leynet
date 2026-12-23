@@ -78,7 +78,7 @@ private interface Api : Library {
     fun leynet_messages_queue(c: Pointer, stream: Int, data: ByteArray, size: Long): Int
     fun leynet_messages_flush(c: Pointer, timeout: Int): Int
     fun leynet_transfer_run(t: Pointer?, n: Pointer, options: TransferOptions, receipt: Pointer): Int
-    fun leynet_listener_open(n: Pointer, name: String, peers: String, out: PointerByReference): Int
+    fun leynet_listener_open(n: Pointer, name: String, peers: String?, out: PointerByReference): Int
     fun leynet_listener_accept(l: Pointer, wait: Byte, ms: Int, out: PointerByReference): Int
     fun leynet_listener_free(l: Pointer)
     fun leynet_messages_peer(c: Pointer, out: PointerByReference): Int
@@ -480,10 +480,11 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     suspend fun pairAsync(code: String) = durableIO { pair(code) }
     suspend fun pairPeer(code: String) = peer(pairAsync(code))
     fun peer(id: String) = Peer(this, id)
-    suspend fun listen(name: String, allow: List<String>): Listener = openIO {
-        require(allow.isNotEmpty() && allow.all { it.length == 16 && ',' !in it })
+    /** Allow the given devices, or every present and future member if null. */
+    suspend fun listen(name: String, allow: List<String>? = null): Listener = openIO {
+        require(allow == null || allow.isNotEmpty() && allow.all { it.length == 16 && ',' !in it })
         handle.access { n -> Listener(pointer {
-            api.leynet_listener_open(n, name.valid(), allow.joinToString(",").valid(), it)
+            api.leynet_listener_open(n, name.valid(), allow?.joinToString(",")?.valid(), it)
         }) }
     }
     /** Cold flow. Each collector opts in to its own recovery passes. */

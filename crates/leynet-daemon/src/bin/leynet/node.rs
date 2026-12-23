@@ -13,6 +13,7 @@ use leynet_host::{
 
 use crate::home::Home;
 use crate::serve::Call;
+use crate::transfers::Transfers;
 use crate::{Failure, Result};
 
 /// Where a device takes file offers and requests for shared services. The
@@ -24,6 +25,7 @@ pub fn control(id: &str) -> String {
 type Slot = Arc<tokio::sync::Mutex<Option<ServiceClient>>>;
 
 pub struct Node {
+    pub transfers: Transfers,
     /// One client per device, because a service has one calling side.
     services: tokio::sync::Mutex<HashMap<Id, Slot>>,
     pub net: LeyNet,
@@ -40,6 +42,7 @@ impl Node {
             ),
             other => other.into(),
         })?;
+        let transfers = Transfers::open(home)?;
         let mut station = None;
         if settings.lan
             && let Some(endpoint) = &settings.meeting
@@ -67,6 +70,7 @@ impl Node {
         Ok(Self {
             net: builder.build().await?,
             services: Default::default(),
+            transfers,
             station,
         })
     }

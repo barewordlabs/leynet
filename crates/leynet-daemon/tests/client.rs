@@ -219,3 +219,78 @@ fn pair_send_share_and_remove() -> Result<()> {
     drop(member);
     Ok(())
 }
+
+/// Kill both ends in the middle of a file. The list survives, the transfer
+/// continues where it stopped and the file arrives once.
+#[test]
+fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("a")), Device(path("b")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &laptop, "laptop")?;
+    assert!(laptop.ok(&["transfers"])?.contains("No unfinished"));
+    let inbox = path("inbox");
+    let arguments = ["--inbox".to_owned(), inbox.to_string_lossy().into_owned()];
+    let arguments = arguments.each_ref().map(String::as_str);
+    let source = path("disk.img");
+    let data = save(&source, 400_000_000)?;
+    let partial = || -> Result<u64> {
+        let mut size = 0;
+        for entry in std::fs::read_dir(&inbox)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with(".part") {
+                size = entry.metadata()?.len();
+            }
+        }
+        Ok(size)
+    };
+
+    let receiver = owner.up(&arguments)?;
+    let sending = laptop
+        .command(&["send", "owner", &source.to_string_lossy()])
+        .stderr(Stdio::null())
+        .spawn()?;
+    let sender = Running(sending);
+    wait("part of the file", || Ok(partial()? > 20_000_000))?;
+    drop(sender);
+    drop(receiver);
+    let had = partial()?;
+    assert!(had < data.len() as u64, "interrupted in time");
+
+    let list = laptop.ok(&["transfers"])?;
+    assert!(
+        list.contains("disk.img") && list.lines().count() == 2,
+        "{list}"
+    );
+    let id = list
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_default();
+    laptop.refused(&["cancel", "ffff"], "No single transfer")?;
+
+    let _receiver = owner.up(&arguments)?;
+    let output = laptop.run(&["resume", id])?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && text.contains("continued at"),
+        "{text}"
+    );
+    assert!(std::fs::read(inbox.join("disk.img"))? == data);
+    assert_eq!(
+        std::fs::read_dir(&inbox)?.count(),
+        1,
+        "one file and nothing partial"
+    );
+    assert!(laptop.ok(&["transfers"])?.contains("No unfinished"));
+
+    // A changed file is never mixed with the old one, and can be dropped.
+    save(&source, 1000)?;
+    let refused = laptop
+        .command(&["send", "owner", &source.to_string_lossy()])
+        .output()?;
+    assert!(refused.status.success(), "a new version is a new transfer");
+    assert_eq!(std::fs::read(inbox.join("disk (2).img"))?.len(), 1000);
+    Ok(())
+}

@@ -246,8 +246,10 @@ enum { LEYNET_SUSPEND, LEYNET_RESUME, LEYNET_REBIND };
 LeyNetStatus leynet_network_lifecycle(const LeyNetNetwork *, uint8_t operation);
 enum { LEYNET_CODE, LEYNET_LINK, LEYNET_SVG };
 LeyNetStatus leynet_code_format(const char *code, uint8_t format, char **out_secret);
-/* Reusable allowlisted listener. One accept at a time. wait=true waits
- * through temporary pauses and capacity pressure. Timeout keeps it armed.
+/* Reusable listener for peer_ids, or for every present and future member when
+ * peer_ids is NULL. Waiting devices use no channel. Open one listener per
+ * name. One accept at a time. wait=true waits through temporary pauses and
+ * capacity pressure. Timeout keeps it armed.
  * Keep the network alive. Finish calls before freeing the listener. */
 typedef struct LeyNetListener LeyNetListener;
 LeyNetStatus leynet_listener_open(const LeyNetNetwork *, const char *name, const char *peer_ids, LeyNetListener **out);

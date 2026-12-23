@@ -6,6 +6,7 @@ mod home;
 mod jobs;
 mod node;
 mod serve;
+mod transfers;
 mod tunnel;
 
 use std::net::SocketAddr;
@@ -105,6 +106,13 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// List files that have not arrived yet.
+    Transfers,
+    /// Continue unfinished files, all of them or by ID. `leynet up` does this
+    /// by itself when the other device is connected.
+    Resume { ids: Vec<String> },
+    /// Give up on an unfinished file.
+    Cancel { id: String },
     /// Stay connected. Receive files, share services and forward ports.
     Up(UpArgs),
     /// Check this device's setup and connection.
@@ -190,6 +198,9 @@ async fn run(cli: Cli) -> Result<()> {
                 .map(std::fs::canonicalize)
                 .collect::<std::io::Result<_>>()?,
         },
+        Command::Transfers => Job::Transfers,
+        Command::Resume { ids } => Job::Resume { ids },
+        Command::Cancel { id } => Job::Cancel { id },
     };
     #[cfg(unix)]
     if serve::delegate(&home, &job).await? {
@@ -199,7 +210,10 @@ async fn run(cli: Cli) -> Result<()> {
     let mut console = Console::Terminal;
     let result = tokio::select! {
         result = jobs::perform(&node, job, &mut console) => result,
-        _ = tokio::signal::ctrl_c() => Err("Stopped.".into()),
+        _ = tokio::signal::ctrl_c() => Err(match node.transfers.sending() {
+            Ok(list) if !list.is_empty() => "Stopped. Run leynet resume to continue.".into(),
+            _ => "Stopped.".into(),
+        }),
     };
     node.close().await;
     result

@@ -190,3 +190,22 @@ impl Home {
         Ok(Identity::from_secret(*key)?)
     }
 }
+
+/// Replace a private file whole, so that a crash leaves the old or new one.
+pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
+    let next = path.with_extension("next");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&next)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&next, path)?;
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        fs::File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}

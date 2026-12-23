@@ -1044,8 +1044,8 @@ async fn constrained_budget_limits_live_channels_and_interoperates() -> Result<(
     let ids = (0..=owner.resource_budget().channels)
         .map(|i| leynet_host::identity::Id::from_bytes((i as u64).to_be_bytes()));
     assert!(matches!(
-        owner.listen("oversized").allow(ids).accept().await,
-        Err(Error::Capacity)
+        owner.listen("strangers").allow(ids).accept().await,
+        Err(Error::NoRoute)
     ));
     let mut channels = vec![];
     for n in 0..owner.resource_budget().channels_per_peer {
@@ -3018,6 +3018,132 @@ async fn experience_rearm_after_capacity_and_platform_pauses() -> Result<()> {
     Ok(())
 }
 
+/// The smallest profile has 8 channels. It still authorizes every device, and
+/// only those that are talking count.
+#[tokio::test(flavor = "multi_thread")]
+async fn listening_authorizes_more_devices_than_there_are_channels() -> Result<()> {
+    use leynet_host::DeploymentProfile;
+    let owner = LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.workspace")
+        .profile(DeploymentProfile::Constrained)
+        .storage(MemoryStorage::default())
+        .build()
+        .await?;
+    let limit = owner.resource_budget().channels;
+    let mut devices = Vec::new();
+    for _ in 0..limit + 2 {
+        let device = ephemeral().await?;
+        let (at_owner, to_owner) = join(&owner, &device).await?;
+        devices.push((device, at_owner.id(), to_owner));
+    }
+    let stranger = devices.pop().ok_or(Error::State)?;
+    let allowed: Vec<_> = devices.iter().map(|d| d.1).collect();
+    assert!(allowed.len() > limit);
+    let mut listener = owner.listen("docs").allow(allowed.clone());
+    listener.validate()?;
+    let work = async {
+        // Nobody rings, and waiting takes nothing from the budget.
+        let idle = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(idle.is_err());
+        assert_eq!(owner.pressure()?.active_channels, 0);
+
+        // Fill every channel. The last device waits for one that closes.
+        let mut opens = tokio::task::JoinSet::new();
+        for (_, id, peer) in &devices {
+            let (id, peer) = (*id, peer.clone());
+            opens.spawn(async move { Ok::<_, Error>((id, peer.channel("docs").open().await?)) });
+        }
+        let (mut held, mut sending) = (Vec::new(), std::collections::BTreeMap::new());
+        while held.len() < limit {
+            tokio::select! {
+                channel = listener.accept_when_ready() => held.push(channel?),
+                Some(open) = opens.join_next() => {
+                    let (id, channel) = open.map_err(|_| Error::State)??;
+                    sending.insert(id, channel);
+                }
+            }
+        }
+        assert_eq!(owner.pressure()?.active_channels, limit);
+        assert!(matches!(listener.accept().await, Err(Error::Capacity)));
+        while sending.len() < limit {
+            let open = opens.join_next().await.ok_or(Error::State)?;
+            let (id, channel) = open.map_err(|_| Error::State)??;
+            sending.insert(id, channel);
+        }
+        for channel in &held {
+            let id = channel.peer().id();
+            sending[&id].send(id.text()).await?;
+            assert_eq!(channel.receive().await?, id.text().as_bytes());
+        }
+        let first = held.remove(0);
+        let gone = sending.remove(&first.peer().id()).ok_or(Error::State)?;
+        tokio::join!(gone.close(), first.close());
+        let (last, opened) = tokio::try_join!(listener.accept_when_ready(), async {
+            opens
+                .join_next()
+                .await
+                .ok_or(Error::State)?
+                .map_err(|_| Error::State)?
+        })?;
+        assert_eq!(last.peer().id(), opened.0);
+
+        // Someone who is not listed cannot open it or use a channel.
+        let refused =
+            tokio::time::timeout(Duration::from_secs(1), stranger.2.channel("docs").open());
+        assert!(refused.await.is_err());
+        Ok::<_, Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .map_err(|_| Error::Expired)?
+}
+
+/// One service answers everyone, including a device that joins later, and
+/// clients recover after the server was suspended.
+#[tokio::test(flavor = "multi_thread")]
+async fn listening_serves_every_member() -> Result<()> {
+    let owner = ephemeral().await?;
+    let mut services = owner.serve("echo").allow_members();
+    services.validate()?;
+    let server = tokio::spawn(async move {
+        loop {
+            let request = services.accept().await?;
+            let answer = [request.peer().id().text().as_bytes(), &request.body].concat();
+            tokio::spawn(request.respond(answer));
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, Error>(())
+    });
+    let work = async {
+        let mut clients = Vec::new();
+        for n in 0..3u8 {
+            let device = ephemeral().await?;
+            let (at_owner, to_owner) = join(&owner, &device).await?;
+            let client = to_owner.service_client("echo").await?;
+            clients.push((device, at_owner.id(), client, n));
+        }
+        for round in 0..2 {
+            for (_, id, client, n) in &clients {
+                let mut replies = client.call([*n], Duration::from_secs(20)).await?;
+                let expected = [id.text().as_bytes(), &[*n]].concat();
+                assert_eq!(replies.next().await?, Some(expected));
+            }
+            if round == 0 {
+                assert_eq!(owner.pressure()?.active_channels, clients.len());
+                owner.suspend().await?;
+                owner.resume().await?;
+            }
+        }
+        assert!(!server.is_finished());
+        server.abort();
+        Ok::<_, Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .map_err(|_| Error::Expired)?
+}
+
 #[tokio::test]
 async fn experience_topic_pause_resume_and_withdrawal() -> Result<()> {
     use leynet_host::{ChannelKind, NetworkConditions, PeerLimits};
@@ -3248,7 +3374,7 @@ async fn integrated_pause_during_handshake_and_cancelled_wait() -> Result<()> {
     listener.validate()?;
     let mut accept = Box::pin(listener.accept());
     assert!(futures_util::poll!(&mut accept).is_pending());
-    assert_eq!(a.pressure()?.active_channels, 1);
+    assert_eq!(a.pressure()?.active_channels, 0, "waiting is free");
     pa.set_limits(PeerLimits {
         channel_kinds: 254,
         ..Default::default()

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+pub(crate) use worker::{Allowed, Doorbell};
 pub use worker::{ChannelHandle, ChannelInbound};
 
 use crate::Fence;
@@ -1240,6 +1241,22 @@ impl Host {
             .as_ref()
             .ok_or(Error::State)?
             .open_channel(local_id, peer, scope, route)
+    }
+
+    pub(crate) fn listen(
+        &self,
+        scope: AppScope,
+        route: crate::channel::routed::Route,
+        allowed: Allowed,
+    ) -> Result<Doorbell> {
+        self.running
+            .as_ref()
+            .ok_or(Error::State)?
+            .listen(scope, route, allowed)
+    }
+
+    pub(crate) fn known(&self, allowed: &Allowed) -> Result<Vec<Id>> {
+        self.running.as_ref().ok_or(Error::State)?.known(allowed)
     }
 
     pub fn open_channel_inbox(

@@ -73,7 +73,7 @@ pub use multipath::{
     Measurement, Multipath, PathPolicy, PathPreferences, PathQuality, PathStats, PathUsage,
     PreferResponsive,
 };
-pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener};
+pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener, Services};
 pub use transfer::{TransferControl, TransferJob, TransferProgress, TransferReceipt};
 
 // The packet layer.

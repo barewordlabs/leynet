@@ -41,6 +41,10 @@ impl<'a> Packet<'a> {
             body,
         })
     }
+    /// A first frame, from a peer that opens this route.
+    pub fn opens(&self) -> bool {
+        self.destination == 0
+    }
     pub fn datagram(&self) -> bool {
         self.body.starts_with(DATAGRAM)
     }

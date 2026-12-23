@@ -84,14 +84,14 @@ pub struct ChannelStats {
 }
 
 #[derive(Clone)]
-struct Binding {
+pub(crate) struct Binding {
     name: String,
-    scope: AppScope,
-    route: Route,
+    pub(crate) scope: AppScope,
+    pub(crate) route: Route,
     bytes: Vec<u8>,
 }
 impl Binding {
-    fn new(kind: u8, name: &str, stream: Option<u32>) -> Result<Self> {
+    pub(crate) fn new(kind: u8, name: &str, stream: Option<u32>) -> Result<Self> {
         if !(1..=128).contains(&name.len()) || !name.bytes().all(|c| c.is_ascii_graphic()) {
             return Err(Error::Configuration);
         }
