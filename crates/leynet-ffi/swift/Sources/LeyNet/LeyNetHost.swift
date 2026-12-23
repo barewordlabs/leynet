@@ -1048,6 +1048,31 @@ extension LeyNetNetworkHandle {
 }
 
 
+/// How a network is doing. Decide by `state` and the notice codes, and show
+/// `summary`, titles and details to people.
+public struct NetworkHealth: Decodable, Equatable, Sendable {
+    public enum State: String, Decodable, Sendable {
+        case notJoined = "not_joined", paused, waitingForOwner = "waiting_for_owner"
+        case workingOffline = "working_offline", ready
+    }
+    public enum Restart: String, Decodable, Sendable {
+        case notApplicable = "not_applicable", unsupported, pending, saved, failing
+    }
+    public struct Offline: Decodable, Equatable, Sendable {
+        public let windowSeconds: UInt64
+        public let remainingSeconds: UInt64?
+        /// Whether a member could restart now without the owner.
+        public let restart: Restart
+        public let savedSecondsAgo: UInt64?
+    }
+    public struct Notice: Decodable, Equatable, Sendable { public let code, title, detail: String }
+    public let state: State
+    public let summary: String
+    public let devices, online, relayed: Int
+    public let offline: Offline
+    public let notices: [Notice]
+}
+
 public struct DirectoryStatus: Decodable, Equatable, Sendable {
     /// `current` comes from the owner, `offline` is a saved copy that expires,
     /// and `missing` means no other member can connect until the owner returns.
@@ -1088,6 +1113,10 @@ public struct PathPreferences: Decodable, Equatable, Sendable {
 }
 
 extension LeyNetNetworkHandle {
+    /// How this network is doing, in words and in fields.
+    public func health() async throws -> NetworkHealth {
+        try await offload { try decode(resultString { leynet_network_health(self.raw, $0) }) }
+    }
     public func snapshot() async throws -> NetworkSnapshot {
         try await offload { try decode(self.snapshotJSON()) }
     }

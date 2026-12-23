@@ -84,6 +84,7 @@ private interface Api : Library {
     fun leynet_messages_peer(c: Pointer, out: PointerByReference): Int
     fun leynet_key_store_check(keys: Pointer, salts: ByteArray?, count: Long): Int
     fun leynet_recovery_abandon(n: Pointer, key: String): Int
+    fun leynet_network_health(n: Pointer, out: PointerByReference): Int
     fun leynet_network_connectivity(n: Pointer, peer: String, kind: Byte, out: PointerByReference): Int
     fun leynet_network_peer_limits(n: Pointer, peer: String, kinds: Byte, rate: Int): Int
     fun leynet_recovery_watch(n: Pointer, out: PointerByReference): Int
@@ -345,6 +346,14 @@ data class PeerSnapshot(val id: String, val name: String, val state: String, val
 data class NetworkSnapshot(val id: String, val owner: Boolean?, val running: Boolean, val reconnecting: Boolean,
                            val inviting: Boolean, val forwarded: ULong, val dropped: ULong, val peers: List<PeerSnapshot>,
                            val directory: DirectoryStatus)
+enum class HealthState { NOT_JOINED, PAUSED, WAITING_FOR_OWNER, WORKING_OFFLINE, READY }
+enum class RestartReadiness { NOT_APPLICABLE, UNSUPPORTED, PENDING, SAVED, FAILING }
+/** Decide by code. Show title and detail to people. */
+data class Notice(val code: String, val title: String, val detail: String)
+data class OfflineReadiness(val windowSeconds: ULong, val remainingSeconds: ULong?, val restart: RestartReadiness,
+                            val savedSecondsAgo: ULong?)
+data class Health(val state: HealthState, val summary: String, val devices: Int, val online: Int, val relayed: Int,
+                  val offline: OfflineReadiness, val notices: List<Notice>)
 /** CURRENT comes from the owner. OFFLINE is a saved copy that expires. MISSING
  * means that no other member can connect until the owner returns. */
 enum class DirectoryState { CURRENT, OFFLINE, MISSING }
@@ -508,6 +517,23 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
             }
         } finally {
             api.leynet_recovery_watch_free(cursor)
+        }
+    }
+    /** How this network is doing, in words and in fields. */
+    suspend fun health(): Health = withContext(Dispatchers.IO) {
+        JSONObject(handle.access { n -> string { api.leynet_network_health(n, it) } }).run {
+            fun JSONObject.optional(name: String) = if (isNull(name)) null else unsigned(name)
+            Health(HealthState.valueOf(getString("state").uppercase()), getString("summary"),
+                getInt("devices"), getInt("online"), getInt("relayed"),
+                getJSONObject("offline").run {
+                    OfflineReadiness(unsigned("window_seconds"), optional("remaining_seconds"),
+                        RestartReadiness.valueOf(getString("restart").uppercase()), optional("saved_seconds_ago"))
+                },
+                getJSONArray("notices").let { rows ->
+                    List(rows.length()) { rows.getJSONObject(it).run {
+                        Notice(getString("code"), getString("title"), getString("detail"))
+                    } }
+                })
         }
     }
     suspend fun snapshotAsync(): NetworkSnapshot = withContext(Dispatchers.IO) {

@@ -5,6 +5,8 @@ mod connectivity;
 mod directory;
 pub use connectivity::*;
 mod group;
+mod health;
+pub use health::*;
 pub(crate) mod recovery;
 pub use broadcast::*;
 pub use recovery::{
@@ -283,6 +285,7 @@ impl Builder {
         let mut host = Host::restore_with(keys, profiles, self.config)?;
         host.set_on_demand(self.on_demand)?;
         let mut state = State {
+            directory_copy: Default::default(),
             host,
             carrier,
             store,
@@ -439,6 +442,7 @@ impl PendingApproval {
     }
 }
 struct State {
+    directory_copy: health::DirectoryCopy,
     conditions: NetworkConditions,
     preferences: crate::PathPreferences,
     manual_rate: u32,
@@ -524,6 +528,7 @@ impl LeyNet {
             runtime: Runtime::new(None, None, DeploymentProfile::Server),
             handles: Arc::new(()),
             inner: Arc::new(Mutex::new(State {
+                directory_copy: Default::default(),
                 host,
                 carrier: None,
                 store,

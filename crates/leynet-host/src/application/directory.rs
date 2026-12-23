@@ -4,7 +4,7 @@ use super::{LeyNet, State, blocking};
 use crate::{Error, Result, SavedDirectory};
 use std::{
     sync::{Mutex, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const CHECK: Duration = Duration::from_secs(5);
@@ -22,6 +22,7 @@ impl State {
         if let Some(bytes) = storage.load_directory()?
             && let Ok(saved) = SavedDirectory::decode(&bytes)
         {
+            self.directory_copy.saved = SystemTime::now().checked_sub(saved.age());
             self.host.resume_directory(saved)?;
         }
         Ok(())
@@ -38,7 +39,10 @@ impl State {
             return Ok(());
         }
         let storage = self.store.storage.as_mut().ok_or(Error::State)?;
-        storage.save_directory(&next.encode()?)?;
+        let result = next.encode().and_then(|data| storage.save_directory(&data));
+        self.directory_copy.failing = result.is_err();
+        result?;
+        self.directory_copy.saved = Some(SystemTime::now());
         *last = Some(next);
         Ok(())
     }
@@ -67,7 +71,7 @@ impl LeyNet {
                         return Err(Error::State);
                     }
                     if state.host.is_running() {
-                        // Retry a failed write on the next pass.
+                        // Retry a failed write on the next pass. Health reports it.
                         let _ = state.save_directory(&mut last);
                     }
                     Ok(last)

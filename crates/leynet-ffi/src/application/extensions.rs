@@ -85,6 +85,9 @@ impl leynet_host::Storage for Hooks {
             .read(load, leynet_host::DIRECTORY_BYTES)?
             .map(|bytes| bytes.to_vec()))
     }
+    fn keeps_directory(&self) -> bool {
+        self.0.0.load_directory.is_some()
+    }
     fn save_directory(&mut self, bytes: &[u8]) -> leynet_host::Result<()> {
         self.0
             .0

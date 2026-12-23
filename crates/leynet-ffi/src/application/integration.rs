@@ -161,6 +161,21 @@ pub unsafe extern "C" fn leynet_network_conditions(
 }
 
 /// # Safety
+/// Live network and writable JSON output. Release with leynet_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_network_health(
+    n: *const LeyNetNetwork,
+    out: *mut *mut c_char,
+) -> Status {
+    unsafe {
+        output(out, || {
+            let net = network(n)?;
+            let report = run(async { Ok(net.health().await) })??;
+            into_c_string(serde_json::to_string(&report).map_err(|_| Status::Internal)?)
+        })
+    }
+}
+/// # Safety
 /// Live network, NUL-terminated peer ID and writable JSON output. Release with leynet_string_free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_network_connectivity(

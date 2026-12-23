@@ -3018,6 +3018,67 @@ async fn experience_rearm_after_capacity_and_platform_pauses() -> Result<()> {
     Ok(())
 }
 
+/// People see whether a member could go on without the owner, and whether it
+/// could restart, before either happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn health_explains_offline_and_restart_readiness() -> Result<()> {
+    use leynet_host::{HealthState, NoticeCode, RestartReadiness, simulation::StorageFaults};
+    let folder = tempfile::tempdir()?;
+    let faults = StorageFaults::default();
+    faults.refuse_directory(true)?;
+    let owner = ephemeral().await?;
+    let member = LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.workspace")
+        .storage(faults.wrap(leynet_host::FileStorage::open(folder.path().join("net"))?))
+        .build()
+        .await?;
+    let codes = |h: &leynet_host::Health| h.notices.iter().map(|n| n.code).collect::<Vec<_>>();
+    let health = member.health().await?;
+    assert_eq!(health.state, HealthState::NotJoined);
+    assert_eq!(codes(&health), [NoticeCode::NotJoined]);
+    let _pair = join(&owner, &member).await?;
+    let until = |net: &LeyNet, wanted: RestartReadiness| {
+        let net = net.clone();
+        async move {
+            for _ in 0..300 {
+                let health = net.health().await?;
+                if health.offline.restart == wanted {
+                    return Ok(health);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(Error::Expired)
+        }
+    };
+    let health = until(&member, RestartReadiness::Failing).await?;
+    assert_eq!(health.state, HealthState::Ready);
+    assert!(codes(&health).contains(&NoticeCode::DirectoryUnsaved));
+    assert_eq!((health.devices, health.online), (1, 1));
+    assert_eq!(health.offline.saved_seconds_ago, None);
+    faults.refuse_directory(false)?;
+    let health = until(&member, RestartReadiness::Saved).await?;
+    assert!(!codes(&health).contains(&NoticeCode::DirectoryUnsaved));
+    assert!(health.offline.saved_seconds_ago.is_some_and(|s| s < 30));
+    assert_eq!(health.offline.window_seconds, 24 * 3600);
+    // An owner needs nobody.
+    let own = owner.health().await?;
+    assert_eq!(own.offline.restart, RestartReadiness::NotApplicable);
+    owner.shutdown().await?;
+    for _ in 0..300 {
+        let health = member.health().await?;
+        if health.state == HealthState::WorkingOffline {
+            assert_eq!(health.notices[0].code, NoticeCode::WorkingOffline);
+            assert!(health.notices[0].detail.contains("after a restart"));
+            member.suspend().await?;
+            assert_eq!(member.health().await?.state, HealthState::Paused);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(Error::Expired)
+}
+
 /// The smallest profile has 8 channels. It still authorizes every device, and
 /// only those that are talking count.
 #[tokio::test(flavor = "multi_thread")]

@@ -247,6 +247,8 @@ func verifyMessages() async throws {
     precondition(store.load() != nil)
     let view = try await a.snapshot()
     precondition(view.directory == DirectoryStatus(state: .current, remainingSeconds: nil))
+    let health = try await a.health()
+    precondition(health.state == .ready && health.offline.restart == .notApplicable && !health.summary.isEmpty)
     try await verifyAdapters(a, b, first, second)
     try await verifyRecovery(a, b, first, second)
     let revoked = try a.revoked()

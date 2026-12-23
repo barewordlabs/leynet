@@ -88,6 +88,10 @@ fun main(args: Array<String>) = runBlocking {
             check(events.use { it.nextAsync() }.peer == guest && a.pendingDevices().isEmpty())
             check(store.load() != null)
             check(a.snapshotAsync().directory.state == DirectoryState.CURRENT)
+            a.health().run {
+                check(state == HealthState.READY && offline.restart == RestartReadiness.NOT_APPLICABLE)
+                check(summary.isNotEmpty())
+            }
             a.setLimits(guest, PeerLimits(254, 32768u))
             val restricted = a.peer(guest).connectivity()
             check(restricted.state == ConnectionState.PAUSED && restricted.limits.bytesPerSecond == 32768u)

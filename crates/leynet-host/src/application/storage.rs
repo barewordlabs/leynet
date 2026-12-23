@@ -45,6 +45,11 @@ pub trait Storage: Send + 'static {
     fn save_directory(&mut self, _data: &[u8]) -> Result<()> {
         Ok(())
     }
+    /// Whether the two methods above keep a copy across restarts. People see
+    /// this in [`LeyNet::health`].
+    fn keeps_directory(&self) -> bool {
+        false
+    }
 }
 
 /// Ephemeral sessions only. Drop loses all enrollment state.
@@ -273,6 +278,9 @@ impl Storage for FileStorage {
             }
             _ => Ok(None),
         }
+    }
+    fn keeps_directory(&self) -> bool {
+        true
     }
     fn save_directory(&mut self, data: &[u8]) -> Result<()> {
         self.publish(DIRECTORY, data)

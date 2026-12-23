@@ -115,6 +115,11 @@ typedef struct LeyNetTransport LeyNetTransport;
 /* Kinds 0..7 are messages, service, stream, file, datagram, sequenced,
  * latest and RPC. Limits apply to new opens and live pacing. 255/0 resets.
  * resume_safe accepts 1..300000 ms. Read each outcome before acting. */
+/* How the network is doing, for people and for code. JSON has state, summary,
+ * devices, online, relayed, offline {window_seconds, remaining_seconds,
+ * restart, saved_seconds_ago} and notices [{code, title, detail}], most
+ * important first. Decide by state and code. The words can change. */
+LeyNetStatus leynet_network_health(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_network_connectivity(const LeyNetNetwork *, const char *peer, uint8_t kind, char **out_json);
 LeyNetStatus leynet_network_peer_limits(const LeyNetNetwork *, const char *peer, uint8_t channel_kinds, uint32_t bytes_per_second);
 LeyNetStatus leynet_network_resume_safe(const LeyNetNetwork *, uint32_t timeout_ms, char **out_json);

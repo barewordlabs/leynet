@@ -5,7 +5,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use leynet_host::{DirectoryStatus, Error, PairCode};
+use leynet_host::{Error, Health, HealthState, Notice, PairCode, RestartReadiness};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::mpsc};
@@ -122,9 +122,11 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
         Job::Status { json, wait } => {
             node.settle(Duration::from_secs(wait)).await?;
             let text = if json {
-                serde_json::to_string_pretty(&node.snapshot()?)?
+                let mut value = serde_json::to_value(node.snapshot()?)?;
+                value["health"] = serde_json::to_value(node.net.health().await?)?;
+                serde_json::to_string_pretty(&value)?
             } else {
-                status(node)?
+                status(node).await?
             };
             console.emit(Event::Output(text)).await
         }
@@ -274,36 +276,29 @@ pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn status(node: &Node) -> Result<String> {
+fn notices(health: &Health) -> String {
+    let line = |n: &Notice| format!("\n{}. {}\n", n.title, n.detail);
+    health.notices.iter().map(line).collect()
+}
+
+async fn status(node: &Node) -> Result<String> {
     let snapshot = node.snapshot()?;
+    let health = node.net.health().await?;
     let role = match snapshot.owner {
-        None => {
-            return Ok(format!(
-                "This device is {}. No other devices yet. Run leynet invite.",
-                snapshot.id
-            ));
-        }
+        None => return Ok(notices(&health)),
         Some(true) => "owns",
         Some(false) => "joined",
     };
     let mut text = format!(
-        "This device is {} and {role} the network at {}.\n",
+        "{}\nThis device is {} and {role} the network at {}.\n{}",
+        health.summary,
         snapshot.id,
         snapshot
             .meeting
             .as_deref()
-            .unwrap_or("an unknown meeting point")
+            .unwrap_or("an unknown meeting point"),
+        notices(&health)
     );
-    match snapshot.directory {
-        DirectoryStatus::Current => {}
-        DirectoryStatus::Offline { remaining_seconds } => text.push_str(&format!(
-            "The owner is away. Devices stay connected for another {} h {} min.\n",
-            remaining_seconds / 3600,
-            remaining_seconds / 60 % 60
-        )),
-        DirectoryStatus::Missing => text
-            .push_str("Waiting for the owner. Other devices are unreachable until it returns.\n"),
-    }
     text.push_str(&format!(
         "\n{:<24}{:<18}{:<10}{:<8}LATENCY",
         "NAME", "ID", "STATE", "PATH"
@@ -425,10 +420,18 @@ pub async fn doctor(home: &Home) -> Result<()> {
                     devices.is_empty() || online > 0,
                     format!("{online} of {} other devices are connected.", devices.len()),
                 );
+                let health = node.net.health().await?;
                 report(
-                    snapshot.directory != DirectoryStatus::Missing,
+                    health.state != HealthState::WaitingForOwner,
                     "The list of devices is available.".into(),
                 );
+                report(
+                    health.offline.restart != RestartReadiness::Failing,
+                    "The list of devices can be saved for a restart.".into(),
+                );
+                for notice in &health.notices {
+                    println!("note  {}. {}", notice.title, notice.detail);
+                }
                 node.close().await;
             }
             Err(e) => report(false, e.to_string()),

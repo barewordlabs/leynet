@@ -61,12 +61,13 @@ pub use application::{
     Broadcast, BroadcastClient, Builder, ChannelBuilder, ChannelKind, ConnectionState,
     Connectivity, DEFAULT_RECEIPT_DEPTH, Delivery, DeploymentProfile, Diagnostics,
     DiscoveryProvider, Enrollment, FileStorage, FlowLimits, FlowSample, GroupChannel, GroupJob,
-    GroupReceipt, IdentityProvider, Inventory, LeyNet, Listener, MemoryStorage, Nearby,
-    NearbyDevice, NetworkConditions, NetworkEvent, Observation, Operation, Ordered, PairCode,
-    PayloadStore, Peer, PeerLimits, PendingApproval, Policy, Pressure, Priority, Problem,
-    Publication, Recovery, RecoveryBook, RecoveryOutcome, RecoveryResult, RecoveryWatch, Reliable,
-    ResourceBudget, ResourceKind, ResourceUse, Retry, Scheduler, Storage, TrustRequest, Trustees,
-    Unreliable, Unresolved, WorkDetails, WorkItem, WorkState, WriterStatus,
+    GroupReceipt, Health, HealthState, IdentityProvider, Inventory, LeyNet, Listener,
+    MemoryStorage, Nearby, NearbyDevice, NetworkConditions, NetworkEvent, Notice, NoticeCode,
+    Observation, OfflineReadiness, Operation, Ordered, PairCode, PayloadStore, Peer, PeerLimits,
+    PendingApproval, Policy, Pressure, Priority, Problem, Publication, Recovery, RecoveryBook,
+    RecoveryOutcome, RecoveryResult, RecoveryWatch, Reliable, ResourceBudget, ResourceKind,
+    ResourceUse, RestartReadiness, Retry, Scheduler, Storage, TrustRequest, Trustees, Unreliable,
+    Unresolved, WorkDetails, WorkItem, WorkState, WriterStatus,
 };
 pub use messages::{ChannelState, ChannelStats, MAX_MESSAGE, Message, MessageChannel, Receipt};
 pub use multipath::{

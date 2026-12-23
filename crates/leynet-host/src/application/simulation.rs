@@ -360,6 +360,7 @@ pub struct StorageFaults(Arc<Mutex<StoragePlan>>);
 struct StoragePlan {
     capacity: Option<usize>,
     fault: Option<(usize, WriteFault)>,
+    directory: bool,
 }
 impl StorageFaults {
     pub fn wrap(&self, store: impl Storage) -> impl Storage {
@@ -370,6 +371,12 @@ impl StorageFaults {
     }
     pub fn capacity(&self, limit: Option<usize>) -> Result<()> {
         self.0.lock().map_err(|_| Error::State)?.capacity = limit;
+        Ok(())
+    }
+    /// Refuse to save the owner's directory until told otherwise. Kept apart
+    /// from [`Self::interrupt`], because that save happens in the background.
+    pub fn refuse_directory(&self, refuse: bool) -> Result<()> {
+        self.0.lock().map_err(|_| Error::State)?.directory = refuse;
         Ok(())
     }
     /// Skip this many writes, then interrupt the next one exactly once.
@@ -411,6 +418,18 @@ impl<S: Storage> Storage for Injected<S> {
     }
     fn payloads(&mut self) -> Option<&mut dyn PayloadStore> {
         self.store.payloads()
+    }
+    fn keeps_directory(&self) -> bool {
+        self.store.keeps_directory()
+    }
+    fn load_directory(&mut self) -> Result<Option<Vec<u8>>> {
+        self.store.load_directory()
+    }
+    fn save_directory(&mut self, data: &[u8]) -> Result<()> {
+        if self.control.0.lock().map_err(|_| Error::State)?.directory {
+            return Err(Error::Capacity);
+        }
+        self.store.save_directory(data)
     }
     fn supports_succession(&self) -> bool {
         self.store.supports_succession()
