@@ -174,7 +174,11 @@ impl Lab {
             let step = (end - self.elapsed).min(Duration::from_millis(10));
             self.elapsed += step;
             self.wire()?.advance(step)?;
-            tokio::time::advance(step).await;
+            // A paused clock only reaches a timer once every task is idle and no
+            // blocking work is left. Jumping there instead would let virtual
+            // deadlines pass while a real disk is still writing.
+            tokio::time::advance(Duration::ZERO).await;
+            tokio::time::sleep(step).await;
             // Dequeue before entering a host. It can synchronously enqueue a reply.
             for _ in 0..4096 {
                 let Some(item) = self.wire()?.pop() else {
