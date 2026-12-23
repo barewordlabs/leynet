@@ -90,7 +90,7 @@ impl Channels {
                             && !stop.load(Ordering::Acquire)
                             && fence.valid()
                             && network.valid()
-                            && socket.try_send_to(&stun_request(nonce), addr).is_ok()
+                            && socket.send_to(&stun_request(nonce), addr).await.is_ok()
                         {
                             pending = Some((addr, nonce, now + Duration::from_secs(5)));
                         }

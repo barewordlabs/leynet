@@ -3612,9 +3612,12 @@ async fn direct_members_outlive_an_owner_that_hosts_the_meeting_point() -> Resul
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    let (x, y) = tokio::time::timeout(Duration::from_secs(20), direct)
-        .await
-        .map_err(|_| Error::Expired)??;
+    // A busy host firewall can hold the first packets of a new UDP flow.
+    let Ok(found) = tokio::time::timeout(Duration::from_secs(60), direct).await else {
+        let peers = [&owner, &left, &right].map(|n| n.snapshot().map(|s| s.peers));
+        panic!("no direct path: {peers:#?}");
+    };
+    let (x, y) = found?;
     let (tx, rx) = tokio::try_join!(x.channel("documents").open(), y.channel("documents").open())?;
     tx.send(b"before").await?;
     assert_eq!(rx.receive().await?, b"before");

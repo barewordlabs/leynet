@@ -181,7 +181,7 @@ async fn move_owner_preserves_source_until_staged_and_resumes_after_rename() -> 
     write_private(&dir.join("identity"), root.as_slice())?;
     let peer = Identity::generate()?.contact();
     let profiles = Profiles::decode(&serde_json::to_vec(&json!({
-        "selected":1, "networks":[
+        "format_version":1, "selected":1, "networks":[
             {"name":"Personal", "salt":null, "peers":[]},
             {"name":"Field", "salt":([7u8; 16]), "group":{"owner":true, "meeting":"127.0.0.1:4321"},
              "peers":[{"name":"Member", "card":peer, "access":"services"}]}

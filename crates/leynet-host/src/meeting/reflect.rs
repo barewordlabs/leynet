@@ -47,7 +47,7 @@ impl Reflector {
                 stun::binding_response(&buffer[..n], SocketAddrV4::new(ip, address.port()))
                 && quota.admit(ip, Instant::now())
             {
-                let _ = socket.try_send_to(&answer, address);
+                let _ = socket.send_to(&answer, address).await;
             }
         }
         Ok(())
@@ -85,7 +85,7 @@ mod tests {
     async fn a_peer_learns_its_own_address_until_the_fence_is_lost() -> Result<()> {
         let server = Reflector::bind(([127, 0, 0, 1], 0).into())?;
         let address = server.address()?;
-        let fence = crate::Fence::default();
+        let fence = crate::Fence::leased(crate::LeaseStart::now(), Duration::from_secs(60));
         let task = tokio::spawn(server.serve(fence.clone()));
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         client.send_to(b"not a request", address).await?;
