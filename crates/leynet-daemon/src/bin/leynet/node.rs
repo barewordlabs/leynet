@@ -11,7 +11,7 @@ use leynet_host::{
     mesh::{Access, Status},
 };
 
-use crate::home::Home;
+use crate::home::{Home, LoadedIdentity};
 use crate::serve::Call;
 use crate::transfers::Transfers;
 use crate::{Failure, Result};
@@ -26,6 +26,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<ServiceClient>>>;
 
 pub struct Node {
     pub transfers: Transfers,
+    pub grants: crate::grants::GrantStore,
     pub outgoing: tokio::sync::Semaphore,
     pub arrivals: std::sync::Mutex<HashMap<std::path::PathBuf, tokio::task::AbortHandle>>,
     /// One client per device, because a service has one calling side.
@@ -43,8 +44,17 @@ impl Node {
         Self::limit(self.net.resource_budget().channels)
     }
     pub async fn open(home: &Home) -> Result<Self> {
+        Self::open_with_identity(home, None).await
+    }
+    pub async fn open_with_identity(
+        home: &Home,
+        preloaded: Option<LoadedIdentity>,
+    ) -> Result<Self> {
         let settings = home.settings()?;
-        let identity = home.identity()?;
+        let loaded = match preloaded {
+            Some(loaded) => loaded,
+            None => home.identity()?,
+        };
         let storage = FileStorage::open(home.network()).map_err(|e| match e {
             Error::State => Failure::from(
                 "Another leynet command is using this network. Wait for it or stop it.",
@@ -52,6 +62,7 @@ impl Node {
             other => other.into(),
         })?;
         let transfers = Transfers::open(home)?;
+        let grants = crate::grants::GrantStore::open(home)?;
         let mut station = None;
         if settings.lan
             && let Some(endpoint) = &settings.meeting
@@ -63,13 +74,19 @@ impl Node {
                 ))
             })?);
         }
-        let mut builder = LeyNet::builder()
-            .identity(identity)
+        let mut builder = LeyNet::builder();
+        builder = if loaded.wrapped {
+            builder.wrapped_identity(loaded.identity)
+        } else {
+            builder.identity(loaded.identity)
+        };
+        builder = builder
             .namespace("leynet.cli")
             .storage(storage)
             .config(HostConfig {
                 stun: settings.stun,
                 relay_fallback: settings.backup_relay,
+                port_mapping: settings.port_mapping,
                 ..HostConfig::default()
             })
             .profile(DeploymentProfile::Server)
@@ -84,6 +101,7 @@ impl Node {
             )),
             services: Default::default(),
             transfers,
+            grants,
             arrivals: Default::default(),
             station,
         })

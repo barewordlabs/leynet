@@ -81,7 +81,17 @@ fn join(owner: &Device, member: &Device, name: &str) -> Result<()> {
     Ok(())
 }
 fn port() -> Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    static USED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut held = Vec::new();
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let p = listener.local_addr()?.port();
+        if USED.lock().unwrap_or_else(|e| e.into_inner()).insert(p) {
+            return Ok(p);
+        }
+        held.push(listener);
+    }
 }
 fn wait(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(30);
@@ -135,11 +145,7 @@ fn pair_send_share_and_remove() -> Result<()> {
     });
     let inbox = path("inbox");
     let _owner = owner.up(&["--inbox", &inbox.to_string_lossy(), "--share", &target])?;
-    if cfg!(unix) {
-        join(&owner, &phone, "phone")?;
-    } else {
-        owner.refused(&["status"], "Another leynet command")?;
-    }
+    join(&owner, &phone, "phone")?;
 
     // Send twice from a one-shot process. Nothing is overwritten.
     let source = path("photo.raw");
@@ -166,15 +172,13 @@ fn pair_send_share_and_remove() -> Result<()> {
     assert_eq!(std::fs::read_dir(&inbox)?.count(), 2);
 
     // Members that never paired with each other exchange files as well.
-    if cfg!(unix) {
-        let text = phone.ok(&["status", "--json"])?;
-        let value: serde_json::Value = serde_json::from_str(&text)?;
-        let id = value["id"].as_str().unwrap_or_default().to_owned();
-        let pictures = path("pictures");
-        let _phone = phone.up(&["--inbox", &pictures.to_string_lossy()])?;
-        laptop.ok(&["send", &id, &source.to_string_lossy()])?;
-        assert!(std::fs::read(pictures.join("photo.raw"))? == data);
-    }
+    let text = phone.ok(&["status", "--json"])?;
+    let value: serde_json::Value = serde_json::from_str(&text)?;
+    let id = value["id"].as_str().unwrap_or_default().to_owned();
+    let pictures = path("pictures");
+    let _phone = phone.up(&["--inbox", &pictures.to_string_lossy()])?;
+    laptop.ok(&["send", &id, &source.to_string_lossy()])?;
+    assert!(std::fs::read(pictures.join("photo.raw"))? == data);
 
     // Forward a port. Several connections run at once.
     let (local, missing) = (port()?, port()?);
@@ -212,27 +216,95 @@ fn pair_send_share_and_remove() -> Result<()> {
         "an unknown service is refused at once"
     );
 
-    if cfg!(unix) {
-        // Commands reach the running process instead of failing on its lock.
-        wait("laptop online", || {
-            Ok(owner
-                .ok(&["status"])?
-                .lines()
-                .any(|l| l.starts_with("laptop") && l.contains("online")))
-        })?;
-        laptop.refused(&["send", &owner_name, "Cargo.lock.missing"], "No such file")?;
-        laptop.refused(&["rename", &owner_name, "x"], "Only the device that owns")?;
-        owner.refused(
-            &["send", "laptop", &source.to_string_lossy()],
-            "not receiving files",
-        )?;
-        owner.ok(&["rename", "phone", "tablet"])?;
-        owner.refused(&["remove", "tablet"], "Nothing changed")?;
-        owner.ok(&["remove", "tablet", "--yes"])?;
-        assert!(!owner.ok(&["status"])?.contains("tablet"));
-        owner.ok(&["doctor"])?;
-    }
+    // Commands reach the running process instead of failing on its lock.
+    wait("laptop online", || {
+        Ok(owner
+            .ok(&["status"])?
+            .lines()
+            .any(|l| l.starts_with("laptop") && l.contains("online")))
+    })?;
+    laptop.refused(&["send", &owner_name, "Cargo.lock.missing"], "No such file")?;
+    let empty_dir = path("empty_dir");
+    std::fs::create_dir(&empty_dir)?;
+    laptop.refused(
+        &["send", &owner_name, &empty_dir.to_string_lossy()],
+        "contains no files",
+    )?;
+    laptop.refused(&["rename", &owner_name, "x"], "Only the device that owns")?;
+    owner.refused(
+        &["send", "laptop", &source.to_string_lossy()],
+        "not receiving files",
+    )?;
+    owner.ok(&["rename", "phone", "tablet"])?;
+    owner.refused(&["remove", "tablet"], "Nothing changed")?;
+    owner.ok(&["remove", "tablet", "--yes"])?;
+    assert!(!owner.ok(&["status"])?.contains("tablet"));
+    let doctor_out = owner.ok(&["doctor"])?;
+    assert!(
+        doctor_out.contains("leynet up is running")
+            && doctor_out.contains("The list of devices is available"),
+        "{doctor_out}"
+    );
     drop(member);
+    Ok(())
+}
+
+#[test]
+fn lan_defaults_qr_deep_link_and_leave() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, guest) = (Device(path("owner")), Device(path("guest")));
+
+    // Bare IP defaults to port 48774, and --lan without argument auto-detects.
+    let bare = Device(path("bare"));
+    let out = bare.ok(&["create", "--lan", "127.0.0.1"])?;
+    assert!(out.contains("127.0.0.1:48774"), "{out}");
+    let auto = Device(path("auto"));
+    let auto_res = auto.run(&["create", "--lan"])?;
+    if auto_res.status.success() {
+        let text = String::from_utf8_lossy(&auto_res.stdout);
+        assert!(text.contains(":48774"), "{text}");
+    }
+
+    // Pairing works via --qr --link and `leynet join` consuming leynet://pair/.
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    let mut invite = owner
+        .command(&["invite", "--name", "phone", "--qr", "--link", "--yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut link = String::new();
+    BufReader::new(invite.stdout.take().ok_or(Error::other("stdout"))?).read_line(&mut link)?;
+    assert!(link.trim().starts_with("leynet://pair/"), "{link}");
+    let mut join_cmd = guest.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join_cmd
+        .stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(link.as_bytes())?;
+    let invite_out = invite.wait_with_output()?;
+    let qr_err = String::from_utf8_lossy(&invite_out.stderr);
+    assert!(
+        invite_out.status.success() && join_cmd.wait()?.success(),
+        "{qr_err}"
+    );
+    assert!(
+        qr_err.chars().any(|c| matches!(c, '▀' | '▄' | '█')),
+        "{qr_err}"
+    );
+
+    // `leave` refuses while running, requires confirmation, and preserves unrelated files.
+    let keep = guest.0.join("notes.txt");
+    std::fs::write(&keep, b"keep me")?;
+    let running = guest.up(&[])?;
+    guest.refused(&["leave", "--yes"], "Stop leynet up")?;
+    drop(running);
+    guest.refused(&["leave"], "Nothing changed")?;
+    guest.ok(&["leave", "--yes"])?;
+    guest.refused(&["status"], "no network yet")?;
+    assert_eq!(std::fs::read(&keep)?, b"keep me");
     Ok(())
 }
 
@@ -410,9 +482,7 @@ fn a_running_client_shares_its_list_and_cancels_on_both_sides() -> Result<()> {
     assert!(output.status.success(), "{text}");
     assert!(!text.contains("could not be told"), "{text}");
     assert_eq!(std::fs::read_dir(&inbox)?.count(), 3, "the part is gone");
-    if cfg!(unix) {
-        assert!(owner.ok(&["transfers"])?.contains("No unfinished"));
-    }
+    assert!(owner.ok(&["transfers"])?.contains("No unfinished"));
     Ok(())
 }
 
@@ -461,5 +531,262 @@ fn resume_delivers_to_a_second_device_while_the_first_is_offline() -> Result<()>
         Ok(inbox.join("example").is_file())
     })?;
     assert_eq!(std::fs::read(inbox.join("example"))?, bytes);
+    Ok(())
+}
+
+#[test]
+fn folders_profiles_protected_keys_service_and_completions() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |n: &str| root.path().join(n);
+    let pass = "correct-horse-battery-staple";
+
+    // 1. Multi-profile isolation & encrypted key creation (--protect).
+    let base = Device(path("base"));
+    let lan_default = format!("127.0.0.1:{}", port()?);
+    let lan_work = format!("127.0.0.1:{}", port()?);
+    base.refused(&["--profile", "bad.name", "status"], "profile name")?;
+    base.refused(&["--profile", "default", "status"], "profile name")?;
+
+    base.ok(&["create", "--lan", &lan_default])?;
+    let out = base
+        .command(&[
+            "--profile",
+            "work",
+            "create",
+            "--lan",
+            &lan_work,
+            "--protect",
+        ])
+        .env("LEYNET_KEY_PASSPHRASE", pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        out.status.success(),
+        "protected create: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let work_dir = base.0.join("profiles").join("work");
+    assert!(work_dir.join("identity.enc").is_file());
+    assert!(!work_dir.join("identity.key").exists());
+    assert!(
+        base.ok(&["--profile", "work", "key", "status"])?
+            .contains("wrapped")
+    );
+
+    // Wrong passphrase fails closed; right passphrase reports wrapped protection.
+    let bad = base
+        .command(&["--profile", "work", "status", "--json", "--wait", "0"])
+        .env("LEYNET_KEY_PASSPHRASE", "wrong-passphrase")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!bad.status.success());
+    let work_status = base
+        .command(&["--profile", "work", "status", "--json", "--wait", "0"])
+        .env("LEYNET_KEY_PASSPHRASE", pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        work_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&work_status.stderr)
+    );
+    let work_json: serde_json::Value = serde_json::from_slice(&work_status.stdout)?;
+    assert_eq!(work_json["health"]["key_protection"], "wrapped");
+
+    // Migrate default plaintext key to encrypted key and preserve device ID.
+    let before_json: serde_json::Value =
+        serde_json::from_str(&base.ok(&["status", "--json", "--wait", "0"])?)?;
+    assert_eq!(before_json["health"]["key_protection"], "software");
+    let before_id = before_json["id"].as_str().unwrap_or_default().to_owned();
+    let protect_out = base
+        .command(&["key", "protect"])
+        .env("LEYNET_KEY_PASSPHRASE", pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        protect_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&protect_out.stderr)
+    );
+    assert!(base.0.join("identity.enc").is_file());
+    assert!(!base.0.join("identity.key").exists());
+    let after_out = base
+        .command(&["status", "--json", "--wait", "0"])
+        .env("LEYNET_KEY_PASSPHRASE", pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(after_out.status.success());
+    let after_json: serde_json::Value = serde_json::from_slice(&after_out.stdout)?;
+    assert_eq!(after_json["id"], before_id);
+    assert_eq!(after_json["health"]["key_protection"], "wrapped");
+
+    // Rotate encrypted key passphrase and verify old passphrase is rejected while ID is preserved.
+    let new_pass = "rotated-horse-battery-staple";
+    let rotate_out = base
+        .command(&["key", "rotate"])
+        .env("LEYNET_KEY_PASSPHRASE", pass)
+        .env("LEYNET_NEW_KEY_PASSPHRASE", new_pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        rotate_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotate_out.stderr)
+    );
+    let old_rejected = base
+        .command(&["status", "--json", "--wait", "0"])
+        .env("LEYNET_KEY_PASSPHRASE", pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!old_rejected.status.success());
+    let rotated_status = base
+        .command(&["status", "--json", "--wait", "0"])
+        .env("LEYNET_KEY_PASSPHRASE", new_pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(rotated_status.status.success());
+    let rotated_json: serde_json::Value = serde_json::from_slice(&rotated_status.stdout)?;
+    assert_eq!(rotated_json["id"], before_id);
+    assert_eq!(rotated_json["health"]["key_protection"], "wrapped");
+
+    // `leynet profiles --json` lists both default and named profiles.
+    let prof_json: serde_json::Value = serde_json::from_str(&base.ok(&["profiles", "--json"])?)?;
+    let rows = prof_json
+        .as_array()
+        .ok_or(Error::other("profiles json array"))?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["profile"], "default");
+    assert_eq!(rows[0]["key_protection"], "wrapped");
+    assert_eq!(rows[1]["profile"], "work");
+    assert_eq!(rows[1]["key_protection"], "wrapped");
+
+    // 2. Recursive folder transfer + symlink refusal.
+    let (owner, laptop) = (Device(path("f_owner")), Device(path("f_laptop")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &laptop, "laptop")?;
+    let inbox = path("f_inbox");
+    let _up = owner.up(&["--inbox", &inbox.to_string_lossy()])?;
+
+    let trip = path("trip");
+    std::fs::create_dir_all(trip.join("day1"))?;
+    std::fs::create_dir_all(trip.join("day2").join("deep"))?;
+    let notes = save(&trip.join("notes.txt"), 1024)?;
+    let img = save(&trip.join("day1").join("img.bin"), 70_000)?;
+    let deep = save(&trip.join("day2").join("deep").join("log.txt"), 4096)?;
+
+    laptop.ok(&["send", "owner", &trip.to_string_lossy()])?;
+    assert_eq!(std::fs::read(inbox.join("trip").join("notes.txt"))?, notes);
+    assert_eq!(
+        std::fs::read(inbox.join("trip").join("day1").join("img.bin"))?,
+        img
+    );
+    assert_eq!(
+        std::fs::read(inbox.join("trip").join("day2").join("deep").join("log.txt"))?,
+        deep
+    );
+
+    #[cfg(unix)]
+    {
+        let bad_folder = path("with_symlink");
+        std::fs::create_dir(&bad_folder)?;
+        std::os::unix::fs::symlink(trip.join("notes.txt"), bad_folder.join("escape.txt"))?;
+        laptop.refused(
+            &["send", "owner", &bad_folder.to_string_lossy()],
+            "Refusing symlink",
+        )?;
+    }
+
+    // 3. Service definition printing and shell completions.
+    let plist = base.ok(&[
+        "--profile",
+        "work",
+        "service",
+        "print",
+        "--target",
+        "launchd",
+        "--inbox",
+        &inbox.to_string_lossy(),
+        "--share",
+        "ssh=127.0.0.1:22",
+    ])?;
+    assert!(plist.contains("dev.leynet.client.work") && plist.contains("ssh=127.0.0.1:22"));
+    let unit = base.ok(&[
+        "--profile",
+        "work",
+        "service",
+        "print",
+        "--target",
+        "systemd",
+    ])?;
+    assert!(unit.contains("[Service]") && unit.contains("NoNewPrivileges=yes"));
+    let win = base.ok(&[
+        "--profile",
+        "work",
+        "service",
+        "print",
+        "--target",
+        "windows",
+    ])?;
+    assert!(win.contains("Register-ScheduledTask") && win.contains("LeyNet-work"));
+
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let script = base.ok(&["completions", shell])?;
+        assert!(
+            script.contains("profiles")
+                && script.contains("service")
+                && script.contains("config")
+                && script.contains("completions"),
+            "{shell}"
+        );
+    }
+
+    // 4. `leynet config show/set` and upgraded `leynet doctor --json`.
+    let cfg_before: serde_json::Value =
+        serde_json::from_str(&base.ok(&["config", "show", "--json"])?)?;
+    assert_eq!(cfg_before["port_mapping"], false);
+    assert_eq!(cfg_before["offline_hours"], 24);
+    assert_eq!(cfg_before["key_protection"], "wrapped");
+
+    base.refused(&["config", "set"], "Specify at least one setting")?;
+    base.refused(
+        &["config", "set", "--stun", "not-a-host-port"],
+        "Invalid STUN",
+    )?;
+    base.ok(&[
+        "config",
+        "set",
+        "--port-map",
+        "true",
+        "--offline-hours",
+        "48",
+        "--no-stun",
+    ])?;
+    let cfg_after: serde_json::Value =
+        serde_json::from_str(&base.ok(&["config", "show", "--json"])?)?;
+    assert_eq!(cfg_after["port_mapping"], true);
+    assert_eq!(cfg_after["offline_hours"], 48);
+    assert_eq!(cfg_after["stun"], "");
+    assert!(base.ok(&["config", "show"])?.contains("port_mapping:   on"));
+
+    let doc_out = base
+        .command(&["doctor", "--json"])
+        .env("LEYNET_KEY_PASSPHRASE", new_pass)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        doc_out.status.success(),
+        "doctor --json failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout)?;
+    assert_eq!(doc_json["ok"], true);
+    let check_names: Vec<&str> = doc_json["checks"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|c| c["name"].as_str()).collect())
+        .unwrap_or_default();
+    assert!(check_names.contains(&"identity"), "{check_names:?}");
+    assert!(check_names.contains(&"port_mapping"), "{check_names:?}");
+    assert!(check_names.contains(&"grants"), "{check_names:?}");
+
     Ok(())
 }

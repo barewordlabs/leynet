@@ -252,8 +252,24 @@ pub async fn run<S>(peer: Peer, stream: u32, socket: S) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Send,
 {
-    let state = Shared::new(State::default());
     let (reader, writer) = tokio::io::split(socket);
+    run_io(peer, NAME, stream, reader, writer).await
+}
+
+/// Join arbitrary async reader and writer halves to the peer's half of one
+/// offset-resumable stream under `channel_name`.
+pub async fn run_io<R, W>(
+    peer: Peer,
+    channel_name: &str,
+    stream: u32,
+    reader: R,
+    writer: W,
+) -> Result<(), Error>
+where
+    R: AsyncRead + Send,
+    W: AsyncWrite + Send,
+{
+    let state = Shared::new(State::default());
     tokio::pin!(reader, writer);
     let local = async {
         if tokio::try_join!(read(&state, reader), write(&state, writer)).is_err() {
@@ -269,7 +285,7 @@ where
                 s.resume = true;
                 s.reply = false;
             });
-            let result = match peer.open_stream(NAME, stream).await {
+            let result = match peer.open_stream(channel_name, stream).await {
                 Ok(channel) => {
                     let result = carry(&state, &channel).await;
                     channel.close().await;

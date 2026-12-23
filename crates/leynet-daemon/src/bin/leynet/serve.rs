@@ -9,19 +9,16 @@ use std::time::Duration;
 
 use leynet_host::{Error, Peer, ServiceClient, identity::Id};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
-};
+use tokio::net::{UnixListener, UnixStream};
 
 use crate::home::Home;
-use crate::jobs::{Console, file_channel};
-#[cfg(unix)]
-use crate::jobs::{Event, Job, answer, perform, show};
+use crate::jobs::{Console, Event, Job, answer, file_channel, perform, show};
 use crate::node::{Node, control};
 use crate::{Failure, Result, transfers, tunnel};
+use zeroize::Zeroizing;
 
 const REQUEST: usize = 4096;
 
@@ -29,6 +26,14 @@ const REQUEST: usize = 4096;
 pub struct Share {
     name: String,
     target: String,
+}
+impl Share {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn target(&self) -> &str {
+        &self.target
+    }
 }
 impl FromStr for Share {
     type Err = String;
@@ -53,6 +58,17 @@ pub struct Forward {
     listen: SocketAddr,
     peer: String,
     name: String,
+}
+impl Forward {
+    pub fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 impl FromStr for Forward {
     type Err = String;
@@ -88,6 +104,10 @@ pub struct Up {
     pub max_pending: u64,
     pub shares: Vec<Share>,
     pub forwards: Vec<Forward>,
+    pub syncs: Vec<crate::sync::SyncSpec>,
+    pub share_proxy: bool,
+    pub socks: Vec<crate::socks::SocksForward>,
+    pub http: Option<crate::discovery::HttpBind>,
     pub allow: Vec<String>,
 }
 
@@ -99,6 +119,8 @@ pub enum Call {
         name: String,
         size: u64,
         token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     /// The sender cancelled an offer. Free what it reserved.
     Withdraw {
@@ -134,32 +156,36 @@ impl Call {
     }
 }
 
-/// Keep a received name inside the inbox and honest on screen.
-fn file_name(name: &str) -> Option<&str> {
-    let stem = name.split('.').next().unwrap_or_default().trim_end();
-    let device = ["CON", "PRN", "AUX", "NUL"]
-        .iter()
-        .any(|d| stem.eq_ignore_ascii_case(d))
-        || stem.len() == 4
-            && stem.is_char_boundary(3)
-            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
-            && stem.ends_with(|c: char| c.is_ascii_digit());
-    let hidden = |c: char| {
-        c.is_control()
-            || "/\\:*?\"<>|".contains(c)
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// Create and verify a relative destination directory strictly inside `inbox`.
+fn safe_dest_dir(inbox: &std::path::Path, folder: Option<&str>) -> Result<PathBuf> {
+    let Some(rel) = folder else {
+        return Ok(inbox.to_path_buf());
     };
-    (!name.is_empty()
-        && name.len() <= 200
-        && !device
-        && !name.starts_with('.')
-        && !name.ends_with(['.', ' '])
-        && !name.contains(hidden))
-    .then_some(name)
+    let segments = transfers::folder_segments(rel).ok_or("That folder name is not accepted.")?;
+    let mut cur = inbox.to_path_buf();
+    for seg in segments {
+        cur.push(seg);
+        match cur.symlink_metadata() {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err("A file or symlink blocks that destination folder.".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let canon = cur.canonicalize()?;
+    if canon != cur || !canon.starts_with(inbox) {
+        return Err("The destination folder escaped the inbox.".into());
+    }
+    Ok(canon)
 }
 
 struct Server {
-    node: Node,
+    node: Arc<Node>,
     up: Up,
     allowed: BTreeSet<Id>,
 }
@@ -176,12 +202,18 @@ impl Server {
             return Err(Error::Packet.into());
         }
         match serde_json::from_slice(body)? {
-            Call::Offer { name, size, token } => {
+            Call::Offer {
+                name,
+                size,
+                token,
+                folder,
+            } => {
                 let inbox = self
                     .up
                     .inbox
                     .as_deref()
                     .ok_or("That device is not receiving files.")?;
+                self.node.grants.check(peer.id(), "files")?;
                 if inbox.canonicalize()? != inbox {
                     return Err("The inbox moved. Restart leynet up.".into());
                 }
@@ -191,10 +223,11 @@ impl Server {
                 if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(Error::Packet.into());
                 }
-                let name = file_name(&name).ok_or("That file name is not accepted.")?;
+                let name = transfers::file_name(&name).ok_or("That file name is not accepted.")?;
+                let dest_dir = safe_dest_dir(inbox, folder.as_deref())?;
                 let mut arrivals = self.node.arrivals.lock().map_err(|_| Error::State)?;
                 let path = self.node.transfers.target(
-                    inbox,
+                    &dest_dir,
                     peer.id(),
                     &token,
                     name,
@@ -259,6 +292,7 @@ impl Server {
                 Err("The part of that file could not be removed.".into())
             }
             Call::Open { name } => {
+                self.node.grants.check(peer.id(), &name)?;
                 let share = self
                     .up
                     .shares
@@ -408,7 +442,7 @@ impl Server {
                     let result =
                         transfers::deliver(&server.node, &entry, &mut Console::Quiet).await;
                     if matches!(result, Ok(true)) {
-                        eprintln!("Sent {} to {}.", entry.name(), entry.device)
+                        eprintln!("Sent {} to {}.", entry.display_name(), entry.device)
                     }
                     (entry, result.map(drop))
                 });
@@ -455,6 +489,11 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     if !up.shares.iter().all(|s| names.insert(s.name.as_str())) {
         return Err("Each shared service needs its own name.".into());
     }
+    let mut sync_names = BTreeSet::new();
+    if !up.syncs.iter().all(|s| sync_names.insert(s.name())) {
+        return Err("Each synced folder needs its own name.".into());
+    }
+    crate::sync::prepare(&mut up.syncs)?;
     let mut listeners = Vec::new();
     for forward in &up.forwards {
         let listener = TcpListener::bind(forward.listen).await.map_err(|e| {
@@ -467,7 +506,37 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         }
         listeners.push((listener, forward.clone()));
     }
-    let node = Node::open(home).await?;
+    let mut socks_listeners = Vec::new();
+    for forward in &up.socks {
+        let listener = TcpListener::bind(forward.listen()).await.map_err(|e| {
+            Failure::Message(format!("Could not listen on {}: {e}", forward.listen()))
+        })?;
+        let address = listener.local_addr()?;
+        eprintln!("{address} proxies SOCKS5 through {}.", forward.peer());
+        if !address.ip().is_loopback() {
+            eprintln!("Anyone who can reach {address} can use that proxy.");
+        }
+        socks_listeners.push((listener, forward.clone()));
+    }
+    let http_listener = match &up.http {
+        Some(bind) => {
+            let listener = TcpListener::bind(bind.addr()).await.map_err(|e| {
+                Failure::Message(format!("Could not listen on {}: {e}", bind.addr()))
+            })?;
+            let address = listener.local_addr()?;
+            eprintln!(
+                "{address} routes http://<service>.<device>.localhost:{}/.",
+                address.port()
+            );
+            if !address.ip().is_loopback() {
+                eprintln!("Anyone who can reach {address} can reach shared HTTP services.");
+            }
+            Some(listener)
+        }
+        None => None,
+    };
+    let node = Arc::new(Node::open(home).await?);
+    let _ = node.grants.sweep_expired(&node.net).await;
     let mut allowed = BTreeSet::new();
     for name in &up.allow {
         // A member needs the owner's list before it knows any names.
@@ -484,14 +553,53 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     if let Err(e) = node.transfers.tidy() {
         eprintln!("Old unfinished files are still there: {e}");
     }
-    let server = Arc::new(Server { node, up, allowed });
+    let syncs = up.syncs.clone();
+    let share_proxy = up.share_proxy;
+    let advertised = crate::discovery::AdvertisedServices {
+        shares: up.shares.iter().map(|s| s.name.clone()).collect(),
+        inbox: up.inbox.is_some(),
+        proxy: share_proxy,
+        syncs: syncs.iter().map(|s| s.name().to_owned()).collect(),
+    };
+    let server = Arc::new(Server {
+        node,
+        up,
+        allowed: allowed.clone(),
+    });
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(server.clone().follow());
     tasks.spawn(server.clone().exposed());
     tasks.spawn(server.clone().attend());
     tasks.spawn(server.clone().resume());
+    tasks.spawn(crate::grants::enforce(server.node.clone()));
+    tasks.spawn(crate::grants::distribute(server.node.clone()));
+    tasks.spawn(crate::discovery::serve(
+        server.node.clone(),
+        advertised,
+        allowed.clone(),
+    ));
+    if let Some(listener) = http_listener {
+        tasks.spawn(crate::discovery::http_proxy(server.node.clone(), listener));
+    }
     for (listener, forward) in listeners {
         tasks.spawn(server.clone().forward(listener, forward));
+    }
+    if !syncs.is_empty() {
+        tasks.spawn(crate::sync::run(
+            server.node.clone(),
+            syncs,
+            allowed.clone(),
+        ));
+    }
+    if share_proxy {
+        tasks.spawn(crate::socks::serve(server.node.clone(), allowed));
+    }
+    for (listener, forward) in socks_listeners {
+        tasks.spawn(crate::socks::forward(
+            server.node.clone(),
+            listener,
+            forward,
+        ));
     }
     #[cfg(unix)]
     {
@@ -502,6 +610,14 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
             .map_err(|e| Failure::Message(format!("Could not create {}: {e}", path.display())))?;
         tasks.spawn(server.clone().listen(listener));
     }
+    #[cfg(not(unix))]
+    let _control_guard = {
+        let control = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let token = generate_token()?;
+        let guard = publish_control(home, control.local_addr()?, &token)?;
+        tasks.spawn(server.clone().listen_tcp(control, token));
+        guard
+    };
     eprintln!(
         "Connected as {}. Press Ctrl-C to stop.",
         server.node.snapshot()?.id
@@ -512,6 +628,8 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     };
     #[cfg(unix)]
     let _ = std::fs::remove_file(home.socket());
+    #[cfg(not(unix))]
+    drop(_control_guard);
     // Tell other devices at once instead of leaving them to a timeout.
     let _ = server.node.net.shutdown().await;
     result
@@ -530,23 +648,165 @@ async fn stopped() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-#[cfg(unix)]
+#[cfg(any(not(unix), test))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlEndpoint {
+    addr: SocketAddr,
+    token: String,
+}
+
+#[cfg(any(not(unix), test))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedJob {
+    token: String,
+    job: Job,
+}
+
+#[cfg(any(not(unix), test))]
+fn generate_token() -> Result<Arc<Zeroizing<String>>> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    getrandom::fill(raw.as_mut_slice()).map_err(|_| Error::Entropy)?;
+    Ok(Arc::new(Zeroizing::new(hex::encode(raw.as_slice()))))
+}
+
+#[cfg(any(not(unix), test))]
+fn token_matches(got: &str, expected: &str) -> bool {
+    got.len() == expected.len()
+        && got
+            .as_bytes()
+            .iter()
+            .zip(expected.as_bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+#[cfg(not(unix))]
+struct ControlGuard {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(all(not(unix), not(windows)))]
+impl Drop for ControlGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(not(unix))]
+fn publish_control(home: &Home, addr: SocketAddr, token: &str) -> Result<ControlGuard> {
+    let endpoint = ControlEndpoint {
+        addr,
+        token: token.to_owned(),
+    };
+    let data = Zeroizing::new(serde_json::to_vec(&endpoint)?);
+    let path = home.control();
+    let _ = std::fs::remove_file(&path);
+    #[cfg(windows)]
+    {
+        let file = crate::windows::publish(&path, &data)?;
+        Ok(ControlGuard { _file: file })
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::write(&path, &data)?;
+        Ok(ControlGuard { path })
+    }
+}
+
+#[cfg(not(unix))]
+fn read_control(home: &Home) -> Result<Option<ControlEndpoint>> {
+    let path = home.control();
+    #[cfg(windows)]
+    let raw = match crate::windows::read(&path) {
+        Ok(raw) => raw,
+        Err(Failure::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(not(windows))]
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => Zeroizing::new(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let endpoint: ControlEndpoint = serde_json::from_slice(&raw)?;
+    if !endpoint.addr.ip().is_loopback()
+        || endpoint.token.len() != 64
+        || !endpoint.token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Invalid local control file.".into());
+    }
+    Ok(Some(endpoint))
+}
+
 impl Server {
+    #[cfg(unix)]
     /// Run commands from this user. The folder keeps everyone else out.
     async fn listen(self: Arc<Self>, listener: UnixListener) -> Result<()> {
         loop {
             let (stream, _) = listener.accept().await?;
             let server = self.clone();
-            tokio::spawn(async move { server.command(stream).await });
+            tokio::spawn(async move {
+                let (read, write) = stream.into_split();
+                let _ = server.handle_stream(read, write, None).await;
+            });
         }
     }
-    async fn command(self: Arc<Self>, stream: UnixStream) -> Result<()> {
-        let (read, write) = stream.into_split();
+
+    #[cfg(not(unix))]
+    async fn listen_tcp(
+        self: Arc<Self>,
+        listener: TcpListener,
+        token: Arc<Zeroizing<String>>,
+    ) -> Result<()> {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let server = self.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                let (read, write) = stream.into_split();
+                let _ = server.handle_stream(read, write, Some(token)).await;
+            });
+        }
+    }
+
+    async fn handle_stream<R, W>(
+        self: Arc<Self>,
+        read: R,
+        write: W,
+        expected_token: Option<Arc<Zeroizing<String>>>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
         let mut lines = BufReader::new(read.take(1 << 20)).lines();
-        let job: Job = serde_json::from_str(&lines.next_line().await?.ok_or(Error::Packet)?)?;
+        let first = lines.next_line().await?.ok_or(Error::Packet)?;
+        let job: Job = match expected_token {
+            None => serde_json::from_str(&first)?,
+            Some(expected) => {
+                #[cfg(any(not(unix), test))]
+                {
+                    let envelope: AuthenticatedJob = serde_json::from_str(&first)?;
+                    if !token_matches(&envelope.token, expected.as_str()) {
+                        return Err(Error::Denied.into());
+                    }
+                    envelope.job
+                }
+                #[cfg(all(unix, not(test)))]
+                {
+                    let _ = expected;
+                    return Err(Error::Denied.into());
+                }
+            }
+        };
         let inviting = matches!(job, Job::Invite { .. });
         let (tx, answers) = tokio::sync::mpsc::channel(1);
-        let mut console = Console::Remote(write, answers);
+        let mut console = Console::Remote(Box::pin(write), answers);
         let gone = async {
             while let Ok(Some(line)) = lines.next_line().await {
                 let _ = tx.send(line == "yes").await;
@@ -569,35 +829,108 @@ impl Server {
     }
 }
 
-/// Hand a command to a running `leynet up`. False when none is running.
-#[cfg(unix)]
-pub async fn delegate(home: &Home, job: &Job) -> Result<bool> {
-    if !home.exists() {
-        return Ok(false);
-    }
-    home.check()?;
-    let Ok(stream) = UnixStream::connect(home.socket()).await else {
-        return Ok(false);
-    };
-    let (read, mut write) = stream.into_split();
-    let mut line = serde_json::to_vec(job)?;
-    line.push(b'\n');
-    write.write_all(&line).await?;
+async fn send_request<R, W>(
+    read: R,
+    mut write: W,
+    request_line: &[u8],
+    interactive: bool,
+) -> Result<Option<String>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    write.write_all(request_line).await?;
     let mut lines = BufReader::new(read).lines();
+    let mut captured = None;
     while let Some(line) = lines.next_line().await? {
         match serde_json::from_str(&line)? {
-            Event::Done => return Ok(true),
+            Event::Done => return Ok(captured),
             Event::Failed(reason) => return Err(Failure::Message(reason)),
+            Event::Output(text) if !interactive => {
+                captured = Some(text);
+            }
             event => {
-                show(&event);
-                if matches!(event, Event::Confirm(_)) {
-                    let text: &[u8] = if answer().await { b"yes\n" } else { b"no\n" };
-                    write.write_all(text).await?;
+                if interactive {
+                    show(&event);
+                    if matches!(event, Event::Confirm(_)) {
+                        let text: &[u8] = if answer().await { b"yes\n" } else { b"no\n" };
+                        write.write_all(text).await?;
+                    }
                 }
             }
         }
     }
     Err("leynet up stopped before it finished.".into())
+}
+
+/// Whether `leynet up` is currently answering local commands for this home.
+pub async fn is_running(home: &Home) -> bool {
+    if !home.exists() || home.check().is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        UnixStream::connect(home.socket()).await.is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(Some(endpoint)) = read_control(home) else {
+            return false;
+        };
+        TcpStream::connect(endpoint.addr).await.is_ok()
+    }
+}
+
+/// Ask a running `leynet up` for its current JSON status snapshot.
+pub async fn status_json(home: &Home) -> Result<Option<serde_json::Value>> {
+    let job = Job::Status {
+        json: true,
+        wait: 0,
+    };
+    let Some(text) = dispatch(home, &job, false).await? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_str(&text)?))
+}
+
+/// Hand a command to a running `leynet up`. False when none is running.
+pub async fn delegate(home: &Home, job: &Job) -> Result<bool> {
+    Ok(dispatch(home, job, true).await?.is_some())
+}
+
+async fn dispatch(home: &Home, job: &Job, interactive: bool) -> Result<Option<String>> {
+    if !home.exists() {
+        return Ok(None);
+    }
+    home.check()?;
+    #[cfg(unix)]
+    {
+        let Ok(stream) = UnixStream::connect(home.socket()).await else {
+            return Ok(None);
+        };
+        let (read, write) = stream.into_split();
+        let mut line = serde_json::to_vec(job)?;
+        line.push(b'\n');
+        let captured = send_request(read, write, &line, interactive).await?;
+        Ok(Some(captured.unwrap_or_default()))
+    }
+    #[cfg(not(unix))]
+    {
+        let Some(endpoint) = read_control(home)? else {
+            return Ok(None);
+        };
+        let Ok(stream) = TcpStream::connect(endpoint.addr).await else {
+            return Ok(None);
+        };
+        let (read, write) = stream.into_split();
+        let mut line = Zeroizing::new(serde_json::to_vec(&serde_json::json!({
+            "token": endpoint.token,
+            "job": job,
+        }))?);
+        line.push(b'\n');
+        let captured = send_request(read, write, &line, interactive).await?;
+        Ok(Some(captured.unwrap_or_default()))
+    }
 }
 
 #[cfg(test)]
@@ -613,7 +946,7 @@ mod tests {
             "com10.txt",
             "console.log",
         ] {
-            assert_eq!(file_name(name), Some(name));
+            assert_eq!(transfers::file_name(name), Some(name));
         }
         for name in [
             "",
@@ -633,9 +966,27 @@ mod tests {
             "end ",
             "txt\u{202e}exe.pdf",
         ] {
-            assert_eq!(file_name(name), None, "{name:?}");
+            assert_eq!(transfers::file_name(name), None, "{name:?}");
         }
-        assert_eq!(file_name(&"x".repeat(201)), None);
+        assert_eq!(transfers::file_name(&"x".repeat(201)), None);
+
+        assert_eq!(
+            transfers::folder_segments("photos/day1"),
+            Some(vec!["photos", "day1"])
+        );
+        for bad in [
+            "",
+            "/abs",
+            "a/",
+            "a//b",
+            "../escape",
+            "a/../b",
+            "a/.git",
+            "a\\b",
+            "a/b/c/d/e/f/g/h/i",
+        ] {
+            assert_eq!(transfers::folder_segments(bad), None, "{bad:?}");
+        }
     }
     #[test]
     fn options_are_checked_before_anything_starts() {
@@ -650,5 +1001,34 @@ mod tests {
         for bad in ["2222", "x=a/b", "1=/b", "1=a/", "1=a", "99999=a/b"] {
             assert!(bad.parse::<Forward>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn token_comparison_and_envelope_roundtrip() {
+        let token = generate_token().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token_matches(&token, &token));
+        let mut wrong = (**token).clone();
+        wrong.replace_range(0..1, if wrong.starts_with('0') { "1" } else { "0" });
+        assert!(!token_matches(&wrong, &token));
+        assert!(!token_matches(&token[..63], &token));
+
+        let endpoint = ControlEndpoint {
+            addr: ([127, 0, 0, 1], 48774).into(),
+            token: (**token).clone(),
+        };
+        let ep_bytes = serde_json::to_vec(&endpoint).unwrap();
+        let ep_back: ControlEndpoint = serde_json::from_slice(&ep_bytes).unwrap();
+        assert_eq!(ep_back.addr, endpoint.addr);
+        assert!(token_matches(&ep_back.token, &token));
+
+        let payload = serde_json::to_vec(&AuthenticatedJob {
+            token: (**token).clone(),
+            job: Job::Transfers,
+        })
+        .unwrap();
+        let parsed: AuthenticatedJob = serde_json::from_slice(&payload).unwrap();
+        assert!(token_matches(&parsed.token, &token));
+        assert!(matches!(parsed.job, Job::Transfers));
     }
 }

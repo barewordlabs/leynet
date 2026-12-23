@@ -5,13 +5,39 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use leynet_host::{HostConfig, identity::Identity, rendezvous::validate_endpoint};
+use leynet_host::{
+    HostConfig, LocalIpProvider, RouteTableIpProvider, config::PortPlan, identity::Identity,
+    rendezvous::validate_endpoint,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::keyfile;
 use crate::{Failure, Result};
 
 const VERSION: u32 = 1;
+
+pub struct LoadedIdentity {
+    pub identity: Identity,
+    pub wrapped: bool,
+}
+
+pub fn validate_profile(name: &str) -> Result<()> {
+    let valid = (1..=32).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !name.eq_ignore_ascii_case("default")
+        && !name.eq_ignore_ascii_case("profiles");
+    if !valid {
+        return Err(
+            "Use 1 to 32 ASCII letters, digits, - or _ for a profile name (not 'default' or 'profiles')."
+                .into(),
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +52,9 @@ pub struct Settings {
     /// A second meeting point for devices that are already in the network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_relay: Option<String>,
+    /// Probe the LAN gateway via PCP, NAT-PMP, or UPnP-IGD for a direct UDP port mapping.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub port_mapping: bool,
     pub offline_hours: u64,
 }
 impl Settings {
@@ -41,57 +70,174 @@ impl Settings {
     }
 }
 
-pub struct Home(PathBuf);
+pub struct Home {
+    path: PathBuf,
+    profile: Option<String>,
+    explicit_home: bool,
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let existed = dir.exists();
+    let mut options = fs::DirBuilder::new();
+    options.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut options, 0o700);
+    options.create(dir)?;
+    #[cfg(windows)]
+    if !existed {
+        crate::windows::restrict(dir)?;
+    }
+    let _ = existed;
+    Ok(())
+}
 
 impl Home {
-    pub fn locate(path: Option<PathBuf>) -> Result<Self> {
+    pub fn base_dir(path: Option<PathBuf>) -> Result<PathBuf> {
         if let Some(path) = path {
-            return Ok(Self(std::path::absolute(path)?));
+            return Ok(std::path::absolute(path)?);
         }
         #[cfg(windows)]
         let base = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("leynet"));
         #[cfg(not(windows))]
         let base = std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".leynet"));
-        base.map(Self)
-            .ok_or_else(|| "Choose a folder with --home.".into())
+        base.ok_or_else(|| "Choose a folder with --home.".into())
+    }
+    #[cfg(test)]
+    pub fn locate(path: Option<PathBuf>) -> Result<Self> {
+        Self::locate_profile(path, None)
+    }
+    pub fn locate_profile(home: Option<PathBuf>, profile: Option<String>) -> Result<Self> {
+        let explicit_home = home.is_some();
+        let base = Self::base_dir(home)?;
+        match profile {
+            None => Ok(Self {
+                path: base,
+                profile: None,
+                explicit_home,
+            }),
+            Some(name) => {
+                validate_profile(&name)?;
+                Ok(Self {
+                    path: base.join("profiles").join(&name),
+                    profile: Some(name),
+                    explicit_home,
+                })
+            }
+        }
+    }
+    pub fn list_profiles(base: &Path) -> Result<Vec<(String, Self)>> {
+        let mut found = Vec::new();
+        let default = Self {
+            path: base.to_path_buf(),
+            profile: None,
+            explicit_home: false,
+        };
+        if default.exists() {
+            found.push(("default".into(), default));
+        }
+        let dir = base.join("profiles");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(found),
+            Err(e) => return Err(e.into()),
+        };
+        let mut named = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if validate_profile(&name).is_err() {
+                continue;
+            }
+            let home = Self {
+                path: entry.path(),
+                profile: Some(name.clone()),
+                explicit_home: false,
+            };
+            if home.exists() {
+                named.push((name, home));
+            }
+        }
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        found.extend(named);
+        Ok(found)
     }
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+    pub fn has_explicit_home(&self) -> bool {
+        self.explicit_home
     }
     pub fn network(&self) -> PathBuf {
-        self.0.join("network")
+        self.path.join("network")
     }
     #[cfg(unix)]
     pub fn socket(&self) -> PathBuf {
-        self.0.join("control.sock")
+        self.path.join("control.sock")
+    }
+    #[cfg(not(unix))]
+    pub fn control(&self) -> PathBuf {
+        self.path.join("control.json")
     }
     pub fn exists(&self) -> bool {
-        self.0.join("settings.json").exists()
+        self.path.join("settings.json").exists()
+    }
+    pub fn is_protected(&self) -> bool {
+        self.path.join("identity.enc").exists()
+    }
+    pub fn key_state(&self) -> Result<&'static str> {
+        let enc = self.path.join("identity.enc");
+        let raw = self.path.join("identity.key");
+        match (enc.exists(), raw.exists()) {
+            (true, true) => Err(Failure::Message(format!(
+                "Both identity.key and identity.enc exist in {}. Remove the unused file.",
+                self.path.display()
+            ))),
+            (true, false) => {
+                let blob = self.read_encrypted_blob()?;
+                keyfile::validate_header(&blob)?;
+                Ok("wrapped")
+            }
+            (false, true) => Ok("software"),
+            (false, false) => Err("The device key is missing.".into()),
+        }
     }
 
     fn prepare(&self) -> Result<()> {
-        let mut options = fs::DirBuilder::new();
-        options.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut options, 0o700);
-        options.create(&self.0)?;
+        if self.profile.is_some()
+            && let Some(profiles_dir) = self.path.parent()
+        {
+            if let Some(base) = profiles_dir.parent() {
+                create_private_dir(base)?;
+            }
+            create_private_dir(profiles_dir)?;
+        }
+        create_private_dir(&self.path)?;
         self.check()
     }
     /// Others on this computer must not be able to read the key.
     pub fn check(&self) -> Result<()> {
-        let meta = self.0.symlink_metadata()?;
+        let meta = self.path.symlink_metadata()?;
         if !meta.is_dir() {
             return Err(Failure::Message(format!(
                 "{} is not a folder.",
-                self.0.display()
+                self.path.display()
             )));
         }
         #[cfg(unix)]
         if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
             return Err(Failure::Message(format!(
                 "Other users can open {0}. Run: chmod 700 {0}",
-                self.0.display()
+                self.path.display()
             )));
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::windows::directory(&self.path)?;
         }
         Ok(())
     }
@@ -100,13 +246,13 @@ impl Home {
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(self.0.join(name))?;
+        let mut file = options.open(self.path.join(name))?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())
     }
 
-    fn initialize(&self, settings: &Settings) -> Result<()> {
+    fn initialize(&self, settings: &Settings, protect: bool) -> Result<Option<LoadedIdentity>> {
         let config = HostConfig {
             stun: settings.stun.clone(),
             ..HostConfig::default()
@@ -117,29 +263,89 @@ impl Home {
         if let Some(primary) = &settings.meeting {
             settings.check_relays(primary)?;
         }
-        self.prepare()?;
         if self.exists() {
             return Err(Failure::Message(format!(
-                "This device already has a network in {}. Choose another folder with --home.",
-                self.0.display()
+                "This device already has a network in {}. Choose another folder with --home or --profile.",
+                self.path.display()
             )));
         }
-        // An earlier attempt may have stopped after writing the key.
-        if self.key()?.is_none() {
-            let key = Identity::generate()?.storage_key();
-            self.write("identity.key", key.as_slice())?;
+        let mut loaded = None;
+        let enc_exists = self.path.join("identity.enc").exists();
+        let raw_exists = self.path.join("identity.key").exists();
+        if protect && raw_exists {
+            return Err(Failure::Message(format!(
+                "An unencrypted identity.key already exists in {}. Run leynet key protect or remove it first.",
+                self.path.display()
+            )));
         }
-        self.write("settings.json", &serde_json::to_vec_pretty(settings)?)
+        let passphrase = if protect && !enc_exists {
+            Some(keyfile::read_passphrase(true)?)
+        } else {
+            None
+        };
+        self.prepare()?;
+        // An earlier attempt may have stopped after writing the key.
+        if !enc_exists && !raw_exists {
+            let identity = Identity::generate()?;
+            let secret = identity.storage_key();
+            if let Some(pass) = passphrase {
+                let sealed = keyfile::seal(&secret, &pass)?;
+                self.write("identity.enc", &sealed)?;
+                loaded = Some(LoadedIdentity {
+                    identity,
+                    wrapped: true,
+                });
+            } else {
+                self.write("identity.key", secret.as_slice())?;
+                loaded = Some(LoadedIdentity {
+                    identity,
+                    wrapped: false,
+                });
+            }
+        }
+        self.write("settings.json", &serde_json::to_vec_pretty(settings)?)?;
+        Ok(loaded)
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         meeting: Option<String>,
-        lan: Option<SocketAddr>,
+        lan: Option<String>,
         stun: Option<String>,
         backup_relay: Option<String>,
+        port_mapping: bool,
         offline_hours: u64,
-    ) -> Result<()> {
-        if let Some(addr) = lan {
+        protect: bool,
+    ) -> Result<String> {
+        let resolved_lan = match lan.as_deref() {
+            None => None,
+            Some("auto") => {
+                let ip = RouteTableIpProvider.local_ipv4().ok_or_else(|| {
+                    Failure::from(
+                        "Could not detect a private IPv4 address. Pass --lan IP:PORT explicitly.",
+                    )
+                })?;
+                Some(SocketAddr::new(
+                    IpAddr::V4(ip),
+                    PortPlan::default().switch_ws,
+                ))
+            }
+            Some(spec) => {
+                let addr = spec
+                    .parse::<SocketAddr>()
+                    .or_else(|_| {
+                        spec.parse::<IpAddr>()
+                            .map(|ip| SocketAddr::new(ip, PortPlan::default().switch_ws))
+                    })
+                    .map_err(|_| {
+                        Failure::from(
+                            "Use this device's private address and optional port, such as 192.168.1.20:48774.",
+                        )
+                    })?;
+                Some(addr)
+            }
+        };
+        if let Some(addr) = resolved_lan {
             let local = match addr.ip() {
                 IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
                 IpAddr::V6(ip) => ip.is_loopback(),
@@ -151,41 +357,88 @@ impl Home {
                 );
             }
         }
-        let endpoint = lan.map(|a| a.to_string()).or(meeting);
+        let endpoint = resolved_lan.map(|a| a.to_string()).or(meeting);
         if let Some(endpoint) = &endpoint {
             validate_endpoint(endpoint).map_err(|_| {
                 Failure::from("Use a host name for the meeting point, such as meet.example.com.")
             })?;
         }
-        self.initialize(&Settings {
-            format_version: VERSION,
-            meeting: endpoint,
-            lan: lan.is_some(),
-            stun,
-            backup_relay,
-            offline_hours,
-        })
+        self.initialize(
+            &Settings {
+                format_version: VERSION,
+                meeting: endpoint.clone(),
+                lan: resolved_lan.is_some(),
+                stun,
+                backup_relay,
+                port_mapping,
+                offline_hours,
+            },
+            protect,
+        )?;
+        Ok(endpoint.unwrap_or_default())
     }
-    pub fn create_member(&self, stun: Option<String>, backup_relay: Option<String>) -> Result<()> {
-        self.initialize(&Settings {
-            format_version: VERSION,
-            meeting: None,
-            lan: false,
-            stun,
-            backup_relay,
-            offline_hours: 24,
-        })
+    /// Remove only LeyNet's own files from this home folder, leaving any
+    /// unrelated files intact. Call only when no `leynet` process holds the lock.
+    pub fn remove_network(&self) -> Result<()> {
+        self.check()?;
+        let net = self.network();
+        if net.exists() {
+            fs::remove_dir_all(&net)?;
+        }
+        for name in [
+            "settings.json",
+            "settings.next",
+            "transfers.json",
+            "transfers.next",
+            "grants.json",
+            "grants.next",
+            "owner-grants.json",
+            "owner-grants.next",
+            "identity.key",
+            "identity.enc",
+            "identity.next",
+            "control.sock",
+            "control.json",
+        ] {
+            let path = self.path.join(name);
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+    pub fn create_member(
+        &self,
+        stun: Option<String>,
+        backup_relay: Option<String>,
+        port_mapping: bool,
+        protect: bool,
+    ) -> Result<Option<LoadedIdentity>> {
+        self.initialize(
+            &Settings {
+                format_version: VERSION,
+                meeting: None,
+                lan: false,
+                stun,
+                backup_relay,
+                port_mapping,
+                offline_hours: 24,
+            },
+            protect,
+        )
     }
 
     pub fn save(&self, settings: &Settings) -> Result<()> {
         replace(
-            &self.0.join("settings.json"),
+            &self.path.join("settings.json"),
             &serde_json::to_vec_pretty(settings)?,
         )
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let data = match fs::read(self.0.join("settings.json")) {
+        let data = match fs::read(self.path.join("settings.json")) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Err(
                     "This device has no network yet. Run leynet create or leynet join.".into(),
@@ -199,8 +452,8 @@ impl Home {
         }
         Ok(settings)
     }
-    fn key(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
-        let file = match fs::File::open(self.0.join("identity.key")) {
+    fn raw_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        let file = match fs::File::open(self.path.join("identity.key")) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
@@ -210,12 +463,86 @@ impl Home {
             .map_err(|_| Failure::from("The saved device key is damaged."))?;
         Ok(Some(Zeroizing::new(key)))
     }
-    pub fn identity(&self) -> Result<Identity> {
+    fn read_encrypted_blob(&self) -> Result<Vec<u8>> {
+        let file = fs::File::open(self.path.join("identity.enc"))?;
+        let mut data = Vec::with_capacity(keyfile::ENCRYPTED_LEN + 1);
+        file.take((keyfile::ENCRYPTED_LEN + 1) as u64)
+            .read_to_end(&mut data)?;
+        Ok(data)
+    }
+    /// Migrate an unencrypted `identity.key` to a passphrase-encrypted `identity.enc`.
+    pub fn protect_key(&self) -> Result<()> {
         self.check()?;
-        let key = self
-            .key()?
+        let _ = self.settings()?;
+        if self.path.join("identity.enc").exists() {
+            return Err("The device key is already encrypted.".into());
+        }
+        let secret = self
+            .raw_key()?
             .ok_or_else(|| Failure::from("The device key is missing."))?;
-        Ok(Identity::from_secret(*key)?)
+        let _ = Identity::from_secret(*secret)?;
+        let pass = keyfile::read_passphrase(true)?;
+        let sealed = keyfile::seal(&secret, &pass)?;
+        replace(&self.path.join("identity.enc"), &sealed)?;
+        fs::remove_file(self.path.join("identity.key"))?;
+        #[cfg(unix)]
+        fs::File::open(&self.path)?.sync_all()?;
+        Ok(())
+    }
+    /// Re-encrypt `identity.enc` under a new passphrase while preserving device identity.
+    pub fn rotate_key(&self) -> Result<()> {
+        self.check()?;
+        let _ = self.settings()?;
+        if !self.path.join("identity.enc").exists() {
+            return Err(
+                "This device key is not encrypted yet. Run `leynet key protect` first.".into(),
+            );
+        }
+        if self.path.join("identity.key").exists() {
+            return Err(Failure::Message(format!(
+                "Both identity.key and identity.enc exist in {}. Remove the unused file.",
+                self.path.display()
+            )));
+        }
+        let blob = self.read_encrypted_blob()?;
+        keyfile::validate_header(&blob)?;
+        let current = keyfile::read_passphrase(false)?;
+        let secret = keyfile::open(&blob, &current)?;
+        let _ = Identity::from_secret(*secret)?;
+        let replacement = keyfile::read_new_passphrase()?;
+        let sealed = keyfile::seal(&secret, &replacement)?;
+        replace(&self.path.join("identity.enc"), &sealed)?;
+        #[cfg(unix)]
+        fs::File::open(&self.path)?.sync_all()?;
+        Ok(())
+    }
+    pub fn identity(&self) -> Result<LoadedIdentity> {
+        self.check()?;
+        let enc_exists = self.path.join("identity.enc").exists();
+        let raw_exists = self.path.join("identity.key").exists();
+        if enc_exists && raw_exists {
+            return Err(Failure::Message(format!(
+                "Both identity.key and identity.enc exist in {}. Remove the unused file.",
+                self.path.display()
+            )));
+        }
+        if enc_exists {
+            let blob = self.read_encrypted_blob()?;
+            keyfile::validate_header(&blob)?;
+            let pass = keyfile::read_passphrase(false)?;
+            let secret = keyfile::open(&blob, &pass)?;
+            return Ok(LoadedIdentity {
+                identity: Identity::from_secret(*secret)?,
+                wrapped: true,
+            });
+        }
+        let key = self
+            .raw_key()?
+            .ok_or_else(|| Failure::from("The device key is missing."))?;
+        Ok(LoadedIdentity {
+            identity: Identity::from_secret(*key)?,
+            wrapped: false,
+        })
     }
 }
 

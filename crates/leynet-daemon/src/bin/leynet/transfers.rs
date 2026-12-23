@@ -18,10 +18,175 @@ use crate::{Failure, Result};
 
 const VERSION: u32 = 2;
 const LIMIT: usize = 1024;
+pub const MAX_FOLDER_DEPTH: usize = 8;
+pub const MAX_FOLDER_FILES: usize = 256;
 /// How long a finished offer is remembered, in case the sender asks again.
 const REMEMBER: u64 = 7 * 24 * 3600;
 /// How long an unfinished incoming file is kept after its last offer.
 pub const STALE: u64 = 30 * 24 * 3600;
+
+/// Keep a received file or folder segment inside the inbox and honest on screen.
+pub fn file_name(name: &str) -> Option<&str> {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let device = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d))
+        || stem.len() == 4
+            && stem.is_char_boundary(3)
+            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit());
+    let hidden = |c: char| {
+        c.is_control()
+            || "/\\:*?\"<>|".contains(c)
+            || matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+    };
+    (!name.is_empty()
+        && name.len() <= 200
+        && !device
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains(hidden))
+    .then_some(name)
+}
+
+/// Validate a relative slash-separated folder path such as `photos/day1`.
+pub fn folder_segments(folder: &str) -> Option<Vec<&str>> {
+    if folder.is_empty()
+        || folder.len() > 240
+        || folder.starts_with('/')
+        || folder.ends_with('/')
+        || folder.contains('\\')
+    {
+        return None;
+    }
+    let parts: Vec<&str> = folder.split('/').collect();
+    if parts.is_empty() || parts.len() > MAX_FOLDER_DEPTH {
+        return None;
+    }
+    if parts.iter().all(|seg| file_name(seg).is_some()) {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendItem {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+/// Expand file and directory arguments into a deterministic, symlink-safe send list.
+pub fn collect_send_items(inputs: &[PathBuf]) -> Result<Vec<SendItem>> {
+    let mut items = Vec::new();
+    for input in inputs {
+        let canonical = std::fs::canonicalize(input)?;
+        if canonical.is_dir() {
+            let root_name = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(file_name)
+                .ok_or_else(|| {
+                    Failure::Message(format!(
+                        "Folder {} cannot be sent (hidden or unsupported name).",
+                        input.display()
+                    ))
+                })?
+                .to_owned();
+            let before = items.len();
+            walk_folder(&canonical, &[root_name], &mut items)?;
+            if items.len() == before {
+                return Err(Failure::Message(format!(
+                    "Folder {} contains no files.",
+                    input.display()
+                )));
+            }
+        } else {
+            canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(file_name)
+                .ok_or_else(|| {
+                    Failure::Message(format!(
+                        "{} cannot be sent (hidden or unsupported file name).",
+                        input.display()
+                    ))
+                })?;
+            if items.len() >= MAX_FOLDER_FILES {
+                return Err(Failure::Message(format!(
+                    "Too many files in one send (limit {MAX_FOLDER_FILES}). Archive the folder first."
+                )));
+            }
+            items.push(SendItem {
+                path: canonical,
+                folder: None,
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn walk_folder(dir: &Path, rel: &[String], out: &mut Vec<SendItem>) -> Result<()> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        entries.push(entry?);
+    }
+    entries.sort_by_key(|e| e.file_name());
+    let folder = rel.join("/");
+    for entry in entries {
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            return Err(Failure::Message(format!(
+                "Refusing symlink {} inside folder. Send regular files only.",
+                path.display()
+            )));
+        }
+        let seg = entry
+            .file_name()
+            .to_str()
+            .and_then(file_name)
+            .ok_or_else(|| {
+                Failure::Message(format!(
+                    "{} cannot be sent (hidden or unsupported name).",
+                    path.display()
+                ))
+            })?
+            .to_owned();
+        if ft.is_dir() {
+            if rel.len() >= MAX_FOLDER_DEPTH {
+                return Err(Failure::Message(format!(
+                    "Folder depth exceeds {MAX_FOLDER_DEPTH} levels at {}. Archive it first.",
+                    path.display()
+                )));
+            }
+            let mut next = rel.to_vec();
+            next.push(seg);
+            walk_folder(&path, &next, out)?;
+        } else if ft.is_file() {
+            if out.len() >= MAX_FOLDER_FILES {
+                return Err(Failure::Message(format!(
+                    "Too many files in one send (limit {MAX_FOLDER_FILES}). Archive the folder first."
+                )));
+            }
+            out.push(SendItem {
+                path: std::fs::canonicalize(&path)?,
+                folder: Some(folder.clone()),
+            });
+        } else {
+            return Err(Failure::Message(format!(
+                "Refusing non-regular file {} inside folder.",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +197,8 @@ pub struct Sending {
     pub path: PathBuf,
     pub size: u64,
     modified: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +249,9 @@ fn key(token: &str) -> String {
     format!("leynet.send.{token}")
 }
 impl Receiving {
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
     pub fn id(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -96,6 +266,12 @@ impl Sending {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file")
+    }
+    pub fn display_name(&self) -> String {
+        match &self.folder {
+            Some(folder) => format!("{folder}/{}", self.name()),
+            None => self.name().to_owned(),
+        }
     }
     /// Enough of the token to type.
     pub fn short(&self) -> &str {
@@ -259,16 +435,25 @@ impl Transfers {
     }
 
     /// Record a new transfer, or find the same one from before.
-    pub fn plan(&self, peer: &Status, path: &Path) -> Result<Sending> {
+    pub fn plan(&self, peer: &Status, path: &Path, folder: Option<&str>) -> Result<Sending> {
         path.file_name()
             .and_then(|n| n.to_str())
+            .and_then(file_name)
             .ok_or("This file name cannot be sent.")?;
+        if let Some(rel) = folder
+            && folder_segments(rel).is_none()
+        {
+            return Err("This folder path cannot be sent.".into());
+        }
         let (size, modified) = version(path)?;
         let mut token = [0u8; 16];
         getrandom::fill(&mut token).map_err(|_| Error::Entropy)?;
         self.update(|record| {
             if let Some(old) = record.sending.iter().find(|s| {
-                s.peer == peer.id && s.path == path && (s.size, s.modified) == (size, modified)
+                s.peer == peer.id
+                    && s.path == path
+                    && s.folder.as_deref() == folder
+                    && (s.size, s.modified) == (size, modified)
             }) {
                 return Ok(old.clone());
             }
@@ -282,6 +467,7 @@ impl Transfers {
                 path: path.to_owned(),
                 size,
                 modified,
+                folder: folder.map(str::to_owned),
             };
             record.sending.push(entry.clone());
             Ok(entry)
@@ -495,8 +681,8 @@ pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Res
     if !node.transfers.lock()?.sending.iter().any(listed) {
         let sent = node.transfers.work()?.delivered.contains(&entry.token);
         let text = match sent {
-            true => format!("\rSent {} to {}.", entry.name(), entry.device),
-            false => format!("\r{} was cancelled.", entry.name()),
+            true => format!("\rSent {} to {}.", entry.display_name(), entry.device),
+            false => format!("\r{} was cancelled.", entry.display_name()),
         };
         console.emit(Event::Note(text)).await?;
         return Ok(false);
@@ -549,7 +735,7 @@ pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Res
         Some(percent) if receipt.resumed_from > 0 => format!(", continued at {percent}%"),
         _ => String::new(),
     };
-    let text = format!("\rSent {} to {}{from}.", entry.name(), entry.device);
+    let text = format!("\rSent {} to {}{from}.", entry.display_name(), entry.device);
     console.emit(Event::Note(text)).await?;
     Ok(true)
 }
@@ -565,6 +751,7 @@ async fn exchange(
         name: entry.name().into(),
         size: entry.size,
         token: entry.token.clone(),
+        folder: entry.folder.clone(),
     };
     node.ask(peer, &peer.status()?, &offer).await?;
     let control = TransferControl::default();
@@ -578,7 +765,7 @@ async fn exchange(
             _ = timer.tick() => {
                 if progress.has_changed().unwrap_or(false) {
                     let now = *progress.borrow_and_update();
-                    let name = entry.name().into();
+                    let name = entry.display_name();
                     console.emit(Event::Progress { name, bytes: now.bytes, total: now.total }).await?;
                 }
             }
