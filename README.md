@@ -172,14 +172,15 @@ cannot connect to this version or open its saved networks.
 | Devices talking at once | 8 to 128 channels by [deployment profile](specs/application-api.md#deployment-profiles). Any number may be allowed to |
 | Routers that change ports per destination | Pairs behind them stay on the relay, unless both have IPv6 |
 
-Measured on one machine with a simulated round trip and no loss. Run
-[your own](specs/qualification.md) before you size anything.
+Measured on one busy laptop with a simulated round trip and no loss. The first
+row depends mostly on the processor and varied by half in either direction. Run
+[your own](specs/qualification.md#measure-it-yourself) before you size anything.
 
 | Round trip | One ordered channel | One file |
 |---|---|---|
-| 2 ms | 115 MiB/s | 47 MiB/s |
-| 20 ms | 22 MiB/s | 32 MiB/s |
-| 100 ms | 4.8 MiB/s | 6.4 MiB/s |
+| 2 ms | 86 MiB/s | 37 MiB/s |
+| 20 ms | 21 MiB/s | 28 MiB/s |
+| 100 ms | 4.6 MiB/s | 6.4 MiB/s |
 
 Continuous integration covers Linux, macOS, Windows and the iOS Simulator.
 Android builds are scripted but have not run on a device. LeyNet does not hide
