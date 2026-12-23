@@ -25,6 +25,33 @@ The hostile member in the fuzz target holds valid keys and can send any content.
 It must not crash another device, change anyone else's list of devices or cut
 off the owner from an honest member.
 
+## Reproduce the recovery checks
+
+Run these tests from the repository root with the managed Cargo toolchain.
+
+```sh
+cargo test --locked -p leynet-daemon --test client
+cargo test --locked -p leynet-host --features simulation --test application -- \
+  replay_application_receipts replay_durable_rpc health_explains members_meet_after backup_cannot
+```
+
+The CLI suite stops both endpoints during a 400 MB transfer. It changes
+the inbox, checks the refusal, restores the original directory, compares the
+completed bytes and discards a second interrupted transfer. A separate
+three-device test holds one destination offline while another finishes.
+
+The host tests cut power around a publication commit, reapply a durable
+command after restart and compare replayed outcomes. The directory test
+refuses a save after a new enrollment. The relay test restarts two members
+after stopping both the primary switch and the owner.
+
+For a separate CLI failover check, start a second `leynet-meet` process and
+set `LEYNET_RELAY_FALLBACK` for the clients. Pair two members through a
+LAN owner. Wait for each member's `status --json` to show both other
+devices and `health.offline.restart` equal to `saved`. Stop all clients.
+Leave the owner down. Restart one member with `up --inbox` and run `send`
+on the other with the recipient ID. Compare the files byte for byte.
+
 ## What is not shown
 
 - No outside security review has taken place.

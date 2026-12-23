@@ -103,12 +103,14 @@ fun main(args: Array<String>) = runBlocking {
             a.stageAsync("automatic", "auto", listOf(guest), byteArrayOf(8))
             // A counter that survives. A repeated command is answered, not applied.
             coroutineScope {
-                val serving = async { a.rpcAsync(guest, "counter", listen = true) }
-                b.rpcAsync(owner, "counter").use { client -> serving.await().use { server ->
+                a.serve("counter").use { server ->
+                    val firstRequest = async { server.acceptAsync() }
+                    b.rpcAsync(owner, "counter").use { client ->
                     val folder = args[1] + ".state"
                     val states = listOf(1 to true, 1 to false, 2 to true).map { (sequence, isNew) ->
                         val sent = async { client.commitReceipt(sequence.toULong(), byteArrayOf(sequence.toByte())) }
-                        server.acceptAsync().use { call ->
+                        (if (sequence == 1 && isNew) firstRequest.await() else server.acceptAsync()).use { call ->
+                            check(call.caller() == guest)
                             check(isNew == call.apply(folder) { state, command ->
                                 byteArrayOf((state.firstOrNull() ?: 0).plus(command[0]).toByte())
                             })

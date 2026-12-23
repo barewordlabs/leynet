@@ -22,6 +22,11 @@ The first release, 0.1.0, will contain what is listed here.
   on UDP 3478 when `stun` is not set. Set it to an empty string to prevent this.
 
 ### Added
+- Incoming transfer IDs, local cleanup, inbox checks, an aggregate pending
+  limit and concurrent sends to independent devices. CLI transfer lists
+  upgrade from v1 to v2 on their next change.
+- Optional backup data relay, multi-member RPC servers and caller IDs in
+  native clients, recovery-specific notices and application scenario replay.
 - `leynet`, a command that pairs devices, sends files, shares TCP services and
   forwards ports. Forwarded connections survive network changes.
 - Members keep working while the owner is away, for a time the owner chooses.

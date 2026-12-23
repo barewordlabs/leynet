@@ -161,6 +161,8 @@ private interface Api : Library {
     fun leynet_network_announce(n: Pointer, name: String, destination: String): Int
     fun leynet_network_discover(n: Pointer, bind: String, timeout: Int, out: PointerByReference): Int
     fun leynet_network_pair_verified(n: Pointer, code: String, deviceJson: String, out: PointerByReference): Int
+    fun leynet_serve(n: Pointer, name: String, peers: String?, out: PointerByReference): Int
+    fun leynet_call_peer(c: Pointer, out: PointerByReference): Int
     fun leynet_service_open(n: Pointer, peer: String, name: String, listen: Byte, timeout: Int, out: PointerByReference): Int
     fun leynet_service_call(s: Pointer, bytes: ByteArray, size: Long, timeout: Int, out: PointerByReference): Int
     fun leynet_network_devices(n: Pointer, account: String, out: PointerByReference): Int
@@ -504,6 +506,12 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     suspend fun pairPeer(code: String) = peer(pairAsync(code))
     fun peer(id: String) = Peer(this, id)
     /** Allow the given devices, or every present and future member if null. */
+    suspend fun serve(name: String, allow: List<String>? = null): Service = openIO {
+        require(allow == null || allow.isNotEmpty() && allow.all { it.length == 16 && ',' !in it })
+        handle.access { n -> Service(pointer {
+            api.leynet_serve(n, name.valid(), allow?.joinToString(",")?.valid(), it)
+        }) }
+    }
     suspend fun listen(name: String, allow: List<String>? = null): Listener = openIO {
         require(allow == null || allow.isNotEmpty() && allow.all { it.length == 16 && ',' !in it })
         handle.access { n -> Listener(pointer {
@@ -948,6 +956,7 @@ class Service internal constructor(raw: Pointer) : AutoCloseable {
 }
 class Call internal constructor(raw: Pointer) : AutoCloseable {
     private val handle = Handle(raw, api::leynet_call_free)
+    fun caller() = handle.access { c -> string { api.leynet_call_peer(c, it) } }
     fun cancel() = handle.access { checked(api.leynet_call_cancel(it)) }
     fun replies(): Flow<ByteArray> = flow {
         try { while (true) emit(cancellableIO(::cancel) { next() } ?: break) }

@@ -3230,6 +3230,25 @@ async fn health_explains_offline_and_restart_readiness() -> Result<()> {
     assert!(!codes(&health).contains(&NoticeCode::DirectoryUnsaved));
     assert!(health.offline.saved_seconds_ago.is_some_and(|s| s < 30));
     assert_eq!(health.offline.window_seconds, 24 * 3600);
+    // An older, successfully written record cannot vouch for a new member.
+    faults.refuse_directory(true)?;
+    let another = ephemeral().await?;
+    let _joined = join(&owner, &another).await?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let current = member.health().await?;
+            if current.devices == 2 {
+                assert_ne!(current.offline.restart, RestartReadiness::Saved);
+                assert_eq!(current.offline.saved_seconds_ago, None);
+                break Ok::<_, Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| Error::Expired)??;
+    faults.refuse_directory(false)?;
+    until(&member, RestartReadiness::Saved).await?;
     // An owner needs nobody.
     let own = owner.health().await?;
     assert_eq!(own.offline.restart, RestartReadiness::NotApplicable);
@@ -3881,12 +3900,15 @@ async fn recovery_settles_fast_recipient_even_when_another_write_times_out() -> 
 async fn members_meet_after_a_restart_while_the_owner_is_away() -> Result<()> {
     let meeting = leynet_host::meeting::Server::bind(([127, 0, 0, 1], 0).into())?;
     let endpoint = meeting.address().to_string();
+    let backup = leynet_host::meeting::Server::bind(([127, 0, 0, 1], 0).into())?;
+    let fallback = backup.address().to_string();
     let tmp = tempfile::tempdir()?;
     let build = |n: u8| -> Result<_> {
         Ok(LeyNet::builder()
             .namespace("com.example.offline")
             .identity(Identity::from_secret([n; 32])?)
             .meeting(&endpoint)
+            .relay_fallback(&fallback)
             .storage(FileStorage::open(tmp.path().join(n.to_string()))?)
             .build())
     };
@@ -3927,6 +3949,8 @@ async fn members_meet_after_a_restart_while_the_owner_is_away() -> Result<()> {
     left.shutdown().await?;
     right.shutdown().await?;
     drop((left, right));
+    // Neither the original owner nor the primary switch survives the restart.
+    meeting.shutdown().await?;
     let (left, right) = tokio::try_join!(build(2)?, build(3)?)?;
     assert!(matches!(
         left.snapshot()?.directory,
@@ -3998,5 +4022,133 @@ async fn direct_members_outlive_an_owner_that_hosts_the_meeting_point() -> Resul
     let (tx, rx) = tokio::try_join!(x.channel("later").open(), y.channel("later").open())?;
     tx.send(b"after").await?;
     assert_eq!(rx.receive().await?, b"after");
+    Ok(())
+}
+
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn replay_application_receipts_after_power_loss_and_partitions() -> Result<()> {
+    use leynet_host::{
+        Delivery,
+        simulation::{Action::*, Outcome, Scenario, ScenarioTrace},
+    };
+    let stage = |job| Stage {
+        job,
+        from: 0,
+        to: 1,
+        bytes: 4097,
+    };
+    let scenario = Scenario {
+        nodes: 2,
+        seed: 71,
+        actions: vec![
+            Interrupt {
+                after_commit: false,
+            },
+            stage(1),
+            Restart,
+            Inspect(1),
+            Interrupt { after_commit: true },
+            stage(2),
+            Restart,
+            Inspect(2),
+            Suspend(1),
+            Advance(500),
+            Resume(1),
+            Partition(0, 1),
+            Deliver {
+                job: 2,
+                budget_ms: 250,
+            },
+            Heal,
+            Rebind(1),
+            Restart,
+            Permit {
+                from: 0,
+                to: 1,
+                allow: false,
+            },
+            Deliver {
+                job: 2,
+                budget_ms: 2000,
+            },
+            Permit {
+                from: 0,
+                to: 1,
+                allow: true,
+            },
+            Deliver {
+                job: 2,
+                budget_ms: 20000,
+            },
+            Restart,
+            Inspect(2),
+        ],
+    };
+    let trace = scenario.run().await?;
+    assert_eq!(trace.outcomes[1], Outcome::BeforeCommit);
+    assert_eq!(trace.outcomes[3], Outcome::Missing);
+    assert_eq!(trace.outcomes[5], Outcome::AfterCommit);
+    assert_eq!(trace.outcomes[7], Outcome::Receipt(Delivery::Pending));
+    assert_eq!(trace.outcomes[12], Outcome::TimedOut);
+    assert_eq!(trace.outcomes[17], Outcome::Refused);
+    assert_eq!(trace.outcomes[19], Outcome::Receipt(Delivery::Acknowledged));
+    assert_eq!(trace.outcomes[21], Outcome::Receipt(Delivery::Acknowledged));
+    let data = serde_json::to_vec(&trace).map_err(|_| Error::State)?;
+    let decoded: ScenarioTrace = serde_json::from_slice(&data).map_err(|_| Error::State)?;
+    decoded.replay().await
+}
+
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn replay_durable_rpc_does_not_repeat_effects() -> Result<()> {
+    use leynet_host::simulation::{Action::*, Outcome, Scenario};
+    let command = |sequence| Command {
+        from: 0,
+        to: 1,
+        sequence,
+        increment: 7,
+    };
+    let trace = Scenario {
+        nodes: 2,
+        seed: 192,
+        actions: vec![command(1), Restart, command(1), Restart, command(2)],
+    }
+    .run()
+    .await?;
+    let Outcome::Command {
+        applied: true,
+        state,
+    } = trace.outcomes[0]
+    else {
+        return Err(Error::State);
+    };
+    assert_eq!(
+        trace.outcomes[2],
+        Outcome::Command {
+            applied: false,
+            state
+        }
+    );
+    assert!(matches!(
+        trace.outcomes[4],
+        Outcome::Command { applied: true, state: s } if s != state
+    ));
+    trace.replay().await
+}
+
+#[tokio::test]
+async fn backup_cannot_duplicate_or_downgrade_primary() -> Result<()> {
+    for backup in ["MEET.example.org", "127.0.0.1:9000"] {
+        let network = LeyNet::builder()
+            .namespace("test.backup")
+            .identity(Identity::generate()?)
+            .storage(MemoryStorage::default())
+            .meeting("meet.example.org")
+            .relay_fallback(backup)
+            .build()
+            .await;
+        assert!(network.is_err());
+    }
     Ok(())
 }

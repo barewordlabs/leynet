@@ -561,6 +561,18 @@ extension LeyNetNetworkHandle {
         let json = String(decoding: try JSONEncoder().encode(device), as: UTF8.self)
         return try await offload { try resultString { leynet_network_pair_verified(self.raw, code, json, $0) } }
     }
+    /// Accept incoming requests. A nil list admits all eligible members.
+    public func serve(_ name: String, allow peers: [String]? = nil) async throws -> LeyNetServiceHandle {
+        guard !name.utf8.contains(0), peers.map({ !$0.isEmpty && $0.allSatisfy {
+            $0.utf8.count == 16 && !$0.utf8.contains(0) && !$0.contains(",")
+        } }) ?? true else { throw LeyNetError.invalidArgument }
+        return try await offload {
+            var handle: OpaquePointer?
+            try checked(leynet_serve(self.raw, name, peers?.joined(separator: ","), &handle))
+            guard let handle else { throw LeyNetError.internalError }
+            return LeyNetServiceHandle(handle, self)
+        }
+    }
     public func service(_ name: String, peer: String, listen: Bool = false,
                         timeoutMilliseconds: UInt32 = 30000) async throws -> LeyNetServiceHandle {
         guard !name.utf8.contains(0), !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
@@ -631,6 +643,9 @@ public final class LeyNetCallHandle: @unchecked Sendable {
         self.service = service
     }
     deinit { leynet_call_free(raw) }
+    public func caller() throws -> String {
+        try resultString { leynet_call_peer(raw, $0) }
+    }
     public func cancel() { _ = leynet_call_cancel(raw) }
     public var replies: AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream(unfolding: { try await self.next() })

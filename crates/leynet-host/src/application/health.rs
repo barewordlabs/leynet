@@ -38,8 +38,9 @@ pub enum NoticeCode {
     RestartNeedsOwner,
     /// Some devices are only reachable through a relay.
     Relayed,
-    /// Work is stored and continues when its device is reachable.
+    /// Work is stored. The application controls when to resume it.
     WorkWaiting,
+    FileWaiting,
     /// It is unknown whether something arrived. The app or person decides.
     ConfirmDelivery,
     EnrollmentUnconfirmed,
@@ -96,6 +97,7 @@ pub struct Health {
 #[derive(Default)]
 pub(super) struct DirectoryCopy {
     pub(super) saved: Option<std::time::SystemTime>,
+    pub(super) roster: Option<crate::SavedDirectory>,
     pub(super) failing: bool,
 }
 
@@ -125,10 +127,23 @@ impl LeyNet {
                 true => s.host.directory_window()?.as_secs(),
                 false => 0,
             };
+            let snapshot = s.host.snapshot()?;
+            // A saved timestamp alone may describe a previous membership list.
+            let saved = match &s.directory_copy.roster {
+                Some(copy)
+                    if copy.age() < std::time::Duration::from_secs(window)
+                        && s.host
+                            .directory()?
+                            .is_some_and(|now| copy.same_roster(&now)) =>
+                {
+                    s.directory_copy.saved
+                }
+                _ => None,
+            };
             (
-                s.host.snapshot()?,
+                snapshot,
                 s.host.profiles().group().is_some() || s.carrier.is_some(),
-                (s.directory_copy.saved, s.directory_copy.failing),
+                (saved, s.directory_copy.failing),
                 s.store
                     .storage
                     .as_ref()
@@ -247,6 +262,11 @@ impl LeyNet {
                 "Saving it failed and is tried again. Until then, a restart may need the owner."
                     .into(),
             ),
+            RestartReadiness::Pending => say(
+                NoticeCode::RestartNeedsOwner,
+                "Waiting for a current saved directory",
+                "Keep this device connected until the current list of devices is saved.".into(),
+            ),
             RestartReadiness::Unsupported => say(
                 NoticeCode::RestartNeedsOwner,
                 "A restart needs the owner",
@@ -259,7 +279,21 @@ impl LeyNet {
         }
         if joined && !poisoned {
             let work = self.recovery().unresolved().await?;
-            let waits = work.iter().filter(|w| w.retry == Retry::Resume).count();
+            let (files, waits): (Vec<_>, Vec<_>) = work
+                .iter()
+                .filter(|w| w.retry == Retry::Resume)
+                .partition(|w| w.operation == Operation::Transfer);
+            if !files.is_empty() {
+                say(
+                    NoticeCode::FileWaiting,
+                    "File transfer pending",
+                    format!(
+                        "{} saved. To continue, the app must supply the original file path.",
+                        count(files.len(), "transfer")
+                    ),
+                );
+            }
+            let waits = waits.len();
             let unsure = work
                 .iter()
                 .filter(|w| matches!(w.retry, Retry::SameRequest | Retry::VerifyReceipt))
@@ -280,7 +314,7 @@ impl LeyNet {
                     NoticeCode::WorkWaiting,
                     "Unfinished work is saved",
                     format!(
-                        "{} will continue when the other device is reachable.",
+                        "{} saved. Resume pending work when the other device is reachable.",
                         count(waits, "operation")
                     ),
                 );

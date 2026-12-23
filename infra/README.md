@@ -17,6 +17,14 @@ They are separate services: run the owner only on machines trusted by the group.
 For a zero-ops serverless meeting point backed by Cloudflare Workers + SQLite
 Durable Objects, see the [Cloudflare guide on GitHub](https://github.com/barewordlabs/leynet/blob/main/infra/cloudflare/README.md).
 
+## Add an independent data relay
+
+Run a second meeting point and set `relay_fallback` in the owner configuration
+and the clients. For the CLI set `LEYNET_RELAY_FALLBACK=backup.example.com`
+on every invocation. Enrollment still uses the primary. The backup carries
+enrolled sessions, including member rooms during the offline window. See
+[relay selection](../specs/application-api.md#use-a-backup-relay).
+
 ## Run a meeting point
 
 ```sh

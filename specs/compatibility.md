@@ -1,7 +1,7 @@
 # Compatibility
 
-LeyNet has not been released. Version 1 of each format is the only one, and it
-can still change until 0.1.0 is published. After that the rules below apply.
+LeyNet has not been released. The wire uses version 1. The CLI transfer list has a
+second version. Formats can still change until 0.1.0 is published. After that the rules below apply.
 The byte layouts are in the [protocol specification](leynet-v1.md).
 
 Programs and saved networks from commits before this contract used other
@@ -70,6 +70,7 @@ upgrade, and treat profile JSON as opaque in C and Swift.
 
 | Data | Format |
 |---|---|
+| CLI | `settings.json` v1 and `transfers.json` v2. The transfer list reads v1 and upgrades atomically on the next successful mutation. Version 2 adds incoming digests and discarded offers. Old clients refuse it |
 | App network | `network.json`, `format_version` 1. Holds the roster, pending and revoked devices, device accounts, discovery interests and recovery work. Hardware keys add one public card for each profile, in order |
 | Directory copy | `LNH1`, 8-byte owner ID, u64 time of the owner's last confirmation in Unix milliseconds, the [directory records](leynet-v1.md#saved-directory) and a SHA-256 digest. Losing it only means that the device cannot restart while the owner is away |
 | Large recovery messages | `network.payload.<sha256>`. `LNP1`, then the bytes that the name is the digest of |

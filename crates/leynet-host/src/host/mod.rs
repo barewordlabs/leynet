@@ -73,6 +73,9 @@ pub struct HostConfig {
     /// `host:port`. `None` asks the meeting point itself on port 3478 when it
     /// has a host name. An empty string only uses local addresses.
     pub stun: Option<String>,
+    /// Independent backup meeting point for already enrolled data sessions.
+    /// Configure the same pair at both ends. Invitations stay on the primary.
+    pub relay_fallback: Option<String>,
     /// Match the meeting switch's per-leg wire budget. Direct UDP is unaffected.
     pub relay_bytes_per_second: u32,
     pub local_discovery: bool,
@@ -97,6 +100,7 @@ impl Default for HostConfig {
             port_plan: PortPlan::default(),
             app_domain: [0u8; 8],
             stun: None,
+            relay_fallback: None,
             relay_bytes_per_second: crate::meeting::Limits::default().bytes_per_second,
             local_discovery: false,
             offline_window: Duration::ZERO,
@@ -108,7 +112,24 @@ impl Default for HostConfig {
 }
 
 impl HostConfig {
+    pub(crate) fn validate_meeting(&self, primary: &str) -> Result<()> {
+        validate_endpoint(primary)?;
+        if let Some(backup) = &self.relay_fallback {
+            validate_endpoint(backup)?;
+            // Hostnames require TLS. A LAN socket address cannot replace one.
+            if primary.eq_ignore_ascii_case(backup)
+                || (primary.parse::<SocketAddr>().is_err() && backup.parse::<SocketAddr>().is_ok())
+            {
+                return Err(Error::Configuration);
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some(endpoint) = &self.relay_fallback {
+            validate_endpoint(endpoint)?;
+        }
         self.address_plan.validate()?;
         self.port_plan.validate()?;
         if let Some(stun) = self.stun.as_deref().filter(|s| !s.is_empty()) {
@@ -413,7 +434,7 @@ impl Host {
     /// `config.port_plan.switch_ws` when `endpoint` is empty.
     pub fn ensure_meeting(&mut self, endpoint: &str) -> Result<String> {
         if !endpoint.is_empty() {
-            validate_endpoint(endpoint)?;
+            self.config.validate_meeting(endpoint)?;
             return Ok(endpoint.to_owned());
         }
         if self.config.network.is_some() || self.config.policy != HostPolicy::Standard {
@@ -1128,7 +1149,7 @@ impl Host {
         if self.running.is_some() || self.invitation.is_some() {
             return Err(Error::State);
         }
-        validate_endpoint(&meeting)?;
+        self.config.validate_meeting(&meeting)?;
         let mut profiles = self.profiles.clone();
         self.profiles.retain_slots(&self.key)?;
         let prefix = if profile_name_prefix.trim().is_empty() {

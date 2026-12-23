@@ -29,21 +29,53 @@ enum Command {
     Pause,
     Cancel,
 }
+type OfferRecorder = std::sync::Arc<dyn Fn([u8; 32]) -> Result<()> + Send + Sync>;
 /// One control per transfer. Pause at chunk boundaries. Cancellation is terminal.
 #[derive(Clone)]
 pub struct TransferControl {
+    prepared: Option<OfferRecorder>,
     command: watch::Sender<Command>,
     progress: watch::Sender<TransferProgress>,
 }
 impl Default for TransferControl {
     fn default() -> Self {
         Self {
+            prepared: None,
             command: watch::channel(Command::Run).0,
             progress: watch::channel(TransferProgress::default()).0,
         }
     }
 }
 impl TransferControl {
+    /// Persist the digest before touching the destination or its staging file.
+    /// Runs on a blocking thread. Returning an error refuses the transfer.
+    pub fn on_offer(
+        mut self,
+        record: impl Fn([u8; 32]) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.prepared = Some(std::sync::Arc::new(record));
+        self
+    }
+    /// Exact staging path for a received offer. Only remove idle, unpublished partials.
+    pub fn partial_path(
+        sender: crate::identity::Id,
+        path: &Path,
+        digest: &[u8; 32],
+    ) -> Result<PathBuf> {
+        let name = path.file_name().ok_or(Error::Configuration)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut key = Sha256::new();
+        key.update(b"leynet/partial/v1");
+        key.update(sender.as_bytes());
+        key.update(digest);
+        key.update(name.as_encoded_bytes());
+        let stage = parent.join(format!(".leynet-{}.part", hex::encode(key.finalize())));
+        Ok(stage)
+    }
+
     fn set(&self, next: Command) {
         self.command.send_if_modified(|v| {
             if *v == Command::Cancel {
@@ -305,6 +337,11 @@ impl Peer {
         if let Some(job) = job {
             job.bind(bytes, sha256).await?;
         }
+        if let Some(record) = control.prepared.clone() {
+            tokio::task::spawn_blocking(move || record(sha256))
+                .await
+                .map_err(|_| Error::State)??;
+        }
         let (mut file, stage) = self.destination(destination, &sha256, bytes).await?;
         let resumed_from = file.metadata().await?.len();
         if resumed_from > bytes {
@@ -364,17 +401,7 @@ impl Peer {
         digest: &[u8; 32],
         size: u64,
     ) -> Result<(File, Option<PathBuf>)> {
-        let name = path.file_name().ok_or(Error::Configuration)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut key = Sha256::new();
-        key.update(b"leynet/partial/v1");
-        key.update(self.id().as_bytes());
-        key.update(digest);
-        key.update(name.as_encoded_bytes());
-        let stage = parent.join(format!(".leynet-{}.part", hex::encode(key.finalize())));
+        let stage = TransferControl::partial_path(self.id(), path, digest)?;
         match fs::symlink_metadata(path).await {
             Ok(m) if m.is_file() && m.len() == size => return Ok((File::open(path).await?, None)),
             Ok(_) => return Err(Error::State),

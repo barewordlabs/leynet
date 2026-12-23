@@ -83,6 +83,7 @@ pub enum Service {
         broadcast: Option<String>,
         /// Defaults to the meeting point on UDP 3478. Empty means local only.
         stun: Option<String>,
+        relay_fallback: Option<String>,
         /// How long members keep working after losing this owner. Defaults to
         /// one day. A revoked member that cannot reach the owner keeps access
         /// to other members for up to this long. Zero disables it.
@@ -124,6 +125,7 @@ impl Service {
     pub fn owner_host_config(&self) -> Result<HostConfig> {
         let Service::Owner {
             stun,
+            relay_fallback,
             offline_window_seconds,
             app_namespace,
             address_plan,
@@ -147,6 +149,7 @@ impl Service {
             cfg.app_domain = app_domain_from_namespace(ns);
         }
         cfg.stun = stun.clone();
+        cfg.relay_fallback = relay_fallback.clone();
         cfg.validate()?;
         Ok(cfg)
     }

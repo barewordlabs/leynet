@@ -111,7 +111,7 @@ enum Command {
     /// Continue unfinished files, all of them or by ID. `leynet up` does this
     /// by itself when the other device is connected.
     Resume { ids: Vec<String> },
-    /// Give up on an unfinished file.
+    /// Forget an outgoing file or discard an idle incoming partial by ID.
     Cancel { id: String },
     /// Stay connected. Receive files, share services and forward ports.
     Up(UpArgs),
@@ -153,6 +153,9 @@ struct UpArgs {
     /// Refuse larger incoming files.
     #[arg(long, default_value_t = 10_240, requires = "inbox")]
     max_file_mib: u64,
+    /// Total advertised size of unfinished receives. Resuming reserves no extra space.
+    #[arg(long, default_value_t = 40_960, requires = "inbox")]
+    max_pending_mib: u64,
     /// Offer a TCP service to other devices, such as ssh=127.0.0.1:22.
     #[arg(long, value_name = "NAME=HOST:PORT")]
     share: Vec<Share>,
@@ -179,6 +182,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Up {
                     inbox: args.inbox,
                     max_file: args.max_file_mib.saturating_mul(1 << 20),
+                    max_pending: args.max_pending_mib.saturating_mul(1 << 20),
                     shares: args.share,
                     forwards: args.forward,
                     allow: args.allow,

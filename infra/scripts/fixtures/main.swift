@@ -320,11 +320,13 @@ func verifyServices(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
 
 func verifyRPC(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
                _ first: String, _ second: String, _ data: Data) async throws {
-    async let serving = a.service("pages", peer: second, listen: true)
+    let listener = try await a.serve("pages", allow: [second])
+    async let firstRequest = listener.accept()
     let rpc = try await b.service("pages", peer: first)
-    let listener = try await serving
     let pages = try await rpc.call(Data([7]))
-    let query = try await listener.accept()
+    let query = try await firstRequest
+    let caller = try query.caller()
+    precondition(caller == second)
     let body = try await query.next()
     precondition(body == Data([7]))
     try await query.chunk(Data())

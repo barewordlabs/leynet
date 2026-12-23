@@ -61,6 +61,21 @@ that needs attention. If a file is interrupted, `leynet transfers` lists it and
 setup. On Linux and macOS, other commands work
 through a running `leynet up`. On Windows, stop it first.
 
+### Resume or discard a file
+
+Use `leynet transfers` on either device. Run `leynet resume ID` on the sender
+to continue one file. A running `leynet up` retries outgoing transfers
+automatically. Different recipients can make progress at the same time.
+
+Use `leynet cancel ID` locally on either side. An incoming ID starts with
+`in-`. Stop a running receive before discarding it. Cancellation preserves
+completed files. A changed `--inbox` blocks old offers. Restore the original
+folder to resume, or cancel both entries and send a new copy.
+
+The receiver accepts up to 10 GiB per file and 40 GiB of unfinished offers
+by default. Set `--max-file-mib` and `--max-pending-mib` on `leynet up` to
+choose different limits. See the [transfer details](specs/application-api.md#client-file-recovery).
+
 ## Use it in an app
 
 An app has its own private network. Give it an identity, a namespace and
@@ -121,8 +136,8 @@ that the owner chooses, one day by default, and connect to each other through
 the meeting point. The tradeoff is that a removed device which cannot reach
 the owner keeps access to other members that cannot reach it either, for up to
 that long. Set the window to zero if removal matters more than availability.
-If the owner itself hosts the meeting point, members can only keep the direct
-paths that are already open.
+If the owner hosts the meeting point, members need an existing direct path
+or a [backup relay](specs/application-api.md#use-a-backup-relay) once it leaves.
 
 **Paths improve on their own.** Traffic starts on the relay, then moves to a
 direct path when one works, usually within a few seconds. Open channels carry
@@ -164,9 +179,9 @@ For an owner that never sleeps, and for failover between machines, run
 
 ## Status and limits
 
-Version 0.1.0 is not released yet. The wire and storage formats are version 1
-and may still change before that release. Anything built from an earlier commit
-cannot connect to this version or open its saved networks.
+Version 0.1.0 is not released yet. The wire and network stores use version 1.
+The CLI also reads version 1 transfer lists and upgrades them on the next
+change. See [compatibility](specs/compatibility.md) before downgrading.
 
 | | Limit |
 |---|---|

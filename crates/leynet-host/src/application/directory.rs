@@ -23,19 +23,23 @@ impl State {
             && let Ok(saved) = SavedDirectory::decode(&bytes)
         {
             self.directory_copy.saved = SystemTime::now().checked_sub(saved.age());
-            self.host.resume_directory(saved)?;
+            self.host.resume_directory(saved.clone())?;
+            self.directory_copy.roster = Some(saved);
         }
         Ok(())
     }
 
-    pub(super) fn save_directory(&mut self, last: &mut Option<SavedDirectory>) -> Result<()> {
+    pub(super) fn save_directory(&mut self, force: bool) -> Result<()> {
         let Some(next) = self.host.directory()? else {
             return Ok(());
         };
         let window = self.host.directory_window()?;
-        if last.as_ref().is_some_and(|old| {
-            old.same_roster(&next) && old.age().saturating_sub(next.age()) < window / REFRESH
-        }) {
+        if !force
+            && !self.directory_copy.failing
+            && self.directory_copy.roster.as_ref().is_some_and(|old| {
+                old.same_roster(&next) && old.age().saturating_sub(next.age()) < window / REFRESH
+            })
+        {
             return Ok(());
         }
         let storage = self.store.storage.as_mut().ok_or(Error::State)?;
@@ -43,7 +47,7 @@ impl State {
         self.directory_copy.failing = result.is_err();
         result?;
         self.directory_copy.saved = Some(SystemTime::now());
-        *last = Some(next);
+        self.directory_copy.roster = Some(next);
         Ok(())
     }
 }
@@ -53,16 +57,13 @@ impl LeyNet {
         let network: Weak<Mutex<State>> = std::sync::Arc::downgrade(&self.inner);
         let mut closed = self.runtime.recovery_changed.subscribe();
         tokio::spawn(async move {
-            let mut last = None;
             loop {
                 tokio::select! {
                     _ = closed.wait_for(|closed| *closed) => return,
                     _ = tokio::time::sleep(CHECK) => {}
                 }
                 let network = network.clone();
-                let previous = last.take();
-                last = match blocking(move || {
-                    let mut last = previous;
+                if blocking(move || {
                     let Some(state) = network.upgrade() else {
                         return Err(Error::State);
                     };
@@ -72,15 +73,15 @@ impl LeyNet {
                     }
                     if state.host.is_running() {
                         // Retry a failed write on the next pass. Health reports it.
-                        let _ = state.save_directory(&mut last);
+                        let _ = state.save_directory(false);
                     }
-                    Ok(last)
+                    Ok(())
                 })
                 .await
+                .is_err()
                 {
-                    Ok(last) => last,
-                    Err(_) => return,
-                };
+                    return;
+                }
             }
         });
     }

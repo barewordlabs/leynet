@@ -164,6 +164,7 @@ let receipt = try await network.receiveFile(
 | Delivery mode | `LeyNetChannelOptions` | `connect` | `channel` |
 | Many messages | `leynet_messages_queue`, `leynet_messages_flush` | `queue`, `flush` | `queueAsync`, `flushAsync` |
 | Deadline | Last argument of `leynet_messages_send` | `send(_:timeoutMilliseconds:)` | `send(bytes, timeoutMs = ...)` |
+| Serve many devices | `leynet_serve`, `leynet_call_peer` | `serve`, `caller()` | `serve`, `caller()` |
 | Streaming calls | `leynet_service_open`, `leynet_service_call` | `service`, `call` | `rpc`, `call` |
 | Responses | `leynet_call_next`, `leynet_call_reply` | `next`, `chunk`, `finish` | `next`, `chunk`, `finish` |
 | File controls | `leynet_transfer_command` | `TransferControl` | `Transfer` |
@@ -220,6 +221,20 @@ caller-provisioned Security framework `SecKey` with
 wrapping key using platform policy. The networking library still handles
 the 32-byte plaintext identity in process. Test the exact key type and
 user presence policy on each target device.
+
+## Serve multiple devices
+
+Use `try await network.serve("history", allow: [id])` in Swift or
+`network.serve("history", listOf(id))` in Kotlin. Omit the list to admit all
+eligible members, including future joins. C accepts a comma-separated list
+or NULL. An empty list is invalid. Start accepting before clients open the
+service. Use the existing service handle and call `caller()` on the incoming
+call before replying or applying a command. Use a separate state directory
+for each caller and service. Free the ID from `leynet_call_peer` with
+`leynet_string_free`.
+
+Pass `{"relay_fallback":"backup.example.com"}` through the configuration JSON
+on every device to enable [data relay failover](../../specs/application-api.md#use-a-backup-relay).
 
 ## Build a desktop SDK
 

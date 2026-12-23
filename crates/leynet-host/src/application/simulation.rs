@@ -1,9 +1,11 @@
 //! A development-only virtual UDP network driving real host workers and
 //! application handles. Use a paused Tokio current-thread runtime.
 use super::*;
+mod scenario;
 use crate::mesh::Contact;
 use leynet_core::simulation::Network;
 pub use leynet_core::simulation::{Link, Stats, minimize};
+pub use scenario::{Action, Outcome, Scenario, ScenarioTrace};
 
 struct VirtualPort {
     sender: usize,
@@ -163,7 +165,9 @@ impl Lab {
         while self.elapsed < end {
             if self.elapsed >= self.next_tick {
                 for node in &self.nodes {
-                    node.drive(None)?;
+                    if !node.runtime.suspended.load(Ordering::Acquire) {
+                        node.drive(None)?;
+                    }
                 }
                 self.next_tick = self.elapsed + Duration::from_millis(200);
             }
@@ -176,7 +180,10 @@ impl Lab {
                 let Some(item) = self.wire()?.pop() else {
                     break;
                 };
-                self.nodes[item.to].drive(Some((self.addresses[item.from], item.payload)))?;
+                let destination = &self.nodes[item.to];
+                if !destination.runtime.suspended.load(Ordering::Acquire) {
+                    destination.drive(Some((self.addresses[item.from], item.payload)))?;
+                }
             }
             tokio::task::yield_now().await;
         }

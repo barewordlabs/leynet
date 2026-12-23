@@ -16,7 +16,7 @@ use crate::node::Node;
 use crate::serve::Call;
 use crate::{Failure, Result};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const LIMIT: usize = 1024;
 /// How long a finished offer is remembered, in case the sender asks again.
 const REMEMBER: u64 = 7 * 24 * 3600;
@@ -38,6 +38,10 @@ pub struct Receiving {
     peer: String,
     pub path: PathBuf,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<[u8; 32]>,
+    #[serde(default)]
+    discarded: bool,
     finished: Option<u64>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -61,6 +65,15 @@ fn now() -> u64 {
 }
 fn key(token: &str) -> String {
     format!("leynet.send.{token}")
+}
+impl Receiving {
+    pub fn id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.peer.as_bytes());
+        hash.update(self.token.as_bytes());
+        format!("in-{}", hex::encode(&hash.finalize()[..6]))
+    }
 }
 impl Sending {
     pub fn name(&self) -> &str {
@@ -97,8 +110,22 @@ impl Transfers {
             },
             Err(e) => return Err(e.into()),
         };
-        if record.format_version != VERSION {
-            return Err("A newer version of leynet wrote the list of transfers.".into());
+        match record.format_version {
+            1 if record
+                .receiving
+                .iter()
+                .all(|r| r.digest.is_none() && !r.discarded) => {}
+            VERSION => {}
+            _ => return Err("Unsupported version of the transfer list.".into()),
+        }
+        if record.receiving.len() > LIMIT
+            || record.sending.len() > LIMIT
+            || record
+                .receiving
+                .iter()
+                .any(|r| r.discarded && r.finished.is_none())
+        {
+            return Err(Error::Configuration.into());
         }
         record.receiving.retain(|r| {
             r.finished
@@ -195,15 +222,28 @@ impl Transfers {
         token: &str,
         name: &str,
         size: u64,
+        max_pending: u64,
     ) -> Result<PathBuf> {
         let peer = peer.text();
         self.update(|record| {
             let known = |r: &&Receiving| r.peer == peer && r.token == token;
             if let Some(old) = record.receiving.iter().find(known) {
+                if old.discarded {
+                    return Err("The recipient discarded this transfer. Cancel it before sending a new copy.".into());
+                }
+                if old.path.parent() != Some(inbox) {
+                    return Err("The inbox has changed. Restore the original inbox or cancel the old transfer and send again.".into());
+                }
                 if old.size != size {
                     return Err(Error::Packet.into());
                 }
                 return Ok(old.path.clone());
+            }
+            let reserved = record.receiving.iter()
+                .filter(|r| r.finished.is_none())
+                .try_fold(size, |sum, r| sum.checked_add(r.size));
+            if reserved.is_none_or(|total| total > max_pending) {
+                return Err("The recipient has too many pending bytes. Finish or cancel an incoming file first.".into());
             }
             if record.receiving.len() >= LIMIT {
                 let oldest = record.receiving.iter().position(|r| r.finished.is_some());
@@ -221,7 +261,7 @@ impl Transfers {
                 } else {
                     format!("{stem} ({n}){extension}")
                 });
-                if !record.receiving.iter().any(|r| r.path == path)
+                if !record.receiving.iter().any(|r| !r.discarded && r.path == path)
                     && path.symlink_metadata().is_err()
                 {
                     record.receiving.push(Receiving {
@@ -229,12 +269,78 @@ impl Transfers {
                         peer,
                         path: path.clone(),
                         size,
+                        digest: None,
+                        discarded: false,
                         finished: None,
                     });
                     return Ok(path);
                 }
             }
             Err("Too many files have this name.".into())
+        })
+    }
+    pub fn bind_offer(&self, peer: Id, token: &str, digest: [u8; 32]) -> leynet_host::Result<()> {
+        self.update(|r| {
+            let entry = r
+                .receiving
+                .iter_mut()
+                .find(|e| e.peer == peer.text() && e.token == token)
+                .ok_or(Error::State)?;
+            if entry.discarded || entry.digest.is_some_and(|old| old != digest) {
+                return Err(Error::State.into());
+            }
+            entry.digest = Some(digest);
+            Ok(())
+        })
+        .map_err(|_| Error::State)
+    }
+    /// Only idle receives may be discarded. Never unlink the published destination.
+    pub fn discard(&self, id: &str) -> Result<bool> {
+        self.update(|r| {
+            let mut matches = r
+                .receiving
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.finished.is_none() && e.id() == id);
+            let (i, e) = matches
+                .next()
+                .ok_or("Unknown incoming transfer. Run leynet transfers.")?;
+            if matches.next().is_some() {
+                return Err(Error::State.into());
+            }
+            if let Some(digest) = e.digest {
+                let path = TransferControl::partial_path(Id::parse(&e.peer)?, &e.path, &digest)?;
+                let parent = path.parent().ok_or(Error::Configuration)?;
+                match path.symlink_metadata() {
+                    Ok(meta) => {
+                        if !meta.is_file()
+                            || meta.len() > e.size
+                            || parent.canonicalize()? != parent
+                        {
+                            return Err(Error::Denied.into());
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                                return Err(Error::Denied.into());
+                            }
+                        }
+                        let file = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&path)?;
+                        file.try_lock().map_err(|_| Error::State)?;
+                        std::fs::remove_file(&path)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let cancelled = &mut r.receiving[i];
+            cancelled.finished = Some(now());
+            cancelled.discarded = true;
+            Ok(cancelled.digest.is_some())
         })
     }
     pub fn received(&self, peer: Id, token: &str) -> Result<()> {
@@ -274,7 +380,18 @@ fn version(path: &Path) -> Result<(u64, u64)> {
 /// Send one recorded file, from wherever it stopped. It stays on the list
 /// until the other device has verified and saved it.
 pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Result<()> {
+    let _permit = node.outgoing.acquire().await.map_err(|_| Error::State)?;
     let _running = node.transfers.start(&entry.token)?;
+    // A background snapshot may race with cancellation or foreground completion.
+    if !node
+        .transfers
+        .lock()?
+        .sending
+        .iter()
+        .any(|s| s.token == entry.token)
+    {
+        return Ok(());
+    }
     let recovery = node.net.recovery();
     let id = Id::parse(&entry.peer)?;
     let channel = file_channel(&entry.token);
@@ -393,9 +510,19 @@ mod tests {
         let found = transfers.select(&["0011".into()])?;
         assert_eq!((found[0].name(), found[0].size), ("photo.jpg", 7));
         assert_eq!(transfers.incoming()?[0].path, Path::new("/tmp/inbox/a.txt"));
+        let file = folder.path().join("transfers.json");
+        let read_version = || -> Result<u32> {
+            Ok(serde_json::from_slice::<Record>(&std::fs::read(&file)?)?.format_version)
+        };
+        assert_eq!(read_version()?, 1);
+        assert!(!transfers.discard(&transfers.incoming()?[0].id())?);
+        assert_eq!(read_version()?, 2);
+        let restored = Transfers::open(&home)?;
+        assert!(restored.incoming()?.is_empty());
+        assert_eq!(restored.sending()?.len(), 1);
         write(
             "transfers.json",
-            r#"{"format_version":2,"sending":[],"receiving":[]}"#,
+            r#"{"format_version":3,"sending":[],"receiving":[]}"#,
         )?;
         assert!(Transfers::open(&home).is_err());
         Ok(())
@@ -410,15 +537,17 @@ mod tests {
         let home = Home::locate(Some(folder.path().to_owned()))?;
         let (one, two) = (Id::from_bytes([1; 8]), Id::from_bytes([2; 8]));
         let transfers = Transfers::open(&home)?;
-        let first = transfers.target(&inbox, one, "t1", "a.txt", 5)?;
+        let first = transfers.target(&inbox, one, "t1", "a.txt", 5, 20)?;
         assert_eq!(first, inbox.join("a (2).txt"));
         let transfers = Transfers::open(&home)?;
-        assert_eq!(transfers.target(&inbox, one, "t1", "a.txt", 5)?, first);
-        assert!(transfers.target(&inbox, one, "t1", "a.txt", 6).is_err());
-        let next = transfers.target(&inbox, one, "t2", "a.txt", 5)?;
+        assert_eq!(transfers.target(&inbox, one, "t1", "a.txt", 5, 20)?, first);
+        assert!(transfers.target(&inbox, one, "t1", "a.txt", 6, 20).is_err());
+        assert!(transfers.target(&inbox, one, "over", "b", 16, 20).is_err());
+        assert_eq!(transfers.target(&inbox, one, "t1", "a.txt", 5, 5)?, first);
+        let next = transfers.target(&inbox, one, "t2", "a.txt", 5, 20)?;
         assert_eq!(next, inbox.join("a (3).txt"));
         // Another device cannot claim an offer by repeating its token.
-        assert_ne!(transfers.target(&inbox, two, "t1", "a.txt", 5)?, first);
+        assert_ne!(transfers.target(&inbox, two, "t1", "a.txt", 5, 20)?, first);
         transfers.received(one, "t1")?;
         assert_eq!(transfers.incoming()?.len(), 2);
         // Finished offers make room, unfinished ones do not disappear.
@@ -430,8 +559,12 @@ mod tests {
             record.receiving.push(filler);
         }
         drop(record);
-        transfers.target(&inbox, one, "new", "b", 1)?;
-        assert!(transfers.target(&inbox, one, "newer", "c", 1).is_err());
+        transfers.target(&inbox, one, "new", "b", 1, u64::MAX)?;
+        assert!(
+            transfers
+                .target(&inbox, one, "newer", "c", 1, u64::MAX)
+                .is_err()
+        );
         Ok(())
     }
 }

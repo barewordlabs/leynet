@@ -154,6 +154,12 @@ impl Builder {
         self.storage = Some(Box::new(storage));
         self
     }
+    /// Use a second data relay if members cannot meet on the primary.
+    /// Supply the same fallback on each open, including after a restart.
+    pub fn relay_fallback(mut self, endpoint: impl Into<String>) -> Self {
+        self.config.relay_fallback = Some(endpoint.into());
+        self
+    }
     /// Pin an external meeting point for both invitations and joins.
     pub fn meeting(mut self, meeting: impl Into<String>) -> Self {
         self.meeting = Some(meeting.into());
@@ -186,7 +192,7 @@ impl Builder {
             return Err(Error::Configuration);
         }
         if let Some(m) = &self.meeting {
-            validate_endpoint(m)?;
+            self.config.validate_meeting(m)?;
         }
         use crate::profiles::Root;
         let keys = Arc::new(match (self.identity, self.provider, self.keys) {
@@ -1089,7 +1095,7 @@ impl LeyNet {
                 rt.suspended.store(false, Ordering::Release);
                 rt.signal(NetworkEvent::Shutdown);
                 s.closed = true;
-                let _ = s.save_directory(&mut None);
+                let _ = s.save_directory(true);
                 s.host.stop();
                 Ok((s.station.take(), s.store.storage.take()))
             })

@@ -280,14 +280,46 @@ as long as the owner's list contains both.
 
 If you set no `.meeting(...)`, the owner hosts the meeting point on its own
 loopback address, which only suits tests and one computer. When the owner
-hosts it on a local network, members keep only the direct paths that are
-already open once the owner leaves.
+hosts it on a local network, members can keep established direct paths or
+connect through a configured backup during the offline window.
+
+## Use a backup relay
+
+For two independent meeting points, configure every device on each open.
+
+```rust
+let network = LeyNet::builder()
+    .identity(identity)
+    .namespace("com.example.workspace")
+    .storage(storage)
+    .meeting("meet.example.com")
+    .relay_fallback("backup.example.com")
+    .build()
+    .await?;
+```
+
+Set the fallback after any call to `config`, which replaces the host settings.
+The primary handles invitations. Once enrolled, one side waits on both
+relays and the other chooses one, in peer ID order. The choosing side gives
+the primary up to six seconds and then the backup up to ten before retrying.
+The waiting side drops the unused connection after a match. Both services
+can observe connection metadata. A host name requires TLS and cannot fall
+back to a plaintext socket address. Both paths use the same network provider.
+A switch change follows ordinary session reset and uncertain delivery rules.
+Reopening uses the saved membership and the current offline window. The
+backup cannot approve devices or extend that window.
 
 ## Explain a network to people
 
 `network.health().await?` reports how the network is doing without contacting
 anyone. Show its `summary` and `notices`, which have a title and what to do.
 Decide by `state` and the notice codes, because the words can change.
+
+`FileWaiting` means the app must supply an authorized path. Use
+`recovery().reopen_transfer` and run the job. `WorkWaiting` describes saved
+work that can resume. Call `resume_safe` or run `maintain` to drive eligible
+publications. Neither reads files implicitly. `ConfirmDelivery` requires a
+receipt or reconciliation before you repeat an uncertain effect.
 
 | `state` | Meaning |
 |---|---|
@@ -298,7 +330,9 @@ Decide by `state` and the notice codes, because the words can change.
 | `NotJoined` | No network yet |
 
 `offline.restart` says whether a member could restart now without the owner.
-`Saved` means yes, `Failing` that the last write failed and is being retried,
+`Saved` means the unexpired copy matches the current roster and grants.
+`Pending` includes a membership change since the last save. `Failing` means
+the last write failed and is being retried,
 and `Unsupported` that the app's `Storage` does not implement `save_directory`
 and `keeps_directory`. `key_protection` reports [who can get at the
 key](#require-a-protected-key).
@@ -773,7 +807,61 @@ discovery, STUN, indirect contacts and socket adapters. To change the
 pinned roster, update the caller's trust store and rebuild the network.
 Rebinding keeps the carrier. Discard stale queued packets on link changes.
 
+## Client file recovery
+
+A file offer reserves its declared size against the pending budget until it
+finishes or the receiver discards it. Lowering a limit blocks new reservations.
+Existing offers in the same canonical inbox can resume without reserving twice.
+The CLI dispatches sends to up to eight recipients at once, respecting the host
+budget. Each batch preserves file order within a destination.
+
+The receiver records the sender, offer, destination and digest before writing
+the partial. Use `leynet transfers` to find its incoming ID. An idle
+`leynet cancel in-…` removes only the identified partial and forgets the
+reservation. A v1 offer without a recorded digest needs manual inspection
+for old partials. The receiver remembers completed and discarded offers
+for seven days, or until the bounded list needs space. Old offers cannot
+redirect a transfer after you change inboxes. Cancellation acts locally,
+so cancel the sender's entry too if it is still retrying.
+
 ## Reproducible testing
+
+Use `simulation::Scenario` to repeat application operations and compare
+their outcomes. A trace holds workload steps, virtual time and results.
+Each run uses fresh disposable identities and temporary publication stores.
+
+```rust
+use leynet_host::simulation::{Action::*, Scenario};
+
+let scenario = Scenario {
+    nodes: 2,
+    seed: 71,
+    actions: vec![
+        Interrupt { after_commit: true },
+        Stage { job: 1, from: 0, to: 1, bytes: 4097 },
+        Restart,
+        Inspect(1),
+        Deliver { job: 1, budget_ms: 20_000 },
+        Restart,
+        Inspect(1),
+    ],
+};
+let trace = scenario.run().await?;
+trace.replay().await?;
+```
+
+Run on a paused current-thread Tokio runtime with the `simulation` feature.
+Serialize the returned `ScenarioTrace` with Serde. Replay checks each
+application outcome and validates received synthetic bytes. `Restart`
+recreates every host with its original identity and fresh paths. Publication
+files survive. `Permit` changes session-local channel admission. Use
+`Suspend`, `Resume`, `Rebind`, `Partition`, `Heal` and `Advance` for faults.
+`Command` runs a durable counter service. Repeat a sequence after a restart to
+check both the saved state digest and whether the reducer ran again.
+The runner accepts 2–16 devices, 1,024 actions and ten minutes of combined
+virtual waits. Managed enrollment and ownership changes use the separate
+real-network integration tests. For packet scheduling use the lower-level lab.
+
 
 Enable the host's `simulation` feature for tests and run on a paused Tokio
 current-thread clock. `simulation::Lab::new(identities, seed)` constructs an

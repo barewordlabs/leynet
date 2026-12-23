@@ -82,6 +82,7 @@ pub enum Console {
     Terminal,
     /// Work that nobody is watching.
     Quiet,
+    Batch(tokio::sync::mpsc::Sender<Event>),
     #[cfg(unix)]
     Remote(OwnedWriteHalf, mpsc::Receiver<bool>),
 }
@@ -90,6 +91,7 @@ impl Console {
         match self {
             Self::Terminal => show(&event),
             Self::Quiet => {}
+            Self::Batch(out) => out.send(event).await.map_err(|_| Error::State)?,
             #[cfg(unix)]
             Self::Remote(out, _) => {
                 let mut line = Zeroizing::new(serde_json::to_vec(&event)?);
@@ -103,7 +105,7 @@ impl Console {
         self.emit(Event::Confirm(question)).await?;
         Ok(match self {
             Self::Terminal => answer().await,
-            Self::Quiet => false,
+            Self::Quiet | Self::Batch(_) => false,
             #[cfg(unix)]
             Self::Remote(_, answers) => answers.recv().await.unwrap_or(false),
         })
@@ -123,7 +125,7 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
             node.settle(Duration::from_secs(wait)).await?;
             let text = if json {
                 let mut value = serde_json::to_value(node.snapshot()?)?;
-                value["health"] = serde_json::to_value(node.net.health().await?)?;
+                value["health"] = serde_json::to_value(client_health(node).await?)?;
                 serde_json::to_string_pretty(&value)?
             } else {
                 status(node).await?
@@ -165,6 +167,29 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
                 return console.emit(Event::Note("Nothing to resume.".into())).await;
             }
             deliver(node, entries, console).await
+        }
+        Job::Cancel { id } if id.starts_with("in-") => {
+            let known = {
+                let mut running = node.arrivals.lock().map_err(|_| Error::State)?;
+                running.retain(|_, t| !t.is_finished());
+                if node
+                    .transfers
+                    .incoming()?
+                    .iter()
+                    .any(|e| e.id() == id && running.contains_key(&e.path))
+                {
+                    return Err(
+                        "Still receiving. Stop leynet up before discarding this transfer.".into(),
+                    );
+                }
+                node.transfers.discard(&id)?
+            };
+            let note = if known {
+                "Incoming transfer discarded."
+            } else {
+                "Offer forgotten. An older partial may need manual cleanup."
+            };
+            console.emit(Event::Note(note.into())).await
         }
         Job::Cancel { id } => {
             for entry in node.transfers.select(&[id])? {
@@ -314,6 +339,23 @@ async fn pair(node: &Node, code: &str) -> Result<()> {
     }
 }
 
+async fn client_health(node: &Node) -> Result<Health> {
+    let mut health = node.net.health().await?;
+    let n = node.transfers.sending()?.len();
+    if n > 0 {
+        health
+            .notices
+            .retain(|n| n.code != leynet_host::NoticeCode::FileWaiting);
+        health.notices.push(Notice {
+            code: leynet_host::NoticeCode::FileWaiting,
+            title: "Files waiting".into(),
+            detail: format!(
+                "{n} pending. Run leynet resume or keep leynet up running with the original files available."
+            ),
+        });
+    }
+    Ok(health)
+}
 fn notices(health: &Health) -> String {
     let line = |n: &Notice| format!("\n{}. {}\n", n.title, n.detail);
     health.notices.iter().map(line).collect()
@@ -321,7 +363,7 @@ fn notices(health: &Health) -> String {
 
 async fn status(node: &Node) -> Result<String> {
     let snapshot = node.snapshot()?;
-    let health = node.net.health().await?;
+    let health = client_health(node).await?;
     let role = match snapshot.owner {
         None => return Ok(notices(&health)),
         Some(true) => "owns",
@@ -364,29 +406,64 @@ async fn status(node: &Node) -> Result<String> {
 /// Work through a list of files. One that fails stays on the list, and the
 /// others still go.
 async fn deliver(node: &Node, entries: Vec<Sending>, console: &mut Console) -> Result<()> {
-    let mut failed = None;
+    use futures_util::{StreamExt, stream};
+    let mut groups = std::collections::BTreeMap::<String, Vec<Sending>>::new();
+    let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
-        if let Err(e) = transfers::deliver(node, &entry, console).await {
-            let text = format!("\r{} was not sent: {e}", entry.name());
-            console.emit(Event::Note(text)).await?;
-            failed = Some(entry);
+        if seen.insert(entry.token.clone()) {
+            groups.entry(entry.peer.clone()).or_default().push(entry);
         }
     }
-    match failed {
-        None => Ok(()),
-        Some(_) => Err("Unfinished files are kept. Run leynet resume to continue them.".into()),
-    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let work = stream::iter(groups.into_values())
+        .map(move |entries| {
+            let mut out = Console::Batch(tx.clone());
+            async move {
+                let mut failed = false;
+                for entry in entries {
+                    if let Err(e) = transfers::deliver(node, &entry, &mut out).await {
+                        out.emit(Event::Note(format!("\r{} was not sent: {e}", entry.name())))
+                            .await?;
+                        failed = true;
+                    }
+                }
+                Ok::<_, Failure>(failed)
+            }
+        })
+        .buffer_unordered(node.parallelism());
+    let batch = async move {
+        futures_util::pin_mut!(work);
+        let mut failed = false;
+        while let Some(result) = work.next().await {
+            failed |= result?;
+        }
+        if failed {
+            Err(Failure::from(
+                "Unfinished files are kept. Run leynet resume to continue them.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let display = async move {
+        while let Some(event) = rx.recv().await {
+            console.emit(event).await?;
+        }
+        Ok::<_, Failure>(())
+    };
+    let (result, shown) = tokio::join!(batch, display);
+    shown?;
+    result
 }
-
 fn waiting(node: &Node) -> Result<String> {
     let (sending, incoming) = (node.transfers.sending()?, node.transfers.incoming()?);
     if sending.is_empty() && incoming.is_empty() {
         return Ok("No unfinished transfers.".into());
     }
-    let mut text = format!("{:<10}{:<12}{:<24}FILE", "ID", "SIZE", "DEVICE");
+    let mut text = format!("{:<17}{:<12}{:<24}FILE", "ID", "SIZE", "DEVICE");
     for s in sending {
         text.push_str(&format!(
-            "\n{:<10}{:<12}{:<24}{}",
+            "\n{:<17}{:<12}{:<24}{}",
             s.short(),
             size(s.size),
             format!("to {}", s.device),
@@ -396,8 +473,8 @@ fn waiting(node: &Node) -> Result<String> {
     for r in incoming {
         let from = "incoming";
         text.push_str(&format!(
-            "\n{:<10}{:<12}{from:<24}{}",
-            "-",
+            "\n{:<17}{:<12}{from:<24}{}",
+            r.id(),
             size(r.size),
             r.path.display()
         ));
@@ -463,7 +540,7 @@ pub async fn doctor(home: &Home) -> Result<()> {
                     let answer = format!("This device answers at {address}.");
                     report(problem.is_none(), problem.unwrap_or(answer));
                 }
-                let health = node.net.health().await?;
+                let health = client_health(&node).await?;
                 report(
                     health.state != HealthState::WaitingForOwner,
                     "The list of devices is available.".into(),

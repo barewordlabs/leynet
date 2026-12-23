@@ -331,6 +331,11 @@ LeyNetStatus leynet_service_submit(const LeyNetService *, const char *writer, co
                                     size_t len, uint32_t timeout_ms, char **receipt_json);
 LeyNetStatus leynet_service_commit(const LeyNetService *, uint64_t sequence, const uint8_t *data,
     size_t len, uint32_t timeout_ms, char **receipt_json);
+/* Accept requests from allowed IDs (comma separated), or all eligible members
+ * including later joins when peer_ids is NULL. Accept to drive new opens.
+ * Read the caller before begin/reply. Free its ID with leynet_string_free. */
+LeyNetStatus leynet_serve(const LeyNetNetwork *, const char *name, const char *peer_ids, LeyNetService **out);
+LeyNetStatus leynet_call_peer(const LeyNetCall *, char **out);
 LeyNetStatus leynet_service_accept(const LeyNetService *, uint32_t timeout_ms, LeyNetCall **out);
 LeyNetStatus leynet_call_next(const LeyNetCall *, uint8_t **data, size_t *len);
 LeyNetStatus leynet_call_reply(const LeyNetCall *, const uint8_t *data, size_t len, bool finish);

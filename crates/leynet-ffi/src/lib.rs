@@ -103,6 +103,7 @@ struct FfiHostConfig {
     port_plan: Option<PortPlan>,
     #[serde(default)]
     stun: Option<String>,
+    relay_fallback: Option<String>,
     #[serde(default)]
     local_discovery: bool,
 }
@@ -132,6 +133,7 @@ unsafe fn parse_host_config(
             cfg.port_plan = ports;
         }
         cfg.stun = parsed.stun;
+        cfg.relay_fallback = parsed.relay_fallback;
         cfg.local_discovery = parsed.local_discovery;
         if let Some(seconds) = parsed.offline_window_seconds {
             cfg.offline_window = Duration::from_secs(seconds.into());

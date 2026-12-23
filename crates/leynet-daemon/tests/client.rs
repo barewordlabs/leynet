@@ -286,6 +286,14 @@ fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
         .unwrap_or_default();
     laptop.refused(&["cancel", "ffff"], "No single transfer")?;
 
+    let status = laptop.ok(&["status", "--wait", "0"])?;
+    assert!(status.contains("leynet resume") && !status.contains("will continue when"));
+    let other = path("another");
+    let changed = owner.up(&["--inbox", &other.to_string_lossy()])?;
+    laptop.refused(&["resume", id], "inbox has changed")?;
+    assert_eq!(partial()?, had);
+    assert_eq!(std::fs::read_dir(&other)?.count(), 0);
+    drop(changed);
     let _receiver = owner.up(&arguments)?;
     let output = laptop.run(&["resume", id])?;
     let text = String::from_utf8_lossy(&output.stderr);
@@ -308,5 +316,80 @@ fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
         .output()?;
     assert!(refused.status.success(), "a new version is a new transfer");
     assert_eq!(std::fs::read(inbox.join("disk (2).img"))?.len(), 1000);
+
+    // Abandon both sides independently. Neither operation removes a finished file.
+    std::fs::write(&source, &data)?;
+    let sending = Running(
+        laptop
+            .command(&["send", "owner", &source.to_string_lossy()])
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    wait("another partial", || Ok(partial()? > 1_000_000))?;
+    drop(sending);
+    drop(_receiver);
+    let first_id = |s: String| {
+        s.lines()
+            .nth(1)
+            .and_then(|l| l.split_whitespace().next())
+            .map(String::from)
+            .ok_or(Error::other("no transfer"))
+    };
+    let outgoing = first_id(laptop.ok(&["transfers"])?)?;
+    laptop.ok(&["cancel", &outgoing])?;
+    let incoming = first_id(owner.ok(&["transfers"])?)?;
+    assert!(incoming.starts_with("in-"));
+    owner.ok(&["cancel", &incoming])?;
+    assert!(owner.ok(&["transfers"])?.contains("No unfinished"));
+    assert_eq!(partial()?, 0);
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn resume_delivers_to_a_second_device_while_the_first_is_offline() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |n: &str| root.path().join(n);
+    let (owner, a, b) = (Device(path("owner")), Device(path("a")), Device(path("b")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &a, "first")?;
+    join(&owner, &b, "second")?;
+    let source = path("example");
+    let bytes = save(&source, 16385)?;
+    let ids = owner.ok(&["status", "--json", "--wait", "0"])?;
+    let snapshot: serde_json::Value = serde_json::from_str(&ids)?;
+    let peers = snapshot["peers"]
+        .as_array()
+        .ok_or(Error::other("missing devices"))?;
+    let mut names = peers
+        .iter()
+        .map(|p| {
+            (
+                p["id"].as_str().unwrap_or_default(),
+                p["name"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names.len(), 2);
+    let device = |name| if name == "first" { &a } else { &b };
+    // Both refuse at the application layer, leaving durable offers.
+    for &(_, name) in &names {
+        let _running = device(name).up(&[])?;
+        owner.refused(
+            &["send", name, &source.to_string_lossy()],
+            "not receiving files",
+        )?;
+    }
+    let inbox = path("inbox");
+    let _fast = device(names[1].1).up(&["--inbox", &inbox.to_string_lossy()])?;
+    let mut resume = Running(owner.command(&["resume"]).stderr(Stdio::null()).spawn()?);
+    wait("second recipient", || {
+        if resume.0.try_wait()?.is_some() {
+            return Err(Error::other("batch ended before independent delivery"));
+        }
+        Ok(inbox.join("example").is_file())
+    })?;
+    assert_eq!(std::fs::read(inbox.join("example"))?, bytes);
     Ok(())
 }

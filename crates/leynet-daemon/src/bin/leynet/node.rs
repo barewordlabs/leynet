@@ -26,6 +26,8 @@ type Slot = Arc<tokio::sync::Mutex<Option<ServiceClient>>>;
 
 pub struct Node {
     pub transfers: Transfers,
+    pub outgoing: tokio::sync::Semaphore,
+    pub arrivals: std::sync::Mutex<HashMap<std::path::PathBuf, tokio::task::AbortHandle>>,
     /// One client per device, because a service has one calling side.
     services: tokio::sync::Mutex<HashMap<Id, Slot>>,
     pub net: LeyNet,
@@ -33,6 +35,13 @@ pub struct Node {
 }
 
 impl Node {
+    // Leave channels for incoming work, control services and tunnels.
+    fn limit(slots: usize) -> usize {
+        (slots / 4).clamp(1, 8)
+    }
+    pub fn parallelism(&self) -> usize {
+        Self::limit(self.net.resource_budget().channels)
+    }
     pub async fn open(home: &Home) -> Result<Self> {
         let settings = home.settings()?;
         let identity = home.identity()?;
@@ -60,6 +69,7 @@ impl Node {
             .storage(storage)
             .config(HostConfig {
                 stun: settings.stun,
+                relay_fallback: std::env::var("LEYNET_RELAY_FALLBACK").ok(),
                 ..HostConfig::default()
             })
             .profile(DeploymentProfile::Server)
@@ -69,8 +79,12 @@ impl Node {
         }
         Ok(Self {
             net: builder.build().await?,
+            outgoing: tokio::sync::Semaphore::new(Self::limit(
+                DeploymentProfile::Server.budget().channels,
+            )),
             services: Default::default(),
             transfers,
+            arrivals: Default::default(),
             station,
         })
     }

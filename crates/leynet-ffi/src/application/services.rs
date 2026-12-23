@@ -5,6 +5,7 @@ use leynet_host::{Request, Responses, ServiceClient, ServiceListener};
 pub struct LeyNetService(Endpoint);
 enum Endpoint {
     Client(ServiceClient),
+    Members(tokio::sync::Mutex<leynet_host::Services>),
     Listener(tokio::sync::Mutex<ServiceListener>),
 }
 pub struct LeyNetCall(Mutex<CallState>, tokio::sync::watch::Sender<bool>);
@@ -89,6 +90,52 @@ unsafe fn payload<'a>(data: *const u8, len: usize) -> Call<&'a [u8]> {
     })
 }
 /// # Safety
+/// Pass a live network, a service name and a null or comma-separated list of peers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_serve(
+    n: *const LeyNetNetwork,
+    name: *const c_char,
+    ids: *const c_char,
+    out: *mut *mut LeyNetService,
+) -> Status {
+    unsafe {
+        output(out, || {
+            let service = network(n)?.serve(read_c_str(name)?);
+            let service = if ids.is_null() {
+                service.allow_members()
+            } else {
+                service.allow(super::managed::members(
+                    read_c_str(ids)?,
+                    leynet_host::mesh::LIMIT,
+                )?)
+            };
+            service.validate()?;
+            Ok(Box::into_raw(Box::new(LeyNetService(Endpoint::Members(
+                tokio::sync::Mutex::new(service),
+            )))))
+        })
+    }
+}
+/// # Safety
+/// Read before answering an incoming call. Free the result with leynet_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_call_peer(c: *const LeyNetCall, out: *mut *mut c_char) -> Status {
+    unsafe {
+        output(out, || {
+            let state = c
+                .as_ref()
+                .ok_or(Status::InvalidArgument)?
+                .0
+                .try_lock()
+                .map_err(|_| Status::State)?;
+            let CallState::Incoming(Some(request), _) = &*state else {
+                return Err(Status::State);
+            };
+            into_c_string(request.peer().id().text())
+        })
+    }
+}
+/// # Safety
 /// Pass a live listener and writable output.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_service_accept(
@@ -98,13 +145,18 @@ pub unsafe extern "C" fn leynet_service_accept(
 ) -> Status {
     unsafe {
         output(out, || {
-            let Endpoint::Listener(listener) = &s.as_ref().ok_or(Status::InvalidArgument)?.0 else {
+            let endpoint = &s.as_ref().ok_or(Status::InvalidArgument)?.0;
+            if matches!(endpoint, Endpoint::Client(_)) {
                 return Err(Status::State);
-            };
+            }
             let request = run(async {
                 Ok(
                     tokio::time::timeout(Duration::from_millis(timeout_ms.into()), async {
-                        listener.lock().await.accept().await
+                        match endpoint {
+                            Endpoint::Listener(l) => l.lock().await.accept().await,
+                            Endpoint::Members(l) => l.lock().await.accept().await,
+                            Endpoint::Client(_) => Err(Error::State),
+                        }
                     })
                     .await
                     .ok(),

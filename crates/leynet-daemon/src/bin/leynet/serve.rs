@@ -1,10 +1,10 @@
 //! `leynet up`: stay connected, answer other devices and local commands.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use leynet_host::{Error, Peer, ServiceClient, identity::Id};
@@ -85,6 +85,7 @@ fn service_name(name: &str) -> bool {
 pub struct Up {
     pub inbox: Option<PathBuf>,
     pub max_file: u64,
+    pub max_pending: u64,
     pub shares: Vec<Share>,
     pub forwards: Vec<Forward>,
     pub allow: Vec<String>,
@@ -157,8 +158,6 @@ struct Server {
     node: Node,
     up: Up,
     allowed: BTreeSet<Id>,
-    /// Running receives by destination. A repeated offer replaces one.
-    arrivals: Mutex<HashMap<PathBuf, tokio::task::AbortHandle>>,
 }
 
 impl Server {
@@ -179,6 +178,9 @@ impl Server {
                     .inbox
                     .as_deref()
                     .ok_or("That device is not receiving files.")?;
+                if inbox.canonicalize()? != inbox {
+                    return Err("The inbox moved. Restart leynet up.".into());
+                }
                 if size > self.up.max_file {
                     return Err("That file is larger than the other device accepts.".into());
                 }
@@ -186,15 +188,27 @@ impl Server {
                     return Err(Error::Packet.into());
                 }
                 let name = file_name(&name).ok_or("That file name is not accepted.")?;
-                let path = self
-                    .node
-                    .transfers
-                    .target(inbox, peer.id(), &token, name, size)?;
+                let mut arrivals = self.node.arrivals.lock().map_err(|_| Error::State)?;
+                let path = self.node.transfers.target(
+                    inbox,
+                    peer.id(),
+                    &token,
+                    name,
+                    size,
+                    self.up.max_pending,
+                )?;
                 let task = tokio::spawn({
                     let (server, peer, path) = (self.clone(), peer.clone(), path.clone());
                     async move {
                         let from = peer.status().map(|s| s.name).unwrap_or_default();
-                        let result = peer.receive_file(&file_channel(&token), &path, size).await;
+                        let (owner, id, offer) = (server.clone(), peer.id(), token.clone());
+                        let control =
+                            leynet_host::TransferControl::default().on_offer(move |digest| {
+                                owner.node.transfers.bind_offer(id, &offer, digest)
+                            });
+                        let result = peer
+                            .receive_file_with(&file_channel(&token), &path, size, &control)
+                            .await;
                         match result {
                             Ok(_) => {
                                 eprintln!("Received {} from {from}.", path.display());
@@ -208,7 +222,7 @@ impl Server {
                         }
                     }
                 });
-                let mut arrivals = self.arrivals.lock().map_err(|_| Error::State)?;
+
                 arrivals.retain(|_, task| !task.is_finished());
                 if let Some(old) = arrivals.insert(path, task.abort_handle()) {
                     old.abort();
@@ -310,9 +324,36 @@ impl Server {
     }
     /// Continue files that an earlier run could not finish.
     async fn resume(self: Arc<Self>) -> Result<()> {
-        let mut wait = BTreeMap::<String, tokio::time::Instant>::new();
+        let mut wait = BTreeMap::new();
+        let mut running = BTreeSet::new();
+        let mut jobs = tokio::task::JoinSet::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                Some(done) = jobs.join_next(), if !jobs.is_empty() => {
+                    let (entry, result): (transfers::Sending, Result<()>) =
+                        done.map_err(|_| Error::State)?;
+                    running.remove(&entry.peer);
+                    match result {
+                        Ok(()) => { wait.remove(&entry.token); }
+                        Err(e) => {
+                            if !wait.contains_key(&entry.token) {
+                                eprintln!("{} is waiting: {e}", entry.name());
+                            }
+                            let later = tokio::time::Instant::now() + Duration::from_secs(60);
+                            wait.insert(entry.token, later);
+                        }
+                    }
+                }
+            }
+            let entries = self.node.transfers.sending()?;
+            let pending: BTreeSet<_> = entries.iter().map(|e| e.token.clone()).collect();
+            wait.retain(|key, _| pending.contains(key));
+            if entries.is_empty() {
+                continue;
+            }
             let online: BTreeSet<_> = self
                 .node
                 .devices()?
@@ -320,23 +361,27 @@ impl Server {
                 .filter(|d| d.online)
                 .map(|d| d.id)
                 .collect();
-            for entry in self.node.transfers.sending()? {
-                let now = tokio::time::Instant::now();
-                if !online.contains(&entry.peer) || wait.get(&entry.token).is_some_and(|t| now < *t)
+            for entry in entries {
+                if jobs.len() >= self.node.parallelism() {
+                    break;
+                }
+                if !online.contains(&entry.peer)
+                    || wait
+                        .get(&entry.token)
+                        .is_some_and(|t| tokio::time::Instant::now() < *t)
+                    || !running.insert(entry.peer.clone())
                 {
                     continue;
                 }
-                match transfers::deliver(&self.node, &entry, &mut Console::Quiet).await {
-                    Ok(()) => eprintln!("Sent {} to {}.", entry.name(), entry.device),
-                    // Say it once. The list keeps it, and this keeps trying.
-                    Err(e) => {
-                        if !wait.contains_key(&entry.token) {
-                            eprintln!("{} is waiting: {e}", entry.name());
-                        }
-                        let later = tokio::time::Instant::now() + Duration::from_secs(60);
-                        wait.insert(entry.token, later);
+                let server = self.clone();
+                jobs.spawn(async move {
+                    let result =
+                        transfers::deliver(&server.node, &entry, &mut Console::Quiet).await;
+                    if result.is_ok() {
+                        eprintln!("Sent {} to {}.", entry.name(), entry.device)
                     }
-                }
+                    (entry, result)
+                });
             }
         }
     }
@@ -406,12 +451,7 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         };
         allowed.insert(peer.id());
     }
-    let server = Arc::new(Server {
-        node,
-        up,
-        allowed,
-        arrivals: Mutex::default(),
-    });
+    let server = Arc::new(Server { node, up, allowed });
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(server.clone().follow());
     tasks.spawn(server.clone().exposed());

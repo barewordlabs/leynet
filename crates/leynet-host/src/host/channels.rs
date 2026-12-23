@@ -38,6 +38,7 @@ pub(super) struct Channels {
     pub(super) switch_marker: SocketAddr,
     app_domain: [u8; 8],
     meeting: String,
+    fallback: Option<String>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) direct_task: Option<tokio::task::JoinHandle<()>>,
     outgoing: BTreeMap<Id, Channel>,
@@ -217,18 +218,68 @@ impl Leg {
         Ok(())
     }
 
-    async fn run(mut self, endpoint: String, domain: [u8; 8], label: Zeroizing<[u8; 32]>) {
+    // Only the offerer chooses. Racing both switches at both ends could pick
+    // different winners. The other side waits on both until one is matched.
+    async fn connect(
+        &self,
+        primary: &str,
+        backup: Option<&str>,
+        domain: [u8; 8],
+        label: &[u8; 32],
+    ) -> Result<data::Socket> {
+        let offerer = self.local < self.peer;
+        let open = |endpoint: &str| {
+            data::open(
+                endpoint.to_owned(),
+                domain,
+                offerer,
+                label,
+                self.network.clone(),
+            )
+        };
+        let Some(backup) = backup else {
+            return open(primary).await;
+        };
+        if offerer {
+            if let Ok(Ok(socket)) =
+                tokio::time::timeout(Duration::from_secs(6), open(primary)).await
+            {
+                return Ok(socket);
+            }
+            if !self.valid() {
+                return Err(Error::State);
+            }
+            return tokio::time::timeout(Duration::from_secs(10), open(backup))
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let a = open(primary);
+        let b = open(backup);
+        tokio::pin!(a, b);
+        tokio::select! {
+            result = &mut a => match result {
+                Ok(socket) => Ok(socket),
+                Err(_) => b.await,
+            },
+            result = &mut b => match result {
+                Ok(socket) => Ok(socket),
+                Err(_) => a.await,
+            }
+        }
+    }
+    async fn run(
+        mut self,
+        endpoint: String,
+        fallback: Option<String>,
+        domain: [u8; 8],
+        label: Zeroizing<[u8; 32]>,
+    ) {
         let mut delay = 1u32;
         while self.valid() {
             let start = Instant::now();
-            if let Ok(socket) = data::open(
-                endpoint.clone(),
-                domain,
-                self.local < self.peer,
-                &label,
-                self.network.clone(),
-            )
-            .await
+            if let Ok(socket) = self
+                .connect(&endpoint, fallback.as_deref(), domain, &label)
+                .await
             {
                 let _ = self.pump(socket).await;
             }
@@ -267,6 +318,7 @@ impl Channels {
         config: &HostConfig,
         fence: Fence,
     ) -> Result<(Self, Inbox)> {
+        config.validate_meeting(meeting)?;
         // Shared by every leg and the direct socket. An overflow is packet loss.
         let (tx, rx) = queue::channel(1024);
         let mut channels = Self {
@@ -278,6 +330,7 @@ impl Channels {
             relay_budget: config.relay_bytes_per_second,
             tx,
             meeting: meeting.to_owned(),
+            fallback: config.relay_fallback.clone(),
             app_domain: config.app_domain,
             switch_marker: config.port_plan.switch_marker(),
             stun: super::reflector(config.stun.as_deref(), meeting),
@@ -337,7 +390,12 @@ impl Channels {
             relay_tx: self.relay_tx.clone(),
             to_host: self.tx.clone(),
         };
-        let task = runtime.spawn(leg.run(self.meeting.clone(), self.app_domain, label));
+        let task = runtime.spawn(leg.run(
+            self.meeting.clone(),
+            self.fallback.clone(),
+            self.app_domain,
+            label,
+        ));
         Channel { send, online, task }
     }
 
