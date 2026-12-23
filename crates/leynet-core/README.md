@@ -21,6 +21,12 @@ The core uses Rust `std`, heap allocation and a platform entropy source via
 or database. CI covers Linux, macOS and Windows. Bare-metal `no_std` targets are
 unsupported.
 
+## Install
+
+```sh
+cargo add leynet-core
+```
+
 ## Feature Flags
 
 - `channel` — Reliable ordered `LNC1` application channels (`AppScope`,

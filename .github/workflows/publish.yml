@@ -1,0 +1,186 @@
+name: Publish
+
+# Runs automatically when a reviewed draft GitHub Release is published (or on
+# manual workflow_dispatch for an existing published v* tag). Updates:
+#   1. barewordlabs/homebrew-tap (Formula/leynet.rb)
+#   2. barewordlabs/scoop-bucket (bucket/leynet.json)
+#   3. crates.io (leynet-core -> leynet-host -> leynet-ffi -> leynet-wasm)
+#
+# Each target skips cleanly with a notice if its secret is not configured.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  homebrew:
+    name: Update Homebrew tap
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Push Formula/leynet.rb to barewordlabs/homebrew-tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/homebrew-tap (leynet.rb is attached to the GitHub Release)."
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          mkdir -p dist
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern "leynet.rb" --dir dist
+          AUTH=$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            clone --depth 1 "https://github.com/barewordlabs/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/leynet.rb tap/Formula/leynet.rb
+          cd tap
+          git config user.name "barewordlabs-bot"
+          git config user.email "bot@barewordlabs.com"
+          git add Formula/leynet.rb
+          if git diff --cached --quiet; then
+            echo "Formula/leynet.rb already up to date."
+            exit 0
+          fi
+          git commit -m "leynet ${VERSION}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" push origin main
+
+  scoop:
+    name: Update Scoop bucket
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Push bucket/leynet.json to barewordlabs/scoop-bucket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          if [[ -z "$BUCKET_TOKEN" ]]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN / HOMEBREW_TAP_TOKEN secret is not set; skipping automated push to barewordlabs/scoop-bucket (leynet.json is attached to the GitHub Release)."
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          mkdir -p dist
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern "leynet.json" --dir dist
+          AUTH=$(printf 'x-access-token:%s' "$BUCKET_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            clone --depth 1 "https://github.com/barewordlabs/scoop-bucket.git" bucket
+          mkdir -p bucket/bucket
+          cp dist/leynet.json bucket/bucket/leynet.json
+          cd bucket
+          git config user.name "barewordlabs-bot"
+          git config user.email "bot@barewordlabs.com"
+          git add bucket/leynet.json
+          if git diff --cached --quiet; then
+            echo "bucket/leynet.json already up to date."
+            exit 0
+          fi
+          git commit -m "leynet ${VERSION}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" push origin main
+
+  crates:
+    name: Publish crates to crates.io
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Validate tag
+        id: meta
+        env:
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish leynet-core, leynet-host, leynet-ffi, and leynet-wasm
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$cargo_ver" != "$VERSION" ]]; then
+            echo "Tag version $VERSION does not match Cargo.toml version $cargo_ver" >&2
+            exit 1
+          fi
+          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN secret is not set; skipping automated crates.io publish."
+            exit 0
+          fi
+
+          crate_published() {
+            python3 - "$1" "$2" <<'PY'
+          import json, sys, urllib.error, urllib.request
+          name, ver = sys.argv[1], sys.argv[2]
+          url = f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
+          try:
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  for line in resp.read().decode("utf-8").splitlines():
+                      if line.strip() and json.loads(line).get("vers") == ver:
+                          sys.exit(0)
+          except urllib.error.HTTPError as err:
+              if err.code != 404:
+                  raise
+          sys.exit(1)
+          PY
+          }
+
+          wait_for_index() {
+            local crate="$1"
+            for _ in $(seq 1 30); do
+              if crate_published "$crate" "$VERSION"; then
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Timed out waiting for $crate $VERSION on crates.io index" >&2
+            exit 1
+          }
+
+          for crate in leynet-core leynet-host leynet-ffi leynet-wasm; do
+            if crate_published "$crate" "$VERSION"; then
+              echo "$crate $VERSION is already published on crates.io; skipping."
+              continue
+            fi
+            echo "Publishing $crate $VERSION..."
+            cargo publish --locked -p "$crate"
+            wait_for_index "$crate"
+          done

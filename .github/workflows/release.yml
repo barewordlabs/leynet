@@ -1,8 +1,8 @@
 name: Release
 
 # Pushing a tag such as v0.1.0 builds, verifies and attests every package and
-# leaves them on a draft release. A person reviews and publishes the draft.
-# Crates are published by hand, as CONTRIBUTING.md describes.
+# leaves them on a draft release. When a maintainer reviews and publishes that
+# draft, `.github/workflows/publish.yml` updates Homebrew, Scoop, and crates.io.
 on:
   push:
     tags: ["v*"]
@@ -234,11 +234,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Check every digest and render Homebrew formula
+      - name: Check every digest and render Homebrew and Scoop manifests
         working-directory: dist
         run: |
           sha256sum --check --strict ./*.sha256
           python3 ../infra/scripts/homebrew-formula.py --dist . --out leynet.rb
+          python3 ../infra/scripts/scoop-manifest.py --dist . --out leynet.json
 
       - uses: actions/attest-build-provenance@v4
         with:

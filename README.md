@@ -11,7 +11,7 @@ An embeddable encrypted peer-to-peer mesh, transport stack, and CLI — from a p
 [![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](rust-toolchain.toml)
 [![Protocol v1](https://img.shields.io/badge/protocol-v1-brightgreen.svg)](specs/leynet-v1.md)
 
-[Quick start](#quick-start) · [What you can do](#what-you-can-do) · [Use it in an app](#use-it-in-an-app) · [Architecture](#architecture) · [Meeting points](#run-a-meeting-point) · [Security](#security-posture) · [Status](#status-and-limits)
+[Install](#install) · [Quick start](#quick-start) · [What you can do](#what-you-can-do) · [Use it in an app](#use-it-in-an-app) · [Architecture](#architecture) · [Meeting points](#run-a-meeting-point) · [Security](#security-posture) · [Status](#status-and-limits)
 
 </div>
 
@@ -69,17 +69,65 @@ invariants:
 | **Application & browser SDKs** | Rust ([`leynet-host`](crates/leynet-host), [`leynet-core`](crates/leynet-core)), C99/C11 + PKCS #11, Swift/iOS, Kotlin/Android, zero-dependency Python `ctypes`, zero-dependency Node.js Node-API + TypeScript, and pure `wasm32-unknown-unknown` + WebRTC `RTCDataChannel` SDK |
 | **Unattended infrastructure** | Stateless `/v1/meet` WebSocket + STUN switch (`leynet-meet`), Cloudflare Workers + SQLite Durable Object switch (differential-tested byte-for-byte against Rust), and HA owner/relay daemon (`leynetd`) with local SAC, PostgreSQL RLS, or optional Raft storage |
 
-## Quick start
+## Install
 
-Build the CLI and daemon programs from a checkout (Rust **1.97+**, pinned in
-[`rust-toolchain.toml`](rust-toolchain.toml)):
+### CLI & daemons (`leynet`, `leynetd`, `leynet-meet`)
+
+```sh
+# macOS & Linux (Homebrew — prebuilt binaries + shell completions)
+brew install barewordlabs/tap/leynet
+
+# Windows (Scoop)
+scoop bucket add barewordlabs https://github.com/barewordlabs/scoop-bucket
+scoop install leynet
+```
+
+Prebuilt archives for macOS (Apple Silicon and Intel, signed and notarized),
+Linux (static musl x86-64 and ARM64), and Windows (x86-64) — along with `.sha256`
+digests, SLSA build attestations, and SDK packages — are published on
+[GitHub Releases](https://github.com/barewordlabs/leynet/releases).
+
+### Rust crates (crates.io)
+
+Add the embeddable application runtime to a Rust project:
+
+```sh
+cargo add leynet-host
+```
+
+Or pick the exact layer you need in `Cargo.toml`:
+
+```toml
+[dependencies]
+leynet-host = "0.1"   # application runtime, profiles, and /v1/meet switch
+# leynet-core = "0.1" # pure sans-I/O protocol core (custom transports)
+# leynet-ffi  = "0.1" # C99/C11 ABI + Swift, Kotlin, Python, and Node.js bindings
+# leynet-wasm = "0.1" # wasm32-unknown-unknown protocol core
+```
+
+For Swift/iOS, Kotlin/Android, Python, Node.js (`@barewordlabs/leynet`), and
+WebAssembly (`@barewordlabs/leynet-wasm`), see the
+[bindings guide](crates/leynet-ffi/README.md) and
+[WebAssembly SDK guide](crates/leynet-wasm/README.md).
+
+<details>
+<summary><b>Build CLI & daemons from source</b></summary>
+
+Requires Rust **1.97+** (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
+
+```sh
+cargo install --locked --git https://github.com/barewordlabs/leynet leynet-daemon
+```
+
+Or from a local checkout (executables land in `target/release`):
 
 ```sh
 cargo build --release --locked -p leynet-daemon --bins
 ```
 
-The executables land in `target/release` (`leynet`, `leynetd`, and
-`leynet-meet`).
+</details>
+
+## Quick start
 
 ### Pair two devices on your local network
 
@@ -172,8 +220,8 @@ Linux, macOS, and Windows.
 ## Use it in an app
 
 Every application runs inside its own isolated 8-byte `app_domain` derived from
-a caller-supplied namespace. Give a host an identity, a namespace, a meeting
-point, and persistent storage:
+a caller-supplied namespace. Add `leynet-host` from crates.io (`cargo add leynet-host`),
+then give a host an identity, a namespace, a meeting point, and persistent storage:
 
 ```rust
 let network = LeyNet::builder()

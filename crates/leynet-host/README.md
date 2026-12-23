@@ -49,6 +49,12 @@ it at runtime. `LeyNet::recovery().unresolved().await?` lists outstanding
 profile jobs. For independently pinned carriers, `Multipath` ranks available links, and
 `LeyNet::replace_carrier` can swap transports while channels remain open.
 
+## Install
+
+```sh
+cargo add leynet-host
+```
+
 ## Feature Flags
 
 - `simulation` enables a development-only virtual network with real host

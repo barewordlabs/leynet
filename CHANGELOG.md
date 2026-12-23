@@ -47,7 +47,8 @@ The first release, 0.1.0, will contain what is listed here.
   attestation): `infra/scripts/package-wasm.py`, zero-dependency PEP 427 binary
   wheel builder (`infra/scripts/package-python-wheel.py`), relocatable Node.js
   npm tarball builder (`infra/scripts/package-node.py`, `build.py --relocatable`),
-  Homebrew formula generator (`infra/scripts/homebrew-formula.py`), and external
+  Homebrew formula generator (`infra/scripts/homebrew-formula.py`), Scoop
+  manifest generator (`infra/scripts/scoop-manifest.py`), and external
   audit scope guide (`docs/AUDIT-SCOPE.md`).
 - Full `leynet.h` FFI parity across both Python (`ctypes` + PEP 561 `py.typed`)
   and Node.js/TypeScript (`NAPI_VERSION 8` async worker pool): multicast

@@ -183,11 +183,20 @@ to the crates on crates.io.
    attests all of it and creates a draft release.
 3. Install the archives from the draft on a clean machine of each system. Then
    publish the draft.
-4. Publish the crates in order: `leynet-core`, `leynet-host`, `leynet-ffi`,
-   `leynet-wasm`.
-5. Optionally publish the Python wheel (`leynet-*.whl`) to PyPI, the npm
-   tarballs (`@barewordlabs/leynet` and `@barewordlabs/leynet-wasm`) to npm,
-   and update the Homebrew tap with the generated `leynet.rb` formula.
+4. Publishing the draft automatically triggers `.github/workflows/publish.yml`,
+   which updates `barewordlabs/homebrew-tap` (`Formula/leynet.rb`),
+   `barewordlabs/scoop-bucket` (`bucket/leynet.json`), and publishes the four
+   crates in dependency order (`leynet-core`, `leynet-host`, `leynet-ffi`,
+   `leynet-wasm`) to crates.io when the corresponding secrets are configured in
+   the `release` environment:
+   - `HOMEBREW_TAP_TOKEN` (write access to `barewordlabs/homebrew-tap`, also
+     used as fallback for `barewordlabs/scoop-bucket`)
+   - `SCOOP_BUCKET_TOKEN` (optional separate token for `barewordlabs/scoop-bucket`)
+   - `CARGO_REGISTRY_TOKEN` (crates.io publish token)
+   Each target skips cleanly with a notice if its secret is unset, so any
+   target can still be published manually.
+5. Optionally publish the Python wheel (`leynet-*.whl`) to PyPI and the npm
+   tarballs (`@barewordlabs/leynet`, `@barewordlabs/leynet-wasm`) to npm.
 
 macOS signing needs the secrets `APPLE_CERTIFICATE_P12`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_P8`,
