@@ -39,9 +39,11 @@
 
 #[cfg(feature = "channel")]
 pub mod channel;
+pub mod clock;
 pub mod compat;
 pub mod config;
 pub mod identity;
+pub use clock::Instant;
 pub mod join;
 pub mod mesh;
 #[cfg(feature = "psk-rpc")]
@@ -102,6 +104,98 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// Stable snake_case machine identifier for logging, metrics, and UI mapping.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::DeliveryUncertain => "delivery_uncertain",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+            Self::Superseded => "superseded",
+            Self::CodeUnavailable => "code_unavailable",
+            Self::CodeExpired => "code_expired",
+            Self::WrongCode => "wrong_code",
+            Self::Meeting => "meeting",
+            Self::Configuration => "configuration",
+            Self::Entropy => "entropy",
+            Self::Authentication => "authentication",
+            Self::Packet => "packet",
+            Self::Unavailable => "unavailable",
+            Self::ServiceHandshake => "service_handshake",
+            Self::ServiceReply => "service_reply",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::NoRoute => "no_route",
+            Self::Capacity => "capacity",
+            Self::Denied => "denied",
+            Self::State => "state",
+            Self::Interface => "interface",
+            Self::Io(_) => "io",
+        }
+    }
+
+    /// Whether retrying the same operation after a short delay or reconnect can
+    /// succeed without violating mutation safety. Never true for
+    /// [`Error::DeliveryUncertain`].
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Expired
+                | Self::Meeting
+                | Self::Unavailable
+                | Self::ServiceUnavailable
+                | Self::NoRoute
+                | Self::Capacity
+                | Self::State
+        )
+    }
+
+    /// True when the remote peer may have already applied a submitted mutation.
+    /// Callers must verify an application receipt or reconcile before retrying.
+    pub const fn needs_reconciliation(&self) -> bool {
+        matches!(self, Self::DeliveryUncertain)
+    }
+
+    /// Actionable, redacted guidance suitable for developer logs or UI notices.
+    pub const fn hint(&self) -> &'static str {
+        match self {
+            Self::DeliveryUncertain => {
+                "Check peer state or an application receipt before retrying."
+            }
+            Self::Expired => "The deadline elapsed before admission; retry with a fresh deadline.",
+            Self::Cancelled => "Operation was cancelled by the caller or peer.",
+            Self::Superseded => "A newer update or epoch replaced this operation; inspect state.",
+            Self::CodeUnavailable => {
+                "Confirm the meeting point and ask the owner for a fresh code."
+            }
+            Self::CodeExpired => "Ask the owner to issue a new one-time code.",
+            Self::WrongCode => "Check all eight digits and retry with the exact code.",
+            Self::Meeting => {
+                "Verify network connectivity, TLS trust roots, and the meeting point address."
+            }
+            Self::Configuration => {
+                "Inspect addresses, namespace, limits, and options for invalid values."
+            }
+            Self::Entropy => "The operating system random number generator failed.",
+            Self::Authentication => "Verify pinned peer cards and static key integrity.",
+            Self::Packet => "Peer sent a malformed, oversized, or protocol-incompatible frame.",
+            Self::Unavailable => "The peer is offline or timed out; wait for it to reconnect.",
+            Self::ServiceHandshake => {
+                "The remote service rejected or interrupted the PSK handshake."
+            }
+            Self::ServiceReply => "The remote service reply failed authentication or framing.",
+            Self::ServiceUnavailable => "Ensure the target peer is serving this service name.",
+            Self::NoRoute => "Wait for the peer to come online or check directory membership.",
+            Self::Capacity => "Back off, close idle channels, or increase the deployment profile.",
+            Self::Denied => {
+                "Check peer access permissions, policy callbacks, and key protection level."
+            }
+            Self::State => "Refresh the network snapshot or reopen handles after a reset.",
+            Self::Interface => "Verify virtual interface permissions and driver availability.",
+            Self::Io(_) => "Inspect local filesystem or socket permissions and availability.",
+        }
+    }
+}
+
 impl From<snow::Error> for Error {
     fn from(_: snow::Error) -> Self {
         Self::Authentication
@@ -112,4 +206,21 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|_| Error::Entropy)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::Error;
+
+    #[test]
+    fn error_helpers_classify_uncertainty_and_retryability() {
+        assert!(Error::DeliveryUncertain.needs_reconciliation());
+        assert!(!Error::DeliveryUncertain.is_retryable());
+        assert_eq!(Error::DeliveryUncertain.code(), "delivery_uncertain");
+        assert!(Error::Unavailable.is_retryable());
+        assert!(!Error::Denied.is_retryable());
+        assert!(!Error::Configuration.is_retryable());
+        assert!(!Error::CodeExpired.hint().is_empty());
+        assert_eq!(Error::CodeExpired.code(), "code_expired");
+    }
 }

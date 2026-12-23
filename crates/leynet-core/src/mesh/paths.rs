@@ -5,8 +5,9 @@
 //! handshake may go to an unconfirmed candidate. The same handshake frame goes
 //! to both, and the first answer decides.
 
+use crate::Instant;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Action, Datagram, Mesh};
 use crate::config::AddressPlan;

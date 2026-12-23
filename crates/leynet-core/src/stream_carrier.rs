@@ -11,9 +11,10 @@
 //! - Discards incomplete frames and queues immediately on disconnect or
 //!   `(session_id, generation)` change.
 
+use crate::Instant;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::mesh::DATAGRAM;
 use crate::{Error, Result};

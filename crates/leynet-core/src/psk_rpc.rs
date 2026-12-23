@@ -3,8 +3,9 @@
 //! One authenticated operation per ephemeral Noise session. Replay of a
 //! handshake can never replay a command. No 0-RTT data is accepted.
 
+use crate::Instant;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hkdf::Hkdf;
 use sha2::Sha256;

@@ -1,7 +1,8 @@
 //! Reciprocal peer introduction and explicit one-hop relay authorization.
 
+use crate::Instant;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Action, ENDPOINT, Mesh, validate_endpoint};
 use crate::identity::Id;

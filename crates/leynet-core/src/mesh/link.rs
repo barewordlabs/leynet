@@ -9,7 +9,9 @@
 //! rejects forged frames before any Noise work or rate limit is charged, and
 //! an increasing initiation stamp keeps replays from displacing a live attempt.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::SystemTime;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -20,7 +22,7 @@ use zeroize::Zeroizing;
 use super::Peer;
 use crate::compat::{Offer, Protocol, Selection};
 use crate::identity::{Id, KeyHandle};
-use crate::{Error, Result, random};
+use crate::{Error, Instant, Result, random};
 
 pub(super) const HEADER: usize = 37;
 pub const MAGIC: &[u8; 4] = crate::compat::Protocol::Mesh.magic();
@@ -242,12 +244,18 @@ pub(super) enum Event {
 
 /// Wall time only orders attempts across restarts. It grants no authority, and
 /// a peer whose clock moved backwards still connects through the stale path.
-pub(super) fn stamp(last: &mut u64) -> u64 {
-    let wall = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .and_then(|t| u64::try_from(t.as_micros()).ok())
-        .unwrap_or_default();
+pub(super) fn stamp(last: &mut u64, now: Instant) -> u64 {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let wall = now.as_micros();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let wall = {
+        let _ = now;
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|t| u64::try_from(t.as_micros()).ok())
+            .unwrap_or_default()
+    };
     *last = wall.max(last.saturating_add(1));
     *last
 }
@@ -459,7 +467,7 @@ impl Link {
         {
             // Still accept a late answer to the attempt this one overtakes.
             self.overtaken = self.hasten.take().and(self.opening.take());
-            let attempt = (random()?, stamp(&mut self.stamped));
+            let attempt = (random()?, stamp(&mut self.stamped, now));
             let mut opening = handshake(identity, peer, attempt, true, self.private_direct, now)?;
             let bytes = send_hello(identity, peer, &mut opening, 0, self.local_offer())?;
             self.opening = Some(opening);

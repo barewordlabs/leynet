@@ -4,8 +4,9 @@
 //! published. With a zero window the directory ends with the owner link, or
 //! after 24 seconds without renewal.
 
+use crate::Instant;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Access, Action, Contact, Datagram, Entry, LIMIT, Mesh, Peer};
 use crate::config::MAX_OFFLINE_WINDOW;
@@ -226,6 +227,7 @@ impl Mesh {
     }
 
     /// Reset a peer's primary transport session and advance its `path_revision`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn reset_peer_path(&mut self, id: Id) {
         self.reset_peer_path_at(id, Instant::now());
     }
@@ -873,7 +875,7 @@ impl Mesh {
                 (live || recent || everyone).then_some((id, (p.peer.key, p.peer.contact.access)))
             })
             .collect();
-        let generation = super::link::stamp(&mut self.published).to_be_bytes();
+        let generation = super::link::stamp(&mut self.published, now).to_be_bytes();
         let previous = std::mem::take(&mut self.publication);
         // Both modes retain the same acknowledged base. Graph replacement
         // clears the base so no delta can cross an interest-policy boundary.

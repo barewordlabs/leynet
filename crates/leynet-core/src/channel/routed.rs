@@ -2,8 +2,9 @@
 //! selects this particular open, and the LNC1 session still checks the full
 //! binding.
 use super::{ChannelFrame, MAX_ENCODED_FRAME};
+use crate::Instant;
 use crate::{Error, Result, random};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub type Route = [u8; 16];
 pub const PREFIX: &[u8; 4] = b"LNE1";
