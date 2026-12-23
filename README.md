@@ -27,8 +27,8 @@ conflict-safe folder sync, cross-machine pipes, TCP/HTTP service sharing, and
 zero-root SOCKS5 proxying — or embed the same protocol stack directly into a
 Rust, Swift, Kotlin, C, Python, Node.js, or WebAssembly/TypeScript application.
 
-> **Pre-release notice:** LeyNet has not had its first tagged release or an
-> independent security review. See [status and limits](#status-and-limits) and
+> **Security review status:** LeyNet `0.1.0` has not yet had an independent
+> third-party security review. See [status and limits](#status-and-limits) and
 > the [security audit scope](docs/AUDIT-SCOPE.md) before depending on it.
 
 ## Why LeyNet
@@ -461,8 +461,8 @@ procedures.
 
 ## Status and limits
 
-Version `0.1.0` is not tagged yet. All wire protocols and network stores use
-version 1; the CLI upgrades v1 transfer lists on their next mutation. Review
+**LeyNet `0.1.0`.** All wire protocols and network stores use version 1; the
+CLI upgrades v1 transfer lists on their next mutation. Review
 [compatibility](specs/compatibility.md) before downgrading.
 
 | Dimension | Current limit |

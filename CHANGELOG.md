@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The first release, 0.1.0, will contain what is listed here.
+## [0.1.0] - 2026-12-23
+
+Initial public release of LeyNet v1.
 
 ### Changed since earlier commits
 - All wire and stored formats are now version 1, without support for the

@@ -181,6 +181,6 @@ jobs:
               continue
             fi
             echo "Publishing $crate $VERSION..."
-            cargo publish --locked -p "$crate"
+            cargo publish --locked -p "$crate" --target-dir "$RUNNER_TEMP/cargo-pub"
             wait_for_index "$crate"
           done

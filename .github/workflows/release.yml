@@ -77,8 +77,12 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
-          cargo build --release --locked --target ${{ matrix.target }} -p leynet-ffi
+          if [[ "${{ matrix.kinds }}" == *tools* ]]; then
+            cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
+          fi
+          if [[ "${{ matrix.kinds }}" == *sdk* ]]; then
+            cargo build --release --locked --target ${{ matrix.target }} -p leynet-ffi
+          fi
 
       - name: Sign and notarize
         if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
@@ -102,7 +106,7 @@ jobs:
           security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
-          printf %s "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
           NOTARY_KEY="$RUNNER_TEMP/notary.p8" ./infra/scripts/sign-macos.sh target/${{ matrix.target }}/release
           rm "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
 
