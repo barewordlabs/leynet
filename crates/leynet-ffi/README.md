@@ -93,7 +93,7 @@ lists them.
 whether the list of devices is current, saved and for how long, or missing. Set
 the time with `offline_window_seconds` in the configuration JSON of the
 owner. A custom profile store should also implement `loadDirectory` and
-``commitDirectory`, so that a member can restart while the owner is away. See
+`commitDirectory`, so that a member can restart while the owner is away. See
 [the guide](../../specs/application-api.md#when-the-owner-is-away) for the
 tradeoff.
 
