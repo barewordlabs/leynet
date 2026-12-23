@@ -15,7 +15,7 @@ use tokio::{
 };
 
 mod operations;
-pub use operations::OperationReceipt;
+pub use operations::{Begin, OperationReceipt, Transition};
 
 const REQUEST: u8 = 1;
 const CHUNK: u8 = 2;

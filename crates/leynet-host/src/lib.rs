@@ -74,7 +74,10 @@ pub use multipath::{
     Measurement, Multipath, PathPolicy, PathPreferences, PathQuality, PathStats, PathUsage,
     PreferResponsive,
 };
-pub use rpc::{OperationReceipt, Request, Responses, ServiceClient, ServiceListener, Services};
+pub use rpc::{
+    Begin, OperationReceipt, Request, Responses, ServiceClient, ServiceListener, Services,
+    Transition,
+};
 pub use transfer::{TransferControl, TransferJob, TransferProgress, TransferReceipt};
 
 // The packet layer.
@@ -94,8 +97,8 @@ pub use platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
 pub use platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
 pub use profiles::{
-    Group, KeyStore, MAX_NETWORKS, PROFILE_BYTES, Profiles, RESIDENT_BYTES, STORE_BYTES,
-    check_key_store, lock_profiles,
+    Group, KeyProtection, KeyStore, MAX_NETWORKS, PROFILE_BYTES, Profiles, RESIDENT_BYTES,
+    STORE_BYTES, check_key_store, lock_profiles,
 };
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {

@@ -57,7 +57,8 @@ typedef struct LeyNetMessages LeyNetMessages;
  * callbacks must be thread safe, bounded and non-reentrant. salt16 is NULL
  * for the root. Return true only after writing exactly 32 bytes. Never
  * retain argument buffers. agree must check the selected public key and
- * return the raw X25519 result, never the private key. */
+ * return the raw X25519 result, never the private key. Set hardware only if
+ * you verified that the keys cannot leave the device. */
 typedef struct LeyNetKeyStore {
     void *context;
     void (*retain)(void *);
@@ -65,6 +66,7 @@ typedef struct LeyNetKeyStore {
     bool (*public_key)(void *, const uint8_t *salt16, uint8_t *out32);
     bool (*agree)(void *, const uint8_t *salt16, const uint8_t *public32,
                   const uint8_t *peer32, uint8_t *out32);
+    bool hardware;
 } LeyNetKeyStore;
 /* Exercise root and 0..7 existing distinct profile salts twice without
  * networking. Supply count consecutive 16-byte salts or NULL for zero.
@@ -101,7 +103,12 @@ typedef struct LeyNetOptions {
     const char *config_json;     /* same settings as leynet_host_create */
     const LeyNetExtensions *extensions;
     uint8_t profile;             /* resource budget, LEYNET_DESKTOP by default */
+    bool wrapped;                /* secret32 is stored encrypted by a platform key */
+    uint8_t require_protection;  /* refuse weaker keys with LEYNET_DENIED */
 } LeyNetOptions;
+/* Who can get at the key, weakest first. HARDWARE is the store's statement.
+ * leynet_network_health reports the level in use. */
+enum { LEYNET_KEY_SOFTWARE, LEYNET_KEY_WRAPPED, LEYNET_KEY_DELEGATED, LEYNET_KEY_HARDWARE };
 LeyNetStatus leynet_network_create(const LeyNetOptions *, LeyNetNetwork **out);
 
 typedef struct LeyNetApproval LeyNetApproval;
@@ -117,7 +124,7 @@ typedef struct LeyNetTransport LeyNetTransport;
  * resume_safe accepts 1..300000 ms. Read each outcome before acting. */
 /* How the network is doing, for people and for code. JSON has state, summary,
  * devices, online, relayed, offline {window_seconds, remaining_seconds,
- * restart, saved_seconds_ago} and notices [{code, title, detail}], most
+ * restart, saved_seconds_ago}, key_protection and notices [{code, title, detail}], most
  * important first. Decide by state and code. The words can change. */
 LeyNetStatus leynet_network_health(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_network_connectivity(const LeyNetNetwork *, const char *peer, uint8_t kind, char **out_json);
@@ -327,6 +334,15 @@ LeyNetStatus leynet_service_commit(const LeyNetService *, uint64_t sequence, con
 LeyNetStatus leynet_service_accept(const LeyNetService *, uint32_t timeout_ms, LeyNetCall **out);
 LeyNetStatus leynet_call_next(const LeyNetCall *, uint8_t **data, size_t *len);
 LeyNetStatus leynet_call_reply(const LeyNetCall *, const uint8_t *data, size_t len, bool finish);
+/* Answer leynet_service_submit and leynet_service_commit durably. Instead of
+ * next, call begin with a private directory for this service and peer. OK gives
+ * the stored state and the new command. Compute the next state without outside
+ * effects and commit it, which stores it before it replies. EMPTY means that
+ * this command was applied before and has been answered. Free both buffers with
+ * leynet_bytes_free. Freeing the call instead of committing applies nothing. */
+LeyNetStatus leynet_call_begin(const LeyNetCall *, const char *directory, uint8_t **state, size_t *state_len,
+    uint8_t **command, size_t *command_len);
+LeyNetStatus leynet_call_commit(const LeyNetCall *, const uint8_t *state, size_t len);
 /* May run concurrently with next or reply. Wait for all calls before freeing. */
 LeyNetStatus leynet_call_cancel(const LeyNetCall *);
 void leynet_call_free(LeyNetCall *);

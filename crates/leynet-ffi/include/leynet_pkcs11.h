@@ -108,7 +108,7 @@ static inline bool leynet_slot_agree(void *ctx, const uint8_t *salt, const uint8
 }
 
 static inline LeyNetKeyStore leynet_pkcs11_store(LeyNetPkcs11 *p) {
-    LeyNetKeyStore keys = {p, p->retain, p->release, leynet_slot_public, leynet_slot_agree};
+    LeyNetKeyStore keys = {p, p->retain, p->release, leynet_slot_public, leynet_slot_agree, true};
     return keys;
 }
 #endif

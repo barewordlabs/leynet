@@ -71,9 +71,22 @@ pub struct Builder {
     transport: Option<Arc<dyn crate::DatagramCarrier>>,
     path_policy: Option<Arc<dyn crate::PathPolicy>>,
     offline_window: Option<Duration>,
+    wrapped: bool,
+    required: crate::KeyProtection,
 }
 
 impl Builder {
+    /// Say that [`Self::identity`] is kept encrypted by a platform key and was
+    /// only decrypted for this network.
+    pub fn wrapped_identity(mut self, identity: Identity) -> Self {
+        self.wrapped = true;
+        self.identity(identity)
+    }
+    /// Refuse to build with a weaker key than this.
+    pub fn require_key_protection(mut self, minimum: crate::KeyProtection) -> Self {
+        self.required = minimum;
+        self
+    }
     /// Defer handshakes with directory peers until requested locally or remotely.
     pub fn on_demand(mut self) -> Self {
         self.on_demand = true;
@@ -184,6 +197,14 @@ impl Builder {
             (None, None, Some(store)) => Root::external(store),
             _ => return Err(Error::Configuration),
         });
+        let protection = match &*keys {
+            Root::External(store, _) => store.protection().max(crate::KeyProtection::Delegated),
+            Root::Software(_) if self.wrapped => crate::KeyProtection::Wrapped,
+            Root::Software(_) => crate::KeyProtection::Software,
+        };
+        if protection < self.required {
+            return Err(Error::Denied);
+        }
         self.config.app_domain = app_domain_from_namespace(&self.namespace);
         self.config.offline_window = match self.offline_window {
             Some(window) => window,
@@ -286,6 +307,7 @@ impl Builder {
         host.set_on_demand(self.on_demand)?;
         let mut state = State {
             directory_copy: Default::default(),
+            protection,
             host,
             carrier,
             store,
@@ -443,6 +465,7 @@ impl PendingApproval {
 }
 struct State {
     directory_copy: health::DirectoryCopy,
+    protection: crate::KeyProtection,
     conditions: NetworkConditions,
     preferences: crate::PathPreferences,
     manual_rate: u32,
@@ -529,6 +552,7 @@ impl LeyNet {
             handles: Arc::new(()),
             inner: Arc::new(Mutex::new(State {
                 directory_copy: Default::default(),
+                protection: Default::default(),
                 host,
                 carrier: None,
                 store,

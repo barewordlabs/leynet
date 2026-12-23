@@ -3,6 +3,7 @@ import java.util.concurrent.CompletableFuture
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.toList
@@ -90,7 +91,7 @@ fun main(args: Array<String>) = runBlocking {
             check(a.snapshotAsync().directory.state == DirectoryState.CURRENT)
             a.health().run {
                 check(state == HealthState.READY && offline.restart == RestartReadiness.NOT_APPLICABLE)
-                check(summary.isNotEmpty())
+                check(summary.isNotEmpty() && keyProtection.ordinal <= KeyProtection.HARDWARE.ordinal)
             }
             a.setLimits(guest, PeerLimits(254, 32768u))
             val restricted = a.peer(guest).connectivity()
@@ -100,6 +101,26 @@ fun main(args: Array<String>) = runBlocking {
             check((denied as? LeyNetException)?.status == Status.DENIED)
             check(a.discover { emptyList() }.isEmpty())
             a.stageAsync("automatic", "auto", listOf(guest), byteArrayOf(8))
+            // A counter that survives. A repeated command is answered, not applied.
+            coroutineScope {
+                val serving = async { a.rpcAsync(guest, "counter", listen = true) }
+                b.rpcAsync(owner, "counter").use { client -> serving.await().use { server ->
+                    val folder = args[1] + ".state"
+                    val states = listOf(1 to true, 1 to false, 2 to true).map { (sequence, isNew) ->
+                        val sent = async { client.commitReceipt(sequence.toULong(), byteArrayOf(sequence.toByte())) }
+                        server.acceptAsync().use { call ->
+                            check(isNew == call.apply(folder) { state, command ->
+                                byteArrayOf((state.firstOrNull() ?: 0).plus(command[0]).toByte())
+                            })
+                        }
+                        sent.await().stateSha256
+                    }
+                    check(states[0] == states[1] && states[1] != states[2])
+                } }
+            }
+            check(runCatching {
+                Network(ByteArray(32) { 9 }, "org.example.weak", requiring = KeyProtection.HARDWARE)
+            }.isFailure)
             b.listen("auto", listOf(owner)).use { listener ->
                 val waiting = async(start = CoroutineStart.UNDISPATCHED) { listener.accept() }
                 kotlinx.coroutines.delay(25)

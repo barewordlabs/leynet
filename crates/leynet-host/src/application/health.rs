@@ -87,6 +87,7 @@ pub struct Health {
     pub online: usize,
     pub relayed: usize,
     pub offline: OfflineReadiness,
+    pub key_protection: crate::KeyProtection,
     /// Most important first.
     pub notices: Vec<Notice>,
 }
@@ -118,7 +119,7 @@ impl LeyNet {
     /// How this network is doing, in words and in fields. Show `summary` and
     /// `notices` to people, and decide by `state` and the notice codes.
     pub async fn health(&self) -> Result<Health> {
-        let (snapshot, joined, copy, keeps, window, poisoned) = {
+        let (snapshot, joined, copy, keeps, window, poisoned, key_protection) = {
             let s = self.lock()?;
             let window = match s.host.is_running() {
                 true => s.host.directory_window()?.as_secs(),
@@ -134,6 +135,7 @@ impl LeyNet {
                     .is_some_and(|s| s.keeps_directory()),
                 window,
                 s.store.poisoned,
+                s.protection,
             )
         };
         let paused = self.runtime.suspended.load(Ordering::Acquire);
@@ -320,6 +322,7 @@ impl LeyNet {
             online,
             relayed,
             offline,
+            key_protection,
             notices,
         })
     }

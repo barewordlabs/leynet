@@ -107,6 +107,8 @@ pub struct LeyNetOptions {
     pub config_json: *const c_char,
     pub extensions: *const LeyNetExtensions,
     pub profile: u8,
+    pub wrapped: u8,
+    pub require_protection: u8,
 }
 
 /// # Safety
@@ -117,7 +119,7 @@ pub unsafe extern "C" fn leynet_network_create(
     options_in: *const LeyNetOptions,
     out: *mut *mut LeyNetNetwork,
 ) -> Status {
-    use leynet_host::DeploymentProfile::*;
+    use leynet_host::{DeploymentProfile::*, KeyProtection};
     unsafe {
         output(out, || {
             let o = options(options_in)?;
@@ -128,8 +130,17 @@ pub unsafe extern "C" fn leynet_network_create(
                 3 => Server,
                 _ => return Err(Status::InvalidArgument),
             };
+            let required = match o.require_protection {
+                0 => KeyProtection::Software,
+                1 => KeyProtection::Wrapped,
+                2 => KeyProtection::Delegated,
+                3 => KeyProtection::Hardware,
+                _ => return Err(Status::InvalidArgument),
+            };
+            let wrapped = flag(o.wrapped)?;
             let hooks = o.extensions.as_ref().copied();
             if o.secret32.is_null() == o.keys.is_null()
+                || (wrapped && o.secret32.is_null())
                 || hooks.is_some_and(|h| {
                     h.release.is_none()
                         || h.load.is_some() != h.commit.is_some()
@@ -147,10 +158,15 @@ pub unsafe extern "C" fn leynet_network_create(
             } else {
                 let mut secret = Zeroizing::new([0; 32]);
                 secret.copy_from_slice(slice::from_raw_parts(o.secret32, 32));
-                LeyNet::builder().identity(Identity::from_secret(*secret)?)
+                let identity = Identity::from_secret(*secret)?;
+                match wrapped {
+                    true => LeyNet::builder().wrapped_identity(identity),
+                    false => LeyNet::builder().identity(identity),
+                }
             };
             let mut builder = builder
                 .profile(profile)
+                .require_key_protection(required)
                 .offline_window(config.offline_window)
                 .config(config)
                 .namespace(namespace);

@@ -11,11 +11,33 @@ use leynet_core::identity::{Identity, KeyHandle, StaticKey};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// Who can get at a device's private key, weakest first. LeyNet knows the first
+/// three by how the key is supplied. `Hardware` is the provider's statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum KeyProtection {
+    /// The app supplies the key itself.
+    #[default]
+    Software = 0,
+    /// Encrypted at rest by a platform key. In memory while the network runs.
+    Wrapped = 1,
+    /// A key store does every operation. LeyNet never holds the key.
+    Delegated = 2,
+    /// As above, and the store says that the key cannot leave the hardware.
+    Hardware = 3,
+}
+
 /// Resolve an existing root (None) or an independent key for a profile salt.
 /// Provision a new slot on first use of a new salt. Never replace a lost
 /// key or return the root for a profile.
 pub trait KeyStore: Send + Sync {
     fn slot(&self, salt: Option<[u8; 16]>) -> Result<Arc<dyn StaticKey>>;
+    /// Return [`KeyProtection::Hardware`] only if the store has verified that
+    /// its keys cannot be exported.
+    fn protection(&self) -> KeyProtection {
+        KeyProtection::Delegated
+    }
 }
 
 /// Exercise an application's actual root and profile slots without opening

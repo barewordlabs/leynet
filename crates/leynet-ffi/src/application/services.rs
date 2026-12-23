@@ -10,6 +10,7 @@ enum Endpoint {
 pub struct LeyNetCall(Mutex<CallState>, tokio::sync::watch::Sender<bool>);
 enum CallState {
     Incoming(Option<Request>, bool),
+    Command(Option<Box<leynet_host::Transition>>),
     Outgoing(Responses),
 }
 
@@ -128,6 +129,9 @@ pub unsafe extern "C" fn leynet_call_cancel(c: *const LeyNetCall) -> Status {
             CallState::Incoming(request, _) => {
                 request.take();
             }
+            CallState::Command(transition) => {
+                transition.take();
+            }
         }
     }
     Status::Ok
@@ -161,15 +165,74 @@ pub unsafe extern "C" fn leynet_call_next(
             }
             _ => return Err(Status::Empty),
         };
-        unsafe {
-            len.write(bytes.len());
-            data.write(if bytes.is_empty() {
-                ptr::null_mut()
-            } else {
-                Box::into_raw(bytes.into_boxed_slice()).cast()
-            });
-        }
+        unsafe { give(bytes, data, len) }
         Ok(())
+    })())
+}
+/// Pass ownership of the bytes to C. Free them with leynet_bytes_free.
+unsafe fn give(bytes: Vec<u8>, data: *mut *mut u8, len: *mut usize) {
+    unsafe {
+        len.write(bytes.len());
+        data.write(if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            Box::into_raw(bytes.into_boxed_slice()).cast()
+        });
+    }
+}
+/// # Safety
+/// Pass a live incoming call, a NUL-terminated private directory and four
+/// distinct writable outputs. Free both byte buffers once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_call_begin(
+    c: *const LeyNetCall,
+    directory: *const c_char,
+    state: *mut *mut u8,
+    state_len: *mut usize,
+    command: *mut *mut u8,
+    command_len: *mut usize,
+) -> Status {
+    if state.is_null() || state_len.is_null() || command.is_null() || command_len.is_null() {
+        return Status::InvalidArgument;
+    }
+    status((|| {
+        let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
+        let directory = unsafe { read_c_str(directory) }?;
+        let mut current = call.0.try_lock().map_err(|_| Status::State)?;
+        let CallState::Incoming(request, false) = &mut *current else {
+            return Err(Status::State);
+        };
+        let request = request.take().ok_or(Status::State)?;
+        match run(request.begin(directory))? {
+            leynet_host::Begin::Repeated(_) => Err(Status::Empty),
+            leynet_host::Begin::New(transition) => {
+                unsafe {
+                    give(transition.state().to_vec(), state, state_len);
+                    give(transition.command().to_vec(), command, command_len);
+                }
+                *current = CallState::Command(Some(transition));
+                Ok(())
+            }
+        }
+    })())
+}
+/// # Safety
+/// Pass a live call after leynet_call_begin returned OK, and len readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_call_commit(
+    c: *const LeyNetCall,
+    state: *const u8,
+    len: usize,
+) -> Status {
+    status((|| {
+        let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
+        let state = unsafe { payload(state, len) }?.to_vec();
+        let mut current = call.0.try_lock().map_err(|_| Status::State)?;
+        let CallState::Command(transition) = &mut *current else {
+            return Err(Status::State);
+        };
+        let transition = transition.take().ok_or(Status::State)?;
+        run(transition.commit(state)).map(drop)
     })())
 }
 /// # Safety

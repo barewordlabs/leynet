@@ -1153,6 +1153,96 @@ async fn durable_commands_deduplicate_and_reject_conflicting_retries() -> Result
     Ok(())
 }
 
+/// The two halves of a durable command. Dropping the first leaves no trace.
+#[tokio::test]
+async fn a_dropped_command_applies_nothing_and_can_be_repeated() -> Result<()> {
+    use leynet_host::Begin;
+    let (owner, guest) = tokio::try_join!(ephemeral(), ephemeral())?;
+    let (a, b) = join(&owner, &guest).await?;
+    let folder = tempfile::tempdir()?;
+    let folder = folder.path().join("state");
+    let (client, mut server) =
+        tokio::try_join!(a.service_client("counter"), b.listen_service("counter"))?;
+    for (sequence, keep) in [(1, true), (2, false), (2, true)] {
+        let (reply, result) = tokio::join!(
+            client.commit(sequence, [sequence as u8], Duration::from_secs(5)),
+            async {
+                let Begin::New(step) = server.accept().await?.begin(&folder).await? else {
+                    return Err(Error::State);
+                };
+                assert_eq!(step.command(), [sequence as u8]);
+                assert_eq!(step.state(), &[1u8][..usize::from(sequence > 1)]);
+                if !keep {
+                    // The store is free again as soon as this is dropped.
+                    drop(step);
+                    return Ok(None);
+                }
+                let next = step.state().iter().sum::<u8>() + sequence as u8;
+                step.commit(vec![next]).await.map(Some)
+            }
+        );
+        match result? {
+            Some(receipt) => assert_eq!(reply?, receipt),
+            None => assert!(matches!(reply, Err(Error::ServiceUnavailable))),
+        }
+    }
+    let (reply, again) = tokio::join!(client.commit(2, [2], Duration::from_secs(5)), async {
+        server.accept().await?.begin(&folder).await
+    });
+    assert!(matches!(again?, Begin::Repeated(receipt) if receipt == reply?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_app_can_require_and_read_key_protection() -> Result<()> {
+    use leynet_host::{KeyProtection, KeyStore, identity::StaticKey};
+    struct Slot(x25519_dalek::StaticSecret);
+    impl StaticKey for Slot {
+        fn public_key(&self) -> [u8; 32] {
+            x25519_dalek::PublicKey::from(&self.0).to_bytes()
+        }
+        fn agree(&self, peer: &[u8; 32]) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+            let shared = self.0.diffie_hellman(&(*peer).into());
+            Ok(zeroize::Zeroizing::new(shared.to_bytes()))
+        }
+    }
+    struct Store(KeyProtection);
+    impl KeyStore for Store {
+        fn slot(&self, _: Option<[u8; 16]>) -> Result<std::sync::Arc<dyn StaticKey>> {
+            Ok(std::sync::Arc::new(Slot([7; 32].into())))
+        }
+        fn protection(&self) -> KeyProtection {
+            self.0
+        }
+    }
+    let base = || {
+        LeyNet::builder()
+            .namespace("com.example.keys")
+            .storage(MemoryStorage::default())
+    };
+    let key = || Identity::from_secret([7; 32]);
+    use KeyProtection::*;
+    for (builder, level) in [
+        (base().identity(key()?), Software),
+        (base().wrapped_identity(key()?), Wrapped),
+        // A store cannot claim less than what LeyNet knows about it.
+        (base().key_store(Store(Software)), Delegated),
+        (base().key_store(Store(Hardware)), Hardware),
+    ] {
+        let network = builder.require_key_protection(level).build().await?;
+        assert_eq!(network.health().await?.key_protection, level);
+    }
+    for (builder, level) in [
+        (base().identity(key()?), Wrapped),
+        (base().wrapped_identity(key()?), Delegated),
+        (base().key_store(Store(Delegated)), Hardware),
+    ] {
+        let refused = builder.require_key_protection(level).build().await;
+        assert!(matches!(refused, Err(Error::Denied)));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn pending_enrollment_survives_failed_cleanup_and_restart() -> Result<()> {
     struct Interrupted(FileStorage, bool);

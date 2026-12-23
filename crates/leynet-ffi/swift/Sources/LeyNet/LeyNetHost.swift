@@ -192,8 +192,28 @@ public enum DeploymentProfile: UInt8, Sendable { case desktop, constrained, mobi
 /// agreement operation writes exactly 32 raw bytes and must verify the
 /// requested public key. Buffers are borrowed only during the call.
 public protocol LeyNetStaticKeys: AnyObject, Sendable {
+    /// Return true only if you verified that the keys cannot leave the device.
+    var isHardware: Bool { get }
     func publicKey(salt: Data?) throws -> Data
     func agree(salt: Data?, publicKey: Data, peer: Data, into output: UnsafeMutableRawBufferPointer) throws
+}
+
+public extension LeyNetStaticKeys { var isHardware: Bool { false } }
+/// Who can get at a device's key, weakest first. `hardware` is the key store's
+/// own statement. `NetworkHealth.keyProtection` reports the level in use.
+public enum KeyProtection: UInt8, Decodable, Sendable, Comparable {
+    case software, wrapped, delegated, hardware
+    public init(from decoder: any Decoder) throws {
+        let name = try decoder.singleValueContainer().decode(String.self)
+        switch name {
+        case "software": self = .software
+        case "wrapped": self = .wrapped
+        case "delegated": self = .delegated
+        case "hardware": self = .hardware
+        default: throw LeyNetError.internalError
+        }
+    }
+    public static func < (a: KeyProtection, b: KeyProtection) -> Bool { a.rawValue < b.rawValue }
 }
 
 private final class KeyContext {
@@ -223,7 +243,8 @@ private final class KeyContext {
                         into: UnsafeMutableRawBufferPointer(start: out, count: 32))
                     return true
                 } catch { return false }
-            })
+            },
+            hardware: device.isHardware)
     }
 }
 
@@ -231,29 +252,33 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
     fileprivate let raw: OpaquePointer
     public enum Access: UInt8, Sendable { case full = 0, services = 1, packets = 2 }
 
+    /// Set `wrapped` if the key is stored encrypted by a platform key.
     public init(secret32: Data, namespace: String, directory: String? = nil, meeting: String? = nil,
-                configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil) throws {
+                configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil,
+                requiring minimum: KeyProtection = .software, wrapped: Bool = false) throws {
         guard secret32.count == 32 else { throw LeyNetError.invalidArgument }
         raw = try secret32.withUnsafeBytes { buffer in
-            try Self.create([namespace, directory, meeting, configJSON], profile, extensions) {
+            try Self.create([namespace, directory, meeting, configJSON], profile, extensions, minimum) {
                 $0.secret32 = buffer.bindMemory(to: UInt8.self).baseAddress
+                $0.wrapped = wrapped
             }
         }
     }
 
     public init(keyStore: any LeyNetStaticKeys, namespace: String, directory: String? = nil, meeting: String? = nil,
-                configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil) throws {
+                configJSON: String? = nil, profile: DeploymentProfile = .desktop, extensions: NetworkExtensions? = nil,
+                requiring minimum: KeyProtection = .software) throws {
         let context = KeyContext(keyStore)
         var table = context.table()
         raw = try withExtendedLifetime(context) {
             try withUnsafePointer(to: &table) { keys in
-                try Self.create([namespace, directory, meeting, configJSON], profile, extensions) { $0.keys = keys }
+                try Self.create([namespace, directory, meeting, configJSON], profile, extensions, minimum) { $0.keys = keys }
             }
         }
     }
 
     private static func create(_ text: [String?], _ profile: DeploymentProfile, _ extensions: NetworkExtensions?,
-                               identity: (inout LeyNetOptions) -> Void) throws -> OpaquePointer {
+                               _ minimum: KeyProtection, identity: (inout LeyNetOptions) -> Void) throws -> OpaquePointer {
         try withCStrings(text) { strings in
             var options = LeyNetOptions()
             options.size = MemoryLayout<LeyNetOptions>.size
@@ -262,6 +287,7 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
             options.meeting = strings[2]
             options.config_json = strings[3]
             options.profile = profile.rawValue
+            options.require_protection = minimum.rawValue
             identity(&options)
             var created: OpaquePointer?
             if let extensions {
@@ -632,6 +658,29 @@ public final class LeyNetCallHandle: @unchecked Sendable {
             }
         }
     }
+    /// Answer `submit` and `commit` durably. The closure gets the stored state
+    /// and the command and returns the next state, without outside effects. It
+    /// is stored before the caller hears about it. Returns false if this
+    /// command was applied before. Use one private directory per service and peer.
+    @discardableResult
+    public func apply(directory: String, _ reduce: @escaping @Sendable (Data, Data) throws -> Data) async throws -> Bool {
+        try await operation {
+            var state: UnsafeMutablePointer<UInt8>?, command: UnsafeMutablePointer<UInt8>?
+            var stateCount = 0, commandCount = 0
+            let status = directory.withCString {
+                leynet_call_begin(self.raw, $0, &state, &stateCount, &command, &commandCount)
+            }
+            if status == LEYNET_EMPTY { return false }
+            try checked(status)
+            defer { leynet_bytes_free(state, stateCount); leynet_bytes_free(command, commandCount) }
+            func copy(_ bytes: UnsafeMutablePointer<UInt8>?, _ count: Int) -> Data { bytes.map { Data(bytes: $0, count: count) } ?? Data() }
+            let next = try reduce(copy(state, stateCount), copy(command, commandCount))
+            try next.withUnsafeBytes {
+                try checked(leynet_call_commit(self.raw, $0.bindMemory(to: UInt8.self).baseAddress, next.count))
+            }
+            return true
+        }
+    }
     public func finish() async throws {
         try await operation { try checked(leynet_call_reply(self.raw, nil, 0, true)) }
     }
@@ -717,7 +766,7 @@ extension LeyNetNetworkHandle {
         else { throw LeyNetError.authentication }
         var secret = decrypted as Data
         defer { secret.resetBytes(in: 0..<secret.count) }
-        try self.init(secret32: secret, namespace: namespace, directory: directory, meeting: meeting, profile: profile)
+        try self.init(secret32: secret, namespace: namespace, directory: directory, meeting: meeting, profile: profile, wrapped: true)
     }
 }
 #endif
@@ -1070,6 +1119,7 @@ public struct NetworkHealth: Decodable, Equatable, Sendable {
     public let summary: String
     public let devices, online, relayed: Int
     public let offline: Offline
+    public let keyProtection: KeyProtection
     public let notices: [Notice]
 }
 

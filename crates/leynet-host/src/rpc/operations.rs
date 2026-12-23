@@ -99,17 +99,46 @@ impl ServiceClient {
         Ok(receipt)
     }
 }
+/// A new command and the state it applies to. Dropping it tells the caller
+/// that nothing happened, and the caller may send the same command again.
+pub struct Transition {
+    request: Request,
+    store: FileStorage,
+    scope: (String, String, String),
+    sequence: u64,
+    command_sha256: [u8; 32],
+    state: Zeroizing<Vec<u8>>,
+    command: Zeroizing<Vec<u8>>,
+}
+/// See [`Request::begin`].
+pub enum Begin {
+    New(Box<Transition>),
+    /// This exact command was applied before. The caller has its receipt again.
+    Repeated(OperationReceipt),
+}
 impl Request {
     /// Persist a pure state transition before replying. Use a dedicated private
     /// directory. The reducer must have no external side effects.
-    pub async fn apply<F>(
-        mut self,
-        directory: impl AsRef<Path>,
-        reduce: F,
-    ) -> Result<OperationReceipt>
+    pub async fn apply<F>(self, directory: impl AsRef<Path>, reduce: F) -> Result<OperationReceipt>
     where
         F: FnOnce(&[u8], &[u8]) -> Result<Vec<u8>> + Send + 'static,
     {
+        match self.begin(directory).await? {
+            Begin::Repeated(receipt) => Ok(receipt),
+            Begin::New(transition) => {
+                let (transition, state) = tokio::task::spawn_blocking(move || {
+                    let state = reduce(transition.state(), transition.command());
+                    (transition, state)
+                })
+                .await
+                .map_err(|_| Error::State)?;
+                transition.commit(state?).await
+            }
+        }
+    }
+    /// The two halves of [`Self::apply`], for callers that compute the next
+    /// state on their own. The directory stays locked until the end.
+    pub async fn begin(mut self, directory: impl AsRef<Path>) -> Result<Begin> {
         if self.body.len() < 12 || !self.body.starts_with(b"LOP1") {
             return Err(Error::Packet);
         }
@@ -119,20 +148,20 @@ impl Request {
         }
         let command = Zeroizing::new(self.body.split_off(12));
         let scope = self.channel.peer().job_scope()?;
-        let service = self.service.clone();
         let directory = directory.as_ref().to_owned();
         if self.cancelled.has_changed().unwrap_or(true) {
             return Err(Error::Cancelled);
         }
-        let receipt = tokio::task::spawn_blocking(move || {
+        let request = self;
+        let (begin, request) = tokio::task::spawn_blocking(move || {
             let mut store = FileStorage::open_operations(directory)?;
             let command_sha256 = Sha256::digest(&*command).into();
-            let previous = if let Some(data) = store.load()? {
+            let state = if let Some(data) = store.load()? {
                 let saved: Checkpoint =
                     serde_json::from_slice(&data).map_err(|_| Error::Configuration)?;
                 if saved.format_version != 1
                     || saved.scope != scope
-                    || saved.service != service
+                    || saved.service != request.service
                     || saved.receipt.sequence == 0
                     || saved.state_hex.len() > MAX_MESSAGE * 2
                 {
@@ -146,7 +175,7 @@ impl Request {
                 if sequence == saved.receipt.sequence
                     && command_sha256 == saved.receipt.command_sha256
                 {
-                    return Ok(saved.receipt);
+                    return Ok((Begin::Repeated(saved.receipt), Some(request)));
                 }
                 if Some(sequence) != saved.receipt.sequence.checked_add(1) {
                     return Err(Error::Denied);
@@ -158,30 +187,68 @@ impl Request {
                 }
                 Zeroizing::new(vec![])
             };
-            let state = Zeroizing::new(reduce(&previous, &command)?);
-            if state.len() > MAX_MESSAGE {
-                return Err(Error::Capacity);
-            }
-            let receipt = OperationReceipt {
+            let transition = Transition {
+                request,
+                store,
+                scope,
                 sequence,
                 command_sha256,
-                state_sha256: Sha256::digest(&*state).into(),
+                state,
+                command,
             };
-            let record = Checkpoint {
-                format_version: 1,
-                scope,
-                service,
-                receipt,
-                state_hex: hex::encode(&*state),
-            };
-            let data =
-                Zeroizing::new(serde_json::to_vec(&record).map_err(|_| Error::Configuration)?);
-            store.commit(&data)?;
-            Ok(receipt)
+            Ok((Begin::New(Box::new(transition)), None))
         })
         .await
         .map_err(|_| Error::State)??;
-        self.respond(receipt.encode()).await?;
+        if let (Begin::Repeated(receipt), Some(request)) = (&begin, request) {
+            request.respond(receipt.encode()).await?;
+        }
+        Ok(begin)
+    }
+}
+impl Transition {
+    /// Empty before the first command.
+    pub fn state(&self) -> &[u8] {
+        &self.state
+    }
+    pub fn command(&self) -> &[u8] {
+        &self.command
+    }
+    /// Store the next state, then tell the caller. If telling fails, the caller
+    /// repeats the command and [`Request::begin`] answers it.
+    pub async fn commit(self, state: Vec<u8>) -> Result<OperationReceipt> {
+        let Self {
+            request,
+            mut store,
+            scope,
+            sequence,
+            command_sha256,
+            ..
+        } = self;
+        let state = Zeroizing::new(state);
+        if state.len() > MAX_MESSAGE {
+            return Err(Error::Capacity);
+        }
+        let receipt = OperationReceipt {
+            sequence,
+            command_sha256,
+            state_sha256: Sha256::digest(&*state).into(),
+        };
+        let record = Checkpoint {
+            format_version: 1,
+            scope,
+            service: request.service.clone(),
+            receipt,
+            state_hex: hex::encode(&*state),
+        };
+        tokio::task::spawn_blocking(move || {
+            let data =
+                Zeroizing::new(serde_json::to_vec(&record).map_err(|_| Error::Configuration)?);
+            store.commit(&data)
+        })
+        .await
+        .map_err(|_| Error::State)??;
+        request.respond(receipt.encode()).await?;
         Ok(receipt)
     }
 }

@@ -33,7 +33,7 @@ import kotlinx.coroutines.withContext
 
 private interface Api : Library {
     @Structure.FieldOrder("structSize", "secret32", "keys", "namespace", "directory", "meeting", "config",
-                          "extensions", "profile")
+                          "extensions", "profile", "wrapped", "required")
     class Options : Structure() {
         @JvmField var structSize = 0L
         @JvmField var secret32: Pointer? = null
@@ -44,6 +44,8 @@ private interface Api : Library {
         @JvmField var config: String? = null
         @JvmField var extensions: Pointer? = null
         @JvmField var profile: Byte = 0
+        @JvmField var wrapped: Byte = 0
+        @JvmField var required: Byte = 0
     }
     @Structure.FieldOrder("structSize", "peer", "name", "stream", "ttl", "timeout", "mode", "priority",
                           "service", "passive")
@@ -167,6 +169,9 @@ private interface Api : Library {
     fun leynet_service_commit(s: Pointer, sequence: Long, bytes: ByteArray, size: Long, timeout: Int, out: PointerByReference): Int
     fun leynet_service_accept(s: Pointer, timeout: Int, out: PointerByReference): Int
     fun leynet_call_next(c: Pointer, data: PointerByReference, size: LongByReference): Int
+    fun leynet_call_begin(c: Pointer, directory: String, state: PointerByReference, stateSize: LongByReference,
+                          command: PointerByReference, commandSize: LongByReference): Int
+    fun leynet_call_commit(c: Pointer, state: ByteArray, size: Long): Int
     fun leynet_call_reply(c: Pointer, bytes: ByteArray?, size: Long, finish: Byte): Int
     fun leynet_call_free(c: Pointer)
     fun leynet_service_free(s: Pointer)
@@ -218,13 +223,14 @@ private fun string(secret: Boolean = false, call: (PointerByReference) -> Int): 
     }
 }
 private fun create(namespace: String, directory: String?, meeting: String?, config: String?, profile: DeploymentProfile,
-                   key: ByteArray?, keys: Pointer? = null, extensions: Pointer? = null): Pointer {
+                   key: ByteArray?, required: KeyProtection, keys: Pointer? = null, extensions: Pointer? = null): Pointer {
     require(key == null || key.size == 32)
     val secret = key?.let { Memory(32).apply { write(0, it, 0, 32) } }
     try {
         val options = Api.Options()
         options.structSize = options.size().toLong()
         options.secret32 = secret
+        options.required = required.ordinal.toByte()
         options.keys = keys
         options.namespace = namespace.valid()
         options.directory = directory?.valid()
@@ -243,6 +249,8 @@ private class Handle(private var raw: Pointer?, val free: (Pointer) -> Unit) {
 /** Thread-safe device operations. Null selects the root. Return a fresh
  * raw agreement array, which the binding erases immediately after use. */
 interface StaticKeys {
+    /** Return true only if you verified that the keys cannot leave the device. */
+    val isHardware: Boolean get() = false
     fun publicKey(salt: ByteArray?): ByteArray
     fun agree(salt: ByteArray?, publicKey: ByteArray, peer: ByteArray): ByteArray
 }
@@ -279,10 +287,10 @@ private object Slots {
         }
     }
     fun open(device: StaticKeys, namespace: String, directory: String?, meeting: String?, config: String?,
-             profile: DeploymentProfile, hooks: NetworkExtensions? = null): Pointer =
+             profile: DeploymentProfile, required: KeyProtection, hooks: NetworkExtensions? = null): Pointer =
         withTable(device) { table ->
-            if (hooks != null) Adapters.open(hooks, null, table, namespace, directory, meeting, config, profile)
-            else create(namespace, directory, meeting, config, profile, null, table)
+            if (hooks != null) Adapters.open(hooks, null, table, namespace, directory, meeting, config, profile, required)
+            else create(namespace, directory, meeting, config, profile, null, required, table)
         }
 
     fun checkSlots(device: StaticKeys, salts: List<ByteArray>) {
@@ -301,8 +309,10 @@ private object Slots {
 
         val id = next.getAndIncrement()
         require(id > 0 && Native.POINTER_SIZE == 8)
-        return Memory(5L * Native.POINTER_SIZE).use { table ->
+        return Memory(6L * Native.POINTER_SIZE).use { table ->
+            table.clear()
             table.setPointer(0, Pointer(id))
+            table.setByte(5L * Native.POINTER_SIZE, device.isHardware.byte())
             listOf<Callback>(retain, release, publicKey, agree).forEachIndexed { i, cb ->
                 table.setPointer((i+1L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
             }
@@ -348,12 +358,14 @@ data class NetworkSnapshot(val id: String, val owner: Boolean?, val running: Boo
                            val directory: DirectoryStatus)
 enum class HealthState { NOT_JOINED, PAUSED, WAITING_FOR_OWNER, WORKING_OFFLINE, READY }
 enum class RestartReadiness { NOT_APPLICABLE, UNSUPPORTED, PENDING, SAVED, FAILING }
+/** Who can get at a device's key, weakest first. HARDWARE is the key store's own statement. */
+enum class KeyProtection { SOFTWARE, WRAPPED, DELEGATED, HARDWARE }
 /** Decide by code. Show title and detail to people. */
 data class Notice(val code: String, val title: String, val detail: String)
 data class OfflineReadiness(val windowSeconds: ULong, val remainingSeconds: ULong?, val restart: RestartReadiness,
                             val savedSecondsAgo: ULong?)
 data class Health(val state: HealthState, val summary: String, val devices: Int, val online: Int, val relayed: Int,
-                  val offline: OfflineReadiness, val notices: List<Notice>)
+                  val offline: OfflineReadiness, val keyProtection: KeyProtection, val notices: List<Notice>)
 /** CURRENT comes from the owner. OFFLINE is a saved copy that expires. MISSING
  * means that no other member can connect until the owner returns. */
 enum class DirectoryState { CURRENT, OFFLINE, MISSING }
@@ -409,13 +421,15 @@ private fun groupReceipt(json: String): GroupReceipt {
 class Network private constructor(private val handle: Handle) : AutoCloseable {
     /** config is the JSON that leynet.h documents for leynet_host_create. */
     constructor(key: ByteArray, namespace: String, extensions: NetworkExtensions? = null, directory: String? = null,
-                meeting: String? = null, config: String? = null, profile: DeploymentProfile = DeploymentProfile.DESKTOP) :
-        this(Handle(if (extensions == null) create(namespace, directory, meeting, config, profile, key)
-                    else Adapters.open(extensions, key, null, namespace, directory, meeting, config, profile),
+                meeting: String? = null, config: String? = null, profile: DeploymentProfile = DeploymentProfile.DESKTOP,
+                requiring: KeyProtection = KeyProtection.SOFTWARE) :
+        this(Handle(if (extensions == null) create(namespace, directory, meeting, config, profile, key, requiring)
+                    else Adapters.open(extensions, key, null, namespace, directory, meeting, config, profile, requiring),
             api::leynet_network_free))
     constructor(keyStore: StaticKeys, namespace: String, extensions: NetworkExtensions? = null, directory: String? = null,
-                meeting: String? = null, config: String? = null, profile: DeploymentProfile = DeploymentProfile.DESKTOP) :
-        this(Handle(Slots.open(keyStore, namespace, directory, meeting, config, profile, extensions),
+                meeting: String? = null, config: String? = null, profile: DeploymentProfile = DeploymentProfile.DESKTOP,
+                requiring: KeyProtection = KeyProtection.SOFTWARE) :
+        this(Handle(Slots.open(keyStore, namespace, directory, meeting, config, profile, requiring, extensions),
             api::leynet_network_free))
 
     suspend fun connectivity(peer: String, kind: ChannelKind = ChannelKind.MESSAGES) = withContext(Dispatchers.IO) {
@@ -529,6 +543,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                     OfflineReadiness(unsigned("window_seconds"), optional("remaining_seconds"),
                         RestartReadiness.valueOf(getString("restart").uppercase()), optional("saved_seconds_ago"))
                 },
+                KeyProtection.valueOf(getString("key_protection").uppercase()),
                 getJSONArray("notices").let { rows ->
                     List(rows.length()) { rows.getJSONObject(it).run {
                         Notice(getString("code"), getString("title"), getString("detail"))
@@ -950,6 +965,28 @@ class Call internal constructor(raw: Pointer) : AutoCloseable {
         try { p.getByteArray(0, Math.toIntExact(size.value)) }
         finally { api.leynet_bytes_free(p, size.value) }
     }
+    /** Answer submit and commit durably. reduce gets the stored state and the
+     * command and returns the next state, without outside effects. It is
+     * stored before the caller hears about it. Returns false if this command
+     * was applied before. Use one private directory per service and peer. */
+    suspend fun apply(directory: String, reduce: (state: ByteArray, command: ByteArray) -> ByteArray): Boolean = durableIO {
+        handle.access { c ->
+            val state = PointerByReference(); val stateSize = LongByReference()
+            val command = PointerByReference(); val commandSize = LongByReference()
+            val status = api.leynet_call_begin(c, directory.valid(), state, stateSize, command, commandSize)
+            if (status == Status.EMPTY.ordinal) return@access false
+            checked(status)
+            fun take(data: PointerByReference, size: LongByReference): ByteArray {
+                val p = data.value ?: return byteArrayOf()
+                return try { p.getByteArray(0, Math.toIntExact(size.value)) }
+                finally { api.leynet_bytes_free(p, size.value) }
+            }
+            val before = take(state, stateSize)
+            val next = reduce(before, take(command, commandSize))
+            checked(api.leynet_call_commit(c, next, next.size.toLong()))
+            true
+        }
+    }
     fun chunk(data: ByteArray) = handle.access { checked(api.leynet_call_reply(it, data, data.size.toLong(), 0)) }
     fun finish() = handle.access { checked(api.leynet_call_reply(it, null, 0, 1)) }
     override fun close() = handle.close()
@@ -1162,7 +1199,8 @@ private object Adapters {
         } catch (_: Throwable) { 0 }
     }
     fun open(hooks: NetworkExtensions, key: ByteArray?, keys: Pointer?, namespace: String,
-             directory: String?, meeting: String?, config: String?, profile: DeploymentProfile): Pointer {
+             directory: String?, meeting: String?, config: String?, profile: DeploymentProfile,
+             required: KeyProtection): Pointer {
         val id = next.getAndIncrement()
         require(id > 0 && Native.POINTER_SIZE == 8)
         return Memory(8L * Native.POINTER_SIZE).use { table ->
@@ -1176,7 +1214,7 @@ private object Adapters {
             }
             live[id] = Context(hooks)
             try {
-                create(namespace, directory, meeting, config, profile, key, keys, table)
+                create(namespace, directory, meeting, config, profile, key, required, keys, table)
             } catch (failure: Throwable) {
                 live.remove(id)
                 throw failure

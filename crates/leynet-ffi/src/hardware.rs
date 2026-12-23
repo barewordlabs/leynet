@@ -14,6 +14,7 @@ pub struct LeyNetKeyStore {
     release: Option<Lifetime>,
     public_key: Option<Public>,
     agree: Option<Agree>,
+    hardware: u8,
 }
 
 struct Retained(LeyNetKeyStore);
@@ -53,6 +54,12 @@ fn profile(salt: &Option<[u8; 16]>) -> *const u8 {
 }
 
 impl KeyStore for Store {
+    fn protection(&self) -> leynet_host::KeyProtection {
+        match self.0.0.hardware {
+            0 => leynet_host::KeyProtection::Delegated,
+            _ => leynet_host::KeyProtection::Hardware,
+        }
+    }
     fn slot(&self, salt: Option<[u8; 16]>) -> leynet_host::Result<Arc<dyn StaticKey>> {
         let table = &self.0.0;
         let get = table.public_key.ok_or(Error::Configuration)?;

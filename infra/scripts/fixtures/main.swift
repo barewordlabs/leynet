@@ -344,16 +344,35 @@ func verifyRPC(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
         count += 1
     }
     precondition(count == 9)
-    async let committed = rpc.commit(data, sequence: 1)
-    let operation = try await listener.accept()
-    let command = try await operation.next()
-    let sequence = Data([0,0,0,0,0,0,0,1])
-    precondition(command == Data("LOP1".utf8) + sequence + data)
-    let digest = Data(SHA256.hash(data: data))
-    try await operation.chunk(Data("LOK1".utf8) + sequence + digest + digest)
-    try await operation.finish()
-    let receipt = try await committed
-    precondition(receipt.sequence == 1 && receipt.stateSha256 == Array(digest))
+    // A counter that survives. A repeated command is answered, not applied.
+    let store = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: store) }
+    var receipts = [OperationReceipt]()
+    for (sequence, isNew) in [(UInt64(1), true), (1, false), (2, true)] {
+        async let committed = rpc.commit(Data([UInt8(sequence)]), sequence: sequence)
+        let operation = try await listener.accept()
+        let applied = try await operation.apply(directory: store.path) { state, command in
+            Data([(state.first ?? 0) + command[0]])
+        }
+        precondition(applied == isNew)
+        receipts.append(try await committed)
+    }
+    precondition(receipts[0].stateSha256 == receipts[1].stateSha256)
+    precondition(receipts[2].stateSha256 == Array(SHA256.hash(data: Data([3]))))
+    // A failed reducer applies nothing, and the same command works later.
+    async let refused = rpc.commit(Data([5]), sequence: 3)
+    let failing = try await listener.accept()
+    do {
+        _ = try await failing.apply(directory: store.path) { _, _ in throw LeyNetError.invalidArgument }
+        fatalError("a failed reducer was stored")
+    } catch LeyNetError.invalidArgument {}
+    failing.cancel()
+    do { _ = try await refused; fatalError("a failed command was confirmed") } catch is LeyNetError {}
+    async let again = rpc.commit(Data([5]), sequence: 3)
+    let retried = try await listener.accept()
+    let stored = try await retried.apply(directory: store.path) { state, command in Data([state[0] + command[0]]) }
+    let receipt = try await again
+    precondition(stored && receipt.sequence == 3 && receipt.stateSha256 == Array(SHA256.hash(data: Data([8]))))
 }
 
 func verifyFiles(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
@@ -368,6 +387,13 @@ func verifyFiles(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
     else { throw LeyNetError.authentication }
     let unwrapped = try LeyNetNetworkHandle(wrappedIdentity: wrapped as Data, wrappingKey: key,
         namespace: "com.example.swift", directory: root.appendingPathComponent("keys").path)
+    let protection = try await unwrapped.health().keyProtection
+    precondition(protection == .wrapped)
+    do {
+        _ = try LeyNetNetworkHandle(secret32: Data(repeating: 11, count: 32), namespace: "com.example.swift",
+                                    requiring: .delegated)
+        fatalError("accepted a weaker key than required")
+    } catch LeyNetError.denied {}
     let keyView = try unwrapped.snapshotJSON()
     let reference = try LeyNetNetworkHandle(secret32: Data(repeating: 11, count: 32), namespace: "com.example.swift")
     let referenceView = try reference.snapshotJSON()
