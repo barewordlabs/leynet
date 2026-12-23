@@ -261,7 +261,7 @@ Every decrypted `LNM1` transport payload starts with a 1-byte tag:
 | `7` | `MEET` | Reciprocal introduction request: 8-byte target peer `Id`. Sent only to a configured helper with `relay = true`. |
 | `8` | `ENDPOINT` | Reciprocal introduction response: 8-byte target peer `Id` followed by UTF-8 literal `SocketAddr`. Issued only when both peers requested each other within `10 s`. Authorizes only a direct Noise handshake; never routes app data. |
 | `9` | `DIRECTORY` | One page of the owner's directory: generation (8 B), total records (u16), page index from zero (u16), offline window in seconds (u32), recipient access (1 B), then up to 31 records of access (1 B) and public key (32 B) in peer ID order. |
-| `10` | `PATHS` | Managed direct UDP candidate advertisement: `path_epoch (8B) \|\| local_ipv4 (4B) \|\| local_port_be (2B) \|\| public_ipv4 (4B) \|\| public_port_be (2B)`. Sent only over the authenticated coordination link. |
+| `10` | `PATHS` | Managed direct UDP candidate advertisement: `path_epoch (8B) \|\| local_ipv4 (4B) \|\| local_port_be (2B) \|\| public_ipv4 (4B) \|\| public_port_be (2B) \|\| ipv6 (16B) \|\| ipv6_port_be (2B)`. An absent address is zero. Sent only over the authenticated coordination link. |
 | `11` | `CHANNEL` | One scope byte (1..=255) followed by an LNC1 frame (up to 1,226 B) or an LNE1 envelope (up to 1,262 B). Requires explicit `AppScope(scope_tag)` grant and authorized directory state. |
 | `14` | `DIRECTORY_DELTA` | Previous generation (8 B), new generation (8 B), then up to 31 changes of one operation byte and a public key. |
 | `15` | `APPLIED` | The 8-byte generation that the authenticated sender has fully applied. |
@@ -365,6 +365,11 @@ begin. It cannot grant access or authenticate anyone.
   - A private candidate is tried only when both peers share the same local
     `/24` and do not observe differing public IPv4 addresses; otherwise the
     public candidate is tried.
+  - An IPv6 candidate must be global unicast (`2000::/3`), outside `2001::/23`,
+    `2001:db8::/32`, `2002::/16` and `3fff::/20`, with a port from 1024. Use it
+    only if this node offers IPv6 as well.
+  - Send the same handshake frame to the IPv4 and the IPv6 candidate. The first
+    answer decides the path. The receiver treats the second copy as a replay.
   - Only Noise handshakes may be sent to an unconfirmed candidate. An outgoing
     managed direct session becomes live **only** when a return heartbeat echoes
     its `(token, seq)` with monotonically increasing `seq < outbound.high`.
@@ -507,7 +512,9 @@ fresh challenge. Its response must echo that challenge before the old pair
 can be retired. Unconfirmed candidates expire after five seconds. The
 identifiers distinguish opens within the authenticated mesh session.
 Only explicit local registrations create receive queues. An unknown route
-is discarded without reserving a slot.
+is discarded without reserving a slot. A node that listens on a name may note
+the first frame of an authorized peer, one for each peer and name, and use it
+when it opens a channel within 2 s.
 
 The peer with lexicographically smaller ID initiates OPEN with a fresh
 nonzero channel ID and the normal LNC1 nonce. Each endpoint's first message

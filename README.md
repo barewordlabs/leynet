@@ -52,8 +52,10 @@ leynet send owner photo.jpg
 leynet up --forward 2222=owner/ssh
 ```
 
-`leynet status` lists every device and whether its path is direct.
-`leynet doctor` checks the setup. On Linux and macOS, other commands work
+`leynet status` lists every device, whether its path is direct and anything
+that needs attention. If a file is interrupted, `leynet transfers` lists it and
+`leynet resume` continues it, also after a restart. `leynet doctor` checks the
+setup. On Linux and macOS, other commands work
 through a running `leynet up`. On Windows, stop it first.
 
 ## Use it in an app
@@ -83,6 +85,9 @@ let peer = network.accept().await?;
 let mut incoming = network.listen("documents").allow([peer.id()]);
 let document = incoming.accept().await?.receive().await?;
 ```
+
+`allow_members()` accepts every device in the network. Waiting devices cost
+nothing: a channel is used only while a device has one open.
 
 Run both sides in one process with
 `cargo run --locked -p leynet-host --example documents`.
@@ -119,6 +124,10 @@ paths that are already open.
 **Paths improve on their own.** Traffic starts on the relay, then moves to a
 direct path when one works, usually within a few seconds. Open channels carry
 on.
+
+**It can explain itself.** `network.health()` says in words and in fields what
+works now, how long it would work without the owner, whether a restart would
+work and what needs a decision.
 
 **A meeting point introduces devices and relays for them.** It sees addresses,
 timing and sizes. It cannot read content, impersonate a device or join a
@@ -160,9 +169,8 @@ cannot connect to this version or open its saved networks.
 |---|---|
 | Devices in a network | 65,023, or about 1,300 when `leynetd` uses its experimental Raft store |
 | Message size | 64 KiB. Use a file for more |
-| Channels at once | 8 to 128 by [deployment profile](specs/application-api.md#deployment-profiles) |
-| Direct paths | IPv4 only. Relayed traffic also works over IPv6 |
-| Routers that change ports per destination | Pairs behind them usually stay on the relay |
+| Devices talking at once | 8 to 128 channels by [deployment profile](specs/application-api.md#deployment-profiles). Any number may be allowed to |
+| Routers that change ports per destination | Pairs behind them stay on the relay, unless both have IPv6 |
 
 Measured on one machine with a simulated round trip and no loss. Run
 [your own](specs/qualification.md) before you size anything.

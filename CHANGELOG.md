@@ -30,6 +30,18 @@ The first release, 0.1.0, will contain what is listed here.
   two devices behind ordinary routers connect directly.
 - `queue` and `flush` move many messages without a round trip for each, in
   Rust, C, Swift and Kotlin.
+- `leynet transfers`, `resume` and `cancel`. Files continue after either side
+  restarts, and `leynet up` continues them by itself.
+- `LeyNet::health` explains a network in words and fields, also in C, Swift,
+  Kotlin and `leynet status`. It says whether a restart would work without the
+  owner and reports a failed save.
+- Listeners authorize any number of devices, or the whole network with
+  `allow_members`, and use a channel only while a device has one open.
+  `LeyNet::serve` does the same for services.
+- Direct paths over IPv6.
+- Durable command services in C, Swift and Kotlin, and `Request::begin`.
+- Apps can read and require how well a device's key is protected.
+- Files written by version 1 are kept as tests that later versions must open.
 - `LeyNet::owner` and the directory state in snapshots.
 - Packages for Linux, macOS and Windows with notices and a bill of materials, an
   optimized Swift package for iOS and an Android library.

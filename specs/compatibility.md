@@ -143,7 +143,11 @@ valid file, so protect the store.
 
 ## How this is checked
 
-`crates/leynet-core/tests/wire_v1.rs` freezes the version 1 bytes. Fuzzing
+`crates/leynet-core/tests/wire_v1.rs` freezes the version 1 bytes. The
+`stored_v1` tests in `leynet-host` and `leynet-daemon` open files that version
+1 wrote, connect both saved devices and finish a stored publication, topic and
+command. Never regenerate those files after a release. A new version adds its
+own folder and keeps the old one. Fuzzing
 checks that whatever a decoder accepts encodes back to the same bytes. The Rust
 and Cloudflare meeting points run the same test vectors.
 `infra/scripts/check-rollout.py --previous OLD_LEYNETD` restarts a three-node

@@ -371,6 +371,36 @@ pub async fn cancel(node: &Node, entry: &Sending) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The client's own files as version 1 writes them. Keep this text when a
+    /// later version adds another.
+    #[test]
+    fn files_of_version_1_open() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let write = |name, text| std::fs::write(folder.path().join(name), text);
+        write(
+            "settings.json",
+            r#"{"format_version":1,"meeting":"meet.example.com","lan":false,"stun":null,"offline_hours":24}"#,
+        )?;
+        write(
+            "transfers.json",
+            r#"{"format_version":1,"sending":[{"token":"00112233445566778899aabbccddeeff","peer":"0011223344556677","device":"laptop","path":"/tmp/photo.jpg","size":7,"modified":1766400000000}],"receiving":[{"token":"ffeeddccbbaa99887766554433221100","peer":"0011223344556677","path":"/tmp/inbox/a.txt","size":5,"finished":null}]}"#,
+        )?;
+        let home = Home::locate(Some(folder.path().to_owned()))?;
+        let settings = home.settings()?;
+        assert_eq!(settings.meeting.as_deref(), Some("meet.example.com"));
+        assert_eq!(settings.offline_hours, 24);
+        let transfers = Transfers::open(&home)?;
+        let found = transfers.select(&["0011".into()])?;
+        assert_eq!((found[0].name(), found[0].size), ("photo.jpg", 7));
+        assert_eq!(transfers.incoming()?[0].path, Path::new("/tmp/inbox/a.txt"));
+        write(
+            "transfers.json",
+            r#"{"format_version":2,"sending":[],"receiving":[]}"#,
+        )?;
+        assert!(Transfers::open(&home).is_err());
+        Ok(())
+    }
+
     #[test]
     fn offers_keep_their_place_across_restarts_and_never_overwrite() -> Result<()> {
         let folder = tempfile::tempdir()?;

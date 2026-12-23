@@ -195,9 +195,8 @@ The report reserves no slots and cannot predict a name-specific policy
 decision. The open still validates the grant, name, policy and capacity.
 Keep a listener across calls. Use `listener.validate()?` to check the name
 and roster before starting a service. `accept()` reports an admission error promptly.
-`accept_when_ready()` waits through transient capacity and lifecycle changes
-while continuing to poll other members. Both retain the allowlist after
-a temporary refusal. A forgotten peer must be explicitly authorized again.
+`accept_when_ready()` waits through transient capacity and lifecycle changes.
+Both keep the list of allowed devices after a refusal.
 `Broadcast::run` waits for a temporary RPC pause to clear and reports a
 permanent builder policy denial. Eviction ends that member's supervision.
 
@@ -280,6 +279,26 @@ loopback address, which only suits tests and one computer. When the owner
 hosts it on a local network, members keep only the direct paths that are
 already open once the owner leaves.
 
+## Explain a network to people
+
+`network.health().await?` reports how the network is doing without contacting
+anyone. Show its `summary` and `notices`, which have a title and what to do.
+Decide by `state` and the notice codes, because the words can change.
+
+| `state` | Meaning |
+|---|---|
+| `Ready` | This device can reach whoever is online |
+| `WorkingOffline` | The owner is away. Members work until `offline.remaining_seconds` runs out |
+| `WaitingForOwner` | A member that has to reach the owner once |
+| `Paused` | The app suspended the network |
+| `NotJoined` | No network yet |
+
+`offline.restart` says whether a member could restart now without the owner.
+`Saved` means yes, `Failing` that the last write failed and is being retried,
+and `Unsupported` that the app's `Storage` does not implement `save_directory`
+and `keeps_directory`. `key_protection` reports [who can get at the
+key](#require-a-protected-key).
+
 ## Direct paths
 
 Devices start on the relay and move to a direct path when one works. On one
@@ -291,19 +310,24 @@ another STUN server, or to an empty string to use local addresses only.
 
 Two ordinary home routers allow a direct path. When a router picks a new port
 for each destination, as some mobile and office networks do, the pair stays on
-the relay. `Peer::status()?.relayed` tells you which path is in use.
+the relay unless both devices have IPv6. A device offers its global IPv6
+address beside the IPv4 one, both are tried together and the first that
+answers is used. An app with its own `LocalIpProvider` or `NetworkIo` has to
+implement `local_ipv6` for this. `Peer::status()?.relayed` tells you which path is in use.
 
 ## Delivery contract
 
 `peer.channel(name).open().await?` defaults to reliable ordered delivery.
 Both endpoints can open concurrently. Alternatively, wait passively with
-`network.listen(name).allow(trusted_ids).accept().await?`. Supply roster
-IDs explicitly. The allowed set must fit the profile's channel budget.
-The listener permits one live channel per allowed peer, and
-`channel.peer()` identifies the sender. Call `accept` again for the next
-peer or the same peer after channel termination. No allowed peers yields `Error::Denied`. Use a caller timeout to bound the wait. Dropping the
-listener releases outstanding opens. Application policy checks the name
-and channel kind before registering each route.
+`network.listen(name).allow(trusted_ids).accept().await?`. Allow as many
+devices as you like, or every present and future one with `allow_members()`.
+Only a device that opens the name uses a channel, and each has at most one at
+a time. `channel.peer()` says who it is. Call `accept` again for the next one.
+`accept` fails at once if no allowed device could open a channel now, with
+`Denied`, `Capacity` or `NoRoute`. `accept_when_ready` waits through full
+budgets and pauses. Use one listener per name. A second one fails with
+`State`. Dropping the listener stops accepting. The application policy checks
+the name and channel kind for each device.
 
 Use the same case-sensitive name on both sides, with 1 to 128
 printable non-space ASCII bytes. The lower peer ID initiates LNC1. The host
@@ -419,7 +443,18 @@ and dequeue check expiry. Use the reliable path for mutations.
 
 ### Stream service responses
 
-Use a long-lived service when multiple requests may overlap. Start the
+Serve any number of devices with one loop. `request.peer()` says who asks.
+
+```rust
+let mut history = network.serve("history").allow_members();
+loop {
+    let request = history.accept().await?;
+    let answer = lookup(request.peer().id(), &request.body);
+    tokio::spawn(request.respond(answer));
+}
+```
+
+To serve one device, use `peer.listen_service`. Start the
 listener and client concurrently on opposite peers. A service name has one
 serving side for each pair of devices. If both sides offer the same service,
 include the server's ID in the name.
@@ -467,6 +502,12 @@ let receipt = request.apply(checkpoint_dir, |previous, command| {
     Ok(state)
 }).await?;
 ```
+
+When the next state is computed elsewhere, split this into two steps.
+`request.begin(dir)` returns the stored state and the new command, and
+`commit(next_state)` stores the result and then replies. Dropping it in between
+applies nothing. Swift, Kotlin and C have the same service, as `apply` or
+`leynet_call_begin` and `leynet_call_commit`.
 
 The reducer must be pure. A private single-writer directory holds
 `operations.json` with the latest state (up to 64 KiB), command digest,
@@ -589,7 +630,22 @@ startup and decides when a device may run background work.
 Custom scanners must bound their own work. The host validates up to 1,024
 returned hints. The managed socket adapter expects system sockets.
 
-### Non-exportable identities
+### Require a protected key
+
+How a key is supplied decides who can get at it. `health()` reports the level,
+and `Builder::require_key_protection` refuses to start with less.
+
+| Level | Meaning |
+|---|---|
+| `Software` | The app supplies the key with `identity` |
+| `Wrapped` | The app supplies it with `wrapped_identity`. A platform key encrypts it at rest, and it is in memory while the network runs |
+| `Delegated` | A `KeyStore` does every operation. LeyNet never holds the key |
+| `Hardware` | As above, and the store's `protection` states that the key cannot leave the hardware |
+
+LeyNet cannot verify the last level. Return `Hardware` only after checking the
+key's attributes, as the PKCS #11 adapter does.
+
+## Non-exportable identities
 
 Choose exactly one identity source. `identity` and `identity_provider`
 supply software keys. For a non-exportable device implement `KeyStore`

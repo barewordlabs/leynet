@@ -138,7 +138,7 @@ caller-provided packet I/O. Bare-metal `no_std` targets are unsupported.
 
 | Concern | Seam in `leynet-host` / `leynet-core` | Platform Implementations |
 |---|---|---|
-| LAN IPv4 hints | `LocalIpProvider: Send + Sync` | `HostConfig::local_ip_provider` defaults to `RouteTableIpProvider`. Applications can supply their own provider. |
+| Own addresses | `LocalIpProvider: Send + Sync` | `HostConfig::local_ip_provider` defaults to `RouteTableIpProvider`. A custom provider returns a LAN IPv4 address and, for direct IPv6 paths, a global IPv6 address. |
 | Virtual L2/L3 packet I/O | `PacketDevice: Send` | Supply a device at startup or use `attach_ip` and `inject` with a platform tunnel provider. |
 | In-process services | `ServiceTransport: Send` with `psk-gateway` | `in_process_service_channel` connects a transport to a `LocalServiceEndpoint` without a Unix socket. |
 | WebSocket switch | `leynet_host::meeting::Wire` | Uses `rustls` and `tungstenite`. Integrations with their own I/O can use `leynet_core::rendezvous` framing. |

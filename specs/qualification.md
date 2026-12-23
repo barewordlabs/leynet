@@ -10,10 +10,11 @@ build and machine that ran it.
 |---|---|---|
 | `infra/scripts/check-boundaries.sh` | Crate boundaries, every feature combination, lints, documentation, all Rust tests, live PostgreSQL and the Cloudflare switch | Every change, Linux |
 | Workspace tests | The same Rust tests, with macOS and Windows | Every change |
+| `stored_v1` tests | Networks, topics, commands and stores that version 1 saved still open and finish their work | Every change |
 | `infra/scripts/check-consumers.py` | C and Swift programs built only from the public header: pairing, channels, files between separate processes, topics, recovery and handoff. `--pkcs11` adds a software token | Every change, Linux and macOS |
 | `infra/scripts/check-kotlin.py` | The Kotlin client on a desktop JVM, with the same workflows | Every change, Linux |
 | `infra/scripts/check-rollout.py` | A three-node relay keeps a leader while each node restarts. `--previous` starts from an older program | Every change, Linux |
-| `infra/scripts/check-nat.py` | Two devices behind separate routers pair through one meeting point, get a direct path when the routers allow it, stay connected through the relay when they do not and transfer a file intact | Every change, Linux |
+| `infra/scripts/check-nat.py` | Two devices behind separate routers pair through one meeting point, get a direct path when the routers or IPv6 allow it, stay connected through the relay when they do not and transfer a file intact | Every change, Linux |
 | `infra/scripts/check-package.py` | Release archives have the expected files, processor, notices and digest, and their programs start | Every change on three systems |
 | `infra/scripts/package-ios.py` | A separate app uses the packaged Swift library in Simulator and finishes queued work after a restart | Every change, macOS |
 | `fuzz/` | Decoders, a hostile member, channels under loss and damaged saved files | One minute for every change, two hours nightly |
@@ -28,7 +29,7 @@ off the owner from an honest member.
 
 - No outside security review has taken place.
 - Router behaviour is tested in a lab with two kinds of router, not across a
-  range of home, office and mobile networks.
+  range of home, office and mobile networks. IPv6 is tested without a firewall.
 - The longest scheduled load is five hours. There is no evidence for weeks.
 - The Android library builds from a script that has not run on a device.
 - iOS checks use Simulator. Background limits, hardware keys and switching

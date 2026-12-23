@@ -51,7 +51,8 @@ if (leynet_network_pair(network, code, &peer) == LEYNET_OK) {
 
 The receiving device opens the same name, or listens for it with
 `network.listen("documents", allow: [id])` in Swift and
-`network.listen("documents", listOf(id))` in Kotlin.
+`network.listen("documents", listOf(id))` in Kotlin. Leave the list out, or
+pass nil or `NULL`, to accept every member. Waiting devices use no channel.
 
 `send` returns when the other device has the message. To move many, call
 `queue` for each and `flush` once at the end, so that you do not wait a round
@@ -78,13 +79,21 @@ Complete programs: [Swift](../../infra/scripts/fixtures/main.swift),
 `leynet_network_*` is the application interface. `leynet_host_*` moves raw
 packets for VPN extensions, and leaves storage and retries to you.
 
+## Tell people how it is going
+
+`try await network.health()` in Swift, `network.health()` in Kotlin and
+`leynet_network_health` in C return one report: a summary, notices with a title
+and what to do, and the fields behind them. Decide by the state and notice
+codes. The [guide](../../specs/application-api.md#explain-a-network-to-people)
+lists them.
+
 ## When the owner is away
 
 `snapshot().directory` in Swift and `snapshotAsync().directory` in Kotlin say
 whether the list of devices is current, saved and for how long, or missing. Set
 the time with `offline_window_seconds` in the configuration JSON of the
 owner. A custom profile store should also implement `loadDirectory` and
-`commitDirectory`, so that a member can restart while the owner is away. See
+``commitDirectory`, so that a member can restart while the owner is away. See
 [the guide](../../specs/application-api.md#when-the-owner-is-away) for the
 tradeoff.
 
@@ -98,7 +107,8 @@ Open an ordinary passive channel on each subscriber. On the publisher,
 use `openGroup` with a list of peer IDs. C callers pass a comma-separated
 list to `leynet_group_open`. Each send returns one delivery state per ID.
 Inspect `acknowledged`, `pending` and `uncertain` even on a successful call.
-Swift decodes a `GroupReceipt`. Kotlin and C return JSON.
+Swift and Kotlin's `sendAsync` and `deliverAsync` return a typed `GroupReceipt`.
+C returns JSON.
 
 To deliver later, stage the publication under a key of your choice. Read
 `receipt` before calling `deliver`. The job skips uncertain and acknowledged
@@ -188,11 +198,21 @@ window. Free an undecided C approval to decline. On uncertain completion
 check pending IDs. Reconciliation waits for an authenticated peer.
 Kotlin exposes typed `pendingDevices`, `submitReceipt` and `commitReceipt`
 alongside the original JSON methods. Swift decodes
-them into typed values. The Rust `Request::apply` reducer defines the
-[sequential command contract](../../specs/application-api.md#durable-sequential-commands).
-A command sequence starts at one. Retry identical bytes with the same
-sequence until a receipt is known. The native service APIs expose raw
-request bodies for apps that implement their own persistence.
+them into typed values.
+
+To answer such commands durably, call `apply` on the incoming call with a
+private directory for that service and peer. The closure gets the stored state
+and the command and returns the next state, which is stored before the caller
+hears about it. A repeated command is answered without calling the closure.
+In C, `leynet_call_begin` returns both buffers and `leynet_call_commit` takes
+the next state. The [command contract](../../specs/application-api.md#durable-sequential-commands)
+is the same in every language.
+
+```swift
+let isNew = try await call.apply(directory: folder) { state, command in
+    try Ledger(state).applying(command).encoded()
+}
+```
 
 On Apple platforms the optional `wrappedIdentity` initializer uses a
 caller-provisioned Security framework `SecKey` with
@@ -263,6 +283,9 @@ has been freed. Keep the context and callback code alive through release.
 
 See [key storage and recovery](../../specs/application-api.md#non-exportable-identities)
 for the salt mapping, key checks and data that still reaches process memory.
+Set `isHardware`, or `hardware` in C, only if you verified that the keys cannot
+leave the device. Pass `requiring:` in Swift, `requiring` in Kotlin or
+`require_protection` in C to refuse [a weaker key](../../specs/application-api.md#require-a-protected-key).
 
 ### PKCS #11
 

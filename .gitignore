@@ -16,4 +16,6 @@ dist/
 
 # Local daemon state and SAC publication locks
 *.sac
+# Frozen stores that later versions must open. Their keys are throwaways.
+!crates/leynet-daemon/tests/stored/**/*.sac
 .sac1-*.lock
