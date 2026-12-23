@@ -1886,6 +1886,19 @@ impl Worker {
         })
     }
 
+    /// The card of a device that may use services.
+    pub(crate) fn service_card(&self, id: Id) -> Result<String> {
+        let core = self.core()?;
+        let access = core.node.peer_access(id).ok_or(Error::NoRoute)?;
+        if !access.service() {
+            return Err(Error::Denied);
+        }
+        core.node
+            .peer_card(id)
+            .map(str::to_owned)
+            .ok_or(Error::NoRoute)
+    }
+
     /// The allowed devices that are known here, without waking any of them.
     pub(crate) fn known(&self, allowed: &Allowed) -> Result<Vec<Id>> {
         let core = self.core()?;

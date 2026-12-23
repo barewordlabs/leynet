@@ -74,6 +74,27 @@ impl Node {
             station,
         })
     }
+    /// Why other devices may be unable to use the meeting point that this
+    /// device hosts. None if it answers, or if the meeting point is elsewhere.
+    pub async fn blocked(&self) -> Option<String> {
+        let station = self.station.as_ref()?;
+        if station.reachable(Duration::from_secs(8)).await {
+            return None;
+        }
+        let advice = if cfg!(target_os = "macos") {
+            "If macOS asks, allow leynet to accept incoming connections. Otherwise allow it \
+             in System Settings, Network, Firewall, Options."
+        } else {
+            "Check that this device's firewall allows leynet."
+        };
+        Some(format!(
+            "Other devices may not reach this one at {}. {advice}",
+            station.address()
+        ))
+    }
+    pub fn hosts(&self) -> Option<std::net::SocketAddr> {
+        self.station.as_ref().map(Server::address)
+    }
     pub async fn close(self) {
         let _ = self.net.shutdown().await;
         if let Some(station) = self.station {

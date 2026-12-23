@@ -1157,6 +1157,80 @@ async fn durable_commands_deduplicate_and_reject_conflicting_retries() -> Result
     Ok(())
 }
 
+/// Two members that only paired with the owner still keep work for each other
+/// across a restart: files, publications and commands.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_keep_work_for_each_other() -> Result<()> {
+    use leynet_host::{Delivery, FileStorage};
+    let folder = tempfile::tempdir()?;
+    let key = Identity::generate()?.storage_key();
+    let open = || async {
+        LeyNet::builder()
+            .identity(Identity::from_secret(*key)?)
+            .namespace("com.example.workspace")
+            .storage(FileStorage::open(folder.path().join("left"))?)
+            .build()
+            .await
+    };
+    let (owner, left, right) = (ephemeral().await?, open().await?, ephemeral().await?);
+    let (a, _) = join(&owner, &left).await?;
+    let (b, _) = join(&owner, &right).await?;
+    let (source, target) = (folder.path().join("in"), folder.path().join("out"));
+    std::fs::write(&source, [7; 200_000])?;
+    let known = |net: &LeyNet, id| {
+        let net = net.clone();
+        async move {
+            loop {
+                match net.peer(id) {
+                    Ok(peer) if peer.status()?.online => return Ok::<_, Error>(peer),
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        }
+    };
+    let work = async {
+        known(&left, b.id()).await?;
+        let book = left.recovery();
+        let job = book.transfer("photo", b.id(), "archive", &source, None);
+        assert!(job.await?.receipt()?.is_none());
+        book.stage("note", "notes", [b.id()], b"kept").await?;
+        left.shutdown().await?;
+        let left = open().await?;
+        let (to, from) = tokio::try_join!(known(&left, b.id()), known(&right, a.id()))?;
+        let book = left.recovery();
+        let mut job = book
+            .transfer("photo", b.id(), "archive", &source, None)
+            .await?;
+        let control = Default::default();
+        let (sent, received) = tokio::try_join!(
+            job.run(&control, 3),
+            from.receive_file("archive", &target, 1 << 20)
+        )?;
+        assert_eq!(sent.sha256, received.sha256);
+        assert_eq!(std::fs::read(&target)?, [7; 200_000]);
+        let (inbox, delivered) = tokio::try_join!(from.channel("notes").accept(), async {
+            let group = left.open_group("notes", [b.id()]).await?;
+            book.publication("note").await?.deliver(&group).await
+        })?;
+        assert_eq!(inbox.receive().await?, b"kept");
+        let state = delivered.receipt().recipients[&b.id().text()];
+        assert_eq!(state, Delivery::Acknowledged);
+        let (client, mut server) =
+            tokio::try_join!(to.service_client("tally"), from.listen_service("tally"))?;
+        let (sent, applied) =
+            tokio::join!(client.submit("mine", [5], Duration::from_secs(10)), async {
+                let request = server.accept().await?;
+                let state = folder.path().join("tally");
+                request.apply(state, |_, c| Ok(c.to_vec())).await
+            });
+        assert_eq!(sent?, applied?);
+        Ok::<_, Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .map_err(|_| Error::Expired)?
+}
+
 /// The two halves of a durable command. Dropping the first leaves no trace.
 #[tokio::test]
 async fn a_dropped_command_applies_nothing_and_can_be_repeated() -> Result<()> {
@@ -3114,6 +3188,7 @@ async fn experience_rearm_after_capacity_and_platform_pauses() -> Result<()> {
 
 /// People see whether a member could go on without the owner, and whether it
 /// could restart, before either happens.
+#[cfg(feature = "simulation")]
 #[tokio::test(flavor = "multi_thread")]
 async fn health_explains_offline_and_restart_readiness() -> Result<()> {
     use leynet_host::{HealthState, NoticeCode, RestartReadiness, simulation::StorageFaults};

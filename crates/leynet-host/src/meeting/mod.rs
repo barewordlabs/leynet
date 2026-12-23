@@ -65,9 +65,51 @@ fn frame<S: Read + Write>(s: &mut WebSocket<S>) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Meeting points that this process hosts, each with a loopback address for the
+/// same switch. A firewall can block or delay the public address, even for
+/// this device's own connections.
+static HOSTED: std::sync::Mutex<Vec<(SocketAddr, SocketAddr)>> = std::sync::Mutex::new(Vec::new());
+
+fn nearest(address: SocketAddr) -> SocketAddr {
+    let Ok(hosted) = HOSTED.lock() else {
+        return address;
+    };
+    let own = |ip| std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok();
+    hosted
+        .iter()
+        .find(|(public, _)| {
+            *public == address
+                || public.ip().is_unspecified()
+                    && public.port() == address.port()
+                    && own(address.ip())
+        })
+        .map_or(address, |(_, door)| *door)
+}
+
+/// Whether a meeting point at this address answers in time.
+async fn answers(address: SocketAddr, within: Duration) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ask = async {
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        // Not a valid registration, so the switch ends the connection.
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: leynet\r\n\r\n")
+            .await?;
+        socket.read(&mut [0; 1]).await
+    };
+    tokio::time::timeout(within, ask)
+        .await
+        .is_ok_and(|answer| answer.is_ok())
+}
+
 fn dial(endpoint: &str, network: &Network) -> Result<(TcpStream, &'static str)> {
     validate_endpoint(endpoint)?;
     let (addresses, scheme) = if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        // An externally managed network decides about its own routes.
+        let addr = match network.0 {
+            None => nearest(addr),
+            Some(_) => addr,
+        };
         (vec![addr], "ws")
     } else {
         let mut addresses: Vec<_> = network
@@ -426,6 +468,7 @@ pub fn serve(listener: TcpListener, stop: &AtomicBool) -> Result<()> {
 
 pub struct Server {
     address: SocketAddr,
+    door: Option<SocketAddr>,
     task: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -439,13 +482,53 @@ impl Server {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         let switch = Switch::new(limits)?;
-        let task = data::runtime()?
-            .spawn(async move { switch.serve(listener, None, crate::Fence::default()).await });
-        Ok(Self { address, task })
+        // The public address still works without this.
+        let inner = match address.ip().is_loopback() {
+            true => None,
+            false => TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok(),
+        };
+        let door = inner.as_ref().and_then(|l| l.local_addr().ok());
+        let task = data::runtime()?.spawn(async move {
+            let private = async {
+                if let Some(inner) = inner {
+                    let _ = switch.serve(inner, None, crate::Fence::default()).await;
+                }
+                std::future::pending::<Result<()>>().await
+            };
+            tokio::select! {
+                result = switch.serve(listener, None, crate::Fence::default()) => result,
+                result = private => result,
+            }
+        });
+        if let Some(door) = door
+            && let Ok(mut hosted) = HOSTED.lock()
+        {
+            hosted.push((address, door));
+        }
+        Ok(Self {
+            address,
+            door,
+            task,
+        })
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Whether the public address answers this device in time. macOS applies
+    /// its firewall to that connection too, so `false` usually means that other
+    /// devices cannot connect. Elsewhere only the other device can tell.
+    pub async fn reachable(&self, within: Duration) -> bool {
+        use crate::{LocalIpProvider, RouteTableIpProvider};
+        let mut address = self.address;
+        if address.ip().is_unspecified() {
+            match RouteTableIpProvider.local_ipv4() {
+                Some(ip) => address.set_ip(ip.into()),
+                None => return false,
+            }
+        }
+        answers(address, within).await
     }
 
     /// Await the actual listener drop, including on the shared native runtime.
@@ -462,6 +545,11 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if let Some(door) = self.door
+            && let Ok(mut hosted) = HOSTED.lock()
+        {
+            hosted.retain(|(_, other)| *other != door);
+        }
         self.task.abort();
         // A profile may immediately bind the same listener after shutdown.
         // Wait only outside the shared reactor.
@@ -483,6 +571,42 @@ mod reservation_tests {
     use super::*;
     use leynet_core::config::app_domain_from_namespace;
     use leynet_core::rendezvous::SelectorParity;
+
+    /// The owner of a local network reaches its own meeting point whatever a
+    /// firewall does with the public address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_reaches_its_own_meeting_point_over_loopback() -> Result<()> {
+        use crate::{LocalIpProvider, RouteTableIpProvider};
+        let patience = Duration::from_secs(20);
+        // Accepts and stays silent, as a firewall that holds connections does.
+        let silent = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        assert!(!answers(silent.local_addr()?, Duration::from_millis(200)).await);
+        let local = Server::bind(([127, 0, 0, 1], 0).into())?;
+        assert!(local.door.is_none() && local.reachable(patience).await);
+        assert_eq!(nearest(local.address()), local.address());
+
+        let Some(ip) = RouteTableIpProvider.local_ipv4() else {
+            return Ok(());
+        };
+        for bind in [ip, std::net::Ipv4Addr::UNSPECIFIED] {
+            let server = Server::bind((bind, 0).into())?;
+            let public = SocketAddr::from((ip, server.address().port()));
+            let endpoint = public.to_string();
+            let (socket, scheme) = dial(&endpoint, &Network::default())?;
+            assert_eq!((socket.peer_addr().ok(), scheme), (server.door, "ws"));
+            let other = SocketAddr::from(([198, 51, 100, 1], public.port()));
+            assert_eq!(nearest(other), other, "another device's address");
+            // Both ways lead to the same switch.
+            let room = [7; 32];
+            let _offer = Wire::register_data(&endpoint, [1; 8], true, &room)?;
+            let door = server.door.ok_or(Error::State)?.to_string();
+            let mut answer = Wire::register_data(&door, [1; 8], false, &room)?;
+            answer.matched(Instant::now() + patience, &AtomicBool::new(false))?;
+            server.shutdown().await?;
+            assert_eq!(nearest(public), public);
+        }
+        Ok(())
+    }
 
     #[test]
     fn concurrent_issuers_respect_policy_and_isolate_app_domains() -> Result<()> {

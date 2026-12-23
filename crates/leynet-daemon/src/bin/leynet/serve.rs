@@ -279,6 +279,17 @@ impl Server {
             });
         }
     }
+    /// Say when other devices cannot connect here, and when they can again.
+    async fn exposed(self: Arc<Self>) -> Result<()> {
+        if let Some(problem) = self.node.blocked().await {
+            eprintln!("{problem}");
+            while self.node.blocked().await.is_some() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            eprintln!("Other devices can connect now.");
+        }
+        std::future::pending().await
+    }
     /// Say when a device connects, changes its path or leaves.
     async fn follow(self: Arc<Self>) -> Result<()> {
         let mut online = BTreeMap::new();
@@ -403,6 +414,7 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     });
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(server.clone().follow());
+    tasks.spawn(server.clone().exposed());
     tasks.spawn(server.clone().attend());
     tasks.spawn(server.clone().resume());
     for (listener, forward) in listeners {

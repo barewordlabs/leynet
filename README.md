@@ -33,6 +33,9 @@ leynet create --lan 192.168.1.20:48774
 leynet invite --name laptop
 ```
 
+If the first device's firewall asks, allow `leynet` to accept incoming
+connections. Without that, only programs on the same device can reach it.
+
 On the second device, enter that code.
 
 ```sh

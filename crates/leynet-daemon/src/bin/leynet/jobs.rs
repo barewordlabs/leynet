@@ -195,7 +195,15 @@ async fn invite(node: &Node, name: Option<String>, yes: bool, console: &mut Cons
     console
         .emit(Event::Output(code.expose().to_owned()))
         .await?;
-    let pending = node.net.review().await?;
+    let review = node.net.review();
+    tokio::pin!(review);
+    let pending = tokio::select! {
+        pending = &mut review => pending?,
+        Some(problem) = node.blocked() => {
+            console.emit(Event::Note(problem)).await?;
+            review.await?
+        }
+    };
     let id = pending.enrollment().peer;
     // The other device gives up after 15 seconds, so an answer must come soon.
     if !yes
@@ -241,8 +249,8 @@ pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
     if std::io::stdin().is_terminal() {
         eprint!("Code: ");
     }
-    let text = line().await.ok_or("No code was entered.")?;
-    let code = PairCode::parse(text.trim().to_owned())?;
+    let code = Zeroizing::new(line().await.ok_or("No code was entered.")?);
+    PairCode::parse(code.trim().to_owned())?;
     if !home.exists() {
         home.create_member(stun)?;
     }
@@ -255,17 +263,17 @@ pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
     }
     eprintln!("Waiting for approval on the other device.");
     let result = tokio::select! {
-        result = node.net.pair(code) => match result {
+        result = pair(&node, code.trim()) => match result {
             Ok(_) => {
                 // The owner needs a moment to see this device too.
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 Ok("Run leynet up to stay connected, or leynet status to look around.")
             }
             // The network is saved. The next command finishes the exchange.
-            Err(Error::DeliveryUncertain) => {
+            Err(Failure::Network(Error::DeliveryUncertain)) => {
                 Ok("The owner has not answered yet. Run leynet status to check.")
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         },
         _ = tokio::signal::ctrl_c() => Err(Failure::from("Stopped.")),
     };
@@ -274,6 +282,36 @@ pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
     let next = result?;
     eprintln!("Joined as {}. {next}", id?);
     Ok(())
+}
+
+/// A meeting point that did not answer has not used up the code, so a slow
+/// network or firewall gets more than one chance.
+async fn pair(node: &Node, code: &str) -> Result<()> {
+    let endpoint = code.split('/').nth(1).unwrap_or_default();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match node.net.pair(PairCode::parse(code.to_owned())?).await {
+            Ok(_) => return Ok(()),
+            Err(Error::Meeting) if attempt < 3 => {
+                eprintln!("Still trying to reach {endpoint}.");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(Error::Meeting) => {
+                let advice = match endpoint.parse::<std::net::SocketAddr>() {
+                    Ok(_) => {
+                        "Check that both devices are on the same network, that leynet invite is \
+                         still waiting on the other one and that its firewall allows leynet."
+                    }
+                    Err(_) => "Check this device's connection and that the meeting point runs.",
+                };
+                return Err(Failure::Message(format!(
+                    "Could not reach {endpoint}. {advice}"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn notices(health: &Health) -> String {
@@ -420,6 +458,11 @@ pub async fn doctor(home: &Home) -> Result<()> {
                     devices.is_empty() || online > 0,
                     format!("{online} of {} other devices are connected.", devices.len()),
                 );
+                if let Some(address) = node.hosts() {
+                    let problem = node.blocked().await;
+                    let answer = format!("This device answers at {address}.");
+                    report(problem.is_none(), problem.unwrap_or(answer));
+                }
                 let health = node.net.health().await?;
                 report(
                     health.state != HealthState::WaitingForOwner,

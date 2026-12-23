@@ -55,6 +55,11 @@ The first release, 0.1.0, will contain what is listed here.
   same meeting point runs on Cloudflare Workers.
 
 ### Fixed
+- Two members can send each other files and keep publications and commands for
+  each other. Before, stored work was refused unless they had paired directly.
+- The owner of a local network reaches its own meeting point even if a firewall
+  blocks or delays its public address. `leynet` says when other devices may be
+  blocked, retries a slow meeting point and names what to check.
 - Forged handshakes can no longer keep two devices from renewing their session.
 - Messages and files no longer wait a round trip for each chunk, and channels
   adapt to the path instead of a fixed window.

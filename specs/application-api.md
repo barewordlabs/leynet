@@ -274,6 +274,10 @@ can reach the owner refuse the removed device immediately. Members that cannot
 may accept it until the window ends. With a window of zero, members only work
 while the owner does.
 
+Work that is stored for another device belongs to both identities. It works
+between any two members, not only between devices that paired with each other,
+as long as the owner's list contains both.
+
 If you set no `.meeting(...)`, the owner hosts the meeting point on its own
 loopback address, which only suits tests and one computer. When the owner
 hosts it on a local network, members keep only the direct paths that are
@@ -517,7 +521,7 @@ receipt without rerunning the reducer. Older, conflicting or skipped
 sequences fail. An interrupted reply can follow a successful commit.
 Retry the same bytes and sequence before advancing. External effects
 such as payments or writes to another database need their own transaction
-or idempotency mechanism. This API requires a directly stored peer card.
+or idempotency mechanism.
 
 ## Keep interactive work responsive
 

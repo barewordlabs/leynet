@@ -1255,6 +1255,13 @@ impl Host {
             .listen(scope, route, allowed)
     }
 
+    pub(crate) fn service_card(&self, id: Id) -> Result<String> {
+        self.running
+            .as_ref()
+            .ok_or(Error::NoRoute)?
+            .service_card(id)
+    }
+
     pub(crate) fn known(&self, allowed: &Allowed) -> Result<Vec<Id>> {
         self.running.as_ref().ok_or(Error::State)?.known(allowed)
     }

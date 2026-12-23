@@ -196,7 +196,10 @@ Its public fields are `peer` and `app_secret`.
 
 The [application API](application-api.md) owns a managed `Host`, storage
 and an optional loopback switch. C, Swift and Kotlin/JVM use those Rust handles.
-The host worker owns the authenticated mesh and keys registrations by
+A `meeting::Server` on a public address also listens on a loopback port. The
+process that hosts it connects there, so a firewall on the public address
+cannot cut a device off from its own meeting point. `Server::reachable` checks
+the public address. The host worker owns the authenticated mesh and keys registrations by
 peer, scope and optional LNE1 route. A raw registration reserves its
 scope. Routed registrations share an implicit scope grant until the last
 one closes. The core owns the routed exchange and LNC1 session. The

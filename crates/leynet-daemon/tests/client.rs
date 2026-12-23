@@ -148,17 +148,33 @@ fn pair_send_share_and_remove() -> Result<()> {
         let text = laptop.ok(&["status", "--json"])?;
         let value: serde_json::Value = serde_json::from_str(&text)?;
         assert_eq!(value["directory"]["state"], "current");
-        value["peers"][0]["id"]
-            .as_str()
-            .unwrap_or_default()
+        // The phone is in this list as well, in no particular place.
+        let peers = value["peers"].as_array().cloned().unwrap_or_default();
+        let owner = peers
+            .iter()
+            .find(|p| p["name"].as_str().is_some_and(|n| n.starts_with("Owner")));
+        owner
+            .and_then(|p| p["id"].as_str())
+            .ok_or(Error::other("no owner"))?
             .to_owned()
     };
-    for _ in 0..2 {
-        laptop.ok(&["send", &owner_name, &source.to_string_lossy()])?;
+    for name in ["owner", &owner_name] {
+        laptop.ok(&["send", name, &source.to_string_lossy()])?;
     }
     assert!(std::fs::read(inbox.join("photo.raw"))? == data);
     assert!(std::fs::read(inbox.join("photo (2).raw"))? == data);
     assert_eq!(std::fs::read_dir(&inbox)?.count(), 2);
+
+    // Members that never paired with each other exchange files as well.
+    if cfg!(unix) {
+        let text = phone.ok(&["status", "--json"])?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let id = value["id"].as_str().unwrap_or_default().to_owned();
+        let pictures = path("pictures");
+        let _phone = phone.up(&["--inbox", &pictures.to_string_lossy()])?;
+        laptop.ok(&["send", &id, &source.to_string_lossy()])?;
+        assert!(std::fs::read(pictures.join("photo.raw"))? == data);
+    }
 
     // Forward a port. Several connections run at once.
     let (local, missing) = (port()?, port()?);

@@ -1133,20 +1133,22 @@ pub struct Peer {
     pub(crate) id: Id,
 }
 impl Peer {
+    /// Both identities that stored work belongs to. A device paired here is in
+    /// the profile. Another member is in the owner's authenticated list.
     pub(crate) fn job_scope(&self) -> Result<(String, String, String)> {
         let state = self.network.lock()?;
         if state.store.pending.contains(&self.id) {
             return Err(Error::Denied);
         }
-        let card = state
-            .host
-            .profiles()
-            .peers()
-            .iter()
-            .find(|c| c.access.service() && crate::mesh::contact_id(c) == Some(self.id))
-            .ok_or(Error::Denied)?
-            .card
-            .clone();
+        let paired = state.host.profiles().peers().iter();
+        let card = match paired
+            .filter(|c| crate::mesh::contact_id(c) == Some(self.id))
+            .map(|c| c.access.service().then(|| c.card.clone()))
+            .next()
+        {
+            Some(card) => card.ok_or(Error::Denied)?,
+            None => state.host.service_card(self.id)?,
+        };
         Ok((
             state.store.namespace.clone(),
             state.host.key_handle()?.contact(),

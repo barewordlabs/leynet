@@ -801,6 +801,11 @@ impl Mesh {
         self.peers.keys().copied()
     }
 
+    /// The card of a current contact, paired here or listed by the owner.
+    pub fn peer_card(&self, id: Id) -> Option<&str> {
+        Some(&self.peers.get(&id)?.peer.contact.card)
+    }
+
     /// What this node lets `id` do. Does not wake a dormant contact.
     pub fn peer_access(&self, id: Id) -> Option<Access> {
         Some(self.peers.get(&id)?.peer.contact.access)
