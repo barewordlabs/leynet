@@ -25,7 +25,8 @@ The first release, 0.1.0, will contain what is listed here.
 - Incoming transfer IDs, local cleanup, inbox checks, an aggregate pending
   limit and concurrent sends to independent devices. CLI transfer lists
   upgrade from v1 to v2 on their next change.
-- Optional backup data relay, multi-member RPC servers and caller IDs in
+- Optional backup data relay for devices that cannot use the primary, saved with
+  `--backup-relay` or `leynet relay`. Multi-member RPC servers and caller IDs in
   native clients, recovery-specific notices and application scenario replay.
 - `leynet`, a command that pairs devices, sends files, shares TCP services and
   forwards ports. Forwarded connections survive network changes.
@@ -60,6 +61,10 @@ The first release, 0.1.0, will contain what is listed here.
   same meeting point runs on Cloudflare Workers.
 
 ### Fixed
+- Sending several files through a running `leynet up` no longer reports a file as
+  failed because the running client had started it.
+- Cancelling a file frees its space on the receiver. Abandoned incoming files go
+  away after 30 days, and one device cannot reserve the whole allowance.
 - Two members can send each other files and keep publications and commands for
   each other. Before, stored work was refused unless they had paired directly.
 - The owner of a local network reaches its own meeting point even if a firewall

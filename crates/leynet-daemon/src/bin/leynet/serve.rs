@@ -100,6 +100,10 @@ pub enum Call {
         size: u64,
         token: String,
     },
+    /// The sender cancelled an offer. Free what it reserved.
+    Withdraw {
+        token: String,
+    },
     Open {
         name: String,
     },
@@ -228,6 +232,31 @@ impl Server {
                     old.abort();
                 }
                 Ok(0)
+            }
+            Call::Withdraw { token } => {
+                let name = |r: &transfers::Receiving| {
+                    let name = r.path.file_name().unwrap_or_default();
+                    name.to_string_lossy().into_owned()
+                };
+                for _ in 0..30 {
+                    let Some(entry) = self.node.transfers.offer(peer.id(), &token)? else {
+                        return Ok(0);
+                    };
+                    {
+                        // Its sender gave up, so nothing more will come.
+                        let arrivals = self.node.arrivals.lock().map_err(|_| Error::State)?;
+                        if let Some(task) = arrivals.get(&entry.path) {
+                            task.abort();
+                        }
+                    }
+                    if self.node.transfers.discard(&entry.id()).is_ok() {
+                        let from = peer.status().map(|s| s.name).unwrap_or_default();
+                        eprintln!("{from} cancelled {}.", name(&entry));
+                        return Ok(0);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err("The part of that file could not be removed.".into())
             }
             Call::Open { name } => {
                 let share = self
@@ -366,6 +395,7 @@ impl Server {
                     break;
                 }
                 if !online.contains(&entry.peer)
+                    || self.node.transfers.busy(&entry.token)?
                     || wait
                         .get(&entry.token)
                         .is_some_and(|t| tokio::time::Instant::now() < *t)
@@ -377,10 +407,10 @@ impl Server {
                 jobs.spawn(async move {
                     let result =
                         transfers::deliver(&server.node, &entry, &mut Console::Quiet).await;
-                    if result.is_ok() {
+                    if matches!(result, Ok(true)) {
                         eprintln!("Sent {} to {}.", entry.name(), entry.device)
                     }
-                    (entry, result)
+                    (entry, result.map(drop))
                 });
             }
         }
@@ -450,6 +480,9 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
             }
         };
         allowed.insert(peer.id());
+    }
+    if let Err(e) = node.transfers.tidy() {
+        eprintln!("Old unfinished files are still there: {e}");
     }
     let server = Arc::new(Server { node, up, allowed });
     let mut tasks = tokio::task::JoinSet::new();

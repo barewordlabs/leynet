@@ -299,11 +299,13 @@ let network = LeyNet::builder()
 ```
 
 Set the fallback after any call to `config`, which replaces the host settings.
-The primary handles invitations. Once enrolled, one side waits on both
-relays and the other chooses one, in peer ID order. The choosing side gives
-the primary up to six seconds and then the backup up to ten before retrying.
-The waiting side drops the unused connection after a match. Both services
-can observe connection metadata. A host name requires TLS and cannot fall
+The primary handles invitations and every connection for which both devices can
+reach it. A device adds the backup only when the primary fails or nobody has
+come for six seconds, and it keeps waiting on both. Two devices therefore meet
+on the backup only if at least one of them cannot use the primary. They stay on
+it until that connection ends. While a device waits for one that is away it
+holds a connection to each service, and both can observe connection metadata.
+A host name requires TLS and cannot fall
 back to a plaintext socket address. Both paths use the same network provider.
 A switch change follows ordinary session reset and uncertain delivery rules.
 Reopening uses the saved membership and the current offline window. The
@@ -810,10 +812,16 @@ Rebinding keeps the carrier. Discard stale queued packets on link changes.
 ## Client file recovery
 
 A file offer reserves its declared size against the pending budget until it
-finishes or the receiver discards it. Lowering a limit blocks new reservations.
-Existing offers in the same canonical inbox can resume without reserving twice.
+finishes or is cancelled. One device can reserve half of the budget at most,
+apart from a single larger file, so that it leaves room for others. Lowering a
+limit blocks new reservations. Existing offers in the same canonical inbox can
+resume without reserving twice. Cancelling on the sender tells the receiver,
+which removes the partial at once. If the receiver cannot be reached then, it
+drops the file 30 days after the last offer.
+
 The CLI dispatches sends to up to eight recipients at once, respecting the host
-budget. Each batch preserves file order within a destination.
+budget. A command and a running `leynet up` share the list, and only one of them
+sends a file. Each batch preserves file order within a destination.
 
 The receiver records the sender, offer, destination and digest before writing
 the partial. Use `leynet transfers` to find its incoming ID. An idle
@@ -821,8 +829,8 @@ the partial. Use `leynet transfers` to find its incoming ID. An idle
 reservation. A v1 offer without a recorded digest needs manual inspection
 for old partials. The receiver remembers completed and discarded offers
 for seven days, or until the bounded list needs space. Old offers cannot
-redirect a transfer after you change inboxes. Cancellation acts locally,
-so cancel the sender's entry too if it is still retrying.
+redirect a transfer after you change inboxes. Discarding on the receiver does
+not stop the sender, so cancel the sender's entry too if it is still retrying.
 
 ## Reproducible testing
 

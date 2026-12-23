@@ -112,7 +112,8 @@ impl Default for HostConfig {
 }
 
 impl HostConfig {
-    pub(crate) fn validate_meeting(&self, primary: &str) -> Result<()> {
+    /// Check a meeting point together with [`Self::relay_fallback`].
+    pub fn validate_meeting(&self, primary: &str) -> Result<()> {
         validate_endpoint(primary)?;
         if let Some(backup) = &self.relay_fallback {
             validate_endpoint(backup)?;

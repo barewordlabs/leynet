@@ -68,9 +68,10 @@ to continue one file. A running `leynet up` retries outgoing transfers
 automatically. Different recipients can make progress at the same time.
 
 Use `leynet cancel ID` locally on either side. An incoming ID starts with
-`in-`. Stop a running receive before discarding it. Cancellation preserves
-completed files. A changed `--inbox` blocks old offers. Restore the original
-folder to resume, or cancel both entries and send a new copy.
+`in-`. Stop a running receive before discarding it. Cancelling on the sender also
+frees the space on the receiver if it is connected. Completed files stay. A
+changed `--inbox` blocks old offers. Restore the original folder to resume, or
+cancel both entries and send a new copy.
 
 The receiver accepts up to 10 GiB per file and 40 GiB of unfinished offers
 by default. Set `--max-file-mib` and `--max-pending-mib` on `leynet up` to
@@ -173,6 +174,10 @@ You can also deploy the same service to
 [Cloudflare Workers](infra/cloudflare/README.md). Workers cannot answer on
 UDP, so give those devices any STUN server with `--stun HOST:PORT` on both
 `leynet create` and `leynet join`.
+
+A second meeting point can take over while the first is down. Name it with
+`--backup-relay` when you create or join, or later with `leynet relay`, on every
+device. New devices still need the first one.
 
 For an owner that never sleeps, and for failover between machines, run
 [`leynetd`](infra/README.md).

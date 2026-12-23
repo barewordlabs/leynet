@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, net::unix::OwnedWriteHalf, sync::mpsc};
 use zeroize::Zeroizing;
 
-use crate::home::Home;
+use crate::home::{Home, Settings};
 use crate::node::{ACCESS, Node};
 use crate::transfers::{self, Sending};
 use crate::{Failure, Result};
@@ -196,6 +196,15 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
                 transfers::cancel(node, &entry).await?;
                 let text = format!("{} will not be sent.", entry.name());
                 console.emit(Event::Note(text)).await?;
+                if !transfers::withdraw(node, &entry).await {
+                    let text = format!(
+                        "{} could not be told. If it has a part of the file, it keeps that for \
+                         up to {} days.",
+                        entry.device,
+                        transfers::STALE / (24 * 3600)
+                    );
+                    console.emit(Event::Note(text)).await?;
+                }
             }
             Ok(())
         }
@@ -265,8 +274,12 @@ async fn invite(node: &Node, name: Option<String>, yes: bool, console: &mut Cons
     Ok(())
 }
 
-pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
-    if home.exists() && home.settings()?.meeting.is_some() {
+pub async fn join(home: &Home, stun: Option<String>, backup_relay: Option<String>) -> Result<()> {
+    let before = match home.exists() {
+        true => Some(home.settings()?),
+        false => None,
+    };
+    if before.as_ref().is_some_and(|s| s.meeting.is_some()) {
         return Err(
             "This device already owns a network. Choose another folder with --home.".into(),
         );
@@ -274,18 +287,38 @@ pub async fn join(home: &Home, stun: Option<String>) -> Result<()> {
     if std::io::stdin().is_terminal() {
         eprint!("Code: ");
     }
-    let code = Zeroizing::new(line().await.ok_or("No code was entered.")?);
+    let code = line().await.ok_or("No code was entered.")?;
     PairCode::parse(code.trim().to_owned())?;
-    if !home.exists() {
-        home.create_member(stun)?;
+    // An earlier attempt may have left settings behind. These count now.
+    match &before {
+        None => home.create_member(stun, backup_relay)?,
+        Some(old) => home.save(&Settings {
+            stun: stun.or_else(|| old.stun.clone()),
+            backup_relay: backup_relay.or_else(|| old.backup_relay.clone()),
+            ..old.clone()
+        })?,
     }
-    let node = Node::open(home).await?;
-    if node.snapshot()?.owner.is_some() {
+    let ready = async {
+        home.settings()?
+            .check_relays(code.trim().split('/').nth(1).unwrap_or_default())?;
+        let node = Node::open(home).await?;
+        if node.snapshot()?.owner.is_none() {
+            return Ok(node);
+        }
         node.close().await;
-        return Err(
+        Err::<Node, Failure>(
             "This device already joined a network. Choose another folder with --home.".into(),
-        );
-    }
+        )
+    };
+    let node = match ready.await {
+        Ok(node) => node,
+        Err(e) => {
+            if let Some(old) = &before {
+                home.save(old)?;
+            }
+            return Err(e);
+        }
+    };
     eprintln!("Waiting for approval on the other device.");
     let result = tokio::select! {
         result = pair(&node, code.trim()) => match result {
@@ -407,6 +440,8 @@ async fn status(node: &Node) -> Result<String> {
 /// others still go.
 async fn deliver(node: &Node, entries: Vec<Sending>, console: &mut Console) -> Result<()> {
     use futures_util::{StreamExt, stream};
+    // `leynet up` leaves these alone until this command is through with them.
+    let _queue = node.transfers.queue(&entries)?;
     let mut groups = std::collections::BTreeMap::<String, Vec<Sending>>::new();
     let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
@@ -494,6 +529,58 @@ pub fn file_channel(token: &str) -> String {
     format!("leynet.file.{token}")
 }
 
+/// Show or change the backup relay. It is saved only if this device's network
+/// opens with it.
+pub async fn relay(home: &Home, host: Option<String>, none: bool) -> Result<()> {
+    let before = home.settings()?;
+    if host.is_none() && !none {
+        println!(
+            "{}",
+            match &before.backup_relay {
+                Some(host) => format!("The backup relay is {host}."),
+                None => "There is no backup relay.".into(),
+            }
+        );
+        return Ok(());
+    }
+    home.save(&Settings {
+        backup_relay: host,
+        ..before.clone()
+    })?;
+    let checked = async {
+        let node = Node::open(home).await?;
+        let meeting = node.snapshot()?.meeting;
+        node.close().await;
+        match meeting.or_else(|| before.meeting.clone()) {
+            Some(primary) => home.settings()?.check_relays(&primary),
+            None => Ok(()),
+        }
+    };
+    if let Err(e) = checked.await {
+        home.save(&before)?;
+        return Err(match e {
+            Failure::Network(Error::Configuration) => {
+                "Use another host name for the backup relay, such as backup.example.com.".into()
+            }
+            e => e,
+        });
+    }
+    println!("Saved. Use the same backup relay on every device in this network.");
+    Ok(())
+}
+
+/// Whether something accepts connections at a meeting point.
+async fn accepts(endpoint: &str) -> bool {
+    let target = match endpoint.contains(':') {
+        true => endpoint.to_owned(),
+        false => format!("{endpoint}:443"),
+    };
+    let connect = tokio::net::TcpStream::connect(target);
+    tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
 pub async fn doctor(home: &Home) -> Result<()> {
     let mut failed = false;
     let mut report = |ok: bool, text: String| {
@@ -558,20 +645,16 @@ pub async fn doctor(home: &Home) -> Result<()> {
         }
     }
     if let Some(meeting) = meeting.filter(|_| !settings.lan) {
-        let target = if meeting.contains(':') {
-            meeting.clone()
-        } else {
-            format!("{meeting}:443")
-        };
-        let reached = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::TcpStream::connect(target),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok());
+        let reached = accepts(&meeting).await;
         report(
             reached,
             format!("The meeting point {meeting} accepts connections."),
+        );
+    }
+    if let Some(backup) = &settings.backup_relay {
+        report(
+            accepts(backup).await,
+            format!("The backup relay {backup} accepts connections."),
         );
     }
     if failed {

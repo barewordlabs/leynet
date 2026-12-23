@@ -772,6 +772,18 @@ The answer is 32 bytes and holds only `XOR-MAPPED-ADDRESS`. Ignore a request
 with a required attribute, a false length or any other message type. Answer at
 most 128 requests from one address in 10 s, and at most 16,384 addresses.
 
+### 7.5 Backup relay
+
+Two enrolled devices may share a second switch for `KIND_DATA` rooms. The room
+label and roles are the same on both. A device registers on the primary first.
+It registers on the backup as well when the primary fails, or when nobody has
+matched there for 6 s, and then keeps both registrations. It uses the first one
+that matches and prefers the primary if both have. When the primary registration
+runs out without a match it drops both and starts over. A device that can reach
+the primary is therefore always found there first. Rendezvous rooms use only the
+primary. A switch that is named by host must not have a socket address as its
+backup, because that would give up TLS.
+
 ---
 
 ## 8. Optional Single-Shot PSK RPC (`LNS1`)

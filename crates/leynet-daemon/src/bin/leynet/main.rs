@@ -115,6 +115,15 @@ enum Command {
     Cancel { id: String },
     /// Stay connected. Receive files, share services and forward ports.
     Up(UpArgs),
+    /// Show or change the backup relay of this device. Every device in the
+    /// network needs the same one.
+    Relay {
+        #[arg(conflicts_with = "none")]
+        host: Option<String>,
+        /// Use only the first meeting point.
+        #[arg(long)]
+        none: bool,
+    },
     /// Check this device's setup and connection.
     Doctor,
 }
@@ -126,6 +135,10 @@ struct Paths {
     /// 3478. Leave it empty to only use local addresses.
     #[arg(long, value_name = "HOST:PORT")]
     stun: Option<String>,
+    /// A second meeting point that carries connections while the first is
+    /// down. Set the same one on every device. Change it with `leynet relay`.
+    #[arg(long, value_name = "HOST")]
+    backup_relay: Option<String>,
 }
 
 #[derive(Args)]
@@ -171,11 +184,17 @@ async fn run(cli: Cli) -> Result<()> {
     let home = Home::locate(cli.home)?;
     let job = match cli.command {
         Command::Create(c) => {
-            home.create(c.meeting, c.lan, c.paths.stun, c.offline_hours)?;
+            home.create(
+                c.meeting,
+                c.lan,
+                c.paths.stun,
+                c.paths.backup_relay,
+                c.offline_hours,
+            )?;
             println!("This device now owns a network. Add another with: leynet invite");
             return Ok(());
         }
-        Command::Join { paths } => return jobs::join(&home, paths.stun).await,
+        Command::Join { paths } => return jobs::join(&home, paths.stun, paths.backup_relay).await,
         Command::Up(args) => {
             return serve::up(
                 &home,
@@ -190,6 +209,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await;
         }
+        Command::Relay { host, none } => return jobs::relay(&home, host, none).await,
         Command::Doctor => return jobs::doctor(&home).await,
         Command::Invite { name, yes } => Job::Invite { name, yes },
         Command::Status { json, wait } => Job::Status { json, wait },

@@ -151,6 +151,9 @@ impl RelayPacer {
     }
 }
 
+/// How long a leg waits on the primary relay before it also tries the backup.
+const PRIMARY_ONLY: Duration = Duration::from_secs(6);
+
 impl Leg {
     fn valid(&self) -> bool {
         self.fence.valid() && self.network.valid() && !self.receive.is_closed()
@@ -218,8 +221,10 @@ impl Leg {
         Ok(())
     }
 
-    // Only the offerer chooses. Racing both switches at both ends could pick
-    // different winners. The other side waits on both until one is matched.
+    /// Meet on the primary relay whenever both sides can reach it. Each side
+    /// starts there and adds the backup only once the primary has failed or
+    /// stayed empty for a while. A side that returns therefore finds one that
+    /// kept waiting on the primary, and never lands on the backup by chance.
     async fn connect(
         &self,
         primary: &str,
@@ -227,12 +232,11 @@ impl Leg {
         domain: [u8; 8],
         label: &[u8; 32],
     ) -> Result<data::Socket> {
-        let offerer = self.local < self.peer;
         let open = |endpoint: &str| {
             data::open(
                 endpoint.to_owned(),
                 domain,
-                offerer,
+                self.local < self.peer,
                 label,
                 self.network.clone(),
             )
@@ -240,30 +244,27 @@ impl Leg {
         let Some(backup) = backup else {
             return open(primary).await;
         };
-        if offerer {
-            if let Ok(Ok(socket)) =
-                tokio::time::timeout(Duration::from_secs(6), open(primary)).await
-            {
-                return Ok(socket);
-            }
-            if !self.valid() {
-                return Err(Error::State);
-            }
-            return tokio::time::timeout(Duration::from_secs(10), open(backup))
-                .await
-                .map_err(|_| Error::Unavailable)?;
+        let first = open(primary);
+        tokio::pin!(first);
+        match tokio::time::timeout(PRIMARY_ONLY, &mut first).await {
+            Ok(Ok(socket)) => return Ok(socket),
+            Ok(Err(_)) if !self.valid() => return Err(Error::State),
+            Ok(Err(_)) => return open(backup).await,
+            Err(_) => {}
         }
-        let a = open(primary);
-        let b = open(backup);
-        tokio::pin!(a, b);
+        let second = open(backup);
+        tokio::pin!(second);
         tokio::select! {
-            result = &mut a => match result {
-                Ok(socket) => Ok(socket),
-                Err(_) => b.await,
+            biased;
+            result = &mut first => match result {
+                // Nobody came in time. Start over instead of leaving only the
+                // backup open while the primary works.
+                Ok(_) | Err(Error::CodeExpired) => result,
+                Err(_) => second.await,
             },
-            result = &mut b => match result {
+            result = &mut second => match result {
                 Ok(socket) => Ok(socket),
-                Err(_) => a.await,
+                Err(_) => first.await,
             }
         }
     }

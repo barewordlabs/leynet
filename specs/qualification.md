@@ -46,8 +46,8 @@ refuses a save after a new enrollment. The relay test restarts two members
 after stopping both the primary switch and the owner.
 
 For a separate CLI failover check, start a second `leynet-meet` process and
-set `LEYNET_RELAY_FALLBACK` for the clients. Pair two members through a
-LAN owner. Wait for each member's `status --json` to show both other
+pass its address with `--backup-relay` to `leynet create` and `leynet join`. Pair
+two members through a LAN owner. Wait for each member's `status --json` to show both other
 devices and `health.offline.restart` equal to `saved`. Stop all clients.
 Leave the owner down. Restart one member with `up --inbox` and run `send`
 on the other with the recipient ID. Compare the files byte for byte.

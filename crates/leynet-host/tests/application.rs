@@ -4137,6 +4137,80 @@ async fn replay_durable_rpc_does_not_repeat_effects() -> Result<()> {
     trace.replay().await
 }
 
+/// With both relays up, a device that returns meets its peer on the primary,
+/// whichever of the two was waiting. Without the primary they use the backup.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_carries_nothing_while_the_primary_works() -> Result<()> {
+    use leynet_host::meeting::{Limits, Switch};
+    struct NoLan;
+    impl leynet_host::LocalIpProvider for NoLan {
+        fn local_ipv4(&self) -> Option<std::net::Ipv4Addr> {
+            None
+        }
+    }
+    let serve = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = listener.local_addr()?.to_string();
+        let switch = Switch::new(Limits::default())?;
+        let pairs = switch.traffic();
+        let task =
+            tokio::spawn(async move { switch.serve(listener, None, Default::default()).await });
+        Ok::<_, Error>((endpoint, pairs, task))
+    };
+    let trial = |waiting_side_is_lower: bool| async move {
+        let (primary, _, task) = serve()?;
+        let (backup, used, _backup) = serve()?;
+        let matched = || used.pairs_total.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut low, mut high) = (Identity::generate()?, Identity::generate()?);
+        if low.id > high.id {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let build = |identity| {
+            LeyNet::builder()
+                .identity(identity)
+                .namespace("com.example.relays")
+                .storage(MemoryStorage::default())
+                .config(leynet_host::HostConfig {
+                    stun: Some(String::new()),
+                    local_ip_provider: std::sync::Arc::new(NoLan),
+                    ..Default::default()
+                })
+                .meeting(&primary)
+                .relay_fallback(&backup)
+                .build()
+        };
+        let (stays, leaves) = match waiting_side_is_lower {
+            true => (build(low).await?, build(high).await?),
+            false => (build(high).await?, build(low).await?),
+        };
+        let (at_owner, at_member) = join(&stays, &leaves).await?;
+        assert_eq!(matched(), 0);
+        leaves.suspend().await?;
+        // Long enough for the other side to be waiting on both.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        leaves.resume().await?;
+        let online = || async {
+            while !(at_owner.status()?.online && at_member.status()?.online) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<_, Error>(())
+        };
+        online().await?;
+        assert_eq!(matched(), 0, "the primary works");
+        task.abort();
+        while matched() == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        online().await
+    };
+    tokio::time::timeout(Duration::from_secs(50), async {
+        tokio::try_join!(trial(true), trial(false))
+    })
+    .await
+    .map_err(|_| Error::Expired)??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn backup_cannot_duplicate_or_downgrade_primary() -> Result<()> {
     for backup in ["MEET.example.org", "127.0.0.1:9000"] {

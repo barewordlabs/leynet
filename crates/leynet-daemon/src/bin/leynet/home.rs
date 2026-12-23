@@ -16,14 +16,29 @@ const VERSION: u32 = 1;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    format_version: u32,
+    pub format_version: u32,
     /// Where devices meet. None on a device that joined: the network knows.
     pub meeting: Option<String>,
     /// The owner runs the meeting point itself, on its local network.
     pub lan: bool,
     /// Where to ask for this device's public address. See HostConfig::stun.
     pub stun: Option<String>,
+    /// A second meeting point for devices that are already in the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_relay: Option<String>,
     pub offline_hours: u64,
+}
+impl Settings {
+    /// Fails if this pair of relays cannot work together.
+    pub fn check_relays(&self, primary: &str) -> Result<()> {
+        let config = HostConfig {
+            relay_fallback: self.backup_relay.clone(),
+            ..HostConfig::default()
+        };
+        config.validate_meeting(primary).map_err(|_| {
+            "Use another host name for the backup relay, such as backup.example.com.".into()
+        })
+    }
 }
 
 pub struct Home(PathBuf);
@@ -99,6 +114,9 @@ impl Home {
         config
             .validate()
             .map_err(|_| Failure::from("Use HOST:PORT for the STUN server."))?;
+        if let Some(primary) = &settings.meeting {
+            settings.check_relays(primary)?;
+        }
         self.prepare()?;
         if self.exists() {
             return Err(Failure::Message(format!(
@@ -118,6 +136,7 @@ impl Home {
         meeting: Option<String>,
         lan: Option<SocketAddr>,
         stun: Option<String>,
+        backup_relay: Option<String>,
         offline_hours: u64,
     ) -> Result<()> {
         if let Some(addr) = lan {
@@ -143,17 +162,26 @@ impl Home {
             meeting: endpoint,
             lan: lan.is_some(),
             stun,
+            backup_relay,
             offline_hours,
         })
     }
-    pub fn create_member(&self, stun: Option<String>) -> Result<()> {
+    pub fn create_member(&self, stun: Option<String>, backup_relay: Option<String>) -> Result<()> {
         self.initialize(&Settings {
             format_version: VERSION,
             meeting: None,
             lan: false,
             stun,
+            backup_relay,
             offline_hours: 24,
         })
+    }
+
+    pub fn save(&self, settings: &Settings) -> Result<()> {
+        replace(
+            &self.0.join("settings.json"),
+            &serde_json::to_vec_pretty(settings)?,
+        )
     }
 
     pub fn settings(&self) -> Result<Settings> {

@@ -20,9 +20,11 @@ Durable Objects, see the [Cloudflare guide on GitHub](https://github.com/barewor
 ## Add an independent data relay
 
 Run a second meeting point and set `relay_fallback` in the owner configuration
-and the clients. For the CLI set `LEYNET_RELAY_FALLBACK=backup.example.com`
-on every invocation. Enrollment still uses the primary. The backup carries
-enrolled sessions, including member rooms during the offline window. See
+and the clients. With the `leynet` command, use `--backup-relay` on
+`leynet create` and `leynet join`, or change it later with
+`leynet relay backup.example.com`. Every device needs the same one. Enrollment
+still uses the primary. The backup carries enrolled sessions, including member
+rooms during the offline window, while a device cannot use the primary. See
 [relay selection](../specs/application-api.md#use-a-backup-relay).
 
 ## Run a meeting point

@@ -20,6 +20,8 @@ const VERSION: u32 = 2;
 const LIMIT: usize = 1024;
 /// How long a finished offer is remembered, in case the sender asks again.
 const REMEMBER: u64 = 7 * 24 * 3600;
+/// How long an unfinished incoming file is kept after its last offer.
+pub const STALE: u64 = 30 * 24 * 3600;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +44,9 @@ pub struct Receiving {
     digest: Option<[u8; 32]>,
     #[serde(default)]
     discarded: bool,
+    /// When the sender last offered it. Zero in version 1.
+    #[serde(default)]
+    offered: u64,
     finished: Option<u64>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -55,7 +60,17 @@ struct Record {
 pub struct Transfers {
     file: PathBuf,
     record: Mutex<Record>,
-    active: Mutex<BTreeSet<String>>,
+    work: Mutex<Work>,
+    released: tokio::sync::Notify,
+}
+
+/// Who is busy with which outgoing file, by token.
+#[derive(Default)]
+struct Work {
+    active: BTreeSet<String>,
+    /// Asked for by a command that has not reached them yet.
+    queued: BTreeSet<String>,
+    delivered: BTreeSet<String>,
 }
 
 fn now() -> u64 {
@@ -92,9 +107,63 @@ impl Sending {
 struct Running<'a>(&'a Transfers, String);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.0.active.lock() {
-            active.remove(&self.1);
+        if let Ok(mut work) = self.0.work.lock() {
+            work.active.remove(&self.1);
         }
+        self.0.released.notify_waiters();
+    }
+}
+/// Keeps files for one command until it is dropped.
+pub struct Queue<'a>(&'a Transfers, Vec<String>);
+impl Drop for Queue<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut work) = self.0.work.lock() {
+            for token in &self.1 {
+                work.queued.remove(token);
+            }
+        }
+    }
+}
+
+/// Remove the partial of an offer that is not being received. Never touches a
+/// published file.
+fn remove_partial(entry: &Receiving) -> Result<()> {
+    let Some(digest) = entry.digest else {
+        return Ok(());
+    };
+    let path = TransferControl::partial_path(Id::parse(&entry.peer)?, &entry.path, &digest)?;
+    let parent = path.parent().ok_or(Error::Configuration)?;
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.len() > entry.size || parent.canonicalize()? != parent {
+        return Err(Error::Denied.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+            return Err(Error::Denied.into());
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    file.try_lock().map_err(|_| Error::State)?;
+    std::fs::remove_file(&path)?;
+    Ok(())
+}
+impl Record {
+    /// Forget incoming files whose sender has not come back for a long time.
+    fn expire(&mut self) {
+        self.receiving.retain(|r| {
+            r.finished.is_some()
+                || now().saturating_sub(r.offered) < STALE
+                || remove_partial(r).is_err()
+        });
     }
 }
 
@@ -131,10 +200,16 @@ impl Transfers {
             r.finished
                 .is_none_or(|at| now().saturating_sub(at) < REMEMBER)
         });
+        for r in &mut record.receiving {
+            if r.offered == 0 {
+                r.offered = now();
+            }
+        }
         Ok(Self {
             file,
             record: Mutex::new(record),
-            active: Mutex::default(),
+            work: Mutex::default(),
+            released: Default::default(),
         })
     }
     fn lock(&self) -> Result<MutexGuard<'_, Record>> {
@@ -227,23 +302,39 @@ impl Transfers {
         let peer = peer.text();
         self.update(|record| {
             let known = |r: &&Receiving| r.peer == peer && r.token == token;
-            if let Some(old) = record.receiving.iter().find(known) {
+            if let Some(old) = record.receiving.iter().find(known).cloned() {
                 if old.discarded {
                     return Err("The recipient discarded this transfer. Cancel it before sending a new copy.".into());
                 }
-                if old.path.parent() != Some(inbox) {
+                // A finished file only needs its receipt repeated.
+                let arrived = old.finished.is_some() && old.path.is_file();
+                if !arrived && old.path.parent() != Some(inbox) {
                     return Err("The inbox has changed. Restore the original inbox or cancel the old transfer and send again.".into());
                 }
                 if old.size != size {
                     return Err(Error::Packet.into());
                 }
-                return Ok(old.path.clone());
+                for r in record.receiving.iter_mut().filter(|r| r.path == old.path) {
+                    r.offered = now();
+                }
+                return Ok(old.path);
             }
+            record.expire();
             let reserved = record.receiving.iter()
                 .filter(|r| r.finished.is_none())
                 .try_fold(size, |sum, r| sum.checked_add(r.size));
             if reserved.is_none_or(|total| total > max_pending) {
                 return Err("The recipient has too many pending bytes. Finish or cancel an incoming file first.".into());
+            }
+            // One device must leave room for the others.
+            let mut own = record.receiving.iter()
+                .filter(|r| r.finished.is_none() && r.peer == peer)
+                .map(|r| r.size)
+                .peekable();
+            if own.peek().is_some()
+                && own.fold(size, u64::saturating_add) > max_pending / 2
+            {
+                return Err("The recipient has too many unfinished files from this device. Finish or cancel one first.".into());
             }
             if record.receiving.len() >= LIMIT {
                 let oldest = record.receiving.iter().position(|r| r.finished.is_some());
@@ -271,6 +362,7 @@ impl Transfers {
                         size,
                         digest: None,
                         discarded: false,
+                        offered: now(),
                         finished: None,
                     });
                     return Ok(path);
@@ -308,40 +400,32 @@ impl Transfers {
             if matches.next().is_some() {
                 return Err(Error::State.into());
             }
-            if let Some(digest) = e.digest {
-                let path = TransferControl::partial_path(Id::parse(&e.peer)?, &e.path, &digest)?;
-                let parent = path.parent().ok_or(Error::Configuration)?;
-                match path.symlink_metadata() {
-                    Ok(meta) => {
-                        if !meta.is_file()
-                            || meta.len() > e.size
-                            || parent.canonicalize()? != parent
-                        {
-                            return Err(Error::Denied.into());
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-                                return Err(Error::Denied.into());
-                            }
-                        }
-                        let file = std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&path)?;
-                        file.try_lock().map_err(|_| Error::State)?;
-                        std::fs::remove_file(&path)?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            remove_partial(e)?;
             let cancelled = &mut r.receiving[i];
             cancelled.finished = Some(now());
             cancelled.discarded = true;
             Ok(cancelled.digest.is_some())
         })
+    }
+    /// Forget what no sender has asked about for a long time.
+    pub fn tidy(&self) -> Result<()> {
+        let stale =
+            |r: &Receiving| r.finished.is_none() && now().saturating_sub(r.offered) >= STALE;
+        if !self.lock()?.receiving.iter().any(stale) {
+            return Ok(());
+        }
+        self.update(|record| {
+            record.expire();
+            Ok(())
+        })
+    }
+    /// The unfinished file that this device offered under this token.
+    pub fn offer(&self, peer: Id, token: &str) -> Result<Option<Receiving>> {
+        let peer = peer.text();
+        Ok(self
+            .incoming()?
+            .into_iter()
+            .find(|r| r.peer == peer && r.token == token))
     }
     pub fn received(&self, peer: Id, token: &str) -> Result<()> {
         let peer = peer.text();
@@ -355,12 +439,36 @@ impl Transfers {
         })
     }
 
-    fn start(&self, token: &str) -> Result<Running<'_>> {
-        let mut active = self.active.lock().map_err(|_| Error::State)?;
-        if !active.insert(token.to_owned()) {
-            return Err("That file is already on its way.".into());
+    fn work(&self) -> Result<MutexGuard<'_, Work>> {
+        Ok(self.work.lock().map_err(|_| Error::State)?)
+    }
+    /// None if someone else is sending this file.
+    fn start(&self, token: &str) -> Result<Option<Running<'_>>> {
+        let free = self.work()?.active.insert(token.to_owned());
+        Ok(free.then(|| Running(self, token.to_owned())))
+    }
+    /// Wait until nobody else is sending this file.
+    async fn claim(&self, token: &str) -> Result<Running<'_>> {
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if let Some(running) = self.start(token)? {
+                return Ok(running);
+            }
+            released.await;
         }
-        Ok(Running(self, token.to_owned()))
+    }
+    /// Reserve files for one command, so that nobody else starts them.
+    pub fn queue(&self, entries: &[Sending]) -> Result<Queue<'_>> {
+        let tokens: Vec<_> = entries.iter().map(|e| e.token.clone()).collect();
+        self.work()?.queued.extend(tokens.iter().cloned());
+        Ok(Queue(self, tokens))
+    }
+    /// Someone is sending this file or is about to.
+    pub fn busy(&self, token: &str) -> Result<bool> {
+        let work = self.work()?;
+        Ok(work.active.contains(token) || work.queued.contains(token))
     }
 }
 
@@ -378,19 +486,20 @@ fn version(path: &Path) -> Result<(u64, u64)> {
 }
 
 /// Send one recorded file, from wherever it stopped. It stays on the list
-/// until the other device has verified and saved it.
-pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Result<()> {
+/// until the other device has verified and saved it. False if there was
+/// nothing left to do, because another command sent or cancelled it.
+pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Result<bool> {
+    let _running = node.transfers.claim(&entry.token).await?;
     let _permit = node.outgoing.acquire().await.map_err(|_| Error::State)?;
-    let _running = node.transfers.start(&entry.token)?;
-    // A background snapshot may race with cancellation or foreground completion.
-    if !node
-        .transfers
-        .lock()?
-        .sending
-        .iter()
-        .any(|s| s.token == entry.token)
-    {
-        return Ok(());
+    let listed = |s: &Sending| s.token == entry.token;
+    if !node.transfers.lock()?.sending.iter().any(listed) {
+        let sent = node.transfers.work()?.delivered.contains(&entry.token);
+        let text = match sent {
+            true => format!("\rSent {} to {}.", entry.name(), entry.device),
+            false => format!("\r{} was cancelled.", entry.name()),
+        };
+        console.emit(Event::Note(text)).await?;
+        return Ok(false);
     }
     let recovery = node.net.recovery();
     let id = Id::parse(&entry.peer)?;
@@ -429,12 +538,20 @@ pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Res
         record.sending.retain(|s| s.token != entry.token);
         Ok(())
     })?;
+    {
+        let mut work = node.transfers.work()?;
+        if work.delivered.len() >= LIMIT {
+            work.delivered.clear();
+        }
+        work.delivered.insert(entry.token.clone());
+    }
     let from = match (receipt.resumed_from * 100).checked_div(receipt.bytes) {
         Some(percent) if receipt.resumed_from > 0 => format!(", continued at {percent}%"),
         _ => String::new(),
     };
     let text = format!("\rSent {} to {}{from}.", entry.name(), entry.device);
-    console.emit(Event::Note(text)).await
+    console.emit(Event::Note(text)).await?;
+    Ok(true)
 }
 
 async fn exchange(
@@ -469,10 +586,27 @@ async fn exchange(
     }
 }
 
-/// Forget an unfinished transfer. The other device keeps what it has until it
-/// cleans up, but nothing appears in its inbox.
+/// Tell the other device that a cancelled file is not coming, so that it frees
+/// the space. False if it cannot be reached now.
+pub async fn withdraw(node: &Node, entry: &Sending) -> bool {
+    let tell = async {
+        let peer = node.net.peer(Id::parse(&entry.peer)?)?;
+        let call = Call::Withdraw {
+            token: entry.token.clone(),
+        };
+        node.ask(&peer, &peer.status()?, &call).await
+    };
+    tokio::time::timeout(Duration::from_secs(6), tell)
+        .await
+        .is_ok_and(|told| told.is_ok())
+}
+
+/// Forget an unfinished transfer.
 pub async fn cancel(node: &Node, entry: &Sending) -> Result<()> {
-    let _running = node.transfers.start(&entry.token)?;
+    let _running = node
+        .transfers
+        .start(&entry.token)?
+        .ok_or("That file is on its way now. Stop leynet up first.")?;
     match node.net.recovery().abandon(&key(&entry.token)).await {
         // It never started, or it finished without cleaning up.
         Ok(()) | Err(Error::State) => {}
@@ -525,6 +659,68 @@ mod tests {
             r#"{"format_version":3,"sending":[],"receiving":[]}"#,
         )?;
         assert!(Transfers::open(&home).is_err());
+        Ok(())
+    }
+
+    /// Space that senders reserve comes back without anyone's help, and one
+    /// device cannot take all of it.
+    #[test]
+    fn abandoned_offers_expire_and_one_device_leaves_room() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let inbox = folder.path().canonicalize()?.join("inbox");
+        std::fs::create_dir(&inbox)?;
+        let home = Home::locate(Some(folder.path().to_owned()))?;
+        let (one, two) = (Id::from_bytes([1; 8]), Id::from_bytes([2; 8]));
+        let transfers = Transfers::open(&home)?;
+        let take = |peer, token, size| transfers.target(&inbox, peer, token, "a", size, 100);
+        // A single file may be large. More of them have to share.
+        take(one, "big", 80)?;
+        assert!(take(one, "more", 1).is_err());
+        assert!(take(two, "other", 21).is_err());
+        take(two, "other", 20)?;
+        let digest = [7; 32];
+        transfers.bind_offer(one, "big", digest)?;
+        let entry = transfers.offer(one, "big")?.ok_or(Error::State)?;
+        let partial = TransferControl::partial_path(one, &entry.path, &digest)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&partial)?;
+        let age = |days: u64| -> Result<()> {
+            for r in &mut transfers.lock()?.receiving {
+                r.offered = now() - days * 24 * 3600;
+            }
+            transfers.tidy()
+        };
+        age(29)?;
+        assert!(partial.exists() && transfers.incoming()?.len() == 2);
+        // Another offer of the same file starts the time again.
+        take(one, "big", 80)?;
+        age(31)?;
+        assert!(!partial.exists() && transfers.incoming()?.is_empty());
+        assert!(Transfers::open(&home)?.incoming()?.is_empty());
+        take(two, "later", 100)?;
+        assert!(transfers.offer(one, "later")?.is_none());
+        Ok(())
+    }
+
+    /// A finished file is acknowledged again even if the inbox changed since.
+    #[test]
+    fn a_repeated_offer_of_a_finished_file_needs_no_inbox() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let (first, second) = (folder.path().join("x"), folder.path().join("y"));
+        std::fs::create_dir(&first)?;
+        let home = Home::locate(Some(folder.path().to_owned()))?;
+        let peer = Id::from_bytes([1; 8]);
+        let transfers = Transfers::open(&home)?;
+        let path = transfers.target(&first, peer, "t", "a", 4, 100)?;
+        assert!(transfers.target(&second, peer, "t", "a", 4, 100).is_err());
+        std::fs::write(&path, "done")?;
+        transfers.received(peer, "t")?;
+        assert_eq!(transfers.target(&second, peer, "t", "a", 4, 100)?, path);
+        std::fs::remove_file(&path)?;
+        assert!(transfers.target(&second, peer, "t", "a", 4, 100).is_err());
         Ok(())
     }
 

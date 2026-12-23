@@ -69,7 +69,7 @@ impl Node {
             .storage(storage)
             .config(HostConfig {
                 stun: settings.stun,
-                relay_fallback: std::env::var("LEYNET_RELAY_FALLBACK").ok(),
+                relay_fallback: settings.backup_relay,
                 ..HostConfig::default()
             })
             .profile(DeploymentProfile::Server)

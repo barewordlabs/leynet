@@ -70,7 +70,7 @@ upgrade, and treat profile JSON as opaque in C and Swift.
 
 | Data | Format |
 |---|---|
-| CLI | `settings.json` v1 and `transfers.json` v2. The transfer list reads v1 and upgrades atomically on the next successful mutation. Version 2 adds incoming digests and discarded offers. Old clients refuse it |
+| CLI | `settings.json` v1, with an optional backup relay, and `transfers.json` v2. The transfer list reads v1 and upgrades atomically on the next successful mutation. Version 2 adds incoming digests and discarded offers. Old clients refuse it |
 | App network | `network.json`, `format_version` 1. Holds the roster, pending and revoked devices, device accounts, discovery interests and recovery work. Hardware keys add one public card for each profile, in order |
 | Directory copy | `LNH1`, 8-byte owner ID, u64 time of the owner's last confirmation in Unix milliseconds, the [directory records](leynet-v1.md#saved-directory) and a SHA-256 digest. Losing it only means that the device cannot restart while the owner is away |
 | Large recovery messages | `network.payload.<sha256>`. `LNP1`, then the bytes that the name is the digest of |

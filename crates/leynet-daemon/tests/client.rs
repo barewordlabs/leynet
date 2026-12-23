@@ -346,6 +346,76 @@ fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
     Ok(())
 }
 
+/// The command and the running `leynet up` share one list. Neither takes a file
+/// from the other, and cancelling frees the space on both devices.
+#[test]
+fn a_running_client_shares_its_list_and_cancels_on_both_sides() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("a")), Device(path("b")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.refused(
+        &["create", "--lan", &lan, "--backup-relay", &lan],
+        "another host name",
+    )?;
+    owner.ok(&["create", "--lan", &lan, "--backup-relay", "backup.invalid"])?;
+    assert!(owner.ok(&["relay"])?.contains("backup.invalid"));
+    owner.refused(&["relay", &lan], "another host name")?;
+    assert!(owner.ok(&["relay"])?.contains("backup.invalid"));
+    owner.ok(&["relay", "--none"])?;
+    assert!(owner.ok(&["relay"])?.contains("no backup"));
+    join(&owner, &laptop, "laptop")?;
+    let inbox = path("inbox");
+    let _receiver = owner.up(&["--inbox", &inbox.to_string_lossy()])?;
+
+    // Long enough for the running client to look at the list in between.
+    let names = ["one", "two", "three"];
+    let mut arguments = vec!["send".to_owned(), "owner".to_owned()];
+    for name in names {
+        save(&path(name), 45_000_000)?;
+        arguments.push(path(name).to_string_lossy().into_owned());
+    }
+    let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+    let running = laptop.up(&[])?;
+    laptop.ok(&arguments)?;
+    for name in names {
+        assert!(std::fs::read(path(name))? == std::fs::read(inbox.join(name))?);
+    }
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 3);
+    drop(running);
+
+    let large = path("large");
+    save(&large, 400_000_000)?;
+    let sending = laptop
+        .command(&["send", "owner", &large.to_string_lossy()])
+        .stderr(Stdio::null())
+        .spawn()?;
+    let sending = Running(sending);
+    let partial = || -> Result<u64> {
+        let mut size = 0;
+        for entry in std::fs::read_dir(&inbox)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with(".part") {
+                size = entry.metadata()?.len();
+            }
+        }
+        Ok(size)
+    };
+    wait("part of the file", || Ok(partial()? > 1_000_000))?;
+    drop(sending);
+    let list = laptop.ok(&["transfers"])?;
+    let id = list.lines().nth(1).and_then(|l| l.split(' ').next());
+    let output = laptop.run(&["cancel", id.unwrap_or_default()])?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    assert!(!text.contains("could not be told"), "{text}");
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 3, "the part is gone");
+    if cfg!(unix) {
+        assert!(owner.ok(&["transfers"])?.contains("No unfinished"));
+    }
+    Ok(())
+}
+
 #[test]
 fn resume_delivers_to_a_second_device_while_the_first_is_offline() -> Result<()> {
     let root = tempfile::tempdir()?;
