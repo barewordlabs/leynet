@@ -22,6 +22,117 @@ The first release, 0.1.0, will contain what is listed here.
   on UDP 3478 when `stun` is not set. Set it to an empty string to prevent this.
 
 ### Added
+- Interactive, zero-dependency, CSP- and CSRF-hardened local mesh dashboard and
+  control plane on `leynet up --http` (`http://localhost:<port>/`,
+  `/_leynet/api/overview`, `/_leynet/api/{invite,invite/approve,invite/cancel,revoke,rename,transfers/cancel}`)
+  displaying live peers, paths, latencies, services, transfers, and guest
+  grants, with loopback-only constant-time token + Origin/Sec-Fetch-Site
+  enforcement for browser-driven scoped/TTL guest invites, approvals, renames,
+  revocations, and transfer cancellations.
+- Live bounded LAN gateway probe (`leynet_host::host::portmap::probe_gateway`)
+  in `leynet doctor [--json]` (verifying PCP/NAT-PMP/UPnP reachability and
+  immediately releasing its test lease), plus dedicated `portmap` libFuzzer
+  coverage (`fuzz/fuzz_targets/portmap.rs`, nightly CI matrix).
+- Custom `KeyStore` (`check_key_store` / `checkKeyStore`) and `Extensions`
+  (`load`, `commit`, `allow`, `load_directory`, `commit_directory`) thread-safe
+  refcounted callbacks in **both** the Python `ctypes` bindings and the Node.js
+  C11 Node-API addon (`Network.open`, TSFN bridge + async handle free), plus
+  Windows MSVC build support in `crates/leynet-ffi/node/build.py`.
+- Live cross-stack Rust `leynet-host::Host` ↔ TypeScript/WebAssembly
+  `leynet-wasm` wire interoperability test (`crates/leynet-host/examples/wasm_interop.rs`,
+  `infra/scripts/check-wasm.py`) verifying end-to-end SPAKE2, Noise KK `LNM1`,
+  and multi-fragment `LNC1` delivery over live `leynet-meet`.
+- Distributable, deterministic release packagers wired into
+  `.github/workflows/release.yml` (with SHA-256 verification and SLSA
+  attestation): `infra/scripts/package-wasm.py`, zero-dependency PEP 427 binary
+  wheel builder (`infra/scripts/package-python-wheel.py`), relocatable Node.js
+  npm tarball builder (`infra/scripts/package-node.py`, `build.py --relocatable`),
+  Homebrew formula generator (`infra/scripts/homebrew-formula.py`), and external
+  audit scope guide (`docs/AUDIT-SCOPE.md`).
+- Full `leynet.h` FFI parity across both Python (`ctypes` + PEP 561 `py.typed`)
+  and Node.js/TypeScript (`NAPI_VERSION 8` async worker pool): multicast
+  `Group`, durable `Topic`/`Subscriber`, enrollment `review()`/`Approval`,
+  trustee delegation & owner succession, `RecoveryWatch`/`resume_safe`/recovery
+  staging, `TransferControl`, durable reducers (`submit`/`begin`/`commit`),
+  custom `Transport` carriers, runtime policy/multipath controls, and raw
+  packet `inject`/`read`.
+- High-level application layer in `leynet-wasm` TypeScript/ESM SDK:
+  wire-compatible multiplexed streaming RPC (`RpcClient`/`RpcServer` with
+  credit windowing, cancellation, and `FAIL` propagation) and SHA-256 verified,
+  resumable chunked blob/file transfer (`sendBlob`/`receiveBlob`).
+- Owner-authoritative mesh-wide guest grant distribution (`leynet.grants.v1.<owner_id>`
+  cached to `owner-grants.json` on members) so `--only` scopes and TTL expiry
+  enforce across every member peer-to-peer as well as on the owner.
+- `leynet config show [--json]` and `leynet config set` (`--port-map`, `--stun`,
+  `--no-stun`, `--offline-hours`, `--backup-relay`, `--no-backup-relay`),
+  upgraded `leynet doctor [--json]` reporting port-mapping, grant status, and
+  installed service health, plus case-only rename and case-collision
+  preservation in `leynet up --sync` for case-insensitive filesystems (macOS
+  APFS / Windows NTFS).
+- Scoped, time-limited guest invitations in `leynet` (`leynet invite --ttl 4h --only ssh`,
+  `leynet grants [--json]`) with per-capability enforcement across files, shared
+  services, SOCKS5 proxy, pipes, and folder sync, plus automatic cryptographic
+  revocation when a guest's TTL expires.
+- Local service discovery (`leynet services [--json]`, per-peer grant-filtered)
+  and friendly local HTTP/WebSocket host proxy (`leynet up --http [ADDR:]PORT`
+  routing `http://<service>.<device>.localhost:<port>/` with a live directory
+  landing page at `http://localhost:<port>/`).
+- Zero-dependency native scripting bindings on top of `leynet-ffi`: Python
+  `ctypes` package (`crates/leynet-ffi/python/`) and Node.js/TypeScript C
+  Node-API addon (`crates/leynet-ffi/node/`) with live Python ↔ Node.js
+  cross-language verification (`infra/scripts/check-scripting.py`), bundled in
+  desktop SDK archives.
+- Optional bounded LAN gateway port mapping in `leynet-host` (`HostConfig::port_mapping`,
+  `Builder::port_mapping`, `FfiHostConfig.port_mapping`, `leynet --port-map`)
+  implementing RFC 6887 PCP, RFC 6886 NAT-PMP, and SSRF-hardened UPnP-IGD with
+  automatic lease renewal and release on shutdown.
+- `leynet-wasm` browser/WebAssembly crate (`wasm32-unknown-unknown`, importing
+  only `env.leynet_random`, ~318 KiB gzipped) and zero-dependency TypeScript/ESM
+  SDK (`crates/leynet-wasm/ts/`) driving SPAKE2 pairing, bilateral `/v1/meet`
+  WebSocket relays (interop-tested against both `leynet-meet` and Cloudflare
+  Workers `switch.mjs`), reliable ordered `LNC1` channels, and pluggable
+  `WebRTC` `RTCDataChannel` direct carriers (`infra/scripts/check-wasm.py`).
+- Live bidirectional, conflict-safe encrypted folder synchronization in `leynet`
+  (`leynet up --sync NAME=DIR`) with version-vector reconciliation, atomic
+  `O_NOFOLLOW` writes, `.conflict-*` preservation on concurrent edits, and
+  `--allow` access isolation.
+- Composable cross-machine authenticated pipes (`leynet pipe <device>` /
+  `leynet pipe --listen`) surviving path changes via offset-resumable streams,
+  plus zero-root RFC 1928 SOCKS5 proxy sharing and forwarding
+  (`leynet up --share-proxy`, `leynet up --socks [ADDR:]PORT=DEVICE`).
+- Platform-neutral `leynet_core::Instant` (`leynet_core::clock`) enabling
+  trap-free sans-I/O protocol timers on `wasm32-unknown-unknown` while remaining
+  a direct alias for `std::time::Instant` on native targets.
+- `leynet_status_name`, `leynet_network_owner` / `owner()`, and
+  `LEYNET_QR_UNICODE` / `qrUnicode` across C, Swift and Kotlin, plus full
+  `configJSON` / `extensions` / `networkIo` / `requiring` parity on Swift's
+  `LeyNetNetworkHandle(wrappedIdentity:wrappingKey:...)` initializer.
+- `LeyNetNetworkIo` and `leynet_network_migrate` across C, Swift
+  (`LeyNetNetworkIo`, `migrate(networkIo:)`) and Kotlin (`NetworkIo`,
+  `migrate(networkIo)`) for interface-scoped VPN and mobile network migrations.
+- Structured `leynet_core::Error` helpers (`code()`, `is_retryable()`,
+  `needs_reconciliation()`, `hint()`) for programmatic recovery and diagnostics.
+- `leynet` CLI recursive folder transfers (symlink-safe, strictly contained
+  within the canonical inbox, bounded depth and file count), multi-profile
+  support (`--profile` / `LEYNET_PROFILE` and `leynet profiles`), encrypted-at-rest
+  identity keys (`--protect`, `identity.enc` `LNK2`, hidden terminal passphrase
+  prompts, `leynet key protect|rotate|status`), user background service
+  management (`leynet service print|install|uninstall|status` for launchd,
+  systemd and Windows Task Scheduler) and shell completions
+  (`leynet completions bash|zsh|fish|powershell`).
+- `leynet_last_error()` redacted per-thread diagnostics across C, Swift
+  (race-free per-error `LeyNetError.detail` with backwards-compatible
+  `catch LeyNetError.<case>` matching) and Kotlin (`LeyNetException.detail`),
+  plus idempotent graceful `leynet_network_shutdown` / `shutdown()` in C, Swift
+  and Kotlin.
+- `leynet create --lan` auto-detects the private IPv4 address and defaults to
+  port 48774, `leynet invite --qr` / `--link` renders a terminal QR code and
+  `leynet://pair/` deep link (accepted by `leynet join`), `leynet leave`
+  cleanly removes local network state, `leynet doctor` inspects live health
+  through a running `leynet up`, and `leynet` delegates commands through a
+  running `leynet up` on Windows as well as Unix with ACL verification.
+- `PairCode::qr_unicode` in `leynet-host` for compact terminal QR rendering,
+  and Android AAR build verification in CI.
 - Incoming transfer IDs, local cleanup, inbox checks, an aggregate pending
   limit and concurrent sends to independent devices. CLI transfer lists
   upgrade from v1 to v2 on their next change.
@@ -61,6 +172,25 @@ The first release, 0.1.0, will contain what is listed here.
   same meeting point runs on Cloudflare Workers.
 
 ### Fixed
+- `leynet-ffi` maps `Error::CodeExpired` to `LEYNET_EXPIRED` and
+  `Error::CodeUnavailable` to `LEYNET_UNAVAILABLE` instead of
+  `LEYNET_CONFIGURATION`.
+- Kotlin `Network` now wires `wrapped` to `LeyNetOptions.wrapped` so
+  platform-wrapped keys satisfy `KeyProtection.WRAPPED`.
+- Swift SDK split into focused modules with a dedicated bounded worker queue
+  (replacing unbounded global GCD dispatch) and default `allow: nil` on
+  `listen(_:allow:)`; Kotlin SDK split into matching modules.
+- `LeyNet::builder()` now preserves `.relay_fallback(...)` and
+  `.network_io(...)` regardless of call order relative to `.config(...)`.
+- Desktop SDK archives (`infra/scripts/package.py`) now bundle
+  `include/leynet_pkcs11.h` and a relocatable `lib/pkgconfig/leynet.pc` file,
+  verified by `infra/scripts/check-package.py`.
+- Modularized `leynet-core::channel`, `leynet-host::messages`,
+  `leynet-host::host::worker`, `leynet-ffi` (`host`, `tests`), and the Swift
+  and Kotlin SDKs into focused submodules.
+- Synchronized deployment profile budget tables, architecture binaries/artifacts
+  and v1 format references in `specs/application-api.md` and
+  `specs/architecture-and-boundaries.md`.
 - After a connection breaks, an immediate retry opens a new channel. It could
   reach the one that was closing and fail a second time.
 - Sending several files through a running `leynet up` no longer reports a file as

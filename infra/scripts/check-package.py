@@ -49,7 +49,10 @@ def check(path):
         raise ValueError(f"unexpected contents {sorted(files)}")
     for entry, source, program in expected:
         data, executable = files[entry]
-        if source and data != source.read_bytes():
+        if isinstance(source, bytes):
+            if data != source:
+                raise ValueError(f"{entry} differs from generated content")
+        elif source and data != source.read_bytes():
             raise ValueError(f"{entry} differs from {source}")
         if program and package.built_for(data) != (package.system(target), target.split("-")[0]):
             raise ValueError(f"{entry} was not built for {target}")

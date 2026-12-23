@@ -9,8 +9,8 @@ LeyNet is a standalone, platform-neutral peer-to-peer mesh and transport stack.
 
 ## Boundaries
 
-- `leynet-core` is strictly sans-I/O: never add async runtimes, TLS, TUN, database, or OS-specific crates.
-- Closed dependency graph: `leynet-daemon` and `leynet-ffi` -> `leynet-host` -> `leynet-core`. Neither `leynet-daemon` nor `leynet-ffi` may pull `tun`.
+- `leynet-core` and `leynet-wasm` are strictly sans-I/O: never add async runtimes, TLS, TUN, database, or OS-specific crates.
+- Closed dependency graph: `leynet-daemon` and `leynet-ffi` -> `leynet-host` -> `leynet-core`; `leynet-wasm` -> `leynet-core`. Neither `leynet-daemon`, `leynet-ffi`, nor `leynet-wasm` may pull `tun`.
 - Keep `leynet-host::meeting::Switch` and `infra/cloudflare/src/switch.mjs` wire-identical (`differential_switch`).
 
 ## Rules

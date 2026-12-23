@@ -60,6 +60,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@v4
+        if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows'
+        with:
+          node-version: "22"
+
+      - name: Install TypeScript compiler for Node SDK packaging
+        if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
+        run: npm install -g typescript
+
       - name: Install the static C library
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -103,6 +112,16 @@ jobs:
             archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind "$kind")
             python infra/scripts/check-package.py "$archive"
           done
+          if [[ "${{ matrix.kinds }}" == *sdk* ]]; then
+            verify_flag=""
+            if [[ "${{ matrix.target }}" != "x86_64-apple-darwin" ]]; then
+              verify_flag="--verify"
+            fi
+            python infra/scripts/package-python-wheel.py --target ${{ matrix.target }} --profile release $verify_flag --out dist
+            if [[ "${{ runner.os }}" != "Windows" && "${{ matrix.target }}" != "x86_64-apple-darwin" ]]; then
+              python infra/scripts/package-node.py --target ${{ matrix.target }} --profile release --verify --out dist
+            fi
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
@@ -164,9 +183,52 @@ jobs:
           name: android
           path: dist/*
 
+  wasm:
+    name: WebAssembly SDK
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows'
+        with:
+          node-version: "22"
+
+      - name: Install TypeScript compiler for Node SDK packaging
+        if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
+        run: npm install -g typescript
+
+      - name: Install TypeScript compiler
+        run: npm install -g typescript
+
+      - name: Build, audit, package, and verify leynet-wasm
+        run: |
+          python3 infra/scripts/check-wasm.py
+          python3 infra/scripts/package-wasm.py --verify --out dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wasm
+          path: dist/*
+          if-no-files-found: error
+
   draft:
     name: Draft release
-    needs: [desktop, apple, android]
+    needs: [desktop, apple, android, wasm]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -181,9 +243,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Check every digest
+      - name: Check every digest and render Homebrew formula
         working-directory: dist
-        run: sha256sum --check --strict ./*.sha256
+        run: |
+          sha256sum --check --strict ./*.sha256
+          python3 ../infra/scripts/homebrew-formula.py --dist . --out leynet.rb
 
       - uses: actions/attest-build-provenance@v4
         with:
@@ -191,6 +255,7 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/*.aar
+            dist/*.whl
 
       - name: Create a draft for review
         env:

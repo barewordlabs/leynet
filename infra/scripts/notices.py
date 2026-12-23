@@ -37,7 +37,11 @@ def dependencies(target, crate):
         packages[name] = package
     if names != packages.keys():
         raise ValueError(f"missing metadata for {names - packages.keys()}")
-    required = {"leynet-daemon": {"sac", "hydra-raft", "tokio-postgres"}, "leynet-ffi": {"snow", "tokio"}}
+    required = {
+        "leynet-daemon": {"sac", "hydra-raft", "tokio-postgres"},
+        "leynet-ffi": {"snow", "tokio"},
+        "leynet-wasm": {"snow", "spake2"},
+    }
     if not required[crate] <= {p["name"] for p in packages.values()}:
         raise ValueError("incomplete release dependency graph")
     return [packages[name] for name in sorted(names)

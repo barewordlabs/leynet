@@ -72,6 +72,26 @@ def tools(target):
     return files
 
 
+def pkgconfig(target):
+    private_libs = {
+        "macos": "-framework Security -framework CoreFoundation -lm",
+        "linux": "-lpthread -ldl -lm",
+        "windows": "-lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32",
+    }[system(target)]
+    return (
+        "prefix=${pcfiledir}/../..\n"
+        "exec_prefix=${prefix}\n"
+        "libdir=${exec_prefix}/lib\n"
+        "includedir=${prefix}/include\n\n"
+        "Name: leynet\n"
+        "Description: LeyNet platform-neutral peer-to-peer mesh and transport SDK\n"
+        f"Version: {version()}\n"
+        "Libs: -L${libdir} -lleynet_ffi\n"
+        f"Libs.private: {private_libs}\n"
+        "Cflags: -I${includedir}\n"
+    ).encode()
+
+
 def sdk(target):
     static, shared = {
         "macos": ("libleynet_ffi.a", ["libleynet_ffi.dylib"]),
@@ -81,11 +101,23 @@ def sdk(target):
     }[system(target)]
     files = [(f"lib/{static}", None, False)]
     files += [(f"lib/{name}", None, name.endswith((".dylib", ".so", ".dll"))) for name in shared]
-    files += [("include/leynet.h", FFI / "include/leynet.h", False), ("README.md", FFI / "README.md", False)]
-    for folder in ("swift/Sources", "kotlin"):
+    files += [
+        ("lib/pkgconfig/leynet.pc", pkgconfig(target), False),
+        ("include/leynet.h", FFI / "include/leynet.h", False),
+        ("include/leynet_pkcs11.h", FFI / "include/leynet_pkcs11.h", False),
+        ("README.md", FFI / "README.md", False),
+    ]
+    for folder in ("swift/Sources", "kotlin", "python", "node"):
         for path in sorted((FFI / folder).rglob("*")):
-            if path.is_file():
-                files.append((path.relative_to(FFI).as_posix(), path, False))
+            rel = path.relative_to(FFI)
+            if (
+                path.is_file()
+                and "__pycache__" not in rel.parts
+                and "build" not in rel.parts
+                and "dist" not in rel.parts
+                and path.suffix not in (".pyc", ".pyo", ".node")
+            ):
+                files.append((rel.as_posix(), path, False))
     files.append(("swift/Package.swift", FFI / "swift/Package.swift", False))
     return files
 
@@ -98,7 +130,7 @@ def contents(kind, target, binaries):
     listing, crate, _ = KINDS[kind]
     result = {}
     for name, source, program in listing(target):
-        data = (source or binaries / Path(name).name).read_bytes()
+        data = source if isinstance(source, bytes) else (source or binaries / Path(name).name).read_bytes()
         if program and built_for(data) != (system(target), target.split("-")[0]):
             raise ValueError(f"{name} was not built for {target}")
         result[name] = (data, program)

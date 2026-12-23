@@ -17,6 +17,7 @@ build and machine that ran it.
 | `infra/scripts/check-nat.py` | Two devices behind separate routers pair through one meeting point, get a direct path when the routers or IPv6 allow it, stay connected through the relay when they do not and transfer a file intact | Every change, Linux |
 | `infra/scripts/check-package.py` | Release archives have the expected files, processor, notices and digest. The packaged client pairs two devices over the machine's own network address and sends a file | Every change on three systems |
 | `infra/scripts/package-ios.py` | A separate app uses the packaged Swift library in Simulator and finishes queued work after a restart | Every change, macOS |
+| `infra/scripts/package-android.py` | Builds the 64-bit Android AAR (16 KiB pages), Maven POM, ProGuard rules, notices and ABI checks | Every change, Linux |
 | `fuzz/` | Decoders, a hostile member, channels under loss and damaged saved files | One minute for every change, two hours nightly |
 | `infra/scripts/check-qualification.py` | Verified throughput and latency, separate processes, forced relay, deterministic replay and private diagnostics | 15 seconds for every change, five hours nightly |
 | `infra/scripts/check-linux-cluster.py` | A packaged three-machine cluster under systemd: failover, backup, recovery and handoff | By hand, with OrbStack |

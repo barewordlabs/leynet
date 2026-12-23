@@ -60,7 +60,9 @@ fn agree(remote: &[u8]) -> leynet_host::Result<bool> {
 Structures that an app fills in start with their size. The library refuses a
 size it does not know, so an app built with a newer header fails when it opens
 a network instead of losing an option. Existing functions keep their
-signature within a major version.
+signature within a major version. Decide behavior from `LeyNetStatus` codes;
+the redacted prose returned by `leynet_last_error()` is diagnostic and may
+change wording between releases.
 
 ## Stored data
 
@@ -70,7 +72,7 @@ upgrade, and treat profile JSON as opaque in C and Swift.
 
 | Data | Format |
 |---|---|
-| CLI | `settings.json` v1, with an optional backup relay, and `transfers.json` v2. The transfer list reads v1 and upgrades atomically on the next successful mutation. Version 2 adds incoming digests and discarded offers. Old clients refuse it |
+| CLI | `settings.json` v1 (with an optional backup relay), `transfers.json` v2 (reads v1 and upgrades atomically on the next successful mutation; adds incoming digests, discarded offers and optional relative `folder` paths; old clients refuse v2), and optional passphrase-encrypted `identity.enc` (`LNK2`, big-endian u32 PBKDF2-HMAC-SHA256 iterations in `100_000..=5_000_000`, 16-byte salt, 24-byte nonce and 48-byte XChaCha20-Poly1305 ciphertext with the 48-byte header as AAD) |
 | App network | `network.json`, `format_version` 1. Holds the roster, pending and revoked devices, device accounts, discovery interests and recovery work. Hardware keys add one public card for each profile, in order |
 | Directory copy | `LNH1`, 8-byte owner ID, u64 time of the owner's last confirmation in Unix milliseconds, the [directory records](leynet-v1.md#saved-directory) and a SHA-256 digest. Losing it only means that the device cannot restart while the owner is away |
 | Large recovery messages | `network.payload.<sha256>`. `LNP1`, then the bytes that the name is the digest of |

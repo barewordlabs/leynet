@@ -9,8 +9,8 @@
 Two devices pair once with a short code. After that they find each other,
 connect directly when their networks allow it and fall back to an encrypted
 relay when they do not. There are no accounts, and no server can read your
-traffic. Build it into a Rust, Swift, Kotlin or C program, or use the `leynet`
-command.
+traffic. Build it into a Rust, Swift, Kotlin, C, Python, Node.js or
+WebAssembly/TypeScript program, or use the `leynet` command.
 
 LeyNet has not had its first release or an outside security review. See
 [status and limits](#status-and-limits) before you depend on it.
@@ -23,15 +23,18 @@ Build the command from a checkout. The programs land in `target/release`.
 cargo build --release --locked -p leynet-daemon --bins
 ```
 
-On the first device, create a network and show a one-time code. `--lan` takes
-this device's private address and any free port. Both devices must be on the
-same local network. To connect over the internet, use a
-[meeting point](#run-a-meeting-point) instead.
+On the first device, create a network and show a one-time code. `--lan`
+auto-detects this device's private IPv4 address on port 48774, or takes an
+explicit `IP[:PORT]`. Both devices must be on the same local network. To
+connect over the internet, use a [meeting point](#run-a-meeting-point) instead.
 
 ```sh
-leynet create --lan 192.168.1.20:48774
+leynet create --lan
 leynet invite --name laptop
 ```
+
+Pass `--qr` on `leynet invite` to render a terminal QR code or `--link` to
+print a `leynet://pair/` link. `leynet join` accepts both raw codes and links.
 
 If the first device's firewall asks, allow `leynet` to accept incoming
 connections. Without that, only programs on the same device can reach it.
@@ -42,24 +45,73 @@ On the second device, enter that code.
 leynet join
 ```
 
-Then stay connected on the first device. This receives files and shares SSH.
+Then stay connected on the first device. This receives files, syncs a folder,
+shares SSH and offers an authenticated SOCKS5 proxy.
 
 ```sh
-leynet up --inbox ~/Downloads --share ssh=127.0.0.1:22
+leynet up --inbox ~/Downloads --sync notes=~/Notes --share ssh=127.0.0.1:22 --share-proxy
 ```
 
-From the second device, send a file or reach the shared service.
+From the second device, send a file or folder, sync the same folder, pipe
+streams directly, or reach shared services and proxies.
 
 ```sh
 leynet send owner photo.jpg
-leynet up --forward 2222=owner/ssh
+leynet send owner photos/
+leynet pipe owner --name backup < dump.sql.zst
+leynet up --sync notes=~/Notes --forward 2222=owner/ssh --socks 1080=owner
 ```
+
+On the receiving end of a pipe, run `leynet pipe --listen --name backup > dump.sql.zst`.
 
 `leynet status` lists every device, whether its path is direct and anything
 that needs attention. If a file is interrupted, `leynet transfers` lists it and
 `leynet resume` continues it, also after a restart. `leynet doctor` checks the
-setup. On Linux and macOS, other commands work
-through a running `leynet up`. On Windows, stop it first.
+setup, and `leynet leave` removes local network state when you are done. Other
+commands work through a running `leynet up` on Linux, macOS and Windows.
+
+For day-to-day setups, `leynet` also includes:
+
+- **Live bidirectional folder sync:** pass `--sync NAME=DIR` on `leynet up`
+  on two or more devices for conflict-safe encrypted folder sync (concurrent
+  edits are preserved as `*.conflict-*` copies with SHA-256 verification and
+  no symlinks followed).
+- **Composable cross-machine pipes & zero-root SOCKS5 proxy:** stream raw
+  stdin/stdout across NATs with `leynet pipe`, or tunnel any TCP client
+  (`curl --proxy socks5h://127.0.0.1:1080`) with `--share-proxy` and `--socks`
+  without TUN drivers or root privileges.
+- **Scoped, time-limited guest invitations:** pass `--ttl 4h` and/or
+  `--only ssh` (or `files`, `proxy`, `pipe`, `sync:<name>`) on `leynet invite`
+  to grant least-privilege temporary access that is distributed to other
+  members from the authenticated owner and automatically revokes the guest on
+  expiry (`leynet grants` lists active grants).
+- **Local service discovery, HTTP host proxy & live mesh dashboard:** run
+  `leynet services` to discover every shared service across online devices, or
+  pass `--http 8080` on `leynet up` to reach any shared web service at
+  `http://<service>.<device>.localhost:8080/` alongside a zero-dependency,
+  CSP- and CSRF-hardened interactive mesh dashboard at `http://localhost:8080/`
+  for viewing peers, paths, latencies, services, transfers, and grants, and for
+  issuing/approving scoped guest invites, renaming or revoking devices, and
+  cancelling transfers directly on localhost.
+- **Optional LAN gateway port mapping & runtime config:** pass `--port-map` on
+  `leynet create` or `leynet join` (or `Builder::port_mapping(true)` in Rust),
+  or inspect and update settings anytime with `leynet config show [--json]` and
+  `leynet config set --port-map true|false --stun ... --offline-hours ...`.
+  Run `leynet doctor [--json]` for structured health, live gateway port-map
+  probe, grant, and background-service diagnostics.
+- **Multiple profiles:** pass `--profile work` (or `LEYNET_PROFILE=work`) to
+  keep separate networks under `~/.leynet/profiles/`, and run `leynet profiles`
+  to see every profile's role, key protection and live status.
+- **Encrypted keys at rest:** pass `--protect` on `leynet create` or
+  `leynet join` (or run `leynet key protect` on an existing setup) to encrypt
+  the device key into `identity.enc` with a passphrase (PBKDF2-HMAC-SHA256 +
+  XChaCha20-Poly1305). Interactive prompts hide terminal echo, `leynet key rotate`
+  changes the passphrase without changing the device identity, and unattended
+  runs can use `LEYNET_KEY_PASSPHRASE`.
+- **Background service:** run `leynet service print` or `leynet service install`
+  (with your `leynet up` flags) to configure a macOS LaunchAgent, Linux systemd
+  user unit or Windows logon task.
+- **Shell completions:** run `leynet completions bash|zsh|fish|powershell`.
 
 ### Resume or discard a file
 
@@ -216,7 +268,8 @@ address for private reports.
 | Crate | What it is |
 |---|---|
 | [`leynet-host`](crates/leynet-host) | The library for apps. `LeyNet` is the application layer. `Host` below it moves raw packets for VPNs and daemons |
-| [`leynet-ffi`](crates/leynet-ffi) | C, Swift and Kotlin on top of `leynet-host` |
+| [`leynet-ffi`](crates/leynet-ffi) | C, Swift, Kotlin, Python and Node.js/TypeScript on top of `leynet-host` |
+| [`leynet-wasm`](crates/leynet-wasm) | Zero-dependency `wasm32-unknown-unknown` core module and TypeScript/ESM SDK for browsers, Node.js, Deno and Bun (`/v1/meet` WebSocket + WebRTC carrier) |
 | [`leynet-daemon`](crates/leynet-daemon) | The programs `leynet`, `leynetd` and `leynet-meet` |
 | [`leynet-core`](crates/leynet-core) | The protocol without any I/O, for custom transports |
 

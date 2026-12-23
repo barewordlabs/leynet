@@ -122,7 +122,7 @@ this file. A custom `Storage` must provide the same single-writer and atomic
 commit semantics.
 
 Back up and restore the **whole directory** with the writer stopped.
-Profiles at v9 and above can reference immutable publication records of at least 4 KiB
+Version 1 profiles can reference immutable publication records of at least 4 KiB
 in private files named `network.payload.<digest>`. Copying only
 `network.json` can lose queued work. Restore verifies all references before
 starting the network. Arbitrary custom stores keep inline records unless
@@ -147,7 +147,9 @@ channel statistics. Events are transient and carry no message bodies.
 
 Call `network.suspend().await?` before sleep, then `network.resume().await?`.
 Use `network.rebind().await?` after an interface change or
-`network.migrate(io).await?` for a new platform network generation. A
+`network.migrate(io).await?` (`leynet_network_migrate` in C,
+`migrate(networkIo:)` in Swift and `migrate(networkIo)` in Kotlin) for a new
+platform network generation. A
 restart cancels outstanding invitations, retains the application store and
 reopens managed sockets. Failed migration leaves the network suspended.
 A local loopback station cannot migrate to an external adapter. Idle
@@ -208,9 +210,9 @@ default is Desktop. Read back `network.resource_budget()`.
 | Profile | Pumps per host / peer | Messages per queue | Calls per service | Outstanding per peer | Pacing cap |
 |---|---|---|---|---|---|
 | Constrained | 8 / 4 | 2 | 2 | 64 KiB | 1 MiB/s |
-| Mobile | 32 / 8 | 4 | 8 | 128 KiB | 4 MiB/s |
-| Desktop | 128 / 32 | 8 | 32 | 1 MiB | 32 MiB/s |
-| Server | 128 / 32 | 8 | 32 | 2 MiB | 128 MiB/s |
+| Mobile | 32 / 8 | 8 | 8 | 512 KiB | 8 MiB/s |
+| Desktop | 128 / 32 | 16 | 32 | 2 MiB | 64 MiB/s |
+| Server | 128 / 32 | 16 | 32 | 4 MiB | 128 MiB/s |
 
 Counts include pending opens. Outstanding bytes are an admission budget
 with a 4,800-byte short-message reserve. Pacing bounds scheduled writes,
@@ -298,7 +300,8 @@ let network = LeyNet::builder()
     .await?;
 ```
 
-Set the fallback after any call to `config`, which replaces the host settings.
+`relay_fallback` and `network_io` apply regardless of whether `config` is
+called before or after them.
 The primary handles invitations and every connection for which both devices can
 reach it. A device adds the backup only when the primary fails or nobody has
 come for six seconds, and it keeps waiting on both. Two devices therefore meet
@@ -662,7 +665,8 @@ startup and decides when a device may run background work.
 | Persist an enrollment | `Builder::storage` with `Storage` |
 | Approve a device or named open | `Builder::policy` with `Policy` |
 | Supply platform discovery | `DiscoveryProvider::scan` with the app domain and scan budget |
-| Scope DNS, UDP, TCP and interface selection | `Builder::network_io` with `Arc<dyn NetworkIo>` after setting `config` |
+| Scope DNS, UDP, TCP and interface selection | `Builder::network_io` with `Arc<dyn NetworkIo>` (C `LeyNetNetworkIo`, Swift `LeyNetNetworkIo`, Kotlin `NetworkIo`) |
+| Classify protocol/runtime errors programmatically | `leynet_core::Error::{code, is_retryable, needs_reconciliation, hint}` |
 | Tune write weights and pacing | `Builder::scheduler` with `Scheduler` |
 | Drive a pre-authorized mesh without OS sockets | `Builder::carrier`, `DatagramCarrier::try_send` and `LeyNet::drive` |
 | Frame an external ordered byte stream | `leynet_core::stream_carrier` with a caller-driven transport |
@@ -720,7 +724,7 @@ not prove hardware provenance or persistence after a device restart.
 
 A slot supplies its public key and performs raw X25519 agreement.
 LeyNet checks a fresh challenge against that public key and pins all
-profile cards in managed application format 3. Reopening with a changed
+profile cards in `network.json` (`format_version` 1). Reopening with a changed
 card fails. Agreement is used for Noise KK static operations and bilateral
 meeting rooms. Session keys, ephemeral keys and shared secrets still
 exist in host memory. The private static key stays with the provider.
@@ -821,7 +825,10 @@ drops the file 30 days after the last offer.
 
 The CLI dispatches sends to up to eight recipients at once, respecting the host
 budget. A command and a running `leynet up` share the list, and only one of them
-sends a file. Each batch preserves file order within a destination.
+sends a file. Each batch preserves file order within a destination. Sending a
+folder walks regular files recursively (up to 8 levels and 256 files, refusing
+symlinks and hidden/unsafe names), sends an optional validated relative `folder`
+on each offer and recreates subdirectories strictly inside the canonical inbox.
 
 The receiver records the sender, offer, destination and digest before writing
 the partial. Use `leynet transfers` to find its incoming ID. An idle

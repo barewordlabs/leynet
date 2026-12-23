@@ -28,7 +28,8 @@ leynet/
 │   ├── leynet-core/                   # Pure sans-I/O protocol crate
 │   ├── leynet-host/                   # Embeddable platform-neutral peer runtime & switch
 │   ├── leynet-daemon/                 # `leynet`, `leynetd` & `leynet-meet`
-│   └── leynet-ffi/                    # Reusable C ABI (`include/leynet.h`) & Swift Package
+│   ├── leynet-ffi/                    # Reusable C ABI (`include/leynet.h`), Swift & Kotlin SDKs
+│   └── leynet-wasm/                   # Pure `wasm32-unknown-unknown` core & TypeScript/ESM SDK
 └── infra/
     ├── cloudflare/                    # Cloudflare Worker + Durable Object `/v1/meet` switch
     ├── postgres/                      # `schema.sql`, `access.sql`
@@ -45,6 +46,7 @@ leynet/
 ```text
 leynet-daemon ──▶ leynet-host ──▶ leynet-core
 leynet-ffi    ──▶ leynet-host
+leynet-wasm   ──────────────────▶ leynet-core
 ```
 
 Both `leynet-daemon` and `leynet-ffi` also depend directly on `leynet-core`.
@@ -98,6 +100,14 @@ enter either dependency graph unnoticed.
   `resident` and `psk-gateway` on `leynet-host`. It must never enable `tun`.
   Configuring a gateway at runtime is optional.
 - **Binaries:**
+  - `leynet` — personal device CLI for pairing (including scoped, time-limited
+    `--ttl`/`--only` guest grants and `grants`), recursive file/folder
+    transfers, live bidirectional folder sync (`--sync`), cross-machine pipes
+    (`pipe`), service discovery (`services`), friendly `.localhost` HTTP host
+    proxying (`--http`), TCP service sharing/forwarding, zero-root RFC 1928
+    SOCKS5 proxying (`--share-proxy`, `--socks`), optional LAN gateway port
+    mapping (`--port-map`), multi-profile management, encrypted keys, user
+    background services and shell completions.
   - `leynetd` runs an `owner` or `relay` service (with
     zero-downtime `SIGHUP` TLS certificate reload on Unix and Prometheus
     `# HELP`/`# TYPE` metrics).
@@ -124,8 +134,21 @@ client and Raft. No storage backend changes the public mesh wire formats.
 - The FFI crate enables `channel` and `serde` on `leynet-core` and requests
   no host features by default. Its optional `psk-gateway` feature forwards
   to `leynet-host/psk-gateway`. It must never request `tun` or `resident`.
-- **Artifacts:** C99/C11 header (`include/leynet.h`), library
-  targets (`rlib`, `staticlib`, `cdylib`), and Swift Package (`swift/Package.swift`).
+- **Artifacts:** C99/C11 header (`include/leynet.h`), PKCS #11 adapter header
+  (`include/leynet_pkcs11.h`), library targets (`rlib`, `staticlib`, `cdylib`),
+  modular Swift Package (`swift/Package.swift`), modular Kotlin/JVM & Android
+  bindings (`kotlin/`), zero-dependency Python `ctypes` package (`python/`),
+  and zero-dependency Node.js/TypeScript Node-API binding (`node/`).
+
+### 2.5 `leynet-wasm`
+
+- Depends only on `leynet-core` (`channel`, `serde`), `getrandom`, `hex`,
+  `serde`, `serde_json`, and `zeroize`. Strictly sans-I/O; never pulls
+  `leynet-host`, `tokio`, `rustls`, or `tun`.
+- **Artifacts:** Compact `wasm32-unknown-unknown` binary importing only
+  `env.leynet_random` (`crypto.getRandomValues`) and a zero-dependency strict
+  TypeScript/ESM SDK (`ts/`) supporting `/v1/meet` WebSockets and pluggable
+  `WebRTC` `RTCDataChannel` carriers. Verified by `infra/scripts/check-wasm.py`.
 
 ---
 

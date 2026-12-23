@@ -19,7 +19,8 @@ offers **Report a vulnerability**, you can also use that private form.
 Please include:
 
 - Affected crate, binary, or infrastructure component (`leynet-core`,
-  `leynet-host`, `leynet-daemon`, `leynet-ffi`, or `infra/cloudflare`)
+  `leynet-host`, `leynet-wasm`, `leynet-daemon`, `leynet-ffi` including
+  Swift/Kotlin/Python/Node bindings, or `infra/cloudflare`)
 - Version or commit SHA and target platform/architecture
 - Minimal reproduction steps, proof of concept, or packet trace (redacted)
 - Security impact assessment and any suggested mitigation
@@ -32,8 +33,10 @@ released without advance public notice.
 ## Security Model & Scope
 
 LeyNet's wire and runtime security invariants are specified in
-[`specs/leynet-v1.md`](specs/leynet-v1.md). Issues that violate any of the
-following guarantees are strictly in scope:
+[`specs/leynet-v1.md`](specs/leynet-v1.md). A full threat model, cryptographic
+inventory, unsafe-code map, and high-priority review checklist for external
+auditors is maintained in [`docs/AUDIT-SCOPE.md`](docs/AUDIT-SCOPE.md). Issues
+that violate any of the following guarantees are strictly in scope:
 
 - **Mutual peer authentication (`LNM1`):** `Noise_KK_25519_ChaChaPoly_SHA256`
   handshake authenticity, rejection of noncanonical or low-order public keys,

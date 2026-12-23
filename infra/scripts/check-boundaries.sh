@@ -47,6 +47,11 @@ if printf '%s\n' "$ffi_tree" | grep -E '^tun '; then
     echo "FAIL: tun crate leaked into leynet-ffi" >&2
     exit 1
 fi
+wasm_tree=$(cargo tree --locked -p leynet-wasm --all-features --prefix none)
+if printf '%s\n' "$wasm_tree" | grep -E '^(leynet-host|tokio|futures-util|rustls|tun|tokio-postgres|clap) '; then
+    echo "FAIL: forbidden runtime or host crate leaked into leynet-wasm" >&2
+    exit 1
+fi
 
 echo "==> 5. Feature combination matrix"
 for f in "" "simulation" "channel" "psk-rpc" "serde" "channel,serde" "channel,psk-rpc,serde"; do
