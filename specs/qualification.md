@@ -15,7 +15,7 @@ build and machine that ran it.
 | `infra/scripts/check-kotlin.py` | The Kotlin client on a desktop JVM, with the same workflows | Every change, Linux |
 | `infra/scripts/check-rollout.py` | A three-node relay keeps a leader while each node restarts. `--previous` starts from an older program | Every change, Linux |
 | `infra/scripts/check-nat.py` | Two devices behind separate routers pair through one meeting point, get a direct path when the routers or IPv6 allow it, stay connected through the relay when they do not and transfer a file intact | Every change, Linux |
-| `infra/scripts/check-package.py` | Release archives have the expected files, processor, notices and digest, and their programs start | Every change on three systems |
+| `infra/scripts/check-package.py` | Release archives have the expected files, processor, notices and digest. The packaged client pairs two devices over the machine's own network address and sends a file | Every change on three systems |
 | `infra/scripts/package-ios.py` | A separate app uses the packaged Swift library in Simulator and finishes queued work after a restart | Every change, macOS |
 | `fuzz/` | Decoders, a hostile member, channels under loss and damaged saved files | One minute for every change, two hours nightly |
 | `infra/scripts/check-qualification.py` | Verified throughput and latency, separate processes, forced relay, deterministic replay and private diagnostics | 15 seconds for every change, five hours nightly |
@@ -28,6 +28,9 @@ off the owner from an honest member.
 ## What is not shown
 
 - No outside security review has taken place.
+- Nothing tests a firewall that blocks the owner of a local network. The client
+  notices it on macOS and explains it. On other systems only the second device
+  can tell.
 - Router behaviour is tested in a lab with two kinds of router, not across a
   range of home, office and mobile networks. IPv6 is tested without a firewall.
 - The longest scheduled load is five hours. There is no evidence for weeks.
