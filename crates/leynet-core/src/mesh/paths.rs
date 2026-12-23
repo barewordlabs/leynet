@@ -1,10 +1,11 @@
 //! Managed direct-UDP candidate negotiation (`PATHS`, tag `10`).
 //!
-//! Candidates are filtered strictly against the active [`AddressPlan`] and
-//! reserved IPv4 ranges; only a Noise handshake may go to an unconfirmed
-//! candidate.
+//! A peer offers one IPv4 and one IPv6 candidate. Both are filtered strictly
+//! against the active [`AddressPlan`] and reserved ranges, and only a Noise
+//! handshake may go to an unconfirmed candidate. The same handshake frame goes
+//! to both, and the first answer decides.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use super::{Action, Datagram, Mesh};
@@ -36,6 +37,22 @@ fn candidate(plan: &AddressPlan, bytes: &[u8], lan: bool) -> Option<SocketAddr> 
     Some(SocketAddr::from((ip, port)))
 }
 
+/// IPv6 length of a hint: address and big-endian port, zero when absent.
+const IPV6: usize = 18;
+
+/// Only global unicast addresses that can really be routed.
+fn candidate_ipv6(bytes: &[u8; IPV6]) -> Option<SocketAddr> {
+    let (ip, port) = bytes.split_first_chunk::<16>()?;
+    let ip = Ipv6Addr::from(*ip);
+    let port = u16::from_be_bytes(port.try_into().ok()?);
+    let [a, b, ..] = ip.segments();
+    let global = a & 0xe000 == 0x2000;
+    // Documentation, benchmarking, ORCHID and Teredo ranges, and 6to4.
+    let reserved =
+        a == 0x2001 && (b < 0x200 || b == 0xdb8) || a == 0x2002 || a == 0x3fff && b < 0x1000;
+    (global && !reserved && port >= 1024).then(|| SocketAddr::from((ip, port)))
+}
+
 fn choose(plan: &AddressPlan, local: &[u8; 12], remote: &[u8; 12]) -> Option<SocketAddr> {
     let public = candidate(plan, &remote[6..], false);
     let different_nat = public
@@ -65,14 +82,34 @@ impl Mesh {
                 entry.renew_shortcut();
                 entry.learned = None;
                 entry.candidate = None;
+                entry.candidate_ipv6 = None;
             }
         }
         self.hints = hints;
         self.next_hints = None;
     }
 
+    /// Publish this node's global IPv6 UDP address, or withdraw it. Privacy
+    /// addresses change, which moves an open path instead of ending it.
+    pub fn set_udp_ipv6_hint(&mut self, address: Option<(Ipv6Addr, u16)>) {
+        let mut hint = [0; IPV6];
+        if let Some((ip, port)) = address {
+            hint[..16].copy_from_slice(&ip.octets());
+            hint[16..].copy_from_slice(&port.to_be_bytes());
+            if candidate_ipv6(&hint).is_none() {
+                hint = [0; IPV6];
+            }
+        }
+        if self.hint_ipv6 != hint {
+            self.hint_ipv6 = hint;
+            self.next_hints = None;
+        }
+    }
+
     pub(super) fn announce_hints(&mut self, now: Instant, output: &mut Vec<Datagram>) {
-        if self.hints == [0; 12] || self.next_hints.is_some_and(|t| t > now) {
+        if self.hints == [0; 12] && self.hint_ipv6 == [0; IPV6]
+            || self.next_hints.is_some_and(|t| t > now)
+        {
             return;
         }
         let seeking = self
@@ -87,9 +124,10 @@ impl Mesh {
             if !entry.link.live(now) || !entry.link.permits(PATHS, now) {
                 continue;
             }
-            let mut payload = [PATHS; 21];
+            let mut payload = [PATHS; 21 + IPV6];
             payload[1..9].copy_from_slice(&self.path_epoch);
-            payload[9..].copy_from_slice(&self.hints);
+            payload[9..21].copy_from_slice(&self.hints);
+            payload[21..].copy_from_slice(&self.hint_ipv6);
             if let Ok(bytes) = entry.link.seal(self.identity.id, id, &payload, now)
                 && let Ok(d) = self.wrap(id, bytes, None, now)
             {
@@ -106,8 +144,11 @@ impl Mesh {
         now: Instant,
     ) -> Result<Action> {
         let (epoch, bytes) = bytes.split_first_chunk::<8>().ok_or(Error::Packet)?;
-        let hints: &[u8; 12] = bytes.try_into().map_err(|_| Error::Packet)?;
+        let (hints, ipv6) = bytes.split_first_chunk::<12>().ok_or(Error::Packet)?;
+        let ipv6: &[u8; IPV6] = ipv6.try_into().map_err(|_| Error::Packet)?;
         let candidate_addr = choose(&self.config.address_plan, &self.hints, hints);
+        // Useful only if this node has IPv6 as well.
+        let candidate_ipv6 = candidate_ipv6(ipv6).filter(|_| self.hint_ipv6 != [0; IPV6]);
         let entry = self.peers.get_mut(&from).ok_or(Error::Denied)?;
         // Hints overtaken by newer ones are stale. Other traffic is unrelated.
         if entry
@@ -129,11 +170,12 @@ impl Mesh {
         if !entry.use_direct(now)
             && entry
                 .learned
-                .is_some_and(|(a, _)| Some(a) != candidate_addr)
+                .is_some_and(|(a, _)| ![candidate_addr, candidate_ipv6].contains(&Some(a)))
         {
             entry.learned = None;
         }
         entry.candidate = candidate_addr.map(|a| (a, now));
+        entry.candidate_ipv6 = candidate_ipv6.map(|a| (a, now));
         Ok(Action::None)
     }
 }
@@ -142,6 +184,38 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::config::Ipv4Cidr;
+
+    #[test]
+    fn ipv6_candidates_are_global_and_unprivileged() {
+        let hint = |ip: &str, port: u16| {
+            let ip: Ipv6Addr = ip.parse().unwrap();
+            let mut bytes = [0; IPV6];
+            bytes[..16].copy_from_slice(&ip.octets());
+            bytes[16..].copy_from_slice(&port.to_be_bytes());
+            candidate_ipv6(&bytes)
+        };
+        for good in ["2a01:4f8::1", "2600:1f18::2", "2001:4860::8888"] {
+            assert_eq!(hint(good, 4000).unwrap().ip().to_string(), good);
+        }
+        for bad in [
+            "::",
+            "::1",
+            "::ffff:8.8.8.8",
+            "fe80::1",
+            "fd4c:4559:1::2",
+            "ff02::1",
+            "2001:db8::1",
+            "2001::1",
+            "2001:20::1",
+            "2002:808:808::1",
+            "3fff::1",
+            "64:ff9b::808:808",
+        ] {
+            assert!(hint(bad, 4000).is_none(), "{bad}");
+        }
+        assert!(hint("2a01:4f8::1", 53).is_none());
+        assert!(candidate_ipv6(&[0; IPV6]).is_none());
+    }
 
     #[test]
     fn same_lan_or_public_only_and_respects_custom_address_plan_exclusions() {

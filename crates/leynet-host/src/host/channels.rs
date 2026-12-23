@@ -252,7 +252,8 @@ pub(super) enum Event {
     /// A member room opened under a session that keeps its state.
     Paired(Id),
     Direct(SocketAddr, Vec<u8>),
-    Addresses([u8; 12]),
+    /// IPv4 hints, then this device's global IPv6 UDP address.
+    Addresses([u8; 12], Option<(std::net::Ipv6Addr, u16)>),
     Packet(tungstenite::Bytes),
 }
 

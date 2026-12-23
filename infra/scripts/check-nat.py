@@ -3,8 +3,8 @@
 
 Each device sits in its own private network behind a router in user space.
 They share nothing but a public meeting point. Ordinary routers must give a
-direct path. When both routers are symmetric no direct path exists, so the
-relay must keep working. Needs Docker and static Linux programs:
+direct path. When both routers are symmetric no IPv4 path exists, so the
+relay must keep working, unless both devices also have IPv6. Needs Docker and static Linux programs:
 
     cargo zigbuild --release -p leynet-daemon --bins --target aarch64-unknown-linux-musl
     python3 infra/scripts/check-nat.py target/aarch64-unknown-linux-musl/release
@@ -19,7 +19,8 @@ import sys
 import time
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-CASES = [("cone", "cone", "direct"), ("cone", "symmetric", "relay"), ("symmetric", "symmetric", "relay")]
+CASES = [("cone", "cone", False, "direct"), ("cone", "symmetric", False, "relay"),
+         ("symmetric", "symmetric", False, "relay"), ("symmetric", "symmetric", True, "direct")]
 
 
 def docker(*args, **options):
@@ -33,7 +34,7 @@ class Lab:
     def __init__(self, index, programs, images):
         self.name = f"leynet-nat-{os.getpid()}-{index}"
         self.programs, self.images, self.made = programs, images, []
-        self.octet = 200 + 3 * index
+        self.index, self.octet = index, 200 + 3 * index
 
     def subnet(self, n):
         # Peers only accept a public address from outside their own network,
@@ -59,7 +60,17 @@ class Lab:
         docker("exec", name, "ip", "route", "replace", "default", "via", f"{self.subnet(side)}.200")
         return name
 
-    def run(self, kinds, expected):
+    def ipv6(self, devices):
+        """Join the devices on an IPv6 internet that has no IPv4."""
+        name = f"{self.name}-ipv6"
+        docker("network", "create", "--internal", "--ipv6", "--ipv4=false",
+               "--subnet", f"2a11:7a7:{self.index}::/64", name)
+        self.made.insert(0, ("network", name))
+        for device in devices:
+            docker("network", "connect", name, device)
+            docker("exec", device, "ip", "-6", "route", "add", "default", "dev", "eth1")
+
+    def run(self, kinds, ipv6, expected):
         networks = [self.network(n) for n in range(3)]
         meet, alias = f"{self.subnet(0)}.10", "10.255.7.10"
         self.container("meet", self.images[0], networks[0],
@@ -76,6 +87,8 @@ class Lab:
             docker("network", "connect", networks[side], name)
             docker("start", name)
         a, b = self.device(1, networks), self.device(2, networks)
+        if ipv6:
+            self.ipv6([a, b])
         docker("exec", a, "/leynet/leynet", "create", "--meeting", f"{alias}:8080", "--stun", f"{meet}:3478")
         invite = subprocess.Popen(["docker", "exec", a, "/leynet/leynet", "invite", "--name", "far", "--yes"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -119,14 +132,15 @@ def main():
     programs = args.programs.resolve()
 
     def case(item):
-        index, (left, right, expected) = item
+        index, (left, right, ipv6, expected) = item
+        name = f"{left} + {right}" + (" with IPv6" if ipv6 else "")
         lab, failed = Lab(index, programs, (args.image, args.router_image)), True
         try:
-            took = lab.run((left, right), expected)
+            took = lab.run((left, right), ipv6, expected)
             failed = False
-            print(f"ok    {left} + {right}: {expected} path after {took:.1f} s, file verified", flush=True)
+            print(f"ok    {name}: {expected} path after {took:.1f} s, file verified", flush=True)
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-            print(f"FAIL  {left} + {right}: {error}", flush=True)
+            print(f"FAIL  {name}: {error}", flush=True)
         finally:
             if not (failed and args.keep):
                 lab.clean()

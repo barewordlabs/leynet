@@ -1438,6 +1438,67 @@ fn upgrade_time(seed: u64) -> crate::Result<Duration> {
     Err(crate::Error::Expired)
 }
 
+/// Two members whose IPv4 routers let nothing through, but who both have IPv6.
+#[test]
+fn ipv6_opens_a_direct_path_when_ipv4_cannot() -> crate::Result<()> {
+    let office = Office::new(Duration::from_secs(600))?;
+    let start = office.now;
+    let marker = office.a.config().port_plan.switch_marker();
+    let mut nodes = [office.owner, office.a, office.b];
+    let ids = [0, 1, 2].map(|n: usize| nodes[n].id());
+    let ipv6 = |n: usize| -> std::net::Ipv6Addr { [0x2a01, 0x4f8, n as u16, 0, 0, 0, 0, 1].into() };
+    for (n, node) in nodes.iter_mut().enumerate() {
+        let mut hints = [0; 12];
+        hints[6..10].copy_from_slice(&[8, 8, 8, n as u8 + 1]);
+        hints[10..].copy_from_slice(&4001u16.to_be_bytes());
+        node.set_udp_hints(hints);
+        // The owner has IPv4 only, so nobody may try IPv6 with it.
+        node.set_udp_ipv6_hint((n > 0).then(|| (ipv6(n), 5001)));
+    }
+    let (mut wire, mut tried) = (std::collections::VecDeque::new(), [0, 0]);
+    for step in 0..100 {
+        let now = start + Duration::from_millis(step * 200);
+        for (n, node) in nodes.iter_mut().enumerate() {
+            wire.extend(node.tick(now).into_iter().map(|packet| (n, packet)));
+        }
+        while let Some((from, super::Datagram(to, bytes))) = wire.pop_front() {
+            let target = super::packet_destination(&bytes)?;
+            let n = ids.iter().position(|id| *id == target).unwrap();
+            let source = if to == marker {
+                if from != 0 && n != 0 {
+                    continue;
+                }
+                marker
+            } else if to.is_ipv6() {
+                assert!(from != 0 && n != 0, "the owner has no IPv6");
+                assert_eq!(to, (ipv6(n), 5001).into());
+                tried[1] += 1;
+                (ipv6(from), 5001).into()
+            } else {
+                tried[0] += 1;
+                continue;
+            };
+            match nodes[n].receive(source, &bytes, now) {
+                Ok(Action::Send(reply)) => wire.push_back((n, reply)),
+                Ok(Action::Introduce(x, y)) => wire.extend([(n, x), (n, y)]),
+                _ => {}
+            }
+        }
+        if nodes[1].uses_shortcut(ids[2], now) && nodes[2].uses_shortcut(ids[1], now) {
+            assert!(tried[0] > 0 && tried[1] > 0, "both families were tried");
+            assert!(step <= 25, "within five seconds, took {step} steps");
+            assert!(!nodes[1].uses_shortcut(ids[0], now));
+            let endpoint = nodes[1].peer_status(ids[2], now).unwrap().endpoint;
+            assert_eq!(endpoint, Some((ipv6(2), 5001).into()));
+            // Withdrawing IPv6 does not disturb a path that is in use.
+            nodes[1].set_udp_ipv6_hint(None);
+            assert!(nodes[1].uses_shortcut(ids[2], now));
+            return Ok(());
+        }
+    }
+    panic!("no direct path over IPv6")
+}
+
 #[test]
 fn direct_paths_open_promptly_whatever_the_timing() -> crate::Result<()> {
     let mut times = (1..=100)

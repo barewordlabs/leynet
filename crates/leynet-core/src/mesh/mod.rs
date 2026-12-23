@@ -206,6 +206,7 @@ struct Entry {
     shortcut: Option<Box<Link>>,
     learned: Option<(SocketAddr, Instant)>,
     candidate: Option<(SocketAddr, Instant)>,
+    candidate_ipv6: Option<(SocketAddr, Instant)>,
     nearby: Option<SocketAddr>,
     asked: Option<Instant>,
     remote_epoch: Option<[u8; 8]>,
@@ -228,6 +229,7 @@ impl Entry {
             link: Link::default(),
             learned: None,
             candidate: None,
+            candidate_ipv6: None,
             nearby: None,
             asked: None,
             remote_epoch: None,
@@ -275,6 +277,7 @@ impl Entry {
     fn confirmed(&mut self, address: SocketAddr, now: Instant) {
         self.learned = Some((address, now));
         self.candidate = None;
+        self.candidate_ipv6 = None;
         self.asked = None;
     }
 }
@@ -434,6 +437,7 @@ pub struct Mesh {
     service_grant: Option<Zeroizing<[u8; 16]>>,
     fleet_service_grant: Option<Zeroizing<[u8; 16]>>,
     hints: [u8; 12],
+    hint_ipv6: [u8; 18],
     path_epoch: [u8; 8],
     next_hints: Option<Instant>,
     pub forwarded: u64,
@@ -497,6 +501,7 @@ impl Mesh {
             service_grant: None,
             fleet_service_grant: None,
             hints: [0; 12],
+            hint_ipv6: [0; 18],
             path_epoch: [0; 8],
             next_hints: None,
             forwarded: 0,
@@ -942,7 +947,11 @@ impl Mesh {
             automatic: peer.shortcut.is_some(),
             relayed: (managed || peer.peer.via.is_some()) && !peer.use_direct(now),
             direct_check: (managed && !peer.use_direct(now) && peer.link.live(now)).then(|| {
-                match peer.candidate.map(|(addr, _)| addr.ip()) {
+                match peer
+                    .candidate
+                    .or(peer.candidate_ipv6)
+                    .map(|(addr, _)| addr.ip())
+                {
                     Some(IpAddr::V4(addr)) if addr.is_private() => DirectCheck::Local,
                     Some(_) => DirectCheck::Internet,
                     None if peer.remote_epoch.is_none() => DirectCheck::WaitingForPeer,
@@ -1192,6 +1201,12 @@ impl Mesh {
             {
                 peer.candidate = None;
             }
+            if peer
+                .candidate_ipv6
+                .is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(25))
+            {
+                peer.candidate_ipv6 = None;
+            }
             let mut introduce = None;
             if !managed
                 && let Some(helper) = peer.helper()
@@ -1209,12 +1224,18 @@ impl Mesh {
                     introduce = Some(helper);
                 }
             }
+            let targets = match peer.learned {
+                Some(learned) => [Some(learned), None],
+                None => [peer.candidate, peer.candidate_ipv6],
+            };
             if let Some(link) = &mut peer.shortcut
-                && let Some((address, _)) = peer.learned.or(peer.candidate)
+                && targets.iter().any(Option::is_some)
                 && let Ok(Some(bytes)) = link.tick(&self.identity, &peer.peer, now, &ad)
                 && (peer.learned.is_some() || Packet::parse(&bytes).is_ok_and(|p| p.is_hello()))
             {
-                result.push(Datagram(address, bytes));
+                for (address, _) in targets.into_iter().flatten() {
+                    result.push(Datagram(address, bytes.clone()));
+                }
             }
             let main = if peer.direct().is_some()
                 || peer.candidate.is_some()

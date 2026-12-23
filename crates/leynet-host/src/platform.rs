@@ -1,7 +1,7 @@
 //! Platform-neutral runtime seams for LAN IP discovery, L2/L3 packet devices,
 //! and in-process `LNS1` service transports.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 #[cfg(any(feature = "tun", feature = "psk-gateway"))]
 use leynet_core::Error;
@@ -13,10 +13,14 @@ use leynet_core::mesh::Layer;
 /// or multi-homed hosts inject their own interface-aware implementation.
 pub trait LocalIpProvider: Send + Sync {
     fn local_ipv4(&self) -> Option<Ipv4Addr>;
+    /// A global IPv6 address of this device, for direct paths over IPv6.
+    fn local_ipv6(&self) -> Option<Ipv6Addr> {
+        None
+    }
 }
 
-/// Default route-table probe (`UdpSocket::connect("192.0.2.1:9")`, sending zero
-/// packets). Works across macOS, Linux, and Windows.
+/// Default route-table probe (`UdpSocket::connect` to a documentation address,
+/// sending zero packets). Works across macOS, Linux, and Windows.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RouteTableIpProvider;
 
@@ -27,6 +31,14 @@ impl LocalIpProvider for RouteTableIpProvider {
         match route.local_addr().ok()? {
             SocketAddr::V4(addr) => Some(*addr.ip()),
             SocketAddr::V6(_) => None,
+        }
+    }
+    fn local_ipv6(&self) -> Option<Ipv6Addr> {
+        let route = UdpSocket::bind("[::]:0").ok()?;
+        route.connect("[2001:db8::1]:9").ok()?;
+        match route.local_addr().ok()? {
+            SocketAddr::V6(addr) => Some(*addr.ip()),
+            SocketAddr::V4(_) => None,
         }
     }
 }

@@ -16,14 +16,22 @@ use leynet_core::stun::{
 use super::channels::{Channels, Event};
 
 impl Channels {
-    pub(super) fn direct(&mut self, socket: UdpSocket) -> Result<()> {
+    pub(super) fn direct(&mut self, socket: UdpSocket, ipv6: Option<UdpSocket>) -> Result<()> {
         socket.set_nonblocking(true)?;
+        if let Some(ipv6) = &ipv6 {
+            ipv6.set_nonblocking(true)?;
+        }
         let runtime = crate::meeting::data::runtime()?;
-        let socket = {
+        let (socket, ipv6) = {
             let _enter = runtime.enter();
-            tokio::net::UdpSocket::from_std(socket)?
+            let ipv6 = ipv6.map(tokio::net::UdpSocket::from_std).transpose()?;
+            (tokio::net::UdpSocket::from_std(socket)?, ipv6)
         };
         let port = socket.local_addr()?.port();
+        let port_ipv6 = match &ipv6 {
+            Some(ipv6) => Some(ipv6.local_addr()?.port()),
+            None => None,
+        };
         let fence = self.fence.clone();
         let switch_marker = self.switch_marker;
         let network = self.network.clone();
@@ -31,13 +39,15 @@ impl Channels {
         let (tx, stop, stun) = (self.tx.clone(), self.stop.clone(), self.stun.clone());
         self.direct_task = Some(runtime.spawn(async move {
             let mut buffer = [0u8; DATAGRAM + 1];
+            let mut buffer_ipv6 = [0u8; DATAGRAM + 1];
             let mut next = Instant::now();
             let mut refresh = next;
             let mut server = None;
             let mut resolve = next;
             let mut pending = None;
             let mut hints = [0u8; 12];
-            let mut reported = [0u8; 12];
+            let mut global = None;
+            let mut reported = ([0u8; 12], None);
             let mut expire = next;
             while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                 let now = Instant::now();
@@ -45,18 +55,19 @@ impl Channels {
                     next = now + Duration::from_secs(3);
                     let local = network.clone();
                     let provider = ip_provider.clone();
-                    let Ok(lan) = tokio::task::spawn_blocking(move || {
-                        match &local.0 {
-                            Some(net) => net.local_ipv4(),
-                            None => provider.local_ipv4(),
-                        }
-                        .map(|ip| encode_ipv4_hint(ip, port))
-                        .unwrap_or_default()
+                    let Ok((lan, address)) = tokio::task::spawn_blocking(move || {
+                        let (ip, ipv6) = match &local.0 {
+                            Some(net) => (net.local_ipv4(), net.local_ipv6()),
+                            None => (provider.local_ipv4(), provider.local_ipv6()),
+                        };
+                        let lan = ip.map(|ip| encode_ipv4_hint(ip, port));
+                        (lan.unwrap_or_default(), ipv6.zip(port_ipv6))
                     })
                     .await
                     else {
                         break;
                     };
+                    global = address;
                     if hints[..6] != lan {
                         hints[..6].copy_from_slice(&lan);
                         hints[6..].fill(0);
@@ -99,18 +110,30 @@ impl Channels {
                         hints[6..].fill(0);
                     }
                 }
-                if hints != reported && tx.try_send(Event::Addresses(hints)).is_ok() {
-                    reported = hints;
+                if (hints, global) != reported
+                    && tx.try_send(Event::Addresses(hints, global)).is_ok()
+                {
+                    reported = (hints, global);
                 }
-                let Ok(result) =
-                    tokio::time::timeout(Duration::from_millis(500), socket.recv_from(&mut buffer))
-                        .await
-                else {
-                    continue;
+                let next_ipv6 = async {
+                    match &ipv6 {
+                        Some(ipv6) => ipv6.recv_from(&mut buffer_ipv6).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let (result, over_ipv6) = tokio::select! {
+                    result = socket.recv_from(&mut buffer) => (result, false),
+                    result = next_ipv6 => (result, true),
+                    () = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 };
                 match result {
+                    // A dual-stack socket also reports IPv4. That has its own.
+                    Ok((_, source)) if over_ipv6 && source.ip().to_canonical().is_ipv4() => {}
                     Ok((n, source)) if n <= DATAGRAM && source != switch_marker => {
-                        let bytes = &buffer[..n];
+                        let bytes = match over_ipv6 {
+                            true => &buffer_ipv6[..n],
+                            false => &buffer[..n],
+                        };
                         if bytes.starts_with(MAGIC) {
                             let _ = tx.try_send(Event::Direct(source, bytes.to_vec()));
                         } else if let Some((addr, nonce, until)) = pending

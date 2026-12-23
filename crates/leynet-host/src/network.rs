@@ -1,6 +1,6 @@
 //! Socket policy for an externally managed network generation.
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +15,10 @@ pub trait NetworkIo: Send + Sync {
     fn bind_udp(&self, local: SocketAddr) -> io::Result<UdpSocket>;
     fn connect_tcp(&self, remote: SocketAddr, timeout: Duration) -> io::Result<TcpStream>;
     fn local_ipv4(&self) -> Option<Ipv4Addr>;
+    /// A global IPv6 address on this network, for direct paths over IPv6.
+    fn local_ipv6(&self) -> Option<Ipv6Addr> {
+        None
+    }
 }
 
 #[derive(Clone, Default)]

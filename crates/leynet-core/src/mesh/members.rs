@@ -259,6 +259,7 @@ impl Mesh {
             entry.suspect = None;
             entry.learned = None;
             entry.candidate = None;
+            entry.candidate_ipv6 = None;
             if entry.shortcut.is_some() {
                 entry.renew_shortcut();
             }

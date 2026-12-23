@@ -510,6 +510,8 @@ struct Core {
     node: Mesh,
     paths: Option<Paths>,
     socket: Port,
+    // For managed direct paths. The socket above serves IPv4.
+    ipv6: Option<UdpSocket>,
     switch_marker: SocketAddr,
     channels: Option<Channels>,
     inbound: VecDeque<Packet>,
@@ -830,6 +832,7 @@ impl Core {
             }),
             node,
             socket,
+            ipv6: None,
             switch_marker,
             channels,
             inbound: VecDeque::new(),
@@ -899,6 +902,10 @@ impl Core {
         }
         match &self.socket {
             Port::Udp(socket) => {
+                let socket = match &self.ipv6 {
+                    Some(ipv6) if to.is_ipv6() => ipv6,
+                    _ => socket,
+                };
                 if !matches!(socket.send_to(&bytes, to), Ok(n) if n == bytes.len()) {
                     self.errors = self.errors.saturating_add(1);
                     return Err(Error::Unavailable);
@@ -1267,19 +1274,21 @@ impl Worker {
         let switch_marker = node.config().port_plan.switch_marker();
         let (mut channels, mut inbox) =
             transport.map_or((None, None), |(c, rx)| (Some(c), Some(rx)));
+        let mut ipv6 = None;
         if node.is_managed()
             && let Some(channels) = &mut channels
         {
-            channels.direct(socket.try_clone()?)?;
+            // Not every device or network has IPv6. Managed paths work without.
+            ipv6 = network
+                .udp((std::net::Ipv6Addr::UNSPECIFIED, 0).into())
+                .ok();
+            let receiver = ipv6.as_ref().map(UdpSocket::try_clone).transpose()?;
+            channels.direct(socket.try_clone()?, receiver)?;
         }
 
-        let core = Arc::new(Mutex::new(Core::new(
-            node,
-            Port::Udp(socket),
-            channels,
-            config,
-            &stop,
-        )));
+        let mut core = Core::new(node, Port::Udp(socket), channels, config, &stop);
+        core.ipv6 = ipv6;
+        let core = Arc::new(Mutex::new(core));
 
         let thread_core = Arc::clone(&core);
         let interface_enabled = interface.is_some();
@@ -1336,11 +1345,12 @@ impl Worker {
                             core.announce_route(Some(id));
                             continue;
                         }
-                        Ok(Event::Addresses(hints)) => {
+                        Ok(Event::Addresses(hints, ipv6)) => {
                             let Ok(mut core) = thread_core.lock() else {
                                 break;
                             };
                             core.node.set_udp_hints(hints);
+                            core.node.set_udp_ipv6_hint(ipv6);
                             core.observe_direct(Instant::now());
                             due = Instant::now();
                             continue;
