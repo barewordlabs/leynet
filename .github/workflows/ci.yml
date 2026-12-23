@@ -75,6 +75,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The pinned Kotlin compiler does not run on the newest Java.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Install the software hardware-key headers
         run: |
           sudo apt-get update
