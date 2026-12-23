@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Compile the Kotlin client against the public C library and exercise a live pair."""
 import argparse
 import os

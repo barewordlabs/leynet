@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Consume a standalone LeyNet Swift package and run a cold restart on an isolated simulator."""
 import argparse
 import json

@@ -1,0 +1,10 @@
+# Default maintainer ownership for LeyNet (Bareword Labs).
+# Swap @bryanmatteson for a @barewordlabs/<team> slug if teams are added.
+
+* @bryanmatteson
+
+/SECURITY.md @bryanmatteson
+/docs/AUDIT-SCOPE.md @bryanmatteson
+/specs/ @bryanmatteson
+/crates/leynet-core/ @bryanmatteson
+/.github/workflows/ @bryanmatteson

@@ -1,4 +1,4 @@
-# LeyNet for Node.js & TypeScript (`@bareword/leynet`)
+# LeyNet for Node.js & TypeScript (`@barewordlabs/leynet`)
 
 Zero-npm-dependency native Node.js C Node-API (`NAPI_VERSION 8`) addon + strict TypeScript/ESM bindings over LeyNet's application C ABI (`crates/leynet-ffi/include/leynet.h`).
 
@@ -29,7 +29,7 @@ Set `LEYNET_NODE_ADDON=/path/to/leynet_node.node` to load a compiled addon from 
 
 ```ts
 import { randomBytes } from "node:crypto";
-import { Access, Network } from "@bareword/leynet";
+import { Access, Network } from "@barewordlabs/leynet";
 
 const owner = new Network({
   secret32: randomBytes(32),

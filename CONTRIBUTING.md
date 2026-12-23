@@ -38,8 +38,8 @@ This enforces:
 
 1. `cargo fmt --check`
 2. Crate `LICENSE` parity against root `LICENSE`
-3. `leynet-core` sans-I/O purity (`cargo tree` verification)
-4. `!tun` isolation in `leynet-daemon` and `leynet-ffi`
+3. `leynet-core` and `leynet-wasm` sans-I/O purity (`cargo tree` verification)
+4. `!tun` isolation in `leynet-daemon`, `leynet-ffi`, and `leynet-wasm`
 5. Core, host and daemon feature combinations plus the all-feature workspace
 6. `cargo clippy --workspace --all-features --all-targets -- -D warnings`
 7. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features`
@@ -50,8 +50,9 @@ This enforces:
 The daemon tests exercise exclusive SAC publication, interrupted writes,
 restart, snapshot catch-up, failover and loss of quorum. Run the standalone
 and Raft cases with `cargo test --locked -p leynet-daemon --features raft --bins --tests`.
-The release workflow verifies the three registry crates separately and
-builds the daemon with both HA features because its SAC dependency is pinned
+CI and release workflows verify the four publishable registry crates
+(`leynet-core`, `leynet-host`, `leynet-ffi`, `leynet-wasm`) separately and
+build the daemon with both HA features because its SAC dependency is pinned
 directly to Git.
 
 Run `./infra/scripts/test-postgres.sh` as a non-root Unix user to run only
@@ -66,8 +67,9 @@ Plain `cargo test` leaves those cases ignored. Linux CI runs the full gate.
   (`AppScope(u8)`), rendezvous purposes (`u8`), subnets (`AddressPlan`), ports
   (`PortPlan`), and meeting-point hostnames caller-supplied rather than
   hardcoded.
-- **Sans-I/O `leynet-core`:** Never introduce async runtimes, TLS stacks, TUN
-  drivers, databases, or OS-specific FFI crates into `leynet-core`.
+- **Sans-I/O `leynet-core` and `leynet-wasm`:** Never introduce async runtimes,
+  TLS stacks, TUN drivers, databases, or OS-specific FFI crates into
+  `leynet-core` or `leynet-wasm`.
 - **Fail closed:** Reject malformed frames, weak/noncanonical keys, unknown
   fields, and oversized records strictly before allocating buffers.
 - **No panics in library paths:** Avoid `unwrap`, `expect`, and panic control
@@ -108,6 +110,8 @@ consumer programs, packages and fuzzing.
 | The programs | `cargo test --locked -p leynet-daemon --all-features` |
 | C and Swift | `python3 infra/scripts/check-consumers.py` |
 | Kotlin, after a debug build of `leynet-ffi` | `python3 infra/scripts/check-kotlin.py` |
+| Python and Node.js bindings + live interop | `python3 infra/scripts/check-scripting.py` |
+| WebAssembly (`wasm32-unknown-unknown`) + TypeScript SDK | `python3 infra/scripts/check-wasm.py` |
 | A rolling restart | `python3 infra/scripts/check-rollout.py` |
 | Speed and replay | [Measure it yourself](specs/qualification.md#measure-it-yourself) |
 
@@ -152,7 +156,7 @@ kind of network. A failing Raft schedule prints its seed. Replay it with
 cargo +nightly-2026-09-21 fuzz run --fuzz-dir fuzz decoders -- -max_total_time=300
 ```
 
-The targets are `decoders`, `mesh`, `channel` and `saved`. Run `mesh` with
+The targets are `decoders`, `mesh`, `channel`, `saved` and `portmap`. Run `mesh` with
 `-s none`, because the crates it covers contain no unsafe code and the
 sanitizer slows its handshakes a lot. A crash is saved under `fuzz/artifacts`.
 Turn it into an ordinary test with the fix.
@@ -179,7 +183,11 @@ to the crates on crates.io.
    attests all of it and creates a draft release.
 3. Install the archives from the draft on a clean machine of each system. Then
    publish the draft.
-4. Publish the crates in order: `leynet-core`, `leynet-host`, `leynet-ffi`.
+4. Publish the crates in order: `leynet-core`, `leynet-host`, `leynet-ffi`,
+   `leynet-wasm`.
+5. Optionally publish the Python wheel (`leynet-*.whl`) to PyPI, the npm
+   tarballs (`@barewordlabs/leynet` and `@barewordlabs/leynet-wasm`) to npm,
+   and update the Homebrew tap with the generated `leynet.rb` formula.
 
 macOS signing needs the secrets `APPLE_CERTIFICATE_P12`,
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_P8`,

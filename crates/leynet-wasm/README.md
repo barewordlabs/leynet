@@ -1,4 +1,4 @@
-# `leynet-wasm`
+# `leynet-wasm` (`@barewordlabs/leynet-wasm`)
 
 Standalone WebAssembly (`wasm32-unknown-unknown`) crate and zero-dependency TypeScript/ESM SDK for LeyNet's sans-I/O v1 protocol core.
 
@@ -34,6 +34,8 @@ RUSTFLAGS='--cfg getrandom_backend="custom"' \
 ## Quickstart (Node.js / Browser ESM)
 
 ```ts
+// From a published or packaged tarball:
+// import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
 import { LeyNetWebClient, loadLeyNetWasm } from "./dist/index.js";
 
 // Browser: const wasm = await loadLeyNetWasm(fetch("/leynet_wasm.wasm"));

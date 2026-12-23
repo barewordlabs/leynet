@@ -14,8 +14,9 @@ body:
       options:
         - leynet-core
         - leynet-host
-        - leynet-daemon (leynetd / leynet-meet)
-        - leynet-ffi (C ABI / Swift)
+        - leynet-wasm (WASM / TypeScript SDK)
+        - leynet-daemon (leynet / leynetd / leynet-meet)
+        - leynet-ffi (C ABI / Swift / Kotlin / Python / Node.js)
         - infra/cloudflare
         - infra/postgres / systemd / launchd / monitoring
         - specs / documentation
@@ -34,7 +35,7 @@ body:
     id: platform
     attributes:
       label: Platform & Architecture
-      placeholder: "e.g. macOS 15 arm64, Ubuntu 24.04 x86_64, Windows 11 x86_64, ESP32-S3"
+      placeholder: "e.g. macOS 15 arm64, Ubuntu 24.04 x86_64, Windows 11 x86_64, iOS 18, Browser/Wasm"
     validations:
       required: true
 

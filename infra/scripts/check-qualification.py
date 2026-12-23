@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Check LeyNet loopback performance, replay and diagnostic privacy."""
 import argparse
 import json

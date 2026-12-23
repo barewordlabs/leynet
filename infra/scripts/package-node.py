@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency relocatable npm tarball packager for `@bareword/leynet` (Node.js).
+"""Zero-dependency relocatable npm tarball packager for `@barewordlabs/leynet` (Node.js).
 
 Compiles `leynet_node.node` with relocatable rpath (`@loader_path` on macOS,
 `$ORIGIN` on Linux), bundles `libleynet_ffi.{dylib,so}` right beside it in

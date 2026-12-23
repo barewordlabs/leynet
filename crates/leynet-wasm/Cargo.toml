@@ -8,11 +8,14 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-wasm"
+documentation = "https://docs.rs/leynet-wasm"
 readme = "README.md"
 keywords = ["p2p", "mesh", "wasm", "webassembly", "webrtc"]
 categories = ["network-programming", "wasm", "cryptography"]
 publish.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]

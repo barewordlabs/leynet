@@ -1,6 +1,6 @@
 [package]
 name = "leynet-ffi"
-description = "C99/C11 ABI and Swift bindings over leynet-host"
+description = "C99/C11 ABI and Swift, Kotlin, Python, and Node.js bindings over leynet-host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi"
+documentation = "https://docs.rs/leynet-ffi"
 readme = "README.md"
-keywords = ["p2p", "mesh", "ffi", "swift", "c-api"]
+keywords = ["p2p", "mesh", "ffi", "c-api", "bindings"]
 categories = ["api-bindings", "network-programming"]
 publish.workspace = true
 

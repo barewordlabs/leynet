@@ -6,6 +6,13 @@ __pycache__/
 *.pyo
 node_modules/
 dist/
+crates/leynet-ffi/node/build/
+*.node
+*.whl
+*.egg-info/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/
 .cloudflare/
 .wrangler/
 .mf/

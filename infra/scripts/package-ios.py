@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Build a relocatable local Swift package for Apple silicon and test it on iOS Simulator."""
 import argparse
 import hashlib

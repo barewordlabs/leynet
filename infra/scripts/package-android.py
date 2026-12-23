@@ -71,9 +71,25 @@ def pom():
         f"<dependency><groupId>{group}</groupId><artifactId>{name}</artifactId>"
         f"<version>{version}</version><type>{kind}</type></dependency>"
         for group, name, version, kind in DEPENDENCIES)
-    return ('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
-            f"<groupId>{GROUP}</groupId><artifactId>{NAME}</artifactId><version>{package.version()}</version>"
-            f"<packaging>aar</packaging><dependencies>{dependencies}</dependencies></project>\n")
+    return (
+        '<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+        f"<groupId>{GROUP}</groupId><artifactId>{NAME}</artifactId><version>{package.version()}</version>"
+        "<packaging>aar</packaging>"
+        "<name>LeyNet Android SDK</name>"
+        "<description>Embeddable encrypted peer-to-peer mesh and transport library for Android</description>"
+        "<url>https://github.com/barewordlabs/leynet</url>"
+        "<licenses><license><name>MIT License</name>"
+        "<url>https://opensource.org/licenses/MIT</url></license></licenses>"
+        "<developers><developer><name>Bareword Labs</name>"
+        "<email>hello@barewordlabs.com</email>"
+        "<organization>Bareword Labs</organization>"
+        "<organizationUrl>https://github.com/barewordlabs</organizationUrl>"
+        "</developer></developers>"
+        "<scm><connection>scm:git:git://github.com/barewordlabs/leynet.git</connection>"
+        "<developerConnection>scm:git:ssh://github.com/barewordlabs/leynet.git</developerConnection>"
+        "<url>https://github.com/barewordlabs/leynet</url></scm>"
+        f"<dependencies>{dependencies}</dependencies></project>\n"
+    )
 
 
 def main():

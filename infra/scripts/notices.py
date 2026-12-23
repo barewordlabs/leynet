@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Collect the locked release binaries' dependency notices for one target."""
 
 from collections import defaultdict

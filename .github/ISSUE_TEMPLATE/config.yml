@@ -3,3 +3,6 @@ contact_links:
   - name: Security Vulnerability Report
     url: https://github.com/barewordlabs/leynet/blob/main/SECURITY.md
     about: Privately report a security vulnerability (do not open a public issue).
+  - name: Questions & Discussions
+    url: https://github.com/barewordlabs/leynet/discussions
+    about: Ask usage questions, share ideas, or discuss architecture in GitHub Discussions.

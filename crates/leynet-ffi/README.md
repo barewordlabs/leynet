@@ -1,4 +1,4 @@
-# LeyNet for Swift, Kotlin and C
+# LeyNet for Swift, Kotlin, Python, Node.js and C
 
 These bindings give an app its own private network between devices. They wrap
 [`leynet-host`](https://github.com/barewordlabs/leynet/tree/main/crates/leynet-host).
@@ -6,11 +6,11 @@ Use the client and the native library from the same package.
 
 | | Client | Get it |
 |---|---|---|
-| Swift | [`swift`](swift) | [Build the iOS package](#build-an-ios-swift-package) or use the desktop SDK |
-| Kotlin | [`kotlin`](kotlin) | [Build the Android library](#build-an-android-library) or use the desktop SDK |
-| Python | [`python`](python) | Zero-dependency `ctypes` package + `KeyStore`/`Extensions` callbacks ([guide](python/README.md)) or relocatable wheel (`infra/scripts/package-python-wheel.py`) |
-| Node.js / TypeScript | [`node`](node) | Zero-dependency Node-API addon + `KeyStore`/`Extensions` callbacks & ESM SDK ([guide](node/README.md)) or relocatable tarball (`infra/scripts/package-node.py`) |
-| C | [`leynet.h`](include/leynet.h) | [Desktop SDK](#build-a-desktop-sdk) |
+| Swift | [`swift`](https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi/swift) | [Build the iOS package](#build-an-ios-swift-package) or use the desktop SDK |
+| Kotlin | [`kotlin`](https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi/kotlin) | [Build the Android library](#build-an-android-library) or use the desktop SDK |
+| Python | [`python`](https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi/python) | Zero-dependency `ctypes` package + `KeyStore`/`Extensions` callbacks ([guide](https://github.com/barewordlabs/leynet/blob/main/crates/leynet-ffi/python/README.md)) or relocatable wheel (`infra/scripts/package-python-wheel.py`) |
+| Node.js / TypeScript | [`node`](https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi/node) | Zero-dependency Node-API addon + `KeyStore`/`Extensions` callbacks & ESM SDK ([guide](https://github.com/barewordlabs/leynet/blob/main/crates/leynet-ffi/node/README.md)) or relocatable tarball (`infra/scripts/package-node.py`) |
+| C | [`leynet.h`](https://github.com/barewordlabs/leynet/blob/main/crates/leynet-ffi/include/leynet.h) | [Desktop SDK](#build-a-desktop-sdk) |
 
 ## Pair and send
 
@@ -61,10 +61,10 @@ pass nil or `NULL`, to accept every member. Waiting devices use no channel.
 trip per message. In C these are `leynet_messages_queue` and
 `leynet_messages_flush`.
 
-Complete programs: [Swift](../../infra/scripts/fixtures/main.swift),
-[Kotlin](../../infra/scripts/fixtures/Consumer.kt),
-[C](../../infra/scripts/fixtures/messages.c) and an
-[iOS client](../../infra/scripts/fixtures/Mobile.swift).
+Complete programs: [Swift](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/main.swift),
+[Kotlin](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/Consumer.kt),
+[C](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/messages.c) and an
+[iOS client](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/Mobile.swift).
 
 ## Rules for C
 
@@ -101,7 +101,7 @@ packets for VPN extensions, and leaves storage and retries to you.
 `try await network.health()` in Swift, `network.health()` in Kotlin and
 `leynet_network_health` in C return one report: a summary, notices with a title
 and what to do, and the fields behind them. Decide by the state and notice
-codes. The [guide](../../specs/application-api.md#explain-a-network-to-people)
+codes. The [guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#explain-a-network-to-people)
 lists them.
 
 ## When the owner is away
@@ -111,7 +111,7 @@ whether the list of devices is current, saved and for how long, or missing. Set
 the time with `offline_window_seconds` in the configuration JSON of the
 owner. A custom profile store should also implement `loadDirectory` and
 `commitDirectory`, so that a member can restart while the owner is away. See
-[the guide](../../specs/application-api.md#when-the-owner-is-away) for the
+[the guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#when-the-owner-is-away) for the
 tradeoff.
 
 ## Groups, recovery and diagnostics
@@ -138,7 +138,7 @@ Check the proposed identity in Swift's `replace(_:approving:)` or Kotlin's
 `leynet_approval_confirm` after review. Match the previous access grant. All three bindings can revoke,
 list blocked IDs, allow re-enrollment and read the redacted diagnostics
 timeline. Channel counter `observation_id` matches timeline field `channel`.
-See the [application guide](../../specs/application-api.md#replace-or-revoke-a-device).
+See the [application guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#replace-or-revoke-a-device).
 
 ## Independent streams and files
 
@@ -152,7 +152,7 @@ has verified and saved it. The receipt has the byte count, the offset it
 resumed from and the SHA-256 digest. Use a destination in a directory that only
 your app writes to, on a filesystem with hard links. Give the transfer a `key`
 to record it in the network, so that it can continue after a restart. The
-[application guide](../../specs/application-api.md#transfer-a-file) describes
+[application guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#transfer-a-file) describes
 retries and storage.
 
 ```swift
@@ -225,7 +225,7 @@ private directory for that service and peer. The closure gets the stored state
 and the command and returns the next state, which is stored before the caller
 hears about it. A repeated command is answered without calling the closure.
 In C, `leynet_call_begin` returns both buffers and `leynet_call_commit` takes
-the next state. The [command contract](../../specs/application-api.md#durable-sequential-commands)
+the next state. The [command contract](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#durable-sequential-commands)
 is the same in every language.
 
 ```swift
@@ -253,7 +253,7 @@ for each caller and service. Free the ID from `leynet_call_peer` with
 `leynet_string_free`.
 
 Pass `{"relay_fallback":"backup.example.com"}` through the configuration JSON
-on every device to enable [data relay failover](../../specs/application-api.md#use-a-backup-relay).
+on every device to enable [data relay failover](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#use-a-backup-relay).
 
 ## Build a desktop SDK
 
@@ -302,7 +302,7 @@ package has not been tested on a device yet.
 
 ## Hardware identities
 
-Set `LeyNetOptions.keys` to the table in [`leynet.h`](include/leynet.h) and
+Set `LeyNetOptions.keys` to the table in [`leynet.h`](https://github.com/barewordlabs/leynet/blob/main/crates/leynet-ffi/include/leynet.h) and
 leave `secret32` empty. The C library retains the context once
 and releases it when the last slot is dropped. The caller owns its original
 reference. Callbacks can run on different threads after the network handle
@@ -320,16 +320,16 @@ has been freed. Keep the context and callback code alive through release.
 - The existing `wrappedIdentity` Swift constructor still decrypts a software
   root. Use the slot API when the static key must stay on the device.
 
-See [key storage and recovery](../../specs/application-api.md#non-exportable-identities)
+See [key storage and recovery](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#non-exportable-identities)
 for the salt mapping, key checks and data that still reaches process memory.
 Set `isHardware`, or `hardware` in C, only if you verified that the keys cannot
 leave the device. Pass `requiring:` in Swift, `requiring` in Kotlin or
-`require_protection` in C to refuse [a weaker key](../../specs/application-api.md#require-a-protected-key).
+`require_protection` in C to refuse [a weaker key](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#require-a-protected-key).
 
 ### PKCS #11
 
 Include the vendor's PKCS #11 v3 header before
-[`leynet_pkcs11.h`](include/leynet_pkcs11.h). No vendor library is linked
+[`leynet_pkcs11.h`](https://github.com/barewordlabs/leynet/blob/main/crates/leynet-ffi/include/leynet_pkcs11.h). No vendor library is linked
 into LeyNet. The application supplies a trusted module and authenticated
 session pool. Put `LeyNetPkcs11` first in the reference-counted context
 so its address also identifies the context.
@@ -373,9 +373,9 @@ P-256 or sealed derived secrets cannot implement this interface. There
 is no automatic curve change or key export. The module reports its own
 attributes. Validate the module and hardware independently.
 
-The [test double](../../infra/scripts/fixtures/pkcs11.c) implements the
-token operations with OpenSSL. The [Swift](../../infra/scripts/fixtures/main.swift)
-and [Kotlin](../../infra/scripts/fixtures/Consumer.kt) fixtures each use
+The [test double](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/pkcs11.c) implements the
+token operations with OpenSSL. The [Swift](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/main.swift)
+and [Kotlin](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/Consumer.kt) fixtures each use
 one disposable profile slot. Production implementations need distinct
 slots for distinct salts.
 
@@ -401,7 +401,7 @@ slots for distinct salts.
 | Withdraw a reader | `leynet_topic_evict` | `evict` | `evict` |
 | Transfer ownership | `leynet_network_contact_card`, `leynet_network_retire_owner`, `leynet_network_assume_ownership`, `leynet_network_follow_owner` | `contactCard`, `retireOwner`, `assumeOwnership`, `followOwner` | Same as Swift |
 
-Follow the [administrator handoff procedure](../../specs/application-api.md#transfer-workspace-ownership).
+Follow the [administrator handoff procedure](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#transfer-workspace-ownership).
 Retirement permanently closes the source network. Use a trusted directory
 and verify the successor card independently. Kotlin also provides typed
 `networkEvents`, `channelStatistics`, `transferProgress`,
@@ -480,7 +480,7 @@ The closure runs outside native locks. Only copied values reach the
 worker. A failed closure or invalid policy leaves the old policy installed.
 Use route bits 1 for primary, 2 for custom carrier and 4 for direct. Supply
 additive microsecond costs and a history bound of 16 to 4,096. See
-[transport extension contracts](../../specs/architecture-and-boundaries.md#transport-extensions).
+[transport extension contracts](https://github.com/barewordlabs/leynet/blob/main/specs/architecture-and-boundaries.md#transport-extensions).
 
 ### Independent observers and local administration
 
@@ -503,9 +503,9 @@ native waits of at most 100 ms against one monotonic deadline. A successful
 dequeue wins the race. Direct blocking calls can take the full timeout. Cancellation before admission skips the call. After
 admission a mutation can commit, so check its receipt before retrying.
 
-The [recovery guide](../../specs/application-api.md#find-and-reconcile-outstanding-work)
+The [recovery guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#find-and-reconcile-outstanding-work)
 covers sensitive metadata, eviction and key reuse. The [platform policy
-guide](../../specs/application-api.md#platform-signals) defines generation,
+guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#platform-signals) defines generation,
 weights and channel masks. The platform adaptation closures run outside Rust locks.
 
 ## Application adapters

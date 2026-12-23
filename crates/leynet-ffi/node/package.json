@@ -1,8 +1,28 @@
 {
-  "name": "@bareword/leynet",
+  "name": "@barewordlabs/leynet",
   "version": "0.1.0",
   "description": "Zero-dependency Node.js C Node-API + strict TypeScript/ESM bindings for LeyNet's application FFI",
+  "author": "Bareword Labs <hello@barewordlabs.com>",
   "license": "MIT",
+  "homepage": "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi/node#readme",
+  "bugs": {
+    "url": "https://github.com/barewordlabs/leynet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barewordlabs/leynet.git",
+    "directory": "crates/leynet-ffi/node"
+  },
+  "keywords": [
+    "leynet",
+    "p2p",
+    "mesh",
+    "noise",
+    "spake2",
+    "ffi",
+    "napi",
+    "networking"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

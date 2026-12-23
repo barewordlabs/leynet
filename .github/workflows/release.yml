@@ -60,14 +60,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows'
         with:
           node-version: "22"
 
       - name: Install TypeScript compiler for Node SDK packaging
         if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
-        run: npm install -g typescript
+        run: npm install -g typescript@6.0
 
       - name: Install the static C library
         if: endsWith(matrix.target, '-musl')
@@ -195,7 +195,7 @@ jobs:
           toolchain: "1.97"
           targets: wasm32-unknown-unknown
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -203,17 +203,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
-        if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows'
-        with:
-          node-version: "22"
-
-      - name: Install TypeScript compiler for Node SDK packaging
-        if: contains(matrix.kinds, 'sdk') && runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
-        run: npm install -g typescript
-
       - name: Install TypeScript compiler
-        run: npm install -g typescript
+        run: npm install -g typescript@6.0
 
       - name: Build, audit, package, and verify leynet-wasm
         run: |

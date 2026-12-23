@@ -1,8 +1,28 @@
 {
-  "name": "@leynet/wasm",
+  "name": "@barewordlabs/leynet-wasm",
   "version": "0.1.0",
   "description": "Zero-dependency TypeScript/ESM WebAssembly SDK for LeyNet's sans-I/O protocol core (SPAKE2 pairing, Noise KK mesh, LNR1 rendezvous, LNC1 reliable channels, WebRTC DataChannel carrier)",
+  "author": "Bareword Labs <hello@barewordlabs.com>",
   "license": "MIT",
+  "homepage": "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-wasm#readme",
+  "bugs": {
+    "url": "https://github.com/barewordlabs/leynet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barewordlabs/leynet.git",
+    "directory": "crates/leynet-wasm"
+  },
+  "keywords": [
+    "leynet",
+    "p2p",
+    "mesh",
+    "wasm",
+    "webassembly",
+    "webrtc",
+    "noise",
+    "spake2"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

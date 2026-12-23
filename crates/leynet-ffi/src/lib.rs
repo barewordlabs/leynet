@@ -1,4 +1,4 @@
-//! C ABI for LeyNet, with Swift and Kotlin clients built on it.
+//! C ABI for LeyNet, with Swift, Kotlin, Python, and Node.js clients built on it.
 //!
 //! `leynet_network_*` and the handles opened from it are the application
 //! layer, [`leynet_host::LeyNet`]. Start there. `leynet_host_*` is the packet

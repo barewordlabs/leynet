@@ -106,12 +106,16 @@ jobs:
         if: "!cancelled()"
         run: |
           rustup target add wasm32-unknown-unknown
-          npm install -g typescript
+          npm install -g typescript@6.0
           python3 infra/scripts/check-wasm.py
+          python3 infra/scripts/package-wasm.py --verify --out "$RUNNER_TEMP/dist-wasm"
 
-      - name: Verify Python and Node.js native bindings
+      - name: Verify Python and Node.js native bindings and packagers
         if: "!cancelled()"
-        run: python3 infra/scripts/check-scripting.py
+        run: |
+          python3 infra/scripts/check-scripting.py
+          python3 infra/scripts/package-python-wheel.py --profile debug --verify --out "$RUNNER_TEMP/dist-py"
+          python3 infra/scripts/package-node.py --profile debug --verify --out "$RUNNER_TEMP/dist-node"
 
       - name: Run the loopback examples
         if: "!cancelled()"
@@ -171,6 +175,20 @@ jobs:
         if: runner.os == 'macOS'
         run: python3 infra/scripts/check-consumers.py
 
+      - name: Verify Python and Node.js native bindings (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          npm install -g typescript@6.0
+          python3 infra/scripts/check-scripting.py
+
+      - name: Verify Python ctypes bindings (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --locked -p leynet-ffi
+          PYTHONPATH=crates/leynet-ffi/python LEYNET_LIB_PATH="$PWD/target/debug/leynet_ffi.dll" \
+            python -B -m unittest discover -s crates/leynet-ffi/python/tests -v
+
       - name: Verify iOS package across client restarts in Simulator
         if: runner.os == 'macOS'
         run: |
@@ -209,12 +227,21 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
+          if [[ "${{ matrix.target }}" != *-musl ]]; then
+            cargo build --release --locked --target ${{ matrix.target }} -p leynet-ffi
+          fi
 
       - name: Package and verify
         run: |
           archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind tools)
           python infra/scripts/check-package.py "$archive"
+          if [[ "${{ matrix.target }}" != *-musl ]]; then
+            sdk_archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind sdk)
+            python infra/scripts/check-package.py "$sdk_archive"
+            python infra/scripts/package-python-wheel.py --target ${{ matrix.target }} --profile release --verify --out dist
+          fi
 
       - name: Connect two devices behind separate routers
         if: endsWith(matrix.target, '-musl')
@@ -260,7 +287,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Package and verify registry crates
-        run: cargo package --workspace --exclude leynet-daemon --locked
+        run: cargo package --workspace --exclude leynet-daemon --locked --target-dir "$RUNNER_TEMP/cargo-pkg-target"
 
   advisories:
     name: Dependency advisories
@@ -282,7 +309,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decoders, mesh, channel, saved]
+        target: [decoders, mesh, channel, saved, portmap]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

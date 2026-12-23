@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Install a release archive on three disposable isolated Debian systemd machines."""
 import argparse
 import contextlib

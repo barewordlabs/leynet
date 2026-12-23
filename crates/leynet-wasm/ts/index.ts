@@ -1,5 +1,5 @@
 /**
- * `@leynet/wasm` — Zero-dependency WebAssembly + TypeScript/ESM SDK for LeyNet.
+ * `@barewordlabs/leynet-wasm` — Zero-dependency WebAssembly + TypeScript/ESM SDK for LeyNet.
  */
 
 export {

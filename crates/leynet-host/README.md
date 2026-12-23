@@ -17,8 +17,8 @@ frames for VPNs and daemons and leaves storage and retries to the caller.
 Use `LeyNet::pressure` for aggregate queue, recovery and path usage.
 `LeyNet::account_peer` selects a confirmed device. `Broadcast::advance`
 changes a drained roster while preserving service on validation failure.
-The guide covers [planned ownership transfer](../../specs/application-api.md#transfer-workspace-ownership)
-and [recovery actions](../../specs/application-api.md#find-and-reconcile-outstanding-work).
+The guide covers [planned ownership transfer](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#transfer-workspace-ownership)
+and [recovery actions](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#find-and-reconcile-outstanding-work).
 
 Use `Peer::open_stream` for independently ordered streams and
 `Peer::send_file` with `Peer::receive_file` to transfer and resume files
@@ -38,7 +38,7 @@ ordered publisher with a delivery receipt per recipient. Use `GroupJob`
 to resume a publication after reconnecting. The journal retains uncertain
 outcomes for explicit reconciliation. For a shared order across writers,
 use `LeyNet::broadcast` and `Peer::broadcast_client`. The
-[application guide](../../specs/application-api.md) covers durable cursors,
+[application guide](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md) covers durable cursors,
 trustee approval, recovery and authenticated carrier measurements.
 
 Inspect `LeyNet::diagnostics` for the current runtime's bounded timeline.

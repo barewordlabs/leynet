@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Inspect LeyNet network snapshots and channel counters without disclosing peer identities."""
 import argparse
 import json

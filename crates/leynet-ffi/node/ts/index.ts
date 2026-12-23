@@ -1,5 +1,5 @@
 /**
- * `@bareword/leynet` — Zero-dependency Node.js native C Node-API + strict TypeScript/ESM
+ * `@barewordlabs/leynet` — Zero-dependency Node.js native C Node-API + strict TypeScript/ESM
  * bindings for LeyNet's application FFI (`crates/leynet-ffi/include/leynet.h`).
  */
 

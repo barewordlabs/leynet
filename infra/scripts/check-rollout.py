@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Restart a three-voter relay cluster one voter at a time, on loopback."""
 import argparse
 import json

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a deterministic npm-installable release archive for `@leynet/wasm`.
+"""Package a deterministic npm-installable release archive for `@barewordlabs/leynet-wasm`.
 
 Produces `leynet-wasm-<version>.tar.gz` and `.sha256` with an npm-compatible
 `package/` root containing the compiled `leynet_wasm.wasm` binary, compiled

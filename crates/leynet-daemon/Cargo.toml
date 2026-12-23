@@ -1,6 +1,6 @@
 [package]
 name = "leynet-daemon"
-description = "SAC-backed standalone and HA owner/relay daemon (leynetd) standalone /v1/meet switch (leynet-meet) and command-line client (leynet)"
+description = "SAC-backed standalone and HA owner/relay daemon (leynetd), standalone /v1/meet switch (leynet-meet), and command-line client (leynet)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

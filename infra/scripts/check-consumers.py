@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Build the C library and exercise it from C, Swift and PKCS #11 clients."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor

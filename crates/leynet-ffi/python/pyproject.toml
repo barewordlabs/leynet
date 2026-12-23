@@ -28,6 +28,13 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/barewordlabs/leynet"
+Repository = "https://github.com/barewordlabs/leynet"
+Documentation = "https://github.com/barewordlabs/leynet/tree/main/crates/leynet-ffi/python#readme"
+Issues = "https://github.com/barewordlabs/leynet/issues"
+Changelog = "https://github.com/barewordlabs/leynet/blob/main/CHANGELOG.md"
+
 [tool.setuptools]
 packages = ["leynet"]
 
