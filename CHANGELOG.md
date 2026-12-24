@@ -207,6 +207,9 @@ Initial public release of LeyNet v1.
   blocks or delays its public address. `leynet` says when other devices may be
   blocked, retries a slow meeting point and names what to check.
 - Forged handshakes can no longer keep two devices from renewing their session.
+- Devices on slow connections open a direct path and keep it. When an answer took
+  more than about a quarter of a second, their handshakes could replace each
+  other for minutes and leave them on the relay.
 - Messages and files no longer wait a round trip for each chunk, and channels
   adapt to the path instead of a fixed window.
 - Direct paths open within about three seconds after both devices are

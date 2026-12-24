@@ -39,6 +39,12 @@ const TAG: usize = 16;
 pub(super) const HELLO: usize = HEADER + NOISE + TAG;
 /// Time left for an answer once the peer is known to be present.
 const HASTEN: Duration = Duration::from_millis(250);
+/// Time for a direct session to prove itself before another handshake, which
+/// starts the proof again. Outlasts the slowest answer, or one lost ping.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// A peer's renewal this soon after ours answers it and needs none in return.
+/// Two round trips and a half at the slowest pace a handshake allows.
+const RECIPROCAL: Duration = Duration::from_secs(9);
 /// Minimum spacing of authenticated initiations from one peer.
 const SPACING: Duration = Duration::from_millis(200);
 /// A stale initiation cannot replace an unconfirmed attempt younger than this.
@@ -121,6 +127,8 @@ struct Session {
     advertisement: Option<(u64, bool, Instant)>,
     next_echo: u64,
     confirmed: Option<Instant>,
+    // Since when a confirmation is due.
+    unproven: Instant,
 }
 
 impl Opening {
@@ -137,6 +145,7 @@ impl Opening {
             advertisement: None,
             next_echo: 0,
             confirmed: None,
+            unproven: now,
         })
     }
 }
@@ -212,6 +221,8 @@ pub(super) struct Link {
     overtaken: Option<Opening>,
     hasten: Option<Instant>,
     offered: Option<Session>,
+    // The attempt before it. A peer that retried early may use either answer.
+    replaced: Option<Session>,
     inbound: Option<Session>,
     outbound: Option<Session>,
     last_seen: Option<Instant>,
@@ -361,6 +372,10 @@ impl Link {
         }
     }
 
+    fn patience(&self) -> Duration {
+        if self.private_direct { PATIENCE } else { PING }
+    }
+
     pub fn service_grant(&self, now: Instant) -> Option<&Zeroizing<[u8; 16]>> {
         self.gateway(now).then_some(())?;
         self.inbound.as_ref()?.service_grant.as_ref()
@@ -456,7 +471,7 @@ impl Link {
         let refresh = self.return_refresh
             || self.outbound.as_ref().is_none_or(|s| {
                 now.duration_since(s.created) >= LIFE - PING * 3
-                    || (!self.live(now) && now.duration_since(s.created) > self.interval())
+                    || (!self.live(now) && now.duration_since(s.unproven) > self.patience())
             });
         if refresh
             && (self
@@ -562,7 +577,10 @@ impl Link {
                 // follows from our offer instead of retrying in the dark.
                 let frame = send_hello(identity, peer, &mut opening, 1, local)?;
                 match local.negotiate(&offer) {
-                    Ok(selection) => self.offered = Some(opening.established(selection, now)?),
+                    Ok(selection) => {
+                        let session = opening.established(selection, now)?;
+                        self.replaced = self.offered.replace(session);
+                    }
                     Err(_) => self.incompatible = Some(now),
                 }
                 Ok(Event::Reply(frame))
@@ -600,7 +618,7 @@ impl Link {
                 // handshake. Consume that response without starting a loop.
                 self.awaiting_return =
                     if !self.return_refresh && self.outbound.is_some() && self.inbound.is_some() {
-                        now.checked_add(RETRY)
+                        now.checked_add(RECIPROCAL)
                     } else {
                         None
                     };
@@ -616,7 +634,13 @@ impl Link {
                 {
                     active.open(p, now, self.private_direct)?
                 } else {
-                    let body = self.offered.as_mut().ok_or(Error::Authentication)?.open(
+                    let early = self.replaced.as_ref().is_some_and(|s| s.token == p.token);
+                    let slot = if early {
+                        &mut self.replaced
+                    } else {
+                        &mut self.offered
+                    };
+                    let body = slot.as_mut().ok_or(Error::Authentication)?.open(
                         p,
                         now,
                         self.private_direct,
@@ -629,17 +653,23 @@ impl Link {
                     {
                         self.return_refresh = true;
                     }
-                    self.inbound = self.offered.take();
-                    // Confirmation proves this attempt is live. Follow its
-                    // stamp even when the peer's clock moved backwards.
-                    if let Some(session) = &self.inbound {
-                        self.heard = session.stamp;
+                    if early {
+                        self.inbound = self.replaced.take();
+                    } else {
+                        self.inbound = self.offered.take();
+                        self.replaced = None;
+                        // Confirmation proves this attempt is live. Follow its
+                        // stamp even when the peer's clock moved backwards.
+                        if let Some(session) = &self.inbound {
+                            self.heard = session.stamp;
+                        }
                     }
                     self.incompatible = None;
                     if self.private_direct {
                         self.last_ping = None;
                         if let Some(outbound) = &mut self.outbound {
                             outbound.confirmed = None;
+                            outbound.unproven = now;
                         }
                     }
                     body

@@ -1379,8 +1379,13 @@ impl Direct {
 }
 
 /// Time until every pair of an owner and two members uses a direct path, with
-/// independent tick phases and a delayed wire.
-fn upgrade_time(seed: u64) -> crate::Result<Duration> {
+/// independent tick phases and a delayed wire. Every path must then stay open
+/// for `watch` without another handshake.
+fn upgrade_time(
+    seed: u64,
+    delay: std::ops::Range<u64>,
+    watch: Duration,
+) -> crate::Result<Duration> {
     let office = Office::new(Duration::from_secs(600))?;
     let start = office.now;
     let marker = office.a.config().port_plan.switch_marker();
@@ -1402,8 +1407,9 @@ fn upgrade_time(seed: u64) -> crate::Result<Duration> {
     };
     let mut wire: Vec<(u64, usize, super::Datagram)> = Vec::new();
     let mut due = [random(200), random(200), random(200)];
-    let delay = 1 + random(40);
-    for ms in 0..60_000 {
+    let delay = delay.start + random(delay.end - delay.start);
+    let mut opened = None;
+    for ms in 0..120_000 {
         let now = start + Duration::from_millis(ms);
         for (n, node) in nodes.iter_mut().enumerate() {
             if ms >= due[n] {
@@ -1416,6 +1422,10 @@ fn upgrade_time(seed: u64) -> crate::Result<Duration> {
         let arrived: Vec<_> = wire.extract_if(.., |packet| packet.0 <= ms).collect();
         for (_, from, super::Datagram(to, bytes)) in arrived {
             let target = super::packet_destination(&bytes)?;
+            assert!(
+                opened.is_none_or(|at| ms < at + 2 * delay + 1000) || bytes[36] == 2,
+                "seed {seed}: another handshake {delay} ms away, after {ms} ms"
+            );
             let n = ids.iter().position(|id| *id == target).unwrap();
             // Members share no leg while the owner is up.
             if to == marker && from != 0 && n != 0 {
@@ -1431,8 +1441,16 @@ fn upgrade_time(seed: u64) -> crate::Result<Duration> {
                 _ => {}
             }
         }
-        if (0..3).all(|x| (0..3).all(|y| x == y || nodes[x].uses_shortcut(ids[y], now))) {
-            return Ok(Duration::from_millis(ms));
+        let open = (0..3).all(|x| (0..3).all(|y| x == y || nodes[x].uses_shortcut(ids[y], now)));
+        match opened {
+            None if open => opened = Some(ms),
+            None => {}
+            Some(at) => assert!(open, "seed {seed}: lost a path opened after {at} ms"),
+        }
+        if let Some(at) = opened
+            && Duration::from_millis(ms - at) >= watch
+        {
+            return Ok(Duration::from_millis(at));
         }
     }
     Err(crate::Error::Expired)
@@ -1502,10 +1520,62 @@ fn ipv6_opens_a_direct_path_when_ipv4_cannot() -> crate::Result<()> {
 #[test]
 fn direct_paths_open_promptly_whatever_the_timing() -> crate::Result<()> {
     let mut times = (1..=100)
-        .map(upgrade_time)
+        .map(|seed| upgrade_time(seed, 1..41, Duration::ZERO))
         .collect::<crate::Result<Vec<_>>>()?;
     times.sort();
     // Discovery through the owner, then a handshake on each direct path.
     assert!(times[99] < Duration::from_secs(3), "{:?}", times[99]);
+    Ok(())
+}
+
+/// A slow answer must not make two peers restart each other's handshakes.
+#[test]
+fn direct_paths_open_and_stay_open_on_slow_links() -> crate::Result<()> {
+    for (delay, limit) in [(150, 6), (300, 9), (500, 13), (650, 20)] {
+        for seed in 1..=10 {
+            let time = upgrade_time(seed, delay..delay + 50, Duration::from_secs(30))?;
+            assert!(
+                time < Duration::from_secs(limit),
+                "seed {seed}: {time:?} at {delay} ms"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A peer that hears nothing for a moment asks again. The answers can cross
+/// with its second question, and it may use either one.
+#[test]
+fn either_answer_connects_a_peer_that_asked_twice() -> crate::Result<()> {
+    for used in 0..2 {
+        let (mut left, mut right) = pair()?;
+        let (a, b) = (left.id(), right.id());
+        let start = Instant::now();
+        let later = start + Duration::from_millis(400);
+        let from = |port| -> SocketAddr { ([127, 0, 0, 1], port).into() };
+        let hello = |node: &mut Mesh, now| node.tick(now).remove(0).1;
+        let first = hello(&mut left, start);
+        // The other peer's own attempt makes the left one retry early.
+        let theirs = hello(&mut right, start);
+        answer(&mut left, from(2), &theirs, start)?;
+        let second = hello(&mut left, later);
+        assert!(super::Packet::parse(&second)?.is_hello());
+        let answers = [
+            answer(&mut right, from(1), &first, later)?,
+            answer(
+                &mut right,
+                from(1),
+                &second,
+                later + Duration::from_millis(250),
+            )?,
+        ];
+        let now = later + Duration::from_millis(300);
+        left.receive(from(2), &answers[used], now)?;
+        let super::Datagram(_, ping) = left.tick(now).remove(0);
+        assert!(!super::Packet::parse(&ping)?.is_hello());
+        right.receive(from(1), &ping, now)?;
+        assert!(right.peers[&a].link.selection(now).is_some());
+        assert!(left.peers[&b].link.selection(now).is_some());
+    }
     Ok(())
 }

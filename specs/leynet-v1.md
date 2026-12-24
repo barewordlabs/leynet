@@ -224,11 +224,15 @@ Minimum valid `LNM1` record length is `37 + 16 = 53` bytes.
     have been there to receive it. Authenticated initiations from one peer are
     at least `200 ms` apart.
   - A newly negotiated receive session (`offered`) becomes active (`inbound`)
-    only upon decrypting its first valid transport record (`kind = 2`).
+    only upon decrypting its first valid transport record (`kind = 2`). Keep
+    the attempt that it replaced usable until then, since a peer that retried
+    early may use either answer.
   - Sliding replay window: `128` records (`u128` bitmask), updated strictly
     after AEAD verification.
   - Heartbeat interval: `10 s` on ordinary links (`30 s` liveness timeout),
     `2 s` on managed direct UDP links (`6 s` liveness timeout).
+  - A direct session that is not confirmed gets `5 s` before another handshake.
+    The time starts again when the peer replaces its own session.
 
 ### 4.3 Access Model & App Scopes
 
@@ -385,9 +389,9 @@ begin. It cannot grant access or authenticate anyone.
   - Normal Noise transport rekeying on an uninterrupted path leaves
     `path_revision` unchanged. After an authenticated inbound session
     replacement, renew the return direction if it has no renewal in
-    progress. Suppress a reciprocal renewal within the handshake retry
-    interval after completing a locally initiated renewal. Keep the old
-    outbound session until the replacement handshake succeeds.
+    progress. Suppress a reciprocal renewal within `9 s` after completing a
+    locally initiated renewal, or two slow peers renew each other forever.
+    Keep the old outbound session until the replacement handshake succeeds.
 
 ---
 
