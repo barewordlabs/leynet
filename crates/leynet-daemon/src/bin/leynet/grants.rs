@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use leynet_host::{Error, LeyNet, identity::Id};
+use leynet_host::{Error, LeyNet, Peer, PendingApproval, Request, ServiceClient, identity::Id};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::home::Home;
 use crate::node::Node;
@@ -19,12 +20,14 @@ const MAX_GRANTS: usize = 1_024;
 const MAX_SCOPES_PER_GRANT: usize = 64;
 const MAX_NAME_LEN: usize = 256;
 const MAX_FILE_BYTES: u64 = 4 << 20;
-const MAX_POLICY_WIRE_BYTES: usize = 64 * 1024;
+/// Part of a policy that fits in one reply message.
+const POLICY_PART: usize = 60 * 1024;
 const MAX_POLICY_REQUEST_BYTES: usize = 256;
 const MIN_TTL_SECS: u64 = 5;
 const MAX_TTL_SECS: u64 = 30 * 24 * 3_600;
 const ENFORCE_INTERVAL: Duration = Duration::from_millis(500);
 const SYNC_INTERVAL: Duration = Duration::from_millis(1_000);
+const SYNC_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One persisted guest grant restricting a device's allowed services and/or lifetime.
@@ -64,6 +67,26 @@ pub struct GrantPolicyEntry {
 struct GrantPolicyFile {
     format_version: u32,
     grants: Vec<GrantPolicyEntry>,
+}
+
+impl GrantPolicyFile {
+    /// The same bytes for the same policy, on the owner and on every member.
+    fn encode(mut grants: Vec<GrantPolicyEntry>) -> Result<Vec<u8>> {
+        grants.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        Ok(serde_json::to_vec(&Self {
+            format_version: FORMAT_VERSION,
+            grants,
+        })?)
+    }
+}
+
+/// A member's question to the owner.
+#[derive(Default, Serialize, Deserialize)]
+struct PolicyRequest {
+    /// SHA-256 of the policy the member has. The owner sends nothing if it is
+    /// still current.
+    #[serde(default)]
+    have: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +140,96 @@ pub struct GrantStore {
     path: PathBuf,
     synced_path: PathBuf,
     state: Mutex<StoreState>,
+}
+
+/// What an invitation lets its guest do.
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    only: Vec<String>,
+    ttl: Option<Duration>,
+}
+
+impl Limits {
+    /// Check everything that could refuse a grant, so that nothing is left to
+    /// refuse once a guest has the code.
+    pub fn new(only: &[String], ttl: Option<&str>) -> Result<Self> {
+        let only: BTreeSet<_> = only
+            .iter()
+            .map(|scope| validate_scope(scope))
+            .collect::<Result<_>>()?;
+        if only.len() > MAX_SCOPES_PER_GRANT {
+            return Err(Failure::Message(format!(
+                "A guest grant can have at most {MAX_SCOPES_PER_GRANT} scopes."
+            )));
+        }
+        Ok(Self {
+            only: only.into_iter().collect(),
+            ttl: ttl.map(parse_ttl).transpose()?,
+        })
+    }
+
+    pub fn only(&self) -> &[String] {
+        &self.only
+    }
+
+    fn unlimited(&self) -> bool {
+        self.only.is_empty() && self.ttl.is_none()
+    }
+}
+
+/// Approve a guest and return it with its name.
+///
+/// Approval makes the device a member even if the caller stops waiting. Its
+/// limits are therefore saved first. Whatever happens next, a guest never has
+/// more access than its invitation gave.
+pub async fn admit(
+    node: &Node,
+    pending: PendingApproval,
+    name: Option<String>,
+    limits: Limits,
+) -> Result<(Peer, String)> {
+    let id = pending.enrollment().peer;
+    let member = || -> Result<bool> {
+        let wanted = id.text();
+        Ok(node.snapshot()?.peers.iter().any(|p| p.id == wanted))
+    };
+    let known = member()?;
+    let before = node.grants.find(id)?;
+    let limited = !limits.unlimited();
+    if limited {
+        let label = name.clone().unwrap_or_else(|| id.text());
+        node.grants.record(id, &label, limits.only, limits.ttl)?;
+    } else if !known {
+        // Left over from an approval that was interrupted.
+        node.grants.remove(id)?;
+    }
+    let peer = match pending.approve().await {
+        // The device is saved. It confirms the next time it connects.
+        Err(Error::DeliveryUncertain) => node.net.peer(id)?,
+        Err(e) => {
+            if known || !member()? {
+                node.grants.restore(id, before)?;
+            }
+            return Err(e.into());
+        }
+        Ok(peer) => peer,
+    };
+    let name = match name {
+        Some(name) => {
+            node.net
+                .set_member(id, name.as_str(), crate::node::ACCESS)
+                .await?;
+            name
+        }
+        None => {
+            let name = peer.status()?.name;
+            if limited {
+                node.grants.rename(id, &name)?;
+            }
+            name
+        }
+    };
+    Ok((peer, name))
 }
 
 fn now_secs() -> u64 {
@@ -543,7 +656,7 @@ impl GrantStore {
         Ok(state.synced.clone())
     }
 
-    fn policy_snapshot(&self) -> Result<GrantPolicyFile> {
+    fn policy_snapshot(&self) -> Result<Vec<u8>> {
         let grants = self
             .list()?
             .into_iter()
@@ -553,13 +666,11 @@ impl GrantStore {
                 expires_at: g.expires_at,
             })
             .collect();
-        Ok(GrantPolicyFile {
-            format_version: FORMAT_VERSION,
-            grants,
-        })
+        GrantPolicyFile::encode(grants)
     }
 
-    fn persist_locked(&self, state: &mut StoreState, next: Vec<Grant>) -> Result<()> {
+    fn persist_locked(&self, state: &mut StoreState, mut next: Vec<Grant>) -> Result<()> {
+        next.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.peer_id.cmp(&b.peer_id)));
         let file = GrantFile {
             format_version: FORMAT_VERSION,
             grants: next,
@@ -629,9 +740,35 @@ impl GrantStore {
             )));
         }
         next.push(grant.clone());
-        next.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.peer_id.cmp(&b.peer_id)));
         self.persist_locked(&mut state, next)?;
         Ok(grant)
+    }
+
+    fn find(&self, peer: Id) -> Result<Option<Grant>> {
+        let peer_id = peer.text();
+        Ok(self.list()?.into_iter().find(|g| g.peer_id == peer_id))
+    }
+
+    fn restore(&self, peer: Id, grant: Option<Grant>) -> Result<()> {
+        let peer_id = peer.text();
+        let mut state = self.lock()?;
+        self.reload_locked(&mut state)?;
+        let mut next = state.grants.clone();
+        next.retain(|g| g.peer_id != peer_id);
+        next.extend(grant);
+        self.persist_locked(&mut state, next)
+    }
+
+    fn rename(&self, peer: Id, name: &str) -> Result<()> {
+        let peer_id = peer.text();
+        let mut state = self.lock()?;
+        self.reload_locked(&mut state)?;
+        let mut next = state.grants.clone();
+        let Some(grant) = next.iter_mut().find(|g| g.peer_id == peer_id) else {
+            return Ok(());
+        };
+        grant.name = name.to_owned();
+        self.persist_locked(&mut state, next)
     }
 
     pub fn remove(&self, peer: Id) -> Result<()> {
@@ -859,37 +996,123 @@ pub async fn enforce(node: Arc<Node>) -> Result<()> {
     }
 }
 
-/// Pull the latest owner-authoritative grant policy once (member-only, no-op on owner).
-pub async fn sync_once(node: &Node) -> Result<usize> {
-    let snapshot = node.snapshot()?;
-    if snapshot.owner != Some(false) {
-        return Ok(0);
+enum SyncOutcome {
+    Synced(usize),
+    Idle,
+}
+
+fn next_sync_backoff(current: Duration) -> Duration {
+    current
+        .checked_mul(2)
+        .unwrap_or(SYNC_MAX_BACKOFF)
+        .min(SYNC_MAX_BACKOFF)
+}
+
+/// The owner's policy, or None if `node` already has it.
+async fn fetch_policy_with_client(
+    node: &Node,
+    client: &ServiceClient,
+) -> Result<Option<GrantPolicyFile>> {
+    let have = GrantPolicyFile::encode(node.grants.synced_list()?)?;
+    let request = serde_json::to_vec(&PolicyRequest {
+        have: hex::encode(Sha256::digest(have)),
+    })?;
+    let mut responses = client.call(request, SYNC_TIMEOUT).await?;
+    let mut body = Vec::new();
+    while let Some(part) = responses.next().await? {
+        if (body.len() + part.len()) as u64 > MAX_FILE_BYTES {
+            return Err(Error::Packet.into());
+        }
+        body.extend_from_slice(&part);
     }
-    let Some(owner_peer) = node.net.owner()? else {
-        return Ok(0);
-    };
-    let status = owner_peer.status()?;
-    if !status.online {
-        return Ok(0);
-    }
-    let service = grants_service_name(&status.id);
-    let client = tokio::time::timeout(SYNC_TIMEOUT, owner_peer.service_client(&service))
-        .await
-        .map_err(|_| Failure::Network(Error::ServiceUnavailable))??;
-    let mut responses = client.call(b"{}", SYNC_TIMEOUT).await?;
-    let Some(body) = responses.next().await? else {
-        return Err(Error::Packet.into());
-    };
-    while responses.next().await?.is_some() {}
-    if body.len() > MAX_POLICY_WIRE_BYTES {
-        return Err(Error::Packet.into());
+    if body.is_empty() {
+        return Ok(None);
     }
     let policy: GrantPolicyFile = serde_json::from_slice(&body)
         .map_err(|_| Failure::from("Owner grant policy response is malformed."))?;
     validate_policy_file(&policy)?;
-    let count = policy.grants.len();
-    node.grants.replace_synced(policy.grants)?;
-    Ok(count)
+    Ok(Some(policy))
+}
+
+async fn sync_once_with_client(
+    node: &Node,
+    cached: &mut Option<(Id, ServiceClient)>,
+) -> Result<SyncOutcome> {
+    let snapshot = node.snapshot()?;
+    if snapshot.owner != Some(false) {
+        *cached = None;
+        return Ok(SyncOutcome::Idle);
+    }
+    let Some(owner_peer) = node.net.owner()? else {
+        *cached = None;
+        return Ok(SyncOutcome::Idle);
+    };
+    let status = owner_peer.status()?;
+    if !status.online {
+        *cached = None;
+        return Ok(SyncOutcome::Idle);
+    }
+
+    let owner_id = owner_peer.id();
+    let reused = cached
+        .as_ref()
+        .is_some_and(|(cached_id, _)| *cached_id == owner_id);
+    if !reused {
+        *cached = None;
+        let service = grants_service_name(&status.id);
+        let client = tokio::time::timeout(SYNC_TIMEOUT, owner_peer.service_client(&service))
+            .await
+            .map_err(|_| Failure::Network(Error::ServiceUnavailable))??;
+        *cached = Some((owner_id, client));
+    }
+
+    let policy = match cached.as_ref() {
+        Some((_, client)) => match fetch_policy_with_client(node, client).await {
+            Ok(policy) => policy,
+            Err(err) => {
+                *cached = None;
+                if reused {
+                    // The cached channel may have closed after an owner restart;
+                    // try reopening once before propagating the error.
+                    let service = grants_service_name(&status.id);
+                    let client =
+                        tokio::time::timeout(SYNC_TIMEOUT, owner_peer.service_client(&service))
+                            .await
+                            .map_err(|_| Failure::Network(Error::ServiceUnavailable))??;
+                    let policy = fetch_policy_with_client(node, &client).await?;
+                    *cached = Some((owner_id, client));
+                    policy
+                } else {
+                    return Err(err);
+                }
+            }
+        },
+        None => return Err(Error::State.into()),
+    };
+
+    if let Some(policy) = policy {
+        node.grants.replace_synced(policy.grants)?;
+    }
+    Ok(SyncOutcome::Synced(node.grants.synced_list()?.len()))
+}
+
+/// Pull the latest owner-authoritative grant policy once (member-only, no-op on owner).
+pub async fn sync_once(node: &Node) -> Result<usize> {
+    let mut cached = None;
+    match sync_once_with_client(node, &mut cached).await? {
+        SyncOutcome::Synced(count) => Ok(count),
+        SyncOutcome::Idle => Ok(0),
+    }
+}
+
+/// Send a policy of any size in as many messages as it needs.
+async fn send_policy(mut request: Request, policy: &[u8], have: &str) -> Result<()> {
+    if have != hex::encode(Sha256::digest(policy)) {
+        for part in policy.chunks(POLICY_PART) {
+            request.chunk(part).await?;
+        }
+    }
+    Ok(request.finish().await?)
 }
 
 /// Serve owner-authoritative grant policies on the owner, or continuously sync
@@ -922,26 +1145,34 @@ pub async fn distribute(node: Arc<Node>) -> Result<()> {
                 if request.body.len() > MAX_POLICY_REQUEST_BYTES {
                     return;
                 }
-                let Ok(policy) = node.grants.policy_snapshot() else {
-                    return;
+                let asked: PolicyRequest =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                let policy = match node.grants.policy_snapshot() {
+                    Ok(policy) => policy,
+                    Err(e) => {
+                        eprintln!("Could not send guest limits to other devices: {e}");
+                        return;
+                    }
                 };
-                let Ok(bytes) = serde_json::to_vec(&policy) else {
-                    return;
-                };
-                if bytes.len() <= MAX_POLICY_WIRE_BYTES {
-                    let _ = request.respond(bytes).await;
-                }
+                let _ = send_policy(request, &policy, &asked.have).await;
             });
         }
     } else {
-        let mut tick = tokio::time::interval(SYNC_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cached: Option<(Id, ServiceClient)> = None;
+        let mut delay = SYNC_INTERVAL;
         loop {
-            tick.tick().await;
             if node.net.snapshot().is_err() {
                 return Ok(());
             }
-            let _ = sync_once(&node).await;
+            match sync_once_with_client(&node, &mut cached).await {
+                Ok(SyncOutcome::Synced(_) | SyncOutcome::Idle) => {
+                    delay = SYNC_INTERVAL;
+                }
+                Err(_) => {
+                    delay = next_sync_backoff(delay);
+                }
+            }
+            tokio::time::sleep(delay).await;
         }
     }
 }
@@ -1388,5 +1619,119 @@ mod tests {
             table.contains("delta") && table.contains("proxy") && table.contains("expired"),
             "{table}"
         );
+    }
+
+    #[test]
+    fn sync_backoff_doubles_and_caps_at_thirty_seconds() {
+        let mut delay = SYNC_INTERVAL;
+        delay = next_sync_backoff(delay);
+        assert_eq!(delay, Duration::from_secs(2));
+        delay = next_sync_backoff(delay);
+        assert_eq!(delay, Duration::from_secs(4));
+        delay = next_sync_backoff(delay);
+        assert_eq!(delay, Duration::from_secs(8));
+        delay = next_sync_backoff(delay);
+        assert_eq!(delay, Duration::from_secs(16));
+        delay = next_sync_backoff(delay);
+        assert_eq!(delay, Duration::from_secs(30));
+        delay = next_sync_backoff(delay);
+        assert_eq!(delay, Duration::from_secs(30));
+        assert_eq!(next_sync_backoff(Duration::MAX), Duration::from_secs(30));
+    }
+
+    /// An owner on this computer and one device that has entered its code.
+    async fn invited(root: &Path) -> Result<(Node, PendingApproval, LeyNet)> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let home = Home::locate(Some(root.join("owner")))?;
+        home.create(
+            None,
+            Some(format!("127.0.0.1:{port}")),
+            Some(String::new()),
+            None,
+            false,
+            1,
+            false,
+        )?;
+        let owner = Node::open(&home).await?;
+        assert_eq!(owner.owns(&owner.snapshot()?), Some(true));
+        let guest = LeyNet::builder()
+            .identity(leynet_host::identity::Identity::generate()?)
+            .namespace("leynet.cli")
+            .storage(leynet_host::MemoryStorage::default())
+            .build()
+            .await?;
+        let code = owner.net.invite_with_access(crate::node::ACCESS).await?;
+        let joining = guest.clone();
+        tokio::spawn(async move { joining.pair(code).await });
+        let pending = owner.net.review().await?;
+        Ok((owner, pending, guest))
+    }
+
+    fn limits() -> Limits {
+        Limits::new(&["files".into()], Some("1h")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_guest_has_its_limits_from_the_moment_it_is_a_member() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (owner, pending, _guest) = invited(root.path()).await?;
+        let id = pending.enrollment().peer;
+        let mut admitting = Box::pin(admit(&owner, pending, Some("guest".into()), limits()));
+        // Stop waiting as soon as the device is in, like Ctrl-C would.
+        loop {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+                done = &mut admitting => drop(done?),
+            }
+            if owner.snapshot()?.peers.iter().any(|p| p.id == id.text()) {
+                break;
+            }
+        }
+        drop(admitting);
+        assert!(owner.grants.permits(id, "files"));
+        assert!(!owner.grants.permits(id, "proxy"));
+        owner.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_guest_leaves_no_limits_and_old_ones_do_not_linger() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (owner, pending, _guest) = invited(root.path()).await?;
+        let id = pending.enrollment().peer;
+        owner.net.cancel_invite().await?;
+        assert!(admit(&owner, pending, None, limits()).await.is_err());
+        assert!(owner.grants.list()?.is_empty());
+        owner.close().await;
+
+        let root = tempfile::tempdir()?;
+        let (owner, pending, _guest) = invited(root.path()).await?;
+        let id_again = pending.enrollment().peer;
+        assert_ne!(id, id_again);
+        // An interrupted approval saved limits, but the device never joined.
+        owner
+            .grants
+            .record(id_again, "old", vec!["files".into()], None)?;
+        let (_, name) = admit(&owner, pending, Some("laptop".into()), Limits::default()).await?;
+        assert_eq!(name, "laptop");
+        assert!(owner.grants.permits(id_again, "proxy"));
+        owner.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn limits_are_checked_before_there_is_a_guest() {
+        let many: Vec<_> = (0..=MAX_SCOPES_PER_GRANT)
+            .map(|n| format!("svc-{n}"))
+            .collect();
+        assert!(Limits::new(&many, None).is_err());
+        assert!(Limits::new(&many[1..], Some("1h")).is_ok());
+        assert!(Limits::new(&["files".into(), String::new()], None).is_err());
+        assert!(Limits::new(&[], Some("1s")).is_err());
+        let twice = Limits::new(&["files".into(), "files".into()], None).unwrap();
+        assert_eq!(twice.only(), ["files"]);
     }
 }

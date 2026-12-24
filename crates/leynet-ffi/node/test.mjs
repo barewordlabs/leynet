@@ -7,11 +7,13 @@ import {
   randomBytes,
 } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 
 const moduleSpecifier = process.env.LEYNET_NODE_MODULE
   ? pathToFileURL(process.env.LEYNET_NODE_MODULE).href
@@ -185,7 +187,7 @@ test("wrapped key protection enforcement", async () => {
     requireProtection: KeyProtection.WRAPPED,
   });
   try {
-    const health = wrappedNet.health();
+    const health = await wrappedNet.health();
     assert.equal(health.key_protection, "wrapped");
   } finally {
     await wrappedNet.shutdown();
@@ -241,7 +243,7 @@ test("async pairing, channels (64 KiB + queue/flush), streaming RPC, file transf
     assert.equal(guest.snapshot().id, guestId);
 
     await owner.setMember(guestId, "Node Guest", Access.FULL);
-    assert.ok(owner.health().devices >= 1);
+    assert.ok((await owner.health()).devices >= 1);
     assert.ok(ticks >= 0);
 
     // 1) Listener + channel send / queue / flush / receive including 64 KiB binary payload.
@@ -563,12 +565,12 @@ test("full FFI parity: review/confirm, groups, durable topics, reducers, recover
     owner.setPeerLimits(guestId, 255, 0);
     const conn = owner.connectivity(guestId, 0);
     assert.ok("online" in conn && "state" in conn);
-    assert.ok(Array.isArray(owner.resources()) && owner.resources().length >= 1);
-    assert.ok(typeof owner.inventory() === "object");
-    assert.ok(Array.isArray(owner.unresolved()));
+    assert.ok(Array.isArray(await owner.resources()) && (await owner.resources()).length >= 1);
+    assert.ok(typeof (await owner.inventory()) === "object");
+    assert.ok(Array.isArray(await owner.unresolved()));
     assert.ok(Array.isArray(owner.pending()));
     assert.ok(Array.isArray(await owner.resumeSafe(1000)));
-    owner.setArchiveLimit(16);
+    await owner.setArchiveLimit(16);
     assert.ok(owner.discoveryGeneration() >= 0);
 
     const watch = owner.recoveryWatch();
@@ -692,7 +694,7 @@ test("full FFI parity: review/confirm, groups, durable topics, reducers, recover
     // 7) Revoke + revoked() + allowReenrollment()
     await owner.revoke(guestId);
     assert.ok(owner.revoked().includes(guestId));
-    owner.allowReenrollment(guestId);
+    await owner.allowReenrollment(guestId);
     assert.ok(!owner.revoked().includes(guestId));
 
     await owner.shutdown();
@@ -820,13 +822,29 @@ test("custom KeyStore and Extensions JS callbacks (X25519 hardware key store, cu
   const guest = new Network({ secret32: randomBytes(32), namespace });
 
   try {
-    assert.equal(owner.health().key_protection, "hardware");
+    assert.equal((await owner.health()).key_protection, "hardware");
 
     const code = await owner.invite(Access.FULL);
     const [guestId, ownerId] = await Promise.all([owner.accept(), guest.pair(code)]);
     assert.equal(owner.snapshot().id, ownerId);
     assert.ok(commitCount >= 1);
     assert.ok(profileBlob !== null && profileBlob.byteLength > 0);
+
+    // Storage-mutating ops with JS Extensions callbacks must never deadlock the main thread.
+    const commitsBefore = commitCount;
+    await owner.bindDevice("acct-1", guestId, false);
+    assert.equal(owner.accountPeer("acct-1"), guestId);
+    assert.deepEqual(owner.devices("acct-1"), [guestId]);
+    await owner.setArchiveLimit(8);
+    await owner.setInterests([ownerId, guestId]);
+    await owner.stageRecovery("rec-1", [guestId], "alerts", Buffer.from("staged-payload"));
+    assert.ok((await owner.unresolved()).some((u) => u.key === "rec-1"));
+    assert.ok(typeof (await owner.inventory()) === "object");
+    assert.ok(Array.isArray(await owner.resources()));
+    await owner.abandonRecovery("rec-1");
+    await owner.invite(Access.SERVICES);
+    await owner.cancelInvite();
+    assert.ok(commitCount > commitsBefore, `expected extensions.commit calls, got ${commitCount}`);
 
     // Allowed channel succeeds over real Noise KK backed by JS hardware KeyStore!
     const listener = owner.listen("allowed", [guestId]);
@@ -869,6 +887,11 @@ test("custom KeyStore and Extensions JS callbacks (X25519 hardware key store, cu
       `expected allow callback for 'blocked', got ${JSON.stringify(allowCalls)}`,
     );
 
+    // Revoke + allowReenrollment also trigger extensions.commit and must not deadlock.
+    await owner.revoke(guestId);
+    await owner.allowReenrollment(guestId);
+    assert.ok(!owner.revoked().includes(guestId));
+
     await owner.shutdown();
     await guest.shutdown();
   } finally {
@@ -886,4 +909,108 @@ test("custom KeyStore and Extensions JS callbacks (X25519 hardware key store, cu
     0,
     `expected active callback bridges to return to 0, got ${_activeCallbackCount()}`,
   );
+});
+
+test("GC finalization of callback-backed Network without explicit close() never deadlocks or crashes", () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import { randomBytes } from "node:crypto";
+    const { Network, _activeCallbackCount } = await import(${JSON.stringify(moduleSpecifier)});
+    let blob = null;
+    async function openAndDrop() {
+      const net = await Network.open({
+        secret32: randomBytes(32),
+        namespace: "com.example.node.gc",
+        extensions: {
+          load: () => blob,
+          commit: (data) => { blob = new Uint8Array(data); return true; },
+        },
+      });
+      const code = await net.invite();
+      assert.equal(typeof code, "string");
+      assert.ok(code.length > 0);
+      await net.cancelInvite();
+      await net.setArchiveLimit(4);
+      assert.ok(blob !== null);
+      const h = await net.health();
+      assert.ok(h !== null && typeof h === "object");
+      // Deliberately drop without net.close() to exercise finalize_handle_box.
+    }
+    await openAndDrop();
+    assert.ok(typeof globalThis.gc === "function");
+    const deadline = Date.now() + 5000;
+    while (_activeCallbackCount() > 0 && Date.now() < deadline) {
+      globalThis.gc();
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(_activeCallbackCount(), 0);
+    console.log("GC_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], {
+    env: process.env,
+    encoding: "utf8",
+    timeout: 15000,
+  });
+  assert.equal(run.status, 0, `stdout=${run.stdout}\nstderr=${run.stderr}`);
+  assert.equal(run.stdout.trim(), "GC_OK");
+});
+
+test("calls that wait never hold up other calls", async () => {
+  const make = () =>
+    new Network({ secret32: randomBytes(32), namespace: "com.example.node.waiting" });
+  const [owner, guest] = [make(), make()];
+  try {
+    const code = await owner.invite(Access.FULL);
+    const [guestId, ownerId] = await Promise.all([owner.accept(), guest.pair(code)]);
+    const [out, into] = await Promise.all([
+      owner.peer(guestId).channel("chat"),
+      guest.peer(ownerId).channel("chat"),
+    ]);
+    // Far more waits than libuv has threads.
+    await owner.invite(Access.FULL);
+    const accepting = owner.accept();
+    const waits = Array.from({ length: 24 }, (_, i) =>
+      (i % 2 ? owner : guest).events().next(20_000),
+    );
+    const settled = Promise.allSettled(waits);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const started = Date.now();
+    for (let i = 0; i < 20; i++) {
+      await out.send(Buffer.from([i]), { stream: 1 });
+      assert.deepEqual([...(await into.receive(10_000)).data], [i]);
+    }
+    assert.equal(typeof (await owner.health()).summary, "string");
+    await owner.cancelInvite();
+    await assert.rejects(accepting, LeyNetError);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 10_000, `took ${elapsed} ms`);
+
+    out.close();
+    into.close();
+    await Promise.all([owner.shutdown(), guest.shutdown()]);
+    await settled;
+  } finally {
+    owner.close();
+    guest.close();
+  }
+});
+
+test("a worker thread can stop while calls still wait", async () => {
+  const code = `
+    const { parentPort } = require("node:worker_threads");
+    const { randomBytes } = require("node:crypto");
+    import(${JSON.stringify(moduleSpecifier)}).then(({ Network }) => {
+      const net = new Network({ secret32: randomBytes(32), namespace: "com.example.node.worker" });
+      for (let i = 0; i < 8; i++) net.events().next(1500).catch(() => {});
+      setTimeout(() => parentPort.postMessage("waiting"), 100);
+    });`;
+  for (let round = 0; round < 3; round++) {
+    const worker = new Worker(code, { eval: true });
+    await once(worker, "message");
+    await worker.terminate();
+  }
+  // Those waits end now, with nobody left to tell.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal(version(), "leynet/v1");
 });

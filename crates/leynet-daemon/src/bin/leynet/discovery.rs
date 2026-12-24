@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1551,13 +1552,24 @@ struct DashboardOverview {
 }
 
 struct ActiveDashboardInvite {
+    id: u64,
     status: DashboardInviteStatus,
     decision_tx: Option<oneshot::Sender<Option<String>>>,
-    task: tokio::task::AbortHandle,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for ActiveDashboardInvite {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 struct DashboardControl {
     csrf_token: Zeroizing<String>,
+    invite_op: AsyncMutex<()>,
+    invite_seq: AtomicU64,
     invite: AsyncMutex<Option<ActiveDashboardInvite>>,
 }
 
@@ -1567,7 +1579,64 @@ impl DashboardControl {
         getrandom::fill(&mut *raw).map_err(|_| Error::Entropy)?;
         Ok(Self {
             csrf_token: Zeroizing::new(hex::encode(*raw)),
+            invite_op: AsyncMutex::new(()),
+            invite_seq: AtomicU64::new(0),
             invite: AsyncMutex::new(None),
+        })
+    }
+
+    fn next_invite_id(&self) -> u64 {
+        self.invite_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    async fn install_invite(&self, id: u64, status: DashboardInviteStatus) {
+        let mut guard = self.invite.lock().await;
+        if let Some(mut prev) = guard.take()
+            && let Some(task) = prev.task.take()
+        {
+            task.abort();
+        }
+        *guard = Some(ActiveDashboardInvite {
+            id,
+            status,
+            decision_tx: None,
+            task: None,
+        });
+    }
+
+    async fn attach_invite_task(&self, id: u64, task: tokio::task::AbortHandle) {
+        let mut guard = self.invite.lock().await;
+        if let Some(active) = guard.as_mut()
+            && active.id == id
+        {
+            active.task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+
+    async fn update_invite_if_current(
+        &self,
+        id: u64,
+        update: impl FnOnce(&mut ActiveDashboardInvite),
+    ) -> bool {
+        let mut guard = self.invite.lock().await;
+        if let Some(active) = guard.as_mut()
+            && active.id == id
+        {
+            update(active);
+            return true;
+        }
+        false
+    }
+
+    async fn take_and_abort_invite(&self) -> Option<u64> {
+        let mut guard = self.invite.lock().await;
+        guard.take().map(|mut prev| {
+            if let Some(task) = prev.task.take() {
+                task.abort();
+            }
+            prev.id
         })
     }
 
@@ -1709,7 +1778,7 @@ struct CancelTransferApiRequest {
     id: String,
 }
 
-fn validate_device_display_name(raw: &str) -> std::result::Result<String, &'static str> {
+pub fn validate_device_display_name(raw: &str) -> std::result::Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err("Device name must be 1 to 64 characters.");
@@ -1800,7 +1869,8 @@ async fn build_dashboard_overview(
 ) -> Result<DashboardOverview> {
     let snapshot = node.snapshot()?;
     let now_unix = unix_now_secs();
-    let role = match snapshot.owner {
+    let owns = node.owns(&snapshot);
+    let role = match owns {
         Some(true) => "owner",
         Some(false) => "member",
         None => "joining",
@@ -1885,7 +1955,7 @@ async fn build_dashboard_overview(
     }
 
     let mut grants = Vec::new();
-    if snapshot.owner == Some(true) {
+    if owns == Some(true) {
         if let Ok(list) = node.grants.list() {
             for grant in list {
                 let expired = grant.expires_at.is_some_and(|exp| exp <= now_unix);
@@ -2368,7 +2438,7 @@ async fn write_json_ok(socket: &mut TcpStream, payload: &serde_json::Value) {
 
 fn require_owner_node(node: &Node) -> std::result::Result<(), &'static str> {
     match node.snapshot() {
-        Ok(snap) if snap.owner == Some(true) => Ok(()),
+        Ok(snap) if node.owns(&snap) == Some(true) => Ok(()),
         Ok(_) => Err("Only the device that owns this network can perform this action."),
         Err(_) => Err("Could not query local network role."),
     }
@@ -2455,166 +2525,142 @@ async fn handle_control_post(
                 },
                 _ => None,
             };
-            let parsed_ttl = match req.ttl.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(spec) => match crate::grants::parse_ttl(spec.trim()) {
-                    Ok(d) => Some((spec.trim().to_owned(), d)),
-                    Err(e) => {
-                        write_json_error(socket, 400, "Bad Request", &e.to_string()).await;
-                        return;
-                    }
-                },
-                None => None,
-            };
-            let mut validated_only = Vec::new();
-            for raw_scope in &req.only {
-                let s = raw_scope.trim();
-                if s.is_empty() {
-                    continue;
-                }
-                match crate::grants::validate_scope(s) {
-                    Ok(valid) => validated_only.push(valid),
-                    Err(e) => {
-                        write_json_error(socket, 400, "Bad Request", &e.to_string()).await;
-                        return;
-                    }
-                }
-            }
-
-            // Abort any prior active browser invite and cancel on the network first.
-            {
-                let mut guard = control.invite.lock().await;
-                if let Some(prev) = guard.take() {
-                    prev.task.abort();
-                }
-            }
-            let _ = node.net.cancel_invite().await;
-            let _ = node.grants.sweep_expired(&node.net).await;
-
-            let pair_code = match node.net.invite_with_access(crate::node::ACCESS).await {
-                Ok(code) => code,
+            // A blank entry is refused, not skipped. Skipping the last one would
+            // remove the restriction.
+            let ttl = req.ttl.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let only: Vec<_> = req.only.iter().map(|s| s.trim().to_owned()).collect();
+            let limits = match crate::grants::Limits::new(&only, ttl) {
+                Ok(limits) => limits,
                 Err(e) => {
-                    write_json_error(socket, 503, "Service Unavailable", &e.to_string()).await;
+                    write_json_error(socket, 400, "Bad Request", &e.to_string()).await;
                     return;
                 }
             };
-            let code_text = Zeroizing::new(pair_code.expose().to_owned());
-            let link_text = Zeroizing::new(pair_code.deep_link().to_string());
-            let qr_text = pair_code
-                .qr_unicode()
-                .map(|q| q.to_string())
-                .unwrap_or_default();
 
-            let initial_status = DashboardInviteStatus {
-                stage: "waiting_for_joiner",
-                candidate_peer_id: None,
-                name: validated_name.clone(),
-                ttl: parsed_ttl.as_ref().map(|(s, _)| s.clone()),
-                only: validated_only.clone(),
-                message: "Waiting for the other device to enter the code.".into(),
-            };
+            // Serialize invite lifecycle transitions so concurrent requests and
+            // stale background tasks cannot cancel or clobber a newer invitation.
+            let (code_text, link_text, qr_text) = {
+                let _invite_op = control.invite_op.lock().await;
+                control.take_and_abort_invite().await;
+                let _ = node.net.cancel_invite().await;
+                let _ = node.grants.sweep_expired(&node.net).await;
 
-            let node_bg = node.clone();
-            let control_bg = control.clone();
-            let name_bg = validated_name.clone();
-            let ttl_dur = parsed_ttl.as_ref().map(|(_, d)| *d);
-            let only_bg = validated_only.clone();
-            let handle = tokio::spawn(async move {
-                let pending = match node_bg.net.review().await {
-                    Ok(p) => p,
+                let pair_code = match node.net.invite_with_access(crate::node::ACCESS).await {
+                    Ok(code) => code,
                     Err(e) => {
-                        let mut guard = control_bg.invite.lock().await;
-                        if let Some(active) = guard.as_mut() {
-                            active.status.stage = "failed";
-                            active.status.message = sanitize_text(&e.to_string(), 160);
-                        }
+                        write_json_error(socket, 503, "Service Unavailable", &e.to_string()).await;
                         return;
                     }
                 };
-                let peer_id = pending.enrollment().peer;
-                let peer_text = peer_id.text();
-                let (tx, rx) = oneshot::channel::<Option<String>>();
-                {
-                    let mut guard = control_bg.invite.lock().await;
-                    if let Some(active) = guard.as_mut() {
-                        active.status.stage = "awaiting_approval";
-                        active.status.candidate_peer_id = Some(peer_text.clone());
-                        active.status.message =
-                            format!("Device {peer_text} entered the code. Approve within 12s.");
-                        active.decision_tx = Some(tx);
-                    } else {
-                        let _ = node_bg.net.cancel_invite().await;
+                let code_text = Zeroizing::new(pair_code.expose().to_owned());
+                let link_text = Zeroizing::new(pair_code.deep_link().to_string());
+                let qr_text = pair_code
+                    .qr_unicode()
+                    .map(|q| q.to_string())
+                    .unwrap_or_default();
+
+                let initial_status = DashboardInviteStatus {
+                    stage: "waiting_for_joiner",
+                    candidate_peer_id: None,
+                    name: validated_name.clone(),
+                    ttl: ttl.map(str::to_owned),
+                    only: limits.only().to_vec(),
+                    message: "Waiting for the other device to enter the code.".into(),
+                };
+
+                // Install the active invite state BEFORE spawning the reviewer task
+                // so a fast review() completion always observes this invite's slot.
+                let invite_id = control.next_invite_id();
+                control.install_invite(invite_id, initial_status).await;
+
+                let node_bg = node.clone();
+                let control_bg = control.clone();
+                let name_bg = validated_name.clone();
+                let limits_bg = limits.clone();
+                let handle = tokio::spawn(async move {
+                    let pending = match node_bg.net.review().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let msg = sanitize_text(&e.to_string(), 160);
+                            control_bg
+                                .update_invite_if_current(invite_id, |active| {
+                                    active.status.stage = "failed";
+                                    active.status.message = msg;
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let peer_id = pending.enrollment().peer;
+                    let peer_text = peer_id.text();
+                    let (tx, rx) = oneshot::channel::<Option<String>>();
+                    let installed = control_bg
+                        .update_invite_if_current(invite_id, |active| {
+                            active.status.stage = "awaiting_approval";
+                            active.status.candidate_peer_id = Some(peer_text.clone());
+                            active.status.message =
+                                format!("Device {peer_text} entered the code. Approve within 12s.");
+                            active.decision_tx = Some(tx);
+                        })
+                        .await;
+                    if !installed {
+                        // This invite was already cancelled or superseded by a newer one.
+                        drop(pending);
                         return;
                     }
-                }
-                match tokio::time::timeout(Duration::from_secs(12), rx).await {
-                    Ok(Ok(override_name)) => {
-                        let approved_peer = match pending.approve().await {
-                            Ok(peer) => Ok(peer),
-                            Err(Error::DeliveryUncertain) => node_bg.net.peer(peer_id),
-                            Err(e) => Err(e),
-                        };
-                        match approved_peer {
-                            Ok(peer) => {
-                                let chosen = override_name.or(name_bg);
-                                let final_name = match chosen {
-                                    Some(name) => {
-                                        let _ = node_bg
-                                            .net
-                                            .set_member(peer_id, name.as_str(), crate::node::ACCESS)
-                                            .await;
-                                        name
-                                    }
-                                    None => peer
-                                        .status()
-                                        .map(|s| s.name)
-                                        .unwrap_or_else(|_| peer_text.clone()),
-                                };
-                                if ttl_dur.is_some() || !only_bg.is_empty() {
-                                    let _ = node_bg.grants.record(
-                                        peer_id,
-                                        &final_name,
-                                        only_bg,
-                                        ttl_dur,
-                                    );
+                    match tokio::time::timeout(Duration::from_secs(12), rx).await {
+                        Ok(Ok(override_name)) => {
+                            // Too late to abort this task. A cancellation or a new
+                            // invitation withdraws the approval itself instead.
+                            control_bg
+                                .update_invite_if_current(invite_id, |active| active.task = None)
+                                .await;
+                            let name = override_name.or(name_bg);
+                            match crate::grants::admit(&node_bg, pending, name, limits_bg).await {
+                                Ok((_, final_name)) => {
+                                    control_bg
+                                        .update_invite_if_current(invite_id, |active| {
+                                            active.status.stage = "approved";
+                                            active.status.message = format!("Added {final_name}.");
+                                            active.decision_tx = None;
+                                        })
+                                        .await;
                                 }
-                                let mut guard = control_bg.invite.lock().await;
-                                if let Some(active) = guard.as_mut() {
-                                    active.status.stage = "approved";
-                                    active.status.message = format!("Added {final_name}.");
-                                    active.decision_tx = None;
+                                Err(e) => {
+                                    let msg = sanitize_text(&e.to_string(), 160);
+                                    control_bg
+                                        .update_invite_if_current(invite_id, |active| {
+                                            active.status.stage = "failed";
+                                            active.status.message = msg;
+                                            active.decision_tx = None;
+                                        })
+                                        .await;
                                 }
                             }
-                            Err(e) => {
-                                let mut guard = control_bg.invite.lock().await;
-                                if let Some(active) = guard.as_mut() {
+                        }
+                        _ => {
+                            drop(pending);
+                            let _op = control_bg.invite_op.lock().await;
+                            let still_current = control_bg
+                                .update_invite_if_current(invite_id, |active| {
                                     active.status.stage = "failed";
-                                    active.status.message = sanitize_text(&e.to_string(), 160);
+                                    active.status.message =
+                                        "Approval timed out or was declined.".into();
                                     active.decision_tx = None;
-                                }
+                                })
+                                .await;
+                            if still_current {
+                                let _ = node_bg.net.cancel_invite().await;
                             }
                         }
                     }
-                    _ => {
-                        drop(pending);
-                        let _ = node_bg.net.cancel_invite().await;
-                        let mut guard = control_bg.invite.lock().await;
-                        if let Some(active) = guard.as_mut() {
-                            active.status.stage = "failed";
-                            active.status.message = "Approval timed out or was declined.".into();
-                            active.decision_tx = None;
-                        }
-                    }
-                }
-            });
-
-            {
-                let mut guard = control.invite.lock().await;
-                *guard = Some(ActiveDashboardInvite {
-                    status: initial_status,
-                    decision_tx: None,
-                    task: handle.abort_handle(),
                 });
-            }
+
+                control
+                    .attach_invite_task(invite_id, handle.abort_handle())
+                    .await;
+                (code_text, link_text, qr_text)
+            };
 
             write_json_ok(
                 socket,
@@ -2623,8 +2669,8 @@ async fn handle_control_post(
                     "link": link_text.as_str(),
                     "qr_unicode": qr_text,
                     "name": validated_name,
-                    "ttl": parsed_ttl.map(|(s, _)| s),
-                    "only": validated_only,
+                    "ttl": ttl,
+                    "only": limits.only(),
                 }),
             )
             .await;
@@ -2687,12 +2733,10 @@ async fn handle_control_post(
                 return;
             }
             {
-                let mut guard = control.invite.lock().await;
-                if let Some(prev) = guard.take() {
-                    prev.task.abort();
-                }
+                let _invite_op = control.invite_op.lock().await;
+                control.take_and_abort_invite().await;
+                let _ = node.net.cancel_invite().await;
             }
-            let _ = node.net.cancel_invite().await;
             write_json_ok(socket, &serde_json::json!({ "ok": true })).await;
         }
         "/_leynet/api/revoke" => {
@@ -3755,5 +3799,66 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_invite_slot_installed_before_spawn_and_ignores_stale_tasks() {
+        let control = Arc::new(DashboardControl::new().unwrap());
+        let make_status = |msg: &str| DashboardInviteStatus {
+            stage: "waiting_for_joiner",
+            candidate_peer_id: None,
+            name: None,
+            ttl: None,
+            only: Vec::new(),
+            message: msg.into(),
+        };
+
+        // Install invite 1 BEFORE spawning its background task: even an immediate
+        // update before attach_invite_task() sees the slot and succeeds.
+        let id1 = control.next_invite_id();
+        control.install_invite(id1, make_status("first")).await;
+        let control_bg = control.clone();
+        let h1 = tokio::spawn(async move {
+            let updated = control_bg
+                .update_invite_if_current(id1, |active| {
+                    active.status.stage = "awaiting_approval";
+                    active.status.message = "first-ready".into();
+                })
+                .await;
+            assert!(updated, "immediate update must observe installed slot");
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        control.attach_invite_task(id1, h1.abort_handle()).await;
+        assert_eq!(
+            control.invite_status().await.unwrap().stage,
+            "awaiting_approval"
+        );
+
+        // Supersede with invite 2: task 1 is aborted and stale writes for id1 are ignored.
+        let id2 = control.next_invite_id();
+        control.install_invite(id2, make_status("second")).await;
+        assert!(h1.await.unwrap_err().is_cancelled());
+
+        let stale_ok = control
+            .update_invite_if_current(id1, |active| {
+                active.status.stage = "failed";
+                active.status.message = "stale overwrite".into();
+            })
+            .await;
+        assert!(!stale_ok, "stale task must not mutate newer invite");
+        let status = control.invite_status().await.unwrap();
+        assert_eq!(status.stage, "waiting_for_joiner");
+        assert_eq!(status.message, "second");
+
+        // Attaching a task for an already-superseded id immediately aborts it.
+        let stale_handle = tokio::spawn(std::future::pending::<()>());
+        control
+            .attach_invite_task(id1, stale_handle.abort_handle())
+            .await;
+        assert!(stale_handle.await.unwrap_err().is_cancelled());
+
+        assert_eq!(control.take_and_abort_invite().await, Some(id2));
+        assert!(control.invite_status().await.is_none());
     }
 }

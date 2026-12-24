@@ -144,7 +144,11 @@ def main():
         test_env["LEYNET_MEET_BIN"] = str(meet_bin)
     if rust_interop_bin.is_file():
         test_env["LEYNET_RUST_INTEROP_BIN"] = str(rust_interop_bin)
-    run([node, "--test", WASM_CRATE / "ts/test.mjs"], cwd=WASM_CRATE, env=test_env)
+    run(
+        [node, "--test", WASM_CRATE / "ts/test.mjs", WASM_CRATE / "ts/adversarial.test.mjs"],
+        cwd=WASM_CRATE,
+        env=test_env,
+    )
 
     print("OK: leynet-wasm build, import audit, TypeScript check, and live E2E tests passed.")
 

@@ -33,6 +33,8 @@ pub struct Node {
     services: tokio::sync::Mutex<HashMap<Id, Slot>>,
     pub net: LeyNet,
     station: Option<Server>,
+    /// This device created its network, even if no other device joined yet.
+    creator: bool,
 }
 
 impl Node {
@@ -91,6 +93,7 @@ impl Node {
             })
             .profile(DeploymentProfile::Server)
             .offline_window(Duration::from_secs(settings.offline_hours * 3600));
+        let creator = settings.meeting.is_some();
         if let Some(meeting) = settings.meeting {
             builder = builder.meeting(meeting);
         }
@@ -104,6 +107,7 @@ impl Node {
             grants,
             arrivals: Default::default(),
             station,
+            creator,
         })
     }
     /// Why other devices may be unable to use the meeting point that this
@@ -132,6 +136,11 @@ impl Node {
         if let Some(station) = self.station {
             let _ = station.shutdown().await;
         }
+    }
+
+    /// Whether this device owns its network. None while it has not joined one.
+    pub fn owns(&self, snapshot: &Snapshot) -> Option<bool> {
+        snapshot.owner.or(self.creator.then_some(true))
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {

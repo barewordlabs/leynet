@@ -94,6 +94,10 @@ jobs:
       - name: Verify C clients and a hardware key
         run: python3 infra/scripts/check-consumers.py --pkcs11
 
+      - name: Verify C clients under ASan + UBSan
+        if: "!cancelled()"
+        run: python3 infra/scripts/check-consumers.py --sanitize --round-trips 128
+
       - name: Verify Kotlin JVM against the current C library
         if: "!cancelled()"
         run: python3 infra/scripts/check-kotlin.py
@@ -164,6 +168,12 @@ jobs:
         run: |
           cargo test --workspace --all-features --locked --lib --bins --tests
           cargo test --workspace --all-features --locked --doc
+
+      - name: Run release-mode adversarial and OS-seam tests
+        run: |
+          cargo test --release --locked -p leynet-core --all-features --test adversarial_simulation
+          cargo test --release --locked -p leynet-ffi --test adversarial_ffi
+          cargo test --release --locked -p leynet-daemon --bin leynet
 
       - name: Check Cloudflare switch unit tests
         working-directory: infra/cloudflare

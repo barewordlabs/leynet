@@ -861,3 +861,79 @@ fn dashboard_control_plane_enforces_csrf_and_drives_invite_rename_revoke() -> Re
 
     Ok(())
 }
+
+/// The owner of an empty network can add its first device from the dashboard,
+/// and an approval that is cancelled halfway never loosens the limits.
+#[test]
+fn dashboard_adds_the_first_device_and_keeps_its_limits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (owner, guest) = (
+        Device(root.path().join("owner")),
+        Device(root.path().join("guest")),
+    );
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    let web = port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], web));
+    let _owner = owner.up(&["--http", &addr.to_string()])?;
+    let get = |path: &str| {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost:{web}\r\nConnection: close\r\n\r\n");
+        send_http_request(addr, request.as_bytes())
+    };
+    let overview = || -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&get("/_leynet/api/overview")?.body)?)
+    };
+    let csrf = extract_csrf_token(&String::from_utf8_lossy(&get("/")?.body))?;
+    let post = |path: &str, body: serde_json::Value| {
+        let body = body.to_string();
+        let request = format!(
+            "POST /_leynet/api/{path} HTTP/1.1\r\nHost: localhost:{web}\r\n\
+             Origin: http://localhost:{web}\r\nSec-Fetch-Site: same-origin\r\n\
+             X-LeyNet-Token: {csrf}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        send_http_request(addr, request.as_bytes())
+    };
+    assert_eq!(overview()?["role"], "owner");
+
+    let scopes: Vec<_> = (0..65).map(|n| format!("svc-{n}")).collect();
+    for only in [serde_json::json!(scopes), serde_json::json!(["files", " "])] {
+        assert_eq!(
+            post("invite", serde_json::json!({ "only": only }))?.status,
+            400
+        );
+    }
+    let invited = post(
+        "invite",
+        serde_json::json!({ "name": "guest", "ttl": "1h", "only": ["files"] }),
+    )?;
+    assert_eq!(invited.status, 200);
+    let invited: serde_json::Value = serde_json::from_slice(&invited.body)?;
+    let code = invited["code"].as_str().ok_or(Error::other("code"))?;
+    let mut join = guest.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join.stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(format!("{code}\n").as_bytes())?;
+    wait("the guest", || {
+        Ok(overview()?["invite"]["stage"] == "awaiting_approval")
+    })?;
+    assert_eq!(post("invite/approve", serde_json::json!({}))?.status, 200);
+    assert_eq!(post("invite/cancel", serde_json::json!({}))?.status, 200);
+    let _ = join.wait()?;
+
+    // The cancellation came in time or it did not. A member has its limits.
+    let now = overview()?;
+    let ids = |list: &str, key: &str| -> Vec<String> {
+        now[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v[key].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(ids("peers", "id"), ids("grants", "peer_id"));
+    Ok(())
+}

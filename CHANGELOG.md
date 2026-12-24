@@ -210,6 +210,20 @@ Initial public release of LeyNet v1.
 - Devices on slow connections open a direct path and keep it. When an answer took
   more than about a quarter of a second, their handshakes could replace each
   other for minutes and leave them on the relay.
+- Slow DNS or a slow router no longer holds up packets from other devices, which
+  could end a direct path.
+- `leynet invite` and the dashboard check `--only` and `--ttl` before they show a
+  code, and save them before the guest joins. A guest could end up without limits
+  if saving them failed or the invitation was interrupted.
+- Limits reach the other devices whatever their size. They were silently dropped
+  above 64 KiB.
+- The dashboard can invite the first device of a new network.
+- In the browser client, `nextMessage()` returns every message in order instead of
+  dropping those that arrive between two calls. RPC waits for room instead of
+  failing on large messages, calls that could not be sent no longer count against
+  the limit, and removing a contact or closing the client ends waiting calls.
+- Calls that wait in the Node.js client no longer hold up other calls. More than
+  three of them stopped everything else, including `send()`.
 - Messages and files no longer wait a round trip for each chunk, and channels
   adapt to the path instead of a fixed window.
 - Direct paths open within about three seconds after both devices are

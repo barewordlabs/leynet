@@ -232,11 +232,11 @@ interface NativeAddon {
   keyStoreCheck(keyStore: KeyStoreOptions, salts?: readonly Uint8Array[] | null): Promise<void>;
   networkOwner(net: NativeHandle): string | null;
   networkSnapshot(net: NativeHandle): string;
-  networkHealth(net: NativeHandle): string;
+  networkHealth(net: NativeHandle): Promise<string>;
   networkDiagnostics(net: NativeHandle): string;
   networkPressure(net: NativeHandle): string;
   networkContactCard(net: NativeHandle): string;
-  networkCancelInvite(net: NativeHandle): void;
+  networkCancelInvite(net: NativeHandle): Promise<void>;
   networkFree(net: NativeHandle): void;
 
   channelPeer(ch: NativeHandle): string;
@@ -257,11 +257,16 @@ interface NativeAddon {
   contactValidate(card: string): boolean;
   networkRevoked(net: NativeHandle): string;
   networkPending(net: NativeHandle): string;
-  networkUnresolved(net: NativeHandle): string;
-  networkInventory(net: NativeHandle): string;
-  networkResources(net: NativeHandle): string;
-  networkAllowReenrollment(net: NativeHandle, peerId: string): void;
-  networkBindDevice(net: NativeHandle, account: string, peerId: string, delegate?: boolean): void;
+  networkUnresolved(net: NativeHandle): Promise<string>;
+  networkInventory(net: NativeHandle): Promise<string>;
+  networkResources(net: NativeHandle): Promise<string>;
+  networkAllowReenrollment(net: NativeHandle, peerId: string): Promise<void>;
+  networkBindDevice(
+    net: NativeHandle,
+    account: string,
+    peerId: string,
+    delegate?: boolean,
+  ): Promise<void>;
   networkAccountPeer(net: NativeHandle, account: string): string;
   networkDevices(net: NativeHandle, account: string): string;
   networkConnectivity(net: NativeHandle, peerId: string, kind?: number): string;
@@ -293,15 +298,15 @@ interface NativeAddon {
     interactive: number,
     channelKinds: number,
   ): void;
-  networkInterests(net: NativeHandle, pairs: string): void;
-  networkArchiveLimit(net: NativeHandle, limit: number): void;
+  networkInterests(net: NativeHandle, pairs: string): Promise<void>;
+  networkArchiveLimit(net: NativeHandle, limit: number): Promise<void>;
   networkDiscoveryGeneration(net: NativeHandle): number;
   networkValidateDiscovery(
     net: NativeHandle,
     generation: number | bigint,
     devicesJson: string,
   ): void;
-  networkAnnounce(net: NativeHandle, name: string, destination: string): void;
+  networkAnnounce(net: NativeHandle, name: string, destination: string): Promise<void>;
   networkInject(net: NativeHandle, layer: number, data: Uint8Array): void;
   networkRead(net: NativeHandle): { layer: number; data: Uint8Array } | null;
   groupOpen(net: NativeHandle, peerIds: string, name: string): Promise<NativeHandle>;
@@ -321,11 +326,16 @@ interface NativeAddon {
     peerIds: string,
     name: string,
     data: Uint8Array,
-  ): void;
-  recoveryReconcile(net: NativeHandle, key: string, peerId: string, received: boolean): void;
-  recoveryAbandon(net: NativeHandle, key: string): void;
-  recoveryRetire(net: NativeHandle, key: string): void;
-  recoveryArchive(net: NativeHandle, key: string): void;
+  ): Promise<void>;
+  recoveryReconcile(
+    net: NativeHandle,
+    key: string,
+    peerId: string,
+    received: boolean,
+  ): Promise<void>;
+  recoveryAbandon(net: NativeHandle, key: string): Promise<void>;
+  recoveryRetire(net: NativeHandle, key: string): Promise<void>;
+  recoveryArchive(net: NativeHandle, key: string): Promise<void>;
   transferCreate(): NativeHandle;
   transferCommand(ctrl: NativeHandle, operation: number): void;
   transferProgress(ctrl: NativeHandle): string;
@@ -1490,8 +1500,8 @@ export class Network {
   }
 
   /** Cancel a pending invitation or in-flight {@link accept}. */
-  cancelInvite(): void {
-    syncCall(() => this._addon.networkCancelInvite(this._handle));
+  async cancelInvite(): Promise<void> {
+    await asyncCall(() => this._addon.networkCancelInvite(this._handle));
   }
 
   /** Wait until the invited device completes pairing and return its peer ID. */
@@ -1529,8 +1539,8 @@ export class Network {
   }
 
   /** Return the structured network health report. */
-  health(): HealthReport {
-    const raw = syncCall(() => this._addon.networkHealth(this._handle));
+  async health(): Promise<HealthReport> {
+    const raw = await asyncCall(() => this._addon.networkHealth(this._handle));
     return JSON.parse(raw) as HealthReport;
   }
 
@@ -1567,8 +1577,8 @@ export class Network {
   }
 
   /** Allow a previously revoked peer ID to enroll again. */
-  allowReenrollment(peerId: string): void {
-    syncCall(() => this._addon.networkAllowReenrollment(this._handle, peerId));
+  async allowReenrollment(peerId: string): Promise<void> {
+    await asyncCall(() => this._addon.networkAllowReenrollment(this._handle, peerId));
   }
 
   /** Return the list of currently revoked peer IDs. */
@@ -1595,8 +1605,8 @@ export class Network {
   }
 
   /** Associate `peerId` with an application `account` (optionally as a voting trustee). */
-  bindDevice(account: string, peerId: string, delegate = false): void {
-    syncCall(() => this._addon.networkBindDevice(this._handle, account, peerId, delegate));
+  async bindDevice(account: string, peerId: string, delegate = false): Promise<void> {
+    await asyncCall(() => this._addon.networkBindDevice(this._handle, account, peerId, delegate));
   }
 
   /** Return the primary peer ID bound to `account`. */
@@ -1673,8 +1683,8 @@ export class Network {
   }
 
   /** Return unresolved durable work items. */
-  unresolved(): Array<Record<string, unknown>> {
-    const raw = syncCall(() => this._addon.networkUnresolved(this._handle));
+  async unresolved(): Promise<Array<Record<string, unknown>>> {
+    const raw = await asyncCall(() => this._addon.networkUnresolved(this._handle));
     return JSON.parse(raw) as Array<Record<string, unknown>>;
   }
 
@@ -1685,14 +1695,14 @@ export class Network {
   }
 
   /** Return live and archived recovery inventory, writer fences, and leases. */
-  inventory(): Record<string, unknown> {
-    const raw = syncCall(() => this._addon.networkInventory(this._handle));
+  async inventory(): Promise<Record<string, unknown>> {
+    const raw = await asyncCall(() => this._addon.networkInventory(this._handle));
     return JSON.parse(raw) as Record<string, unknown>;
   }
 
   /** Return live resource budget and current allocation entries. */
-  resources(): Array<Record<string, unknown>> {
-    const raw = syncCall(() => this._addon.networkResources(this._handle));
+  async resources(): Promise<Array<Record<string, unknown>>> {
+    const raw = await asyncCall(() => this._addon.networkResources(this._handle));
     return JSON.parse(raw) as Array<Record<string, unknown>>;
   }
 
@@ -1703,9 +1713,14 @@ export class Network {
   }
 
   /** Stage a durable group payload under `key` before delivery. */
-  stageRecovery(key: string, peerIds: readonly string[], name: string, data: Uint8Array): void {
+  async stageRecovery(
+    key: string,
+    peerIds: readonly string[],
+    name: string,
+    data: Uint8Array,
+  ): Promise<void> {
     const joined = encodePeerIds(peerIds, "peerIds");
-    syncCall(() => this._addon.recoveryStage(this._handle, key, joined, name, data));
+    await asyncCall(() => this._addon.recoveryStage(this._handle, key, joined, name, data));
   }
 
   /** Deliver or inspect a staged recovery payload (omit `group` to inspect only). */
@@ -1717,28 +1732,28 @@ export class Network {
   }
 
   /** Record an explicit out-of-band delivery confirmation for recovery `key`. */
-  reconcileRecovery(key: string, peerId: string, received: boolean): void {
-    syncCall(() => this._addon.recoveryReconcile(this._handle, key, peerId, received));
+  async reconcileRecovery(key: string, peerId: string, received: boolean): Promise<void> {
+    await asyncCall(() => this._addon.recoveryReconcile(this._handle, key, peerId, received));
   }
 
   /** Destructively discard local recovery work for `key`. */
-  abandonRecovery(key: string): void {
-    syncCall(() => this._addon.recoveryAbandon(this._handle, key));
+  async abandonRecovery(key: string): Promise<void> {
+    await asyncCall(() => this._addon.recoveryAbandon(this._handle, key));
   }
 
   /** Retire a completed recovery entry for `key`. */
-  retireRecovery(key: string): void {
-    syncCall(() => this._addon.recoveryRetire(this._handle, key));
+  async retireRecovery(key: string): Promise<void> {
+    await asyncCall(() => this._addon.recoveryRetire(this._handle, key));
   }
 
   /** Move a completed recovery entry for `key` into the archive. */
-  archiveRecovery(key: string): void {
-    syncCall(() => this._addon.recoveryArchive(this._handle, key));
+  async archiveRecovery(key: string): Promise<void> {
+    await asyncCall(() => this._addon.recoveryArchive(this._handle, key));
   }
 
   /** Set the recovery auto-archive retention limit (`0..=128`; `0` disables auto-archive). */
-  setArchiveLimit(limit: number): void {
-    syncCall(() => this._addon.networkArchiveLimit(this._handle, limit));
+  async setArchiveLimit(limit: number): Promise<void> {
+    await asyncCall(() => this._addon.networkArchiveLimit(this._handle, limit));
   }
 
   /** Inspect effective path connectivity for `peerId` and channel `kind` (`0..=7`). */
@@ -1797,9 +1812,9 @@ export class Network {
   }
 
   /** Declare peer-pair traffic interests (comma-separated string or array). */
-  setInterests(pairs: string | readonly string[]): void {
+  async setInterests(pairs: string | readonly string[]): Promise<void> {
     const joined = typeof pairs === "string" ? pairs : pairs.join(",");
-    syncCall(() => this._addon.networkInterests(this._handle, joined));
+    await asyncCall(() => this._addon.networkInterests(this._handle, joined));
   }
 
   /** Capture the current external discovery generation before scanning. */
@@ -1817,8 +1832,8 @@ export class Network {
   }
 
   /** Broadcast a local discovery hint for `name` to `destination` (`ip:port`). */
-  announce(name: string, destination: string): void {
-    syncCall(() => this._addon.networkAnnounce(this._handle, name, destination));
+  async announce(name: string, destination: string): Promise<void> {
+    await asyncCall(() => this._addon.networkAnnounce(this._handle, name, destination));
   }
 
   /** Listen on `bindAddress` for local discovery hints up to `timeoutMs`. */

@@ -396,6 +396,197 @@ fn full_noise_kk_mesh_bilateral_lnr1_and_lnc1_large_messages_with_loss_and_reset
     assert!(alice.status(now).peers.is_empty());
 }
 
+fn exchange_between(a: &mut WasmMesh, b: &mut WasmMesh, now_ms: u64) -> Vec<MeshEvent> {
+    let mut events = Vec::new();
+    for _ in 0..128 {
+        let out_a = a.drain_outbound();
+        let out_b = b.drain_outbound();
+        if out_a.is_empty() && out_b.is_empty() {
+            break;
+        }
+        for d in out_a {
+            if d.peer_id == b.id() {
+                let step = b.ingest_datagram(Some(a.id()), &d.bytes, now_ms).unwrap();
+                events.extend(step.events);
+            }
+        }
+        for d in out_b {
+            if d.peer_id == a.id() {
+                let step = a.ingest_datagram(Some(b.id()), &d.bytes, now_ms).unwrap();
+                events.extend(step.events);
+            }
+        }
+    }
+    events
+}
+
+#[test]
+fn add_and_remove_contact_preserve_other_live_sessions_and_monotonic_path_revision() {
+    let app_domain = app_domain_from_namespace("example.org/roster-inplace/v1");
+    let alice_id = generate_identity().unwrap();
+    let bob_id = generate_identity().unwrap();
+    let carol_id = generate_identity().unwrap();
+
+    let mut alice = WasmMesh::new(
+        *crate::identity::decode_secret_hex(&alice_id.secret_hex).unwrap(),
+        app_domain,
+        vec![WasmContactInput {
+            name: "Bob".into(),
+            card: bob_id.card.clone(),
+            access: Access::Full,
+        }],
+        AddressPlan::default(),
+        ChannelProfileConfig::default(),
+    )
+    .unwrap();
+    let mut bob = WasmMesh::new(
+        *crate::identity::decode_secret_hex(&bob_id.secret_hex).unwrap(),
+        app_domain,
+        vec![WasmContactInput {
+            name: "Alice".into(),
+            card: alice_id.card.clone(),
+            access: Access::Full,
+        }],
+        AddressPlan::default(),
+        ChannelProfileConfig::default(),
+    )
+    .unwrap();
+
+    let now = 5_000_000u64;
+    let scope = AppScope::try_new(7).unwrap();
+    alice.grant_app_scope(bob.id(), scope).unwrap();
+    bob.grant_app_scope(alice.id(), scope).unwrap();
+
+    alice.tick(now).unwrap();
+    bob.tick(now).unwrap();
+    exchange_all_datagrams(&mut alice, &mut bob, now);
+    assert!(alice.is_peer_live(bob.id(), now));
+    assert!(bob.is_peer_live(alice.id(), now));
+
+    // Advance Bob's path_revision several times so regression would be obvious.
+    for step in 1..=4u64 {
+        let _ = alice.reset_peer_path(bob.id(), now + step * 100);
+        let _ = bob.reset_peer_path(alice.id(), now + step * 100);
+    }
+    let settled = now + 1_000;
+    alice.tick(settled).unwrap();
+    bob.tick(settled).unwrap();
+    exchange_all_datagrams(&mut alice, &mut bob, settled);
+    assert!(alice.is_peer_live(bob.id(), settled));
+
+    let bob_rev_before = alice.effective_path_revision(bob.id()).unwrap();
+    assert!(
+        bob_rev_before >= 4,
+        "expected rev >= 4, got {bob_rev_before}"
+    );
+
+    // Open an LNC1 channel with Bob before mutating unrelated peer Carol.
+    alice
+        .open_channel(
+            bob.id(),
+            scope,
+            55,
+            ChannelProfileConfig::default(),
+            settled,
+        )
+        .unwrap();
+    exchange_all_datagrams(&mut alice, &mut bob, settled);
+
+    // Adding and removing Carol MUST NOT disrupt Bob's Noise session, channel, or revision.
+    let carol_peer_id = alice
+        .add_contact(WasmContactInput {
+            name: "Carol".into(),
+            card: carol_id.card.clone(),
+            access: Access::Services,
+        })
+        .unwrap();
+    assert_eq!(
+        carol_peer_id,
+        leynet_core::identity::Id::parse(&carol_id.id).unwrap()
+    );
+    assert!(alice.is_peer_live(bob.id(), settled));
+    assert_eq!(
+        alice.effective_path_revision(bob.id()),
+        Some(bob_rev_before)
+    );
+    let tick_after_add = alice.tick(settled + 10).unwrap();
+    assert!(
+        tick_after_add.events.is_empty(),
+        "unrelated peer reset: {:?}",
+        tick_after_add.events
+    );
+
+    // Messages over Alice<->Bob's existing LNC1 channel still deliver seamlessly.
+    alice
+        .send_message(
+            bob.id(),
+            scope,
+            55,
+            1,
+            b"still-live-after-add",
+            false,
+            settled + 20,
+        )
+        .unwrap();
+    exchange_between(&mut alice, &mut bob, settled + 20);
+    assert_eq!(bob.recv_message().unwrap().payload, b"still-live-after-add");
+
+    assert!(alice.remove_contact(carol_peer_id).unwrap());
+    assert!(alice.is_peer_live(bob.id(), settled + 30));
+    assert_eq!(
+        alice.effective_path_revision(bob.id()),
+        Some(bob_rev_before)
+    );
+    alice
+        .send_message(
+            bob.id(),
+            scope,
+            55,
+            2,
+            b"still-live-after-remove",
+            false,
+            settled + 40,
+        )
+        .unwrap();
+    exchange_between(&mut alice, &mut bob, settled + 40);
+    assert_eq!(
+        bob.recv_message().unwrap().payload,
+        b"still-live-after-remove"
+    );
+
+    // Updating Bob's access level fences Bob's channel and strictly advances Bob's path_revision.
+    alice
+        .add_contact(WasmContactInput {
+            name: "Bob".into(),
+            card: bob_id.card.clone(),
+            access: Access::Services,
+        })
+        .unwrap();
+    let bob_rev_after_access = alice.effective_path_revision(bob.id()).unwrap();
+    assert!(bob_rev_after_access > bob_rev_before);
+    let fenced = alice.tick(settled + 50).unwrap();
+    assert!(matches!(
+        fenced.events.as_slice(),
+        [MeshEvent::ChannelReset { old_revision, new_revision, .. }]
+            if *old_revision == bob_rev_before && *new_revision == bob_rev_after_access
+    ));
+
+    // Removing and re-adding Bob must never regress path_revision.
+    assert!(alice.remove_contact(bob.id()).unwrap());
+    alice
+        .add_contact(WasmContactInput {
+            name: "Bob".into(),
+            card: bob_id.card,
+            access: Access::Full,
+        })
+        .unwrap();
+    let bob_rev_readded = alice.effective_path_revision(bob.id()).unwrap();
+    assert!(
+        bob_rev_readded > bob_rev_after_access,
+        "re-added peer regressed path_revision: {bob_rev_readded} <= {bob_rev_after_access}"
+    );
+}
+
 #[test]
 fn c_abi_allocator_handles_errors_and_roundtrip() {
     // Version query via both null and output buffer.

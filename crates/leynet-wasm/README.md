@@ -71,6 +71,8 @@ alice.onMessage((msg) => {
 alice.sendMessage(paired.peerId, 7, 1, "hello over Noise KK + LNC1");
 ```
 
+Use `nextMessage()` instead of `onMessage()` to read messages one at a time. It returns them in order, including those that arrived since the last call, unless an `onMessage()` subscriber already took them.
+
 ## Direct WebRTC `RTCDataChannel` Carrier
 
 `WebRTCDataChannelCarrier` lets peers deliver encrypted `LNM1` datagrams directly over WebRTC while keeping all authentication, replay protection, and `LNC1` ordering/retransmission inside `leynet-wasm`. When attached and open, `LeyNetWebClient` prefers the direct carrier and falls back automatically to `/v1/meet` if the data channel closes.

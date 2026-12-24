@@ -31,14 +31,20 @@ def build(profile):
 
 
 class Consumers:
-    def __init__(self, tmp, library):
+    def __init__(self, tmp, library, sanitize=False):
         self.tmp = tmp
         self.library = library
+        self.sanitize = sanitize
 
     def compile(self, name, *flags, output=None, libraries=()):
         binary = self.tmp / (output or name)
-        sp.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", *flags,
-                "-I", FFI / "include", FIXTURES / f"{name}.c", "-L", self.library, "-lleynet_ffi",
+        san_flags = (
+            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+            if self.sanitize
+            else []
+        )
+        sp.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", *san_flags,
+                *flags, "-I", FFI / "include", FIXTURES / f"{name}.c", "-L", self.library, "-lleynet_ffi",
                 # GNU ld only looks in libraries that come after their users.
                 *libraries, "-Wl,-rpath," + str(self.library), "-o", binary], check=True)
         return binary
@@ -159,12 +165,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=["debug", "release"], default="debug")
     parser.add_argument("--pkcs11", action="store_true", help="needs p11-kit and OpenSSL headers")
+    parser.add_argument("--sanitize", action="store_true", help="compile and run C consumers under ASan + UBSan")
     parser.add_argument("--extended-topics", action="store_true", help="2,048 writer generations")
     parser.add_argument("--round-trips", type=int, default=512)
     args = parser.parse_args()
     os.umask(0o077)
+    if args.sanitize:
+        os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+        os.environ.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
     with tempfile.TemporaryDirectory(prefix="leynet-consumers-") as folder:
-        run = Consumers(Path(folder), build(args.profile))
+        run = Consumers(Path(folder), build(args.profile), sanitize=args.sanitize)
         checks = [
             (run.messages,), (run.inventory,), (run.isolation,),
             (run.fanout, [], 3, 5, 2), (run.fanout, ["-DCONSTRAINED"], 9, 2, 4),
@@ -172,7 +182,7 @@ def main():
         ]
         if args.pkcs11:
             checks.append((run.pkcs11,))
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and not args.sanitize:
             checks.append((run.swift,))
         # Every check has its own processes, ports and files.
         with ThreadPoolExecutor(4) as pool:

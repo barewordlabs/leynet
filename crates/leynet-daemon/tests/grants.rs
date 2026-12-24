@@ -599,3 +599,69 @@ fn mesh_wide_owner_grants_enforced_by_other_members() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn an_invitation_that_cannot_be_limited_is_refused_before_it_has_a_code() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Device(root.path().join("owner"));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    let scopes: Vec<_> = (0..65).map(|n| format!("svc-{n}")).collect();
+    let mut many = vec!["invite", "--yes", "--ttl", "1h"];
+    many.extend(scopes.iter().flat_map(|scope| ["--only", scope]));
+    owner.refused(&many, "at most 64 scopes")?;
+    let long = "x".repeat(65);
+    owner.refused(
+        &["invite", "--yes", "--name", &long, "--only", "files"],
+        "1 to 64 characters",
+    )
+}
+
+#[test]
+fn members_receive_limits_larger_than_one_message() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    let scopes: Vec<_> = (0..64)
+        .map(|n| format!("service-with-a-long-name-{n}"))
+        .collect();
+    let grants: Vec<_> = (0..100)
+        .map(|n| {
+            serde_json::json!({
+                "peer_id": format!("{n:016x}"),
+                "name": format!("guest-{n}"),
+                "allowed_services": scopes,
+                "created_at": 0
+            })
+        })
+        .collect();
+    let file = serde_json::json!({ "format_version": 1, "grants": grants }).to_string();
+    assert!(file.len() > 3 * 64 * 1024);
+    std::fs::write(path("owner").join("grants.json"), file)?;
+    let _owner_up = owner.up(&[])?;
+
+    let mut inv = owner
+        .command(&["invite", "--name", "laptop", "--yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut code = String::new();
+    BufReader::new(inv.stdout.take().ok_or(Error::other("stdout"))?).read_line(&mut code)?;
+    let mut join = laptop.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join.stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(code.as_bytes())?;
+    assert!(inv.wait()?.success() && join.wait()?.success());
+
+    let _laptop_up = laptop.up(&[])?;
+    wait("every limit on laptop", Duration::from_secs(30), || {
+        let Ok(text) = std::fs::read(path("laptop").join("owner-grants.json")) else {
+            return Ok(false);
+        };
+        let synced: serde_json::Value = serde_json::from_slice(&text)?;
+        Ok(synced["grants"].as_array().is_some_and(|g| g.len() == 100))
+    })
+}

@@ -394,10 +394,6 @@ pub struct WasmMesh {
     contacts: BTreeMap<Id, WasmContactInput>,
     app_scopes: BTreeMap<Id, BTreeSet<AppScope>>,
     mesh: Mesh,
-    /// Monotonic epoch added to `Mesh::peer_path_revision` whenever the
-    /// underlying `Mesh` is rebuilt for roster changes, ensuring `path_revision`
-    /// never regresses across rebuilds.
-    revision_offset: u64,
     channels: BTreeMap<ChannelKey, ManagedChannel>,
     pending_outbound: VecDeque<OutboundDatagram>,
     inbound_messages: VecDeque<InboundChannelMessage>,
@@ -492,7 +488,6 @@ impl WasmMesh {
             contacts: contact_map,
             app_scopes: BTreeMap::new(),
             mesh,
-            revision_offset: 0,
             channels: BTreeMap::new(),
             pending_outbound: VecDeque::new(),
             inbound_messages: VecDeque::new(),
@@ -586,10 +581,8 @@ impl WasmMesh {
         self.config.app_domain
     }
 
-    /// Add or update a pinned contact in the roster.
-    ///
-    /// If the exact same contact is already present, returns its [`Id`] without
-    /// disrupting live Noise sessions.
+    /// Add or update a pinned contact in the roster in place without disrupting
+    /// live Noise sessions or open `LNC1` channels for other peers.
     pub fn add_contact(&mut self, input: WasmContactInput) -> WasmResult<Id> {
         let normalized = normalize_contact_input(input)?;
         let pk = parse_contact_card(&normalized.card)?;
@@ -604,31 +597,32 @@ impl WasmMesh {
             return Err(WasmError::capacity("contact limit exceeded"));
         }
 
-        let mut next_contacts = self.contacts.clone();
-        next_contacts.insert(peer_id, normalized);
-        let next_mesh =
-            build_core_mesh(*self.secret, &self.config, &next_contacts, &self.app_scopes)?;
-        self.contacts = next_contacts;
-        self.mesh = next_mesh;
-        self.revision_offset = self.revision_offset.saturating_add(1);
+        let switch_marker = self.config.port_plan.switch_marker();
+        self.mesh.upsert_contact(Contact {
+            name: normalized.name.clone(),
+            card: normalized.card.clone(),
+            access: normalized.access,
+            automatic: false,
+            endpoint: Some(switch_marker),
+            via: None,
+            meet: None,
+        })?;
+        self.contacts.insert(peer_id, normalized);
         Ok(peer_id)
     }
 
-    /// Remove a contact from the roster, revoking its app scopes and closing its channels.
+    /// Remove a contact from the roster in place, revoking its app scopes and
+    /// closing its channels without disrupting other peers.
     pub fn remove_contact(&mut self, peer_id: Id) -> WasmResult<bool> {
         if !self.contacts.contains_key(&peer_id) {
             return Ok(false);
         }
-        let mut next_contacts = self.contacts.clone();
-        next_contacts.remove(&peer_id);
-        let mut next_scopes = self.app_scopes.clone();
-        next_scopes.remove(&peer_id);
-
-        let next_mesh = build_core_mesh(*self.secret, &self.config, &next_contacts, &next_scopes)?;
-        self.contacts = next_contacts;
-        self.app_scopes = next_scopes;
-        self.mesh = next_mesh;
-        self.revision_offset = self.revision_offset.saturating_add(1);
+        let removed = self.mesh.remove_contact(peer_id)?;
+        if !removed {
+            return Ok(false);
+        }
+        self.contacts.remove(&peer_id);
+        self.app_scopes.remove(&peer_id);
         self.channels.retain(|&(id, _, _), _| id != peer_id);
         self.pending_outbound.retain(|d| d.peer_id != peer_id);
         Ok(true)
@@ -693,10 +687,7 @@ impl WasmMesh {
     /// Return current peer statuses at `now_ms`.
     pub fn status(&self, now_ms: u64) -> MeshStatusJson {
         let now = instant_from_ms(now_ms);
-        let mut peers = self.mesh.status(now);
-        for peer in &mut peers {
-            peer.path_revision = peer.path_revision.saturating_add(self.revision_offset);
-        }
+        let peers = self.mesh.status(now);
         MeshStatusJson {
             id: self.identity_id.text(),
             card: self.identity_card.clone(),
@@ -712,9 +703,7 @@ impl WasmMesh {
 
     /// Effective monotonic `path_revision` for `peer_id`.
     pub fn effective_path_revision(&self, peer_id: Id) -> Option<u64> {
-        self.mesh
-            .peer_path_revision(peer_id)
-            .map(|rev| rev.saturating_add(self.revision_offset))
+        self.mesh.peer_path_revision(peer_id)
     }
 
     /// Ingest one incoming encrypted `LNM1` datagram from `/v1/meet` or WebRTC.
@@ -755,11 +744,10 @@ impl WasmMesh {
                 path_revision,
                 body,
             } => {
-                let effective_rev = path_revision.saturating_add(self.revision_offset);
                 self.handle_inbound_channel_frame(
                     from,
                     scope,
-                    effective_rev,
+                    path_revision,
                     &body,
                     now,
                     &mut events,
@@ -962,8 +950,8 @@ impl WasmMesh {
                 .channels
                 .get_mut(&key)
                 .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
-            if ch.session.on_path_revision(current_rev).is_some() {
-                self.channels.remove(&key);
+            if ch.session.path_revision() != current_rev {
+                // The next tick reports the reset to everyone who waits.
                 return Err(WasmError::from(leynet_core::Error::State));
             }
             let frames = ch

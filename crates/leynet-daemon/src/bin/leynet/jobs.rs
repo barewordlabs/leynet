@@ -301,11 +301,11 @@ async fn invite(
     console: &mut Console,
 ) -> Result<()> {
     owner(node)?;
-    let parsed_ttl = ttl.as_deref().map(crate::grants::parse_ttl).transpose()?;
-    let validated_only = only
-        .iter()
-        .map(|s| crate::grants::validate_scope(s))
-        .collect::<Result<Vec<_>>>()?;
+    let limits = crate::grants::Limits::new(&only, ttl.as_deref())?;
+    let name = name
+        .as_deref()
+        .map(crate::discovery::validate_device_display_name)
+        .transpose()?;
     let code = node.net.invite_with_access(ACCESS).await?;
     console
         .emit(Event::Note(
@@ -344,21 +344,7 @@ async fn invite(
     {
         return Err("The device was not added.".into());
     }
-    let peer = match pending.approve().await {
-        // The device is saved. It confirms the next time it connects.
-        Err(Error::DeliveryUncertain) => node.net.peer(id)?,
-        other => other?,
-    };
-    let name = match name {
-        Some(name) => {
-            node.net.set_member(id, name.as_str(), ACCESS).await?;
-            name
-        }
-        None => peer.status()?.name,
-    };
-    if parsed_ttl.is_some() || !validated_only.is_empty() {
-        node.grants.record(id, &name, validated_only, parsed_ttl)?;
-    }
+    let (peer, name) = crate::grants::admit(node, pending, name, limits).await?;
     console.emit(Event::Note(format!("Added {name}."))).await?;
     // Without leynet up this process is the owner's whole network. Stay until
     // the new device has its confirmation and leaves.

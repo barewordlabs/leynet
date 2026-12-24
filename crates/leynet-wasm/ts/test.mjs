@@ -961,6 +961,72 @@ test("5. High-level SHA-256 verified resumable BlobTransfer over WebRTC carrier"
     ]);
     assert.equal(sErr.status, "rejected");
     assert.equal(rErr.status, "rejected");
+
+    // 4) Large 2 MiB blob (~1750 LNC1 frames >> 512 outbound queue cap) succeeds cleanly with pacing.
+    alice.openChannel(bob.id, 12, 204);
+    const large2m = makePatternBytes(2 * 1024 * 1024, 173);
+    const largeSha = crypto.createHash("sha256").update(large2m).digest("hex");
+    const [largeSend, largeRecv] = await Promise.all([
+      alice.sendBlob(bob.id, 12, 204, large2m, { transferId: "large-2m.bin", timeoutMs: 20_000 }),
+      bob.receiveBlob(alice.id, 12, 204, {
+        transferId: "large-2m.bin",
+        maxBytes: large2m.byteLength,
+        timeoutMs: 20_000,
+      }),
+    ]);
+    assert.equal(largeSend.bytes, large2m.byteLength);
+    assert.equal(largeSend.sha256Hex, largeSha);
+    assert.equal(largeRecv.sha256Hex, largeSha);
+    assert.deepEqual(largeRecv.data, large2m);
+
+    // 5) Starting receiveBlob must NOT drop already-buffered messages on a sibling channel.
+    alice.openChannel(bob.id, 12, 205);
+    alice.openChannel(bob.id, 12, 206);
+    const siblingReceived = [];
+    const unsubSibling = bob.onMessage((m) => {
+      if (m.channelId === 205) siblingReceived.push(new TextDecoder().decode(m.payload));
+    });
+    try {
+      alice.sendMessage(bob.id, 12, 205, "keep-me-alive");
+      const small = makePatternBytes(4096, 11);
+      const [, gotSmall] = await Promise.all([
+        alice.sendBlob(bob.id, 12, 206, small, { transferId: "sibling-check" }),
+        bob.receiveBlob(alice.id, 12, 206, { transferId: "sibling-check", maxBytes: 8192 }),
+      ]);
+      assert.deepEqual(gotSmall.data, small);
+      assert.deepEqual(siblingReceived, ["keep-me-alive"]);
+    } finally {
+      unsubSibling();
+    }
+
+    // 6) RpcClient and RpcServer fail fast on LNC1 channel close instead of waiting until timeout.
+    alice.openChannel(bob.id, 12, 207);
+    let signalHandlerStarted;
+    const handlerStarted = new Promise((resolve) => {
+      signalHandlerStarted = resolve;
+    });
+    let serverCall = null;
+    const slowServer = bob.createRpcServer(alice.id, 12, 207, async (call) => {
+      serverCall = call;
+      signalHandlerStarted();
+      await new Promise((r) => {
+        const timer = setTimeout(r, 10_000);
+        timer.unref?.();
+      });
+    });
+    const fastFailClient = alice.createRpcClient(bob.id, 12, 207);
+    try {
+      const pendingCall = fastFailClient.call("hang-forever", 15_000);
+      await handlerStarted;
+      const t0 = Date.now();
+      bob.closeChannel(alice.id, 12, 207);
+      assert.equal(serverCall.cancelled, true, "server call must cancel on local channel close");
+      await assert.rejects(() => pendingCall.collect(), /RPC channel terminated/);
+      assert.ok(Date.now() - t0 < 3_000, "expected fast failure on channel close");
+    } finally {
+      fastFailClient.close();
+      slowServer.close();
+    }
   } finally {
     alice.close();
     bob.close();
@@ -1104,4 +1170,145 @@ test("6. LIVE Native Rust leynet-host <-> leynet-wasm SPAKE2 + Noise KK + 36 KiB
       }, 2000);
     });
   }
+});
+
+/** Two clients joined by an in-memory data channel, with scope 3 granted. */
+async function connectedPair() {
+  const wasmModule = new WebAssembly.Module(await readFile(resolveWasmPath()));
+  const make = async () =>
+    LeyNetWebClient.create({
+      wasm: await loadLeyNetWasm(wasmModule),
+      appNamespace: "example.org/waiting/v1",
+      tickIntervalMs: 40,
+    });
+  const [alice, bob] = [await make(), await make()];
+  alice.addContact({ name: "Bob", card: bob.card, access: "full" });
+  bob.addContact({ name: "Alice", card: alice.card, access: "full" });
+  alice.grantScope(bob.id, 3);
+  bob.grantScope(alice.id, 3);
+  const [toBob, toAlice] = createMockRtcDataChannelPair();
+  for (const [client, peer, channel] of [
+    [alice, bob, toBob],
+    [bob, alice, toAlice],
+  ]) {
+    const carrier = new WebRTCDataChannelCarrier();
+    client.registerCarrier(carrier);
+    carrier.attachPeer(peer.id, channel);
+  }
+  await Promise.all([alice.waitForPeerOnline(bob.id), bob.waitForPeerOnline(alice.id)]);
+  return { alice, bob };
+}
+
+const text = (msg) => new TextDecoder().decode(msg.payload);
+
+test("7. nextMessage returns every message in order, whatever arrives between two calls", async () => {
+  const { alice, bob } = await connectedPair();
+  try {
+    for (const channel of [1, 2, 3]) alice.openChannel(bob.id, 3, channel);
+    // Subscribers of other channels do not hide messages from nextMessage.
+    const server = bob.createRpcServer(alice.id, 3, 2, (call) => call.respond("ok"));
+    const other = [];
+    const stop = bob.onMessage((msg) => other.push(text(msg)), (msg) => msg.channelId === 3);
+
+    const first = bob.nextMessage();
+    for (const word of ["one", "two", "three", "four"]) alice.sendMessage(bob.id, 3, 1, word);
+    alice.sendMessage(bob.id, 3, 3, "elsewhere");
+    const got = [text(await first)];
+    while (got.length < 4) got.push(text(await bob.nextMessage(undefined, 2_000)));
+    assert.deepEqual(got, ["one", "two", "three", "four"]);
+    assert.deepEqual(other, ["elsewhere"]);
+
+    // A filter takes its message and leaves the rest.
+    for (const word of ["red", "green", "blue"]) alice.sendMessage(bob.id, 3, 1, word);
+    assert.equal(text(await bob.nextMessage((msg) => text(msg) === "green")), "green");
+    assert.equal(text(await bob.nextMessage()), "red");
+    assert.equal(text(await bob.nextMessage()), "blue");
+    // What a subscriber took is not returned again.
+    await assert.rejects(() => bob.nextMessage(undefined, 100), /timed out/);
+    stop();
+    server.close();
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("8. A failing message handler does not cost the other handlers anything", async () => {
+  const { alice, bob } = await connectedPair();
+  const reported = [];
+  const { reportError } = globalThis;
+  globalThis.reportError = (err) => reported.push(err.message);
+  try {
+    alice.openChannel(bob.id, 3, 1);
+    const seen = [];
+    bob.onMessage((msg) => {
+      if (text(msg) === "one") throw new Error("handler bug");
+    });
+    bob.onMessage((msg) => seen.push(text(msg)));
+    const last = bob.nextMessage((msg) => text(msg) === "two");
+    alice.sendMessage(bob.id, 3, 1, "one");
+    alice.sendMessage(bob.id, 3, 1, "two");
+    await last;
+    assert.deepEqual(seen, ["one", "two"]);
+    assert.deepEqual(reported, ["handler bug"]);
+  } finally {
+    globalThis.reportError = reportError;
+    alice.close();
+    bob.close();
+  }
+});
+
+test("9. RPC waits for room, and failed calls leave nothing behind", async () => {
+  const { alice, bob } = await connectedPair();
+  try {
+    const client = alice.createRpcClient(bob.id, 3, 1);
+    for (let i = 0; i < 40; i++) {
+      assert.throws(() => client.call("too early"), /^LeyNetWasmError: state/);
+    }
+    alice.openChannel(bob.id, 3, 1);
+    const big = new Uint8Array(60_000).fill(7);
+    const server = bob.createRpcServer(alice.id, 3, 1, async (call) => {
+      if (call.body.byteLength > 0) return call.respond(String(call.body.byteLength));
+      for (let i = 0; i < 40; i++) await call.chunk(big);
+    });
+    const reply = await client.call("", 20_000).collect();
+    assert.equal(reply.length, 40);
+    assert.ok(reply.every((chunk) => Buffer.compare(chunk, big) === 0));
+
+    const calls = Array.from({ length: 24 }, () => client.call(big, 20_000).collect());
+    for (const [answer] of await Promise.all(calls)) {
+      assert.equal(new TextDecoder().decode(answer), "60000");
+    }
+    client.close();
+    server.close();
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("10. Removing a contact or closing the client ends every wait at once", async () => {
+  for (const end of [(a, b) => a.removeContact(b.id), (a) => a.close()]) {
+    const { alice, bob } = await connectedPair();
+    try {
+      alice.openChannel(bob.id, 3, 1);
+      bob.createRpcServer(alice.id, 3, 1, () => new Promise(() => {}));
+      const call = alice.createRpcClient(bob.id, 3, 1).call("wait", 30_000).collect();
+      const blob = alice.receiveBlob(bob.id, 3, 1, { maxBytes: 10 });
+      const started = Date.now();
+      end(alice, bob);
+      await assert.rejects(call, /RPC channel terminated: closed/);
+      await assert.rejects(blob, /channel terminated: closed/);
+      assert.ok(Date.now() - started < 1_000);
+    } finally {
+      alice.close();
+      bob.close();
+    }
+  }
+  const { alice, bob } = await connectedPair();
+  const waiting = alice.nextMessage();
+  alice.close();
+  bob.close();
+  await assert.rejects(waiting, /closed while waiting/);
+  await assert.rejects(alice.nextMessage(), /is closed/);
 });

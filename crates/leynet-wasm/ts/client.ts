@@ -17,11 +17,12 @@ import {
   PairingOfferer,
   PairingResult,
   SelectorParity,
+  SendMessageSummary,
   formatPairCode,
   generateIdentity,
   parsePairCode,
 } from "./protocol.js";
-import { LeyNetWasm } from "./wasm.js";
+import { LeyNetWasm, LeyNetWasmError } from "./wasm.js";
 import {
   BlobReceiveOptions,
   BlobSendOptions,
@@ -330,6 +331,9 @@ interface RelayLeg {
 }
 
 const MAX_PRE_FORWARD_QUEUE = 16;
+/** Bounds on messages kept for {@link LeyNetWebClient.nextMessage}. The oldest go first. */
+const MAX_UNREAD_MESSAGES = 1024;
+const MAX_UNREAD_BYTES = 16 * 1024 * 1024;
 
 const WS_OPEN = 1;
 
@@ -339,6 +343,18 @@ function defaultWebSocketFactory(url: string): WebSocketLike {
   }
   return new globalThis.WebSocket(url) as unknown as WebSocketLike;
 }
+
+/** Show an application handler's error without stopping the other handlers. */
+function reportHandlerError(err: unknown): void {
+  const report = (globalThis as { reportError?: (err: unknown) => void }).reportError;
+  if (typeof report === "function") {
+    report.call(globalThis, err);
+  } else {
+    console.error("A LeyNet handler failed:", err);
+  }
+}
+
+type MessageFilter = (msg: InboundChannelMessage) => boolean;
 
 /**
  * High-level browser & Node.js client for LeyNet over WebAssembly.
@@ -359,7 +375,20 @@ export class LeyNetWebClient {
   private readonly reconnectMaxMs: number;
   private readonly legs = new Map<string, RelayLeg>();
   private readonly carriers = new Map<DatagramCarrier, () => void>();
-  private readonly messageListeners = new Set<(msg: InboundChannelMessage) => void>();
+  private readonly messageListeners = new Map<
+    (msg: InboundChannelMessage) => void,
+    MessageFilter | undefined
+  >();
+  /** Messages that arrived while nothing was listening for them. */
+  private readonly unread: InboundChannelMessage[] = [];
+  private unreadBytes = 0;
+  /** Rejects a waiting {@link nextMessage} when the client closes. */
+  private readonly waitingReaders = new Set<(err: Error) => void>();
+  /** Open channels, so that calls waiting on one always hear that it ended. */
+  private readonly openChannels = new Map<
+    string,
+    { readonly peerId: string; readonly scope: number; readonly channelId: number }
+  >();
   private readonly eventListeners = new Set<(event: MeshEvent) => void>();
   private readonly nextStreamByChannel = new Map<string, number>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -459,10 +488,18 @@ export class LeyNetWebClient {
     return this.mesh.addContact(contact);
   }
 
-  /** Remove a peer contact and close any active relay leg for it. */
+  /** Remove a peer contact, end its channels and close any active relay leg for it. */
   removeContact(peerId: string): boolean {
     this.disconnectPeer(peerId);
-    return this.mesh.removeContact(peerId);
+    const prefix = `${peerId}:`;
+    for (const key of this.nextStreamByChannel.keys()) {
+      if (key.startsWith(prefix)) {
+        this.nextStreamByChannel.delete(key);
+      }
+    }
+    const removed = this.mesh.removeContact(peerId);
+    this.endChannels((channel) => channel.peerId === peerId);
+    return removed;
   }
 
   /** Grant an explicit non-zero `AppScope` (`1..=255`) to `peerId`. */
@@ -485,9 +522,13 @@ export class LeyNetWebClient {
     return this.mesh.isPeerLive(peerId, nowMs);
   }
 
-  /** Subscribe to complete ordered inbound `LNC1` messages. */
-  onMessage(handler: (msg: InboundChannelMessage) => void): () => void {
-    this.messageListeners.add(handler);
+  /**
+   * Subscribe to complete ordered inbound `LNC1` messages. With a `filter`, only
+   * to those that match. A message that no subscriber takes stays available to
+   * {@link nextMessage}.
+   */
+  onMessage(handler: (msg: InboundChannelMessage) => void, filter?: MessageFilter): () => void {
+    this.messageListeners.set(handler, filter);
     return () => {
       this.messageListeners.delete(handler);
     };
@@ -773,7 +814,42 @@ export class LeyNetWebClient {
     profile?: ChannelProfileOptions,
   ): void {
     this.mesh.openChannel({ peerId, scope, channelId, ...profile });
+    this.openChannels.set(`${peerId}:${scope}:${channelId}`, { peerId, scope, channelId });
     this.flushOutbound();
+  }
+
+  /** Send a reliable ordered message and return its assigned stream ID and queue summary. */
+  sendMessageWithSummary(
+    peerId: string,
+    scope: number,
+    channelId: number,
+    payload: Uint8Array | string,
+    options: { streamId?: number; isMutation?: boolean } = {},
+  ): { readonly streamId: number; readonly summary: SendMessageSummary } {
+    const data = typeof payload === "string" ? TEXT_ENCODER.encode(payload) : payload;
+    const key = `${peerId}:${scope}:${channelId}`;
+    let streamId: number;
+    if (options.streamId !== undefined) {
+      streamId = options.streamId;
+    } else {
+      streamId = this.nextStreamByChannel.get(key) ?? 1;
+      const next = streamId >= 0xffff_ffff ? 1 : streamId + 1;
+      this.nextStreamByChannel.set(key, next);
+    }
+    let summary: SendMessageSummary;
+    try {
+      summary = this.mesh.sendMessage(peerId, scope, channelId, streamId, data, {
+        isMutation: options.isMutation ?? false,
+      });
+    } catch (err) {
+      if (err instanceof LeyNetWasmError && err.machineCode === "state") {
+        // The channel may have been reset. Tell its other users now.
+        this.pumpTick();
+      }
+      throw err;
+    }
+    this.flushOutbound();
+    return { streamId, summary };
   }
 
   /** Send a reliable ordered message (bytes or UTF-8 string) on an open `LNC1` channel. */
@@ -784,54 +860,68 @@ export class LeyNetWebClient {
     payload: Uint8Array | string,
     options: { streamId?: number; isMutation?: boolean } = {},
   ): number {
-    const data = typeof payload === "string" ? TEXT_ENCODER.encode(payload) : payload;
-    const key = `${peerId}:${scope}:${channelId}`;
-    const streamId = options.streamId ?? (this.nextStreamByChannel.get(key) ?? 1);
-    this.nextStreamByChannel.set(key, streamId + 1);
-    this.mesh.sendMessage(peerId, scope, channelId, streamId, data, {
-      isMutation: options.isMutation ?? false,
-    });
-    this.flushOutbound();
-    return streamId;
+    return this.sendMessageWithSummary(peerId, scope, channelId, payload, options).streamId;
   }
 
-  /** Await the next complete ordered inbound `LNC1` message matching an optional filter. */
-  nextMessage(
-    filter?: (msg: InboundChannelMessage) => boolean,
-    timeoutMs = 15_000,
-  ): Promise<InboundChannelMessage> {
-    const queued = this.mesh.recvAllMessages();
-    for (let i = 0; i < queued.length; i++) {
-      const msg = queued[i]!;
-      if (!filter || filter(msg)) {
-        // Re-deliver any remaining messages to subscribers.
-        for (let j = i + 1; j < queued.length; j++) {
-          this.dispatchMessage(queued[j]!);
-        }
-        return Promise.resolve(msg);
-      }
-      this.dispatchMessage(msg);
-    }
+  /** Drain all buffered inbound `LNC1` messages and dispatch them to registered listeners. */
+  flushInbound(): void {
+    if (this.closed) return;
+    this.drainInboundMessages();
+  }
 
+  /**
+   * Await the next complete ordered inbound `LNC1` message matching an optional
+   * filter. Messages that arrived between two calls are returned in order, up to
+   * a limit of 1024 messages or 16 MiB, unless an {@link onMessage} subscriber
+   * already took them.
+   */
+  nextMessage(filter?: MessageFilter, timeoutMs = 15_000): Promise<InboundChannelMessage> {
+    const index = this.unread.findIndex((msg) => !filter || filter(msg));
+    if (index >= 0) {
+      const msg = this.unread.splice(index, 1)[0]!;
+      this.unreadBytes -= msg.payload.byteLength;
+      return Promise.resolve(msg);
+    }
+    if (this.closed) {
+      return Promise.reject(new Error("LeyNetWebClient is closed"));
+    }
     return new Promise<InboundChannelMessage>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const stop = () => {
+        clearTimeout(timer);
         unsub();
-        reject(new Error("timed out waiting for inbound LNC1 message"));
-      }, timeoutMs);
+        this.waitingReaders.delete(fail);
+      };
+      const fail = (err: Error) => {
+        stop();
+        reject(err);
+      };
+      const timer = setTimeout(
+        () => fail(new Error("timed out waiting for inbound LNC1 message")),
+        timeoutMs,
+      );
       const unsub = this.onMessage((msg) => {
-        if (!filter || filter(msg)) {
-          clearTimeout(timer);
-          unsub();
-          resolve(msg);
-        }
-      });
+        stop();
+        resolve(msg);
+      }, filter);
+      this.waitingReaders.add(fail);
+      // Something may still be buffered inside the WASM mesh.
+      this.flushInbound();
     });
   }
 
   /** Gracefully close an `LNC1` channel and flush its `CLOSE` frame. */
   closeChannel(peerId: string, scope: number, channelId: number): void {
+    this.nextStreamByChannel.delete(`${peerId}:${scope}:${channelId}`);
     this.mesh.closeChannel(peerId, scope, channelId);
     this.flushOutbound();
+    this.emitEvents([
+      {
+        type: "channel_closed",
+        peer_id: peerId,
+        scope,
+        channel_id: channelId,
+      },
+    ]);
   }
 
   /** Create a wire-compatible multiplexed streaming {@link RpcClient} on an open `LNC1` channel. */
@@ -892,6 +982,13 @@ export class LeyNetWebClient {
       carrier.close?.();
     }
     this.carriers.clear();
+    this.endChannels(() => true);
+    for (const fail of [...this.waitingReaders]) {
+      fail(new Error("LeyNetWebClient closed while waiting for a message"));
+    }
+    this.nextStreamByChannel.clear();
+    this.unread.length = 0;
+    this.unreadBytes = 0;
     this.messageListeners.clear();
     this.eventListeners.clear();
     this.mesh.destroy();
@@ -1044,15 +1141,61 @@ export class LeyNetWebClient {
   }
 
   private dispatchMessage(msg: InboundChannelMessage): void {
-    for (const listener of this.messageListeners) {
-      listener(msg);
+    let taken = false;
+    for (const [listener, filter] of this.messageListeners) {
+      try {
+        if (filter && !filter(msg)) continue;
+        taken = true;
+        listener(msg);
+      } catch (err) {
+        reportHandlerError(err);
+      }
     }
+    if (taken) return;
+    this.unread.push(msg);
+    this.unreadBytes += msg.payload.byteLength;
+    while (this.unread.length > MAX_UNREAD_MESSAGES || this.unreadBytes > MAX_UNREAD_BYTES) {
+      this.unreadBytes -= this.unread.shift()!.payload.byteLength;
+    }
+  }
+
+  /** Report channels that end here without the mesh saying so. */
+  private endChannels(
+    ends: (channel: {
+      readonly peerId: string;
+      readonly scope: number;
+      readonly channelId: number;
+    }) => boolean,
+  ): void {
+    this.emitEvents(
+      [...this.openChannels.values()].filter(ends).map((channel) => ({
+        type: "channel_closed",
+        peer_id: channel.peerId,
+        scope: channel.scope,
+        channel_id: channel.channelId,
+      })),
+    );
   }
 
   private emitEvents(events: MeshEvent[]): void {
     for (const event of events) {
+      const key = `${event.peer_id}:${event.scope}:${event.channel_id}`;
+      if (event.type === "channel_opened") {
+        this.openChannels.set(key, {
+          peerId: event.peer_id,
+          scope: event.scope,
+          channelId: event.channel_id,
+        });
+      } else if (event.type !== "stream_cancelled") {
+        this.openChannels.delete(key);
+        this.nextStreamByChannel.delete(key);
+      }
       for (const listener of this.eventListeners) {
-        listener(event);
+        try {
+          listener(event);
+        } catch (err) {
+          reportHandlerError(err);
+        }
       }
     }
   }

@@ -216,6 +216,7 @@ pub fn fuzz_parsers(bytes: &[u8]) {
         let _ = resolve_control_endpoint(&base, None, text, gateway, false);
         let _ = parse_proc_net_route(text);
         let _ = parse_macos_route_output(text);
+        let _ = parse_windows_route_output(text, Ipv4Addr::new(192, 168, 1, 42));
     }
 }
 
@@ -572,6 +573,13 @@ async fn detect_gateway_ipv4(local_ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
         return Some(gw);
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(gw) = detect_windows_gateway(local_ipv4).await
+        && gw != local_ipv4
+    {
+        return Some(gw);
+    }
+
     fallback_gateway(local_ipv4)
 }
 
@@ -705,6 +713,113 @@ fn parse_macos_route_output(output: &str) -> Option<Ipv4Addr> {
         }
     }
     None
+}
+
+#[cfg(target_os = "windows")]
+async fn detect_windows_gateway(local_ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const MAX_ROUTE_OUTPUT_BYTES: u64 = 64 * 1024;
+
+    let task = tokio::task::spawn_blocking(move || {
+        let route_bin = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("route.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("route.exe"));
+        let mut child = Command::new(route_bin)
+            .args(["print", "-4", "0.0.0.0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .by_ref()
+                .take(MAX_ROUTE_OUTPUT_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let buf = reader.join().ok()?;
+        if !ok {
+            return None;
+        }
+        // `route.exe` uses the active OEM code page for localized headings; lossy
+        // decoding keeps every ASCII IPv4 route row intact on any Windows locale.
+        let text = String::from_utf8_lossy(&buf);
+        parse_windows_route_output(&text, local_ipv4)
+    });
+
+    timeout(Duration::from_millis(550), task).await.ok()?.ok()?
+}
+
+fn parse_windows_route_output(output: &str, local_ipv4: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mut best_for_iface: Option<(u32, Ipv4Addr)> = None;
+    let mut best_any: Option<(u32, Ipv4Addr)> = None;
+
+    for line in output.lines() {
+        let mut cols = line.split_ascii_whitespace();
+        let (Some(dest), Some(mask), Some(gw_str), Some(iface_str), Some(metric_str), None) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            continue;
+        };
+        if dest != "0.0.0.0" || mask != "0.0.0.0" {
+            continue;
+        }
+        let Ok(gw) = Ipv4Addr::from_str(gw_str) else {
+            continue;
+        };
+        let Ok(iface) = Ipv4Addr::from_str(iface_str) else {
+            continue;
+        };
+        let Ok(metric) = metric_str.parse::<u32>() else {
+            continue;
+        };
+        if !gw.is_private() || gw == iface || gw == local_ipv4 {
+            continue;
+        }
+        if iface == local_ipv4 && best_for_iface.is_none_or(|(best_metric, _)| metric < best_metric)
+        {
+            best_for_iface = Some((metric, gw));
+        }
+        if best_any.is_none_or(|(best_metric, _)| metric < best_metric) {
+            best_any = Some((metric, gw));
+        }
+    }
+
+    best_for_iface.or(best_any).map(|(_, ip)| ip)
 }
 
 // ---------------------------------------------------------------------------
@@ -2328,6 +2443,57 @@ destination: default
             Some(Ipv4Addr::new(10, 0, 20, 1))
         );
         assert_eq!(parse_macos_route_output("    gateway: link#4\n"), None);
+
+        let windows_route = "\
+===========================================================================
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0          On-link    192.168.1.42      5
+          0.0.0.0          0.0.0.0      203.0.113.1    192.168.1.42     10
+          0.0.0.0          0.0.0.0      192.168.1.254  192.168.1.42     35
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.42     25
+          0.0.0.0          0.0.0.0         10.0.0.1      10.0.0.50     15
+===========================================================================
+Persistent Routes:
+  Network Address          Netmask  Gateway Address  Metric
+          0.0.0.0          0.0.0.0     192.168.99.1       1
+===========================================================================
+";
+        // Prefers lowest-metric private active route matching local_ipv4, ignoring
+        // On-link, public gateways, and 4-column Persistent Routes.
+        assert_eq!(
+            parse_windows_route_output(windows_route, Ipv4Addr::new(192, 168, 1, 42)),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
+        // Falls back to lowest-metric active default route when local_ipv4 is absent.
+        assert_eq!(
+            parse_windows_route_output(windows_route, Ipv4Addr::new(172, 16, 0, 9)),
+            Some(Ipv4Addr::new(10, 0, 0, 1))
+        );
+        // Localized German headings and multi-word On-link still parse cleanly.
+        let german_route = "\
+Aktive Routen:
+     Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
+          0.0.0.0          0.0.0.0   Auf Verbindung    10.42.0.10      5
+          0.0.0.0          0.0.0.0       10.42.0.254   10.42.0.10     20
+Ständige Routen:
+  Netzwerkadresse          Netzmaske  Gatewayadresse  Metrik
+          0.0.0.0          0.0.0.0       10.99.0.1       1
+";
+        assert_eq!(
+            parse_windows_route_output(german_route, Ipv4Addr::new(10, 42, 0, 10)),
+            Some(Ipv4Addr::new(10, 42, 0, 254))
+        );
+        // Persistent-only or self-gateway rows return None.
+        assert_eq!(
+            parse_windows_route_output(
+                "0.0.0.0 0.0.0.0 192.168.1.1 1\n0.0.0.0 0.0.0.0 192.168.1.42 192.168.1.42 10\n",
+                Ipv4Addr::new(192, 168, 1, 42)
+            ),
+            None
+        );
 
         assert_eq!(
             fallback_gateway(Ipv4Addr::new(192, 168, 50, 12)),

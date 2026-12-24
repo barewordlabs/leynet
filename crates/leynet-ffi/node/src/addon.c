@@ -3,8 +3,9 @@
  * application C ABI (`crates/leynet-ffi/include/leynet.h`).
  *
  * Design invariants:
- * - Blocking LeyNet operations run off the JS event loop via
- *   `napi_create_async_work` on libuv's worker pool.
+ * - Blocking LeyNet operations run off the JS event loop on this addon's own
+ *   threads. libuv has four by default and shares them with `fs` and `dns`, so
+ *   a few calls that wait for a message would stop everything else.
  * - `leynet_last_error()` is read immediately on the failing thread and
  *   surfaced on JS Error objects via `.status`, `.statusName`, and `.detail`.
  * - Every native handle is wrapped in a type-tagged `HandleBox` with
@@ -17,6 +18,10 @@
 
 #ifndef NAPI_VERSION
 #define NAPI_VERSION 8
+#endif
+
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* dladdr */
 #endif
 
 #include <node_api.h>
@@ -44,8 +49,13 @@ static void ln_cond_init(LnCond *c) { InitializeConditionVariable(c); }
 static void ln_cond_destroy(LnCond *c) { (void)c; }
 static void ln_cond_wait(LnCond *c, LnMutex *m) { SleepConditionVariableCS(c, m, INFINITE); }
 static void ln_cond_signal(LnCond *c) { WakeConditionVariable(c); }
+static void ln_cond_wait_for(LnCond *c, LnMutex *m, unsigned seconds) {
+    SleepConditionVariableCS(c, m, seconds * 1000);
+}
 #else
+#include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 typedef pthread_mutex_t LnMutex;
 typedef pthread_cond_t LnCond;
 static void ln_mutex_init(LnMutex *m) { pthread_mutex_init(m, NULL); }
@@ -56,6 +66,12 @@ static void ln_cond_init(LnCond *c) { pthread_cond_init(c, NULL); }
 static void ln_cond_destroy(LnCond *c) { pthread_cond_destroy(c); }
 static void ln_cond_wait(LnCond *c, LnMutex *m) { pthread_cond_wait(c, m); }
 static void ln_cond_signal(LnCond *c) { pthread_cond_signal(c); }
+static void ln_cond_wait_for(LnCond *c, LnMutex *m, unsigned seconds) {
+    struct timespec until;
+    timespec_get(&until, TIME_UTC);
+    until.tv_sec += (time_t)seconds;
+    pthread_cond_timedwait(c, m, &until);
+}
 #endif
 
 #define LEYNET_DETAIL_CAP 384
@@ -152,6 +168,262 @@ static napi_value throw_last_leynet_error(napi_env env, LeyNetStatus status) {
 }
 
 /* ------------------------------------------------------------------------- */
+/* Worker threads                                                            */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * One pool for the process. It starts a thread whenever a job would otherwise
+ * wait for another one, and drops threads that stay idle. Past the limit, jobs
+ * wait in order.
+ */
+#define POOL_MAX_THREADS 1024
+#define POOL_IDLE_SECONDS 10
+#define POOL_STACK_BYTES (4u * 1024u * 1024u)
+
+/*
+ * Carries finished jobs back to the JS thread of one environment. Closing it
+ * when the environment ends keeps late jobs away from a dead event loop.
+ */
+typedef struct {
+    LnMutex mu;
+    int refs;
+    bool closed;
+    napi_threadsafe_function tsfn;
+    int pending; /* Accessed strictly on the JS thread. */
+} Mailbox;
+
+typedef struct Job {
+    struct Job *next;
+    Mailbox *mailbox; /* NULL for a job that nobody waits for. */
+    void (*run)(struct Job *job);
+    /* On the JS thread. Owns the job. */
+    void (*done)(napi_env env, struct Job *job);
+} Job;
+
+static struct {
+    LnMutex mu;
+    LnCond work;
+    Job *head;
+    Job *tail;
+    int queued;
+    int idle;
+    int threads;
+} g_pool;
+
+static void mailbox_unref(Mailbox *m) {
+    ln_mutex_lock(&m->mu);
+    bool last = --m->refs == 0;
+    ln_mutex_unlock(&m->mu);
+    if (last) {
+        ln_mutex_destroy(&m->mu);
+        free(m);
+    }
+}
+
+static void mailbox_deliver(napi_env env, napi_value cb, void *context, void *data) {
+    (void)cb;
+    Mailbox *m = (Mailbox *)context;
+    if (env == NULL) {
+        return; /* Shutting down. The process or worker is about to go. */
+    }
+    if (--m->pending == 0) {
+        napi_unref_threadsafe_function(env, m->tsfn);
+    }
+    Job *job = (Job *)data;
+    job->done(env, job);
+    mailbox_unref(m);
+}
+
+static void mailbox_close(void *data) {
+    Mailbox *m = (Mailbox *)data;
+    ln_mutex_lock(&m->mu);
+    m->closed = true;
+    ln_mutex_unlock(&m->mu);
+    mailbox_unref(m);
+}
+
+static void pool_run(Job *job) {
+    Mailbox *m = job->mailbox;
+    job->run(job); /* Frees a job without a mailbox. */
+    if (m == NULL) {
+        return;
+    }
+    ln_mutex_lock(&m->mu);
+    bool sent = !m->closed &&
+                napi_call_threadsafe_function(m->tsfn, job, napi_tsfn_nonblocking) == napi_ok;
+    ln_mutex_unlock(&m->mu);
+    if (!sent) {
+        /* The environment ended first. Its handles must not be touched now. */
+        mailbox_unref(m);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI pool_thread(LPVOID unused) {
+#else
+static void *pool_thread(void *unused) {
+#endif
+    (void)unused;
+    ln_mutex_lock(&g_pool.mu);
+    for (;;) {
+        if (g_pool.head == NULL) {
+            g_pool.idle++;
+            ln_cond_wait_for(&g_pool.work, &g_pool.mu, POOL_IDLE_SECONDS);
+            g_pool.idle--;
+            if (g_pool.head == NULL) {
+                break;
+            }
+        }
+        Job *job = g_pool.head;
+        g_pool.head = job->next;
+        if (g_pool.head == NULL) {
+            g_pool.tail = NULL;
+        }
+        g_pool.queued--;
+        ln_mutex_unlock(&g_pool.mu);
+        pool_run(job);
+        ln_mutex_lock(&g_pool.mu);
+    }
+    g_pool.threads--;
+    ln_mutex_unlock(&g_pool.mu);
+    return 0;
+}
+
+static bool pool_spawn(void) {
+#ifdef _WIN32
+    HANDLE h = CreateThread(
+        NULL, POOL_STACK_BYTES, pool_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL
+    );
+    if (h == NULL) {
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+#else
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return false;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, POOL_STACK_BYTES);
+    int rc = pthread_create(&tid, &attr, pool_thread, NULL);
+    pthread_attr_destroy(&attr);
+    return rc == 0;
+#endif
+}
+
+/* False if no thread can ever run the job. It still belongs to the caller. */
+static bool pool_submit(Job *job) {
+    job->next = NULL;
+    ln_mutex_lock(&g_pool.mu);
+    if (g_pool.queued + 1 > g_pool.idle && g_pool.threads < POOL_MAX_THREADS && pool_spawn()) {
+        g_pool.threads++;
+    }
+    bool accepted = g_pool.threads > 0;
+    if (accepted) {
+        if (g_pool.tail == NULL) {
+            g_pool.head = job;
+        } else {
+            g_pool.tail->next = job;
+        }
+        g_pool.tail = job;
+        g_pool.queued++;
+        ln_cond_signal(&g_pool.work);
+    }
+    ln_mutex_unlock(&g_pool.mu);
+    return accepted;
+}
+
+/* Run a job and then its `done`, and keep the event loop alive until then. */
+static bool submit_job(napi_env env, Job *job) {
+    Mailbox *m = NULL;
+    if (napi_get_instance_data(env, (void **)&m) != napi_ok || m == NULL) {
+        return false;
+    }
+    ln_mutex_lock(&m->mu);
+    bool open = !m->closed;
+    if (open) {
+        m->refs++;
+    }
+    ln_mutex_unlock(&m->mu);
+    if (!open) {
+        return false;
+    }
+    job->mailbox = m;
+    /* First, so that the job cannot finish before it counts. */
+    if (m->pending++ == 0) {
+        napi_ref_threadsafe_function(env, m->tsfn);
+    }
+    if (pool_submit(job)) {
+        return true;
+    }
+    if (--m->pending == 0) {
+        napi_unref_threadsafe_function(env, m->tsfn);
+    }
+    mailbox_unref(m);
+    return false;
+}
+
+/* A worker thread's exit can unload addons. This one still has threads. */
+static void pool_init(void) {
+    ln_mutex_init(&g_pool.mu);
+    ln_cond_init(&g_pool.work);
+#ifdef _WIN32
+    HMODULE self = NULL;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCWSTR)(void *)&g_pool,
+        &self
+    );
+#else
+    Dl_info info;
+    if (dladdr((void *)&g_pool, &info) != 0 && info.dli_fname != NULL) {
+        (void)dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    }
+#endif
+}
+
+#ifdef _WIN32
+static INIT_ONCE g_pool_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK pool_init_once(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once;
+    (void)param;
+    (void)context;
+    pool_init();
+    return TRUE;
+}
+#else
+static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
+#endif
+
+static bool open_mailbox(napi_env env) {
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_pool_once, pool_init_once, NULL, NULL);
+#else
+    pthread_once(&g_pool_once, pool_init);
+#endif
+    Mailbox *m = (Mailbox *)calloc(1, sizeof(Mailbox));
+    if (m == NULL) {
+        return false;
+    }
+    ln_mutex_init(&m->mu);
+    m->refs = 1;
+    napi_value name = NULL;
+    if (napi_create_string_utf8(env, "leynet", NAPI_AUTO_LENGTH, &name) != napi_ok ||
+        napi_create_threadsafe_function(
+            env, NULL, NULL, name, 0, 1, NULL, NULL, m, mailbox_deliver, &m->tsfn
+        ) != napi_ok) {
+        mailbox_unref(m);
+        return false;
+    }
+    napi_unref_threadsafe_function(env, m->tsfn);
+    /* Hooks run in reverse order, so this one runs before the function's own. */
+    return napi_add_env_cleanup_hook(env, mailbox_close, m) == napi_ok &&
+           napi_set_instance_data(env, m, NULL, NULL) == napi_ok;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Type-tagged handle box with async op accounting and double-free guard     */
 /* ------------------------------------------------------------------------- */
 
@@ -180,26 +452,52 @@ typedef struct {
     int active_ops; /* Accessed strictly on the JS main thread. */
     bool closed;
     bool finalized;
-    bool async_free; /* Offload free_fn to libuv worker to avoid callback deadlock. */
+    bool async_free; /* Run free_fn on a worker thread to avoid callback deadlock. */
 } HandleBox;
 
 typedef struct {
-    napi_async_work work;
+    Job job; /* First, so that a Job pointer is a FreeJob pointer. */
     void *ptr;
     HandleFreeFn free_fn;
-} AsyncFreeJob;
+} FreeJob;
 
-static void async_free_execute(napi_env env, void *data) {
-    (void)env;
-    AsyncFreeJob *job = (AsyncFreeJob *)data;
-    job->free_fn(job->ptr);
+static void free_job_run(Job *job) {
+    FreeJob *f = (FreeJob *)job;
+    f->free_fn(f->ptr);
+    if (job->mailbox == NULL) {
+        free(f);
+    }
 }
 
-static void async_free_complete(napi_env env, napi_status status, void *data) {
-    (void)status;
-    AsyncFreeJob *job = (AsyncFreeJob *)data;
-    napi_delete_async_work(env, job->work);
+static void free_job_done(napi_env env, Job *job) {
+    (void)env;
     free(job);
+}
+
+/*
+ * Free a handle on a worker thread. With `env`, the process stays alive until
+ * that is done. Without it, this is safe inside a finalizer.
+ */
+static void free_on_worker(napi_env env, void *ptr, HandleFreeFn free_fn) {
+    if (ptr == NULL || free_fn == NULL) {
+        return;
+    }
+    FreeJob *f = (FreeJob *)calloc(1, sizeof(FreeJob));
+    if (f != NULL) {
+        f->job.run = free_job_run;
+        f->job.done = free_job_done;
+        f->ptr = ptr;
+        f->free_fn = free_fn;
+        if (env != NULL && submit_job(env, &f->job)) {
+            return;
+        }
+        f->job.mailbox = NULL;
+        if (pool_submit(&f->job)) {
+            return;
+        }
+        free(f);
+    }
+    free_fn(ptr);
 }
 
 static void dispatch_handle_free(napi_env env, HandleBox *box) {
@@ -208,24 +506,9 @@ static void dispatch_handle_free(napi_env env, HandleBox *box) {
     }
     void *p = box->ptr;
     box->ptr = NULL;
-    if (box->async_free && env != NULL) {
-        AsyncFreeJob *job = (AsyncFreeJob *)calloc(1, sizeof(AsyncFreeJob));
-        if (job != NULL) {
-            job->ptr = p;
-            job->free_fn = box->free_fn;
-            napi_value rname = NULL;
-            napi_create_string_utf8(env, "leynet:asyncFree", NAPI_AUTO_LENGTH, &rname);
-            if (napi_create_async_work(
-                    env, NULL, rname, async_free_execute, async_free_complete, job, &job->work
-                ) == napi_ok &&
-                napi_queue_async_work(env, job->work) == napi_ok) {
-                return;
-            }
-            if (job->work != NULL) {
-                napi_delete_async_work(env, job->work);
-            }
-            free(job);
-        }
+    if (box->async_free) {
+        free_on_worker(env, p, box->free_fn);
+        return;
     }
     box->free_fn(p);
 }
@@ -282,7 +565,12 @@ static void finalize_handle_box(napi_env env, void *data, void *hint) {
         if (box->ptr != NULL) {
             void *p = box->ptr;
             box->ptr = NULL;
-            box->free_fn(p);
+            if (box->async_free) {
+                /* Never touch V8 allocations or block the GC thread while JS callbacks may run. */
+                free_on_worker(NULL, p, box->free_fn);
+            } else {
+                box->free_fn(p);
+            }
         }
         free(box);
     }
@@ -866,10 +1154,6 @@ static napi_value fn_network_snapshot(napi_env env, napi_callback_info info) {
     return run_net_string_query(env, info, leynet_network_snapshot);
 }
 
-static napi_value fn_network_health(napi_env env, napi_callback_info info) {
-    return run_net_string_query(env, info, leynet_network_health);
-}
-
 static napi_value fn_network_diagnostics(napi_env env, napi_callback_info info) {
     return run_net_string_query(env, info, leynet_network_diagnostics);
 }
@@ -880,23 +1164,6 @@ static napi_value fn_network_pressure(napi_env env, napi_callback_info info) {
 
 static napi_value fn_network_contact_card(napi_env env, napi_callback_info info) {
     return run_net_string_query(env, info, leynet_network_contact_card);
-}
-
-static napi_value fn_network_cancel_invite(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 1 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    LeyNetStatus status = leynet_network_cancel_invite((const LeyNetNetwork *)box->ptr);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
 }
 
 static napi_value free_handle_impl(napi_env env, napi_callback_info info, HandleKind expected_kind) {
@@ -1094,74 +1361,6 @@ static napi_value fn_network_revoked(napi_env env, napi_callback_info info) {
 
 static napi_value fn_network_pending(napi_env env, napi_callback_info info) {
     return run_net_string_query(env, info, leynet_network_pending);
-}
-
-static napi_value fn_network_unresolved(napi_env env, napi_callback_info info) {
-    return run_net_string_query(env, info, leynet_network_unresolved);
-}
-
-static napi_value fn_network_inventory(napi_env env, napi_callback_info info) {
-    return run_net_string_query(env, info, leynet_network_inventory);
-}
-
-static napi_value fn_network_resources(napi_env env, napi_callback_info info) {
-    return run_net_string_query(env, info, leynet_network_resources);
-}
-
-static napi_value fn_network_allow_reenrollment(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 2 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *peer_id = NULL;
-    if (!dup_js_string(env, argv[1], false, "peerId", &peer_id)) {
-        return NULL;
-    }
-    LeyNetStatus status = leynet_network_allow_reenrollment((const LeyNetNetwork *)box->ptr, peer_id);
-    free(peer_id);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
-static napi_value fn_network_bind_device(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value argv[4];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 3 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *account = NULL;
-    char *peer_id = NULL;
-    bool delegate = false;
-    bool ok = dup_js_string(env, argv[1], false, "account", &account) &&
-              dup_js_string(env, argv[2], false, "peerId", &peer_id);
-    if (ok && argc >= 4) {
-        ok = get_js_bool(env, argv[3], true, false, "delegate", &delegate);
-    }
-    if (!ok) {
-        free(account);
-        free(peer_id);
-        return NULL;
-    }
-    LeyNetStatus status = leynet_network_bind_device(
-        (const LeyNetNetwork *)box->ptr, account, peer_id, delegate
-    );
-    free(account);
-    free(peer_id);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
 }
 
 static napi_value fn_network_account_peer(napi_env env, napi_callback_info info) {
@@ -1383,47 +1582,6 @@ static napi_value fn_network_conditions(napi_env env, napi_callback_info info) {
     return undef;
 }
 
-static napi_value fn_network_interests(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 2 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *pairs = NULL;
-    if (!dup_js_string(env, argv[1], false, "pairs", &pairs)) {
-        return NULL;
-    }
-    LeyNetStatus status = leynet_network_interests((const LeyNetNetwork *)box->ptr, pairs);
-    free(pairs);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
-static napi_value fn_network_archive_limit(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    uint32_t limit = 0;
-    if (argc < 2 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box) ||
-        !get_js_u32(env, argv[1], false, 0, "limit", &limit)) {
-        return NULL;
-    }
-    LeyNetStatus status = leynet_network_archive_limit((const LeyNetNetwork *)box->ptr, limit);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
 static napi_value fn_network_discovery_generation(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -1460,33 +1618,6 @@ static napi_value fn_network_validate_discovery(napi_env env, napi_callback_info
         (const LeyNetNetwork *)box->ptr, gen, devices_json
     );
     free(devices_json);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
-static napi_value fn_network_announce(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 3 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *name = NULL;
-    char *dest = NULL;
-    if (!dup_js_string(env, argv[1], false, "name", &name) ||
-        !dup_js_string(env, argv[2], false, "destination", &dest)) {
-        free(name);
-        free(dest);
-        return NULL;
-    }
-    LeyNetStatus status = leynet_network_announce((const LeyNetNetwork *)box->ptr, name, dest);
-    free(name);
-    free(dest);
     if (status != LEYNET_OK) {
         return throw_last_leynet_error(env, status);
     }
@@ -1619,110 +1750,6 @@ static napi_value fn_recovery_watch_cancel(napi_env env, napi_callback_info info
 
 static napi_value fn_recovery_watch_free(napi_env env, napi_callback_info info) {
     return free_handle_impl(env, info, HANDLE_RECOVERY_WATCH);
-}
-
-static napi_value fn_recovery_stage(napi_env env, napi_callback_info info) {
-    size_t argc = 5;
-    napi_value argv[5];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 5 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *key = NULL, *peer_ids = NULL, *name = NULL;
-    const uint8_t *data = NULL;
-    size_t len = 0;
-    if (!dup_js_string(env, argv[1], false, "key", &key) ||
-        !dup_js_string(env, argv[2], false, "peerIds", &peer_ids) ||
-        !dup_js_string(env, argv[3], false, "name", &name) ||
-        !borrow_js_bytes(env, argv[4], false, "data", &data, &len)) {
-        free(key);
-        free(peer_ids);
-        free(name);
-        return NULL;
-    }
-    LeyNetStatus status = leynet_recovery_stage(
-        (const LeyNetNetwork *)box->ptr, key, peer_ids, name, data, len
-    );
-    free(key);
-    free(peer_ids);
-    free(name);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
-static napi_value fn_recovery_reconcile(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value argv[4];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 4 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *key = NULL, *peer = NULL;
-    bool received = false;
-    if (!dup_js_string(env, argv[1], false, "key", &key) ||
-        !dup_js_string(env, argv[2], false, "peerId", &peer) ||
-        !get_js_bool(env, argv[3], false, false, "received", &received)) {
-        free(key);
-        free(peer);
-        return NULL;
-    }
-    LeyNetStatus status = leynet_recovery_reconcile(
-        (const LeyNetNetwork *)box->ptr, key, peer, received ? 1 : 0
-    );
-    free(key);
-    free(peer);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
-typedef LeyNetStatus (*RecoveryKeyFn)(const LeyNetNetwork *, const char *);
-
-static napi_value run_recovery_key_op(
-    napi_env env,
-    napi_callback_info info,
-    RecoveryKeyFn fn
-) {
-    size_t argc = 2;
-    napi_value argv[2];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    HandleBox *box = NULL;
-    if (argc < 2 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
-        return NULL;
-    }
-    char *key = NULL;
-    if (!dup_js_string(env, argv[1], false, "key", &key)) {
-        return NULL;
-    }
-    LeyNetStatus status = fn((const LeyNetNetwork *)box->ptr, key);
-    free(key);
-    if (status != LEYNET_OK) {
-        return throw_last_leynet_error(env, status);
-    }
-    napi_value undef = NULL;
-    napi_get_undefined(env, &undef);
-    return undef;
-}
-
-static napi_value fn_recovery_abandon(napi_env env, napi_callback_info info) {
-    return run_recovery_key_op(env, info, leynet_recovery_abandon);
-}
-
-static napi_value fn_recovery_retire(napi_env env, napi_callback_info info) {
-    return run_recovery_key_op(env, info, leynet_recovery_retire);
-}
-
-static napi_value fn_recovery_archive(napi_env env, napi_callback_info info) {
-    return run_recovery_key_op(env, info, leynet_recovery_archive);
 }
 
 static napi_value fn_transfer_create(napi_env env, napi_callback_info info) {
@@ -2668,7 +2695,7 @@ static void fill_extensions_table(JsExtensionsBridge *b, LeyNetExtensions *table
 }
 
 /* ------------------------------------------------------------------------- */
-/* Non-blocking async Promise operations (`napi_create_async_work`)          */
+/* Non-blocking async Promise operations                                     */
 /* ------------------------------------------------------------------------- */
 
 typedef enum {
@@ -2721,12 +2748,27 @@ typedef enum {
     OP_SERVICE_SUBMIT,
     OP_SERVICE_COMMIT,
     OP_CALL_BEGIN,
-    OP_CALL_COMMIT
+    OP_CALL_COMMIT,
+    OP_NETWORK_HEALTH,
+    OP_NETWORK_CANCEL_INVITE,
+    OP_NETWORK_UNRESOLVED,
+    OP_NETWORK_INVENTORY,
+    OP_NETWORK_RESOURCES,
+    OP_NETWORK_ALLOW_REENROLLMENT,
+    OP_NETWORK_BIND_DEVICE,
+    OP_NETWORK_INTERESTS,
+    OP_NETWORK_ARCHIVE_LIMIT,
+    OP_NETWORK_ANNOUNCE,
+    OP_RECOVERY_STAGE,
+    OP_RECOVERY_RECONCILE,
+    OP_RECOVERY_ABANDON,
+    OP_RECOVERY_RETIRE,
+    OP_RECOVERY_ARCHIVE
 } AsyncOpKind;
 
 typedef struct {
+    Job job; /* First, so that a Job pointer is an AsyncWorkData pointer. */
     AsyncOpKind op;
-    napi_async_work work;
     napi_deferred deferred;
 
     HandleBox *box;
@@ -2808,7 +2850,7 @@ static void free_async_inputs(AsyncWorkData *w) {
     }
 }
 
-static void discard_async_outputs(AsyncWorkData *w) {
+static void discard_async_outputs(AsyncWorkData *w, bool async_free_handle) {
     if (w->out_str != NULL) {
         if (w->out_str_is_secret) {
             leynet_code_free(w->out_str);
@@ -2828,14 +2870,19 @@ static void discard_async_outputs(AsyncWorkData *w) {
         w->out_len2 = 0;
     }
     if (w->out_handle != NULL && w->out_handle_free != NULL) {
-        w->out_handle_free(w->out_handle);
+        void *h = w->out_handle;
+        HandleFreeFn fn = w->out_handle_free;
         w->out_handle = NULL;
+        if (async_free_handle) {
+            free_on_worker(NULL, h, fn);
+        } else {
+            fn(h);
+        }
     }
 }
 
-static void async_execute(napi_env env, void *data) {
-    (void)env;
-    AsyncWorkData *w = (AsyncWorkData *)data;
+static void async_execute(Job *job) {
+    AsyncWorkData *w = (AsyncWorkData *)job;
     w->status = LEYNET_INTERNAL;
     w->detail[0] = '\0';
 
@@ -3339,6 +3386,81 @@ static void async_execute(napi_env env, void *data) {
                 (const LeyNetCall *)w->raw_ptr, w->in_bytes, w->in_len
             );
             break;
+
+        case OP_NETWORK_HEALTH:
+            w->status = leynet_network_health((const LeyNetNetwork *)w->raw_ptr, &w->out_str);
+            break;
+
+        case OP_NETWORK_CANCEL_INVITE:
+            w->status = leynet_network_cancel_invite((const LeyNetNetwork *)w->raw_ptr);
+            break;
+
+        case OP_NETWORK_UNRESOLVED:
+            w->status = leynet_network_unresolved((const LeyNetNetwork *)w->raw_ptr, &w->out_str);
+            break;
+
+        case OP_NETWORK_INVENTORY:
+            w->status = leynet_network_inventory((const LeyNetNetwork *)w->raw_ptr, &w->out_str);
+            break;
+
+        case OP_NETWORK_RESOURCES:
+            w->status = leynet_network_resources((const LeyNetNetwork *)w->raw_ptr, &w->out_str);
+            break;
+
+        case OP_NETWORK_ALLOW_REENROLLMENT:
+            w->status = leynet_network_allow_reenrollment(
+                (const LeyNetNetwork *)w->raw_ptr, w->str1
+            );
+            break;
+
+        case OP_NETWORK_BIND_DEVICE:
+            w->status = leynet_network_bind_device(
+                (const LeyNetNetwork *)w->raw_ptr, w->str1, w->str2, w->bool_a
+            );
+            break;
+
+        case OP_NETWORK_INTERESTS:
+            w->status = leynet_network_interests((const LeyNetNetwork *)w->raw_ptr, w->str1);
+            break;
+
+        case OP_NETWORK_ARCHIVE_LIMIT:
+            w->status = leynet_network_archive_limit((const LeyNetNetwork *)w->raw_ptr, w->u32_a);
+            break;
+
+        case OP_NETWORK_ANNOUNCE:
+            w->status = leynet_network_announce(
+                (const LeyNetNetwork *)w->raw_ptr, w->str1, w->str2
+            );
+            break;
+
+        case OP_RECOVERY_STAGE:
+            w->status = leynet_recovery_stage(
+                (const LeyNetNetwork *)w->raw_ptr,
+                w->str1,
+                w->str2,
+                w->str3,
+                w->in_bytes,
+                w->in_len
+            );
+            break;
+
+        case OP_RECOVERY_RECONCILE:
+            w->status = leynet_recovery_reconcile(
+                (const LeyNetNetwork *)w->raw_ptr, w->str1, w->str2, w->bool_a ? 1 : 0
+            );
+            break;
+
+        case OP_RECOVERY_ABANDON:
+            w->status = leynet_recovery_abandon((const LeyNetNetwork *)w->raw_ptr, w->str1);
+            break;
+
+        case OP_RECOVERY_RETIRE:
+            w->status = leynet_recovery_retire((const LeyNetNetwork *)w->raw_ptr, w->str1);
+            break;
+
+        case OP_RECOVERY_ARCHIVE:
+            w->status = leynet_recovery_archive((const LeyNetNetwork *)w->raw_ptr, w->str1);
+            break;
     }
 
     capture_last_error(w->status, w->detail);
@@ -3377,48 +3499,36 @@ static napi_value build_transfer_receipt_js(napi_env env, const LeyNetTransferRe
     return obj;
 }
 
-static void async_complete(napi_env env, napi_status work_status, void *data) {
-    AsyncWorkData *w = (AsyncWorkData *)data;
+static void async_complete(napi_env env, Job *job) {
+    AsyncWorkData *w = (AsyncWorkData *)job;
     bool network_has_callbacks = (w->ks_bridge != NULL || w->ext_bridge != NULL);
     free_async_inputs(w);
     release_handle_op(env, w->box);
     release_handle_op(env, w->box2);
 
-    if (work_status != napi_ok) {
-        discard_async_outputs(w);
-        napi_value err = create_leynet_error(env, LEYNET_CANCELLED, "Async operation was cancelled.");
-        napi_reject_deferred(env, w->deferred, err);
-        napi_delete_async_work(env, w->work);
-        free(w);
-        return;
-    }
-
     if ((w->op == OP_CALL_NEXT || w->op == OP_SUBSCRIBER_NEXT || w->op == OP_CALL_BEGIN) &&
         w->status == LEYNET_EMPTY) {
-        discard_async_outputs(w);
+        discard_async_outputs(w, network_has_callbacks);
         napi_value null_val = NULL;
         napi_get_null(env, &null_val);
         napi_resolve_deferred(env, w->deferred, null_val);
-        napi_delete_async_work(env, w->work);
         free(w);
         return;
     }
 
     if (w->op == OP_RECOVERY_WAIT && w->status == LEYNET_EMPTY) {
-        discard_async_outputs(w);
+        discard_async_outputs(w, network_has_callbacks);
         napi_value false_val = NULL;
         napi_get_boolean(env, false, &false_val);
         napi_resolve_deferred(env, w->deferred, false_val);
-        napi_delete_async_work(env, w->work);
         free(w);
         return;
     }
 
     if (w->status != LEYNET_OK) {
-        discard_async_outputs(w);
+        discard_async_outputs(w, network_has_callbacks);
         napi_value err = create_leynet_error(env, w->status, w->detail);
         napi_reject_deferred(env, w->deferred, err);
-        napi_delete_async_work(env, w->work);
         free(w);
         return;
     }
@@ -3438,7 +3548,11 @@ static void async_complete(napi_env env, napi_status work_status, void *data) {
         case OP_GROUP_SEND:
         case OP_RECOVERY_DELIVER:
         case OP_SERVICE_SUBMIT:
-        case OP_SERVICE_COMMIT: {
+        case OP_SERVICE_COMMIT:
+        case OP_NETWORK_HEALTH:
+        case OP_NETWORK_UNRESOLVED:
+        case OP_NETWORK_INVENTORY:
+        case OP_NETWORK_RESOURCES: {
             napi_status nst = napi_create_string_utf8(
                 env,
                 w->out_str ? w->out_str : "",
@@ -3473,6 +3587,17 @@ static void async_complete(napi_env env, napi_status work_status, void *data) {
         case OP_TOPIC_EVICT:
         case OP_SUBSCRIBER_ACKNOWLEDGE:
         case OP_CALL_COMMIT:
+        case OP_NETWORK_CANCEL_INVITE:
+        case OP_NETWORK_ALLOW_REENROLLMENT:
+        case OP_NETWORK_BIND_DEVICE:
+        case OP_NETWORK_INTERESTS:
+        case OP_NETWORK_ARCHIVE_LIMIT:
+        case OP_NETWORK_ANNOUNCE:
+        case OP_RECOVERY_STAGE:
+        case OP_RECOVERY_RECONCILE:
+        case OP_RECOVERY_ABANDON:
+        case OP_RECOVERY_RETIRE:
+        case OP_RECOVERY_ARCHIVE:
             napi_get_undefined(env, &result);
             break;
 
@@ -3609,7 +3734,7 @@ static void async_complete(napi_env env, napi_status work_status, void *data) {
     if (ok) {
         napi_resolve_deferred(env, w->deferred, result);
     } else {
-        discard_async_outputs(w);
+        discard_async_outputs(w, network_has_callbacks);
         bool has_exc = false;
         if (napi_is_exception_pending(env, &has_exc) == napi_ok && has_exc) {
             napi_value exc = NULL;
@@ -3621,7 +3746,6 @@ static void async_complete(napi_env env, napi_status work_status, void *data) {
         }
     }
 
-    napi_delete_async_work(env, w->work);
     free(w);
 }
 
@@ -3629,8 +3753,7 @@ static napi_value queue_async_op2(
     napi_env env,
     AsyncWorkData *w,
     HandleBox *box,
-    HandleBox *box2,
-    const char *label
+    HandleBox *box2
 ) {
     napi_value promise = NULL;
     if (napi_create_promise(env, &w->deferred, &promise) != napi_ok) {
@@ -3650,43 +3773,21 @@ static napi_value queue_async_op2(
         box2->active_ops++;
     }
 
-    napi_value resource_name = NULL;
-    napi_create_string_utf8(env, label, NAPI_AUTO_LENGTH, &resource_name);
-
-    if (napi_create_async_work(
-            env,
-            NULL,
-            resource_name,
-            async_execute,
-            async_complete,
-            w,
-            &w->work
-        ) != napi_ok) {
+    w->job.run = async_execute;
+    w->job.done = async_complete;
+    if (!submit_job(env, &w->job)) {
         release_handle_op(env, box);
         release_handle_op(env, box2);
         free_async_inputs(w);
-        napi_value err = create_leynet_error(env, LEYNET_INTERNAL, "Failed to create async work.");
+        napi_value err = create_leynet_error(env, LEYNET_INTERNAL, "Could not start a worker thread.");
         napi_reject_deferred(env, w->deferred, err);
         free(w);
-        return promise;
     }
-
-    if (napi_queue_async_work(env, w->work) != napi_ok) {
-        napi_delete_async_work(env, w->work);
-        release_handle_op(env, box);
-        release_handle_op(env, box2);
-        free_async_inputs(w);
-        napi_value err = create_leynet_error(env, LEYNET_INTERNAL, "Failed to queue async work.");
-        napi_reject_deferred(env, w->deferred, err);
-        free(w);
-        return promise;
-    }
-
     return promise;
 }
 
-static napi_value queue_async_op(napi_env env, AsyncWorkData *w, HandleBox *box, const char *label) {
-    return queue_async_op2(env, w, box, NULL, label);
+static napi_value queue_async_op(napi_env env, AsyncWorkData *w, HandleBox *box) {
+    return queue_async_op2(env, w, box, NULL);
 }
 
 static AsyncWorkData *alloc_work(napi_env env, AsyncOpKind op) {
@@ -3718,7 +3819,7 @@ static napi_value fn_network_invite(napi_env env, napi_callback_info info) {
     AsyncWorkData *w = alloc_work(env, OP_NETWORK_INVITE);
     if (!w) return NULL;
     w->u8_a = access;
-    return queue_async_op(env, w, box, "leynet:networkInvite");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_accept(napi_env env, napi_callback_info info) {
@@ -3731,7 +3832,7 @@ static napi_value fn_network_accept(napi_env env, napi_callback_info info) {
     }
     AsyncWorkData *w = alloc_work(env, OP_NETWORK_ACCEPT);
     if (!w) return NULL;
-    return queue_async_op(env, w, box, "leynet:networkAccept");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_pair(napi_env env, napi_callback_info info) {
@@ -3749,7 +3850,7 @@ static napi_value fn_network_pair(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkPair");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_set_member(napi_env env, napi_callback_info info) {
@@ -3769,7 +3870,7 @@ static napi_value fn_network_set_member(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkSetMember");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_revoke(napi_env env, napi_callback_info info) {
@@ -3786,7 +3887,7 @@ static napi_value fn_network_revoke(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkRevoke");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_forget(napi_env env, napi_callback_info info) {
@@ -3803,7 +3904,7 @@ static napi_value fn_network_forget(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkForget");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_lifecycle(napi_env env, napi_callback_info info) {
@@ -3821,7 +3922,7 @@ static napi_value fn_network_lifecycle(napi_env env, napi_callback_info info) {
     AsyncWorkData *w = alloc_work(env, OP_NETWORK_LIFECYCLE);
     if (!w) return NULL;
     w->u8_a = op;
-    return queue_async_op(env, w, box, "leynet:networkLifecycle");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_shutdown(napi_env env, napi_callback_info info) {
@@ -3834,7 +3935,7 @@ static napi_value fn_network_shutdown(napi_env env, napi_callback_info info) {
     }
     AsyncWorkData *w = alloc_work(env, OP_NETWORK_SHUTDOWN);
     if (!w) return NULL;
-    return queue_async_op(env, w, box, "leynet:networkShutdown");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_channel_open(napi_env env, napi_callback_info info) {
@@ -3879,7 +3980,7 @@ static napi_value fn_channel_open(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:channelOpen");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_channel_send(napi_env env, napi_callback_info info) {
@@ -3902,7 +4003,7 @@ static napi_value fn_channel_send(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:channelSend");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_channel_queue(napi_env env, napi_callback_info info) {
@@ -3923,7 +4024,7 @@ static napi_value fn_channel_queue(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:channelQueue");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_channel_flush(napi_env env, napi_callback_info info) {
@@ -3941,7 +4042,7 @@ static napi_value fn_channel_flush(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:channelFlush");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_channel_receive(napi_env env, napi_callback_info info) {
@@ -3959,7 +4060,7 @@ static napi_value fn_channel_receive(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:channelReceive");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_listener_accept(napi_env env, napi_callback_info info) {
@@ -3981,7 +4082,7 @@ static napi_value fn_listener_accept(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:listenerAccept");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_transfer_run(napi_env env, napi_callback_info info) {
@@ -4033,7 +4134,7 @@ static napi_value fn_transfer_run(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op2(env, w, box, ctrl_box, "leynet:transferRun");
+    return queue_async_op2(env, w, box, ctrl_box);
 }
 
 static napi_value fn_service_open(napi_env env, napi_callback_info info) {
@@ -4057,7 +4158,7 @@ static napi_value fn_service_open(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:serviceOpen");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_serve_open(napi_env env, napi_callback_info info) {
@@ -4077,7 +4178,7 @@ static napi_value fn_serve_open(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:serveOpen");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_service_call(napi_env env, napi_callback_info info) {
@@ -4098,7 +4199,7 @@ static napi_value fn_service_call(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:serviceCall");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_service_accept(napi_env env, napi_callback_info info) {
@@ -4116,7 +4217,7 @@ static napi_value fn_service_accept(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:serviceAccept");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_call_next(napi_env env, napi_callback_info info) {
@@ -4129,7 +4230,7 @@ static napi_value fn_call_next(napi_env env, napi_callback_info info) {
     }
     AsyncWorkData *w = alloc_work(env, OP_CALL_NEXT);
     if (!w) return NULL;
-    return queue_async_op(env, w, box, "leynet:callNext");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_call_reply(napi_env env, napi_callback_info info) {
@@ -4149,7 +4250,7 @@ static napi_value fn_call_reply(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:callReply");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_events_next(napi_env env, napi_callback_info info) {
@@ -4167,7 +4268,7 @@ static napi_value fn_events_next(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:eventsNext");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_review(napi_env env, napi_callback_info info) {
@@ -4180,7 +4281,7 @@ static napi_value fn_network_review(napi_env env, napi_callback_info info) {
     }
     AsyncWorkData *w = alloc_work(env, OP_NETWORK_REVIEW);
     if (!w) return NULL;
-    return queue_async_op(env, w, box, "leynet:networkReview");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_approval_confirm(napi_env env, napi_callback_info info) {
@@ -4201,7 +4302,7 @@ static napi_value fn_approval_confirm(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:approvalConfirm");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_reconcile(napi_env env, napi_callback_info info) {
@@ -4222,7 +4323,7 @@ static napi_value fn_network_reconcile(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkReconcile");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_vote(napi_env env, napi_callback_info info) {
@@ -4246,7 +4347,7 @@ static napi_value fn_network_vote(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkVote");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_retire_owner(napi_env env, napi_callback_info info) {
@@ -4263,7 +4364,7 @@ static napi_value fn_network_retire_owner(napi_env env, napi_callback_info info)
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkRetireOwner");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_assume_ownership(napi_env env, napi_callback_info info) {
@@ -4280,7 +4381,7 @@ static napi_value fn_network_assume_ownership(napi_env env, napi_callback_info i
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkAssumeOwnership");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_follow_owner(napi_env env, napi_callback_info info) {
@@ -4299,7 +4400,7 @@ static napi_value fn_network_follow_owner(napi_env env, napi_callback_info info)
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkFollowOwner");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_resume_safe(napi_env env, napi_callback_info info) {
@@ -4317,7 +4418,7 @@ static napi_value fn_network_resume_safe(napi_env env, napi_callback_info info) 
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkResumeSafe");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_discover(napi_env env, napi_callback_info info) {
@@ -4338,7 +4439,7 @@ static napi_value fn_network_discover(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkDiscover");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_network_pair_verified(napi_env env, napi_callback_info info) {
@@ -4358,7 +4459,7 @@ static napi_value fn_network_pair_verified(napi_env env, napi_callback_info info
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:networkPairVerified");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_group_open(napi_env env, napi_callback_info info) {
@@ -4377,7 +4478,7 @@ static napi_value fn_group_open(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:groupOpen");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_group_send(napi_env env, napi_callback_info info) {
@@ -4394,7 +4495,7 @@ static napi_value fn_group_send(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:groupSend");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_topic_start(napi_env env, napi_callback_info info) {
@@ -4415,7 +4516,7 @@ static napi_value fn_topic_start(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:topicStart");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_topic_evict(napi_env env, napi_callback_info info) {
@@ -4432,7 +4533,7 @@ static napi_value fn_topic_evict(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:topicEvict");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_topic_advance(napi_env env, napi_callback_info info) {
@@ -4452,7 +4553,7 @@ static napi_value fn_topic_advance(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:topicAdvance");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_subscriber_open(napi_env env, napi_callback_info info) {
@@ -4472,7 +4573,7 @@ static napi_value fn_subscriber_open(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:subscriberOpen");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_subscriber_publish(napi_env env, napi_callback_info info) {
@@ -4491,7 +4592,7 @@ static napi_value fn_subscriber_publish(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:subscriberPublish");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_subscriber_next(napi_env env, napi_callback_info info) {
@@ -4504,7 +4605,7 @@ static napi_value fn_subscriber_next(napi_env env, napi_callback_info info) {
     }
     AsyncWorkData *w = alloc_work(env, OP_SUBSCRIBER_NEXT);
     if (!w) return NULL;
-    return queue_async_op(env, w, box, "leynet:subscriberNext");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_subscriber_acknowledge(napi_env env, napi_callback_info info) {
@@ -4521,7 +4622,7 @@ static napi_value fn_subscriber_acknowledge(napi_env env, napi_callback_info inf
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:subscriberAcknowledge");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_subscriber_reconcile(napi_env env, napi_callback_info info) {
@@ -4540,7 +4641,7 @@ static napi_value fn_subscriber_reconcile(napi_env env, napi_callback_info info)
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:subscriberReconcile");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_recovery_wait(napi_env env, napi_callback_info info) {
@@ -4558,7 +4659,7 @@ static napi_value fn_recovery_wait(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:recoveryWait");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_recovery_deliver(napi_env env, napi_callback_info info) {
@@ -4581,7 +4682,7 @@ static napi_value fn_recovery_deliver(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op2(env, w, box, grp_box, "leynet:recoveryDeliver");
+    return queue_async_op2(env, w, box, grp_box);
 }
 
 static napi_value fn_service_submit(napi_env env, napi_callback_info info) {
@@ -4603,7 +4704,7 @@ static napi_value fn_service_submit(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:serviceSubmit");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_service_commit(napi_env env, napi_callback_info info) {
@@ -4625,7 +4726,7 @@ static napi_value fn_service_commit(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:serviceCommit");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_call_begin(napi_env env, napi_callback_info info) {
@@ -4642,7 +4743,7 @@ static napi_value fn_call_begin(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:callBegin");
+    return queue_async_op(env, w, box);
 }
 
 static napi_value fn_call_commit(napi_env env, napi_callback_info info) {
@@ -4659,7 +4760,189 @@ static napi_value fn_call_commit(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, box, "leynet:callCommit");
+    return queue_async_op(env, w, box);
+}
+
+static napi_value queue_net_noarg_async(
+    napi_env env,
+    napi_callback_info info,
+    AsyncOpKind op
+) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    if (argc < 1 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, op);
+    if (!w) return NULL;
+    return queue_async_op(env, w, box);
+}
+
+static napi_value queue_net_str1_async(
+    napi_env env,
+    napi_callback_info info,
+    AsyncOpKind op,
+    const char *arg_name
+) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    if (argc < 2 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, op);
+    if (!w) return NULL;
+    if (!dup_js_string(env, argv[1], false, arg_name, &w->str1)) {
+        free(w);
+        return NULL;
+    }
+    return queue_async_op(env, w, box);
+}
+
+static napi_value fn_network_health(napi_env env, napi_callback_info info) {
+    return queue_net_noarg_async(env, info, OP_NETWORK_HEALTH);
+}
+
+static napi_value fn_network_cancel_invite(napi_env env, napi_callback_info info) {
+    return queue_net_noarg_async(env, info, OP_NETWORK_CANCEL_INVITE);
+}
+
+static napi_value fn_network_unresolved(napi_env env, napi_callback_info info) {
+    return queue_net_noarg_async(env, info, OP_NETWORK_UNRESOLVED);
+}
+
+static napi_value fn_network_inventory(napi_env env, napi_callback_info info) {
+    return queue_net_noarg_async(env, info, OP_NETWORK_INVENTORY);
+}
+
+static napi_value fn_network_resources(napi_env env, napi_callback_info info) {
+    return queue_net_noarg_async(env, info, OP_NETWORK_RESOURCES);
+}
+
+static napi_value fn_network_allow_reenrollment(napi_env env, napi_callback_info info) {
+    return queue_net_str1_async(
+        env, info, OP_NETWORK_ALLOW_REENROLLMENT, "peerId");
+}
+
+static napi_value fn_network_bind_device(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    if (argc < 3 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, OP_NETWORK_BIND_DEVICE);
+    if (!w) return NULL;
+    bool ok = dup_js_string(env, argv[1], false, "account", &w->str1) &&
+              dup_js_string(env, argv[2], false, "peerId", &w->str2);
+    if (ok && argc >= 4) {
+        ok = get_js_bool(env, argv[3], true, false, "delegate", &w->bool_a);
+    }
+    if (!ok) {
+        free_async_inputs(w);
+        free(w);
+        return NULL;
+    }
+    return queue_async_op(env, w, box);
+}
+
+static napi_value fn_network_interests(napi_env env, napi_callback_info info) {
+    return queue_net_str1_async(
+        env, info, OP_NETWORK_INTERESTS, "pairs");
+}
+
+static napi_value fn_network_archive_limit(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    uint32_t limit = 0;
+    if (argc < 2 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box) ||
+        !get_js_u32(env, argv[1], false, 0, "limit", &limit)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, OP_NETWORK_ARCHIVE_LIMIT);
+    if (!w) return NULL;
+    w->u32_a = limit;
+    return queue_async_op(env, w, box);
+}
+
+static napi_value fn_network_announce(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    if (argc < 3 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, OP_NETWORK_ANNOUNCE);
+    if (!w) return NULL;
+    if (!dup_js_string(env, argv[1], false, "name", &w->str1) ||
+        !dup_js_string(env, argv[2], false, "destination", &w->str2)) {
+        free_async_inputs(w);
+        free(w);
+        return NULL;
+    }
+    return queue_async_op(env, w, box);
+}
+
+static napi_value fn_recovery_stage(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    if (argc < 5 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, OP_RECOVERY_STAGE);
+    if (!w) return NULL;
+    bool ok = dup_js_string(env, argv[1], false, "key", &w->str1) &&
+              dup_js_string(env, argv[2], false, "peerIds", &w->str2) &&
+              dup_js_string(env, argv[3], false, "name", &w->str3) &&
+              copy_js_bytes(env, argv[4], false, "data", &w->in_bytes, &w->in_len);
+    if (!ok) {
+        free_async_inputs(w);
+        free(w);
+        return NULL;
+    }
+    return queue_async_op(env, w, box);
+}
+
+static napi_value fn_recovery_reconcile(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    HandleBox *box = NULL;
+    if (argc < 4 || !unwrap_handle(env, argv[0], HANDLE_NETWORK, true, &box)) {
+        return NULL;
+    }
+    AsyncWorkData *w = alloc_work(env, OP_RECOVERY_RECONCILE);
+    if (!w) return NULL;
+    bool ok = dup_js_string(env, argv[1], false, "key", &w->str1) &&
+              dup_js_string(env, argv[2], false, "peerId", &w->str2) &&
+              get_js_bool(env, argv[3], false, false, "received", &w->bool_a);
+    if (!ok) {
+        free_async_inputs(w);
+        free(w);
+        return NULL;
+    }
+    return queue_async_op(env, w, box);
+}
+
+static napi_value fn_recovery_abandon(napi_env env, napi_callback_info info) {
+    return queue_net_str1_async(env, info, OP_RECOVERY_ABANDON, "key");
+}
+
+static napi_value fn_recovery_retire(napi_env env, napi_callback_info info) {
+    return queue_net_str1_async(env, info, OP_RECOVERY_RETIRE, "key");
+}
+
+static napi_value fn_recovery_archive(napi_env env, napi_callback_info info) {
+    return queue_net_str1_async(env, info, OP_RECOVERY_ARCHIVE, "key");
 }
 
 static napi_value fn_network_open_async(napi_env env, napi_callback_info info) {
@@ -4729,7 +5012,7 @@ static napi_value fn_network_open_async(napi_env env, napi_callback_info info) {
         free(w);
         return NULL;
     }
-    return queue_async_op(env, w, NULL, "leynet:networkOpen");
+    return queue_async_op(env, w, NULL);
 }
 
 static napi_value fn_key_store_check_async(napi_env env, napi_callback_info info) {
@@ -4791,7 +5074,7 @@ static napi_value fn_key_store_check_async(napi_env env, napi_callback_info info
             }
         }
     }
-    return queue_async_op(env, w, NULL, "leynet:keyStoreCheck");
+    return queue_async_op(env, w, NULL);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -4803,6 +5086,9 @@ static napi_value init_module(napi_env env, napi_value exports) {
         ln_mutex_init(&g_cb_count_mu);
         g_cb_count_init = true;
     }
+    if (!open_mailbox(env)) {
+        return throw_leynet_error(env, LEYNET_INTERNAL, "Could not prepare worker threads.");
+    }
     const napi_property_descriptor props[] = {
         /* Synchronous lightweight ops */
         {"version", NULL, fn_version, NULL, NULL, NULL, napi_default, NULL},
@@ -4812,11 +5098,9 @@ static napi_value init_module(napi_env env, napi_value exports) {
         {"networkCreate", NULL, fn_network_create, NULL, NULL, NULL, napi_default, NULL},
         {"networkOwner", NULL, fn_network_owner, NULL, NULL, NULL, napi_default, NULL},
         {"networkSnapshot", NULL, fn_network_snapshot, NULL, NULL, NULL, napi_default, NULL},
-        {"networkHealth", NULL, fn_network_health, NULL, NULL, NULL, napi_default, NULL},
         {"networkDiagnostics", NULL, fn_network_diagnostics, NULL, NULL, NULL, napi_default, NULL},
         {"networkPressure", NULL, fn_network_pressure, NULL, NULL, NULL, napi_default, NULL},
         {"networkContactCard", NULL, fn_network_contact_card, NULL, NULL, NULL, napi_default, NULL},
-        {"networkCancelInvite", NULL, fn_network_cancel_invite, NULL, NULL, NULL, napi_default, NULL},
         {"networkFree", NULL, fn_network_free, NULL, NULL, NULL, napi_default, NULL},
         {"channelPeer", NULL, fn_channel_peer, NULL, NULL, NULL, napi_default, NULL},
         {"channelStats", NULL, fn_channel_stats, NULL, NULL, NULL, napi_default, NULL},
@@ -4832,11 +5116,6 @@ static napi_value init_module(napi_env env, napi_value exports) {
         {"contactValidate", NULL, fn_contact_validate, NULL, NULL, NULL, napi_default, NULL},
         {"networkRevoked", NULL, fn_network_revoked, NULL, NULL, NULL, napi_default, NULL},
         {"networkPending", NULL, fn_network_pending, NULL, NULL, NULL, napi_default, NULL},
-        {"networkUnresolved", NULL, fn_network_unresolved, NULL, NULL, NULL, napi_default, NULL},
-        {"networkInventory", NULL, fn_network_inventory, NULL, NULL, NULL, napi_default, NULL},
-        {"networkResources", NULL, fn_network_resources, NULL, NULL, NULL, napi_default, NULL},
-        {"networkAllowReenrollment", NULL, fn_network_allow_reenrollment, NULL, NULL, NULL, napi_default, NULL},
-        {"networkBindDevice", NULL, fn_network_bind_device, NULL, NULL, NULL, napi_default, NULL},
         {"networkAccountPeer", NULL, fn_network_account_peer, NULL, NULL, NULL, napi_default, NULL},
         {"networkDevices", NULL, fn_network_devices, NULL, NULL, NULL, napi_default, NULL},
         {"networkConnectivity", NULL, fn_network_connectivity, NULL, NULL, NULL, napi_default, NULL},
@@ -4845,29 +5124,18 @@ static napi_value init_module(napi_env env, napi_value exports) {
         {"networkSetOnDemand", NULL, fn_network_set_on_demand, NULL, NULL, NULL, napi_default, NULL},
         {"networkPathPreferences", NULL, fn_network_path_preferences, NULL, NULL, NULL, napi_default, NULL},
         {"networkConditions", NULL, fn_network_conditions, NULL, NULL, NULL, napi_default, NULL},
-        {"networkInterests", NULL, fn_network_interests, NULL, NULL, NULL, napi_default, NULL},
-        {"networkArchiveLimit", NULL, fn_network_archive_limit, NULL, NULL, NULL, napi_default, NULL},
         {"networkDiscoveryGeneration", NULL, fn_network_discovery_generation, NULL, NULL, NULL, napi_default, NULL},
         {"networkValidateDiscovery", NULL, fn_network_validate_discovery, NULL, NULL, NULL, napi_default, NULL},
-        {"networkAnnounce", NULL, fn_network_announce, NULL, NULL, NULL, napi_default, NULL},
         {"networkInject", NULL, fn_network_inject, NULL, NULL, NULL, napi_default, NULL},
         {"networkRead", NULL, fn_network_read, NULL, NULL, NULL, napi_default, NULL},
-        {"groupOpen", NULL, fn_group_open, NULL, NULL, NULL, napi_default, NULL},
         {"groupFree", NULL, fn_group_free, NULL, NULL, NULL, napi_default, NULL},
         {"topicLag", NULL, fn_topic_lag, NULL, NULL, NULL, napi_default, NULL},
-        {"topicEvict", NULL, fn_topic_evict, NULL, NULL, NULL, napi_default, NULL},
         {"topicFree", NULL, fn_topic_free, NULL, NULL, NULL, napi_default, NULL},
-        {"subscriberAcknowledge", NULL, fn_subscriber_acknowledge, NULL, NULL, NULL, napi_default, NULL},
         {"subscriberFree", NULL, fn_subscriber_free, NULL, NULL, NULL, napi_default, NULL},
         {"approvalFree", NULL, fn_approval_free, NULL, NULL, NULL, napi_default, NULL},
         {"recoveryWatchOpen", NULL, fn_recovery_watch_open, NULL, NULL, NULL, napi_default, NULL},
         {"recoveryWatchCancel", NULL, fn_recovery_watch_cancel, NULL, NULL, NULL, napi_default, NULL},
         {"recoveryWatchFree", NULL, fn_recovery_watch_free, NULL, NULL, NULL, napi_default, NULL},
-        {"recoveryStage", NULL, fn_recovery_stage, NULL, NULL, NULL, napi_default, NULL},
-        {"recoveryReconcile", NULL, fn_recovery_reconcile, NULL, NULL, NULL, napi_default, NULL},
-        {"recoveryAbandon", NULL, fn_recovery_abandon, NULL, NULL, NULL, napi_default, NULL},
-        {"recoveryRetire", NULL, fn_recovery_retire, NULL, NULL, NULL, napi_default, NULL},
-        {"recoveryArchive", NULL, fn_recovery_archive, NULL, NULL, NULL, napi_default, NULL},
         {"transferCreate", NULL, fn_transfer_create, NULL, NULL, NULL, napi_default, NULL},
         {"transferCommand", NULL, fn_transfer_command, NULL, NULL, NULL, napi_default, NULL},
         {"transferProgress", NULL, fn_transfer_progress, NULL, NULL, NULL, napi_default, NULL},
@@ -4878,9 +5146,27 @@ static napi_value init_module(napi_env env, napi_value exports) {
         {"transportEgress", NULL, fn_transport_egress, NULL, NULL, NULL, napi_default, NULL},
         {"transportFree", NULL, fn_transport_free, NULL, NULL, NULL, napi_default, NULL},
 
-        /* Non-blocking async Promise ops (libuv worker pool) */
+        /* Non-blocking async Promise ops (worker threads) */
         {"networkOpen", NULL, fn_network_open_async, NULL, NULL, NULL, napi_default, NULL},
         {"keyStoreCheck", NULL, fn_key_store_check_async, NULL, NULL, NULL, napi_default, NULL},
+        {"networkHealth", NULL, fn_network_health, NULL, NULL, NULL, napi_default, NULL},
+        {"networkCancelInvite", NULL, fn_network_cancel_invite, NULL, NULL, NULL, napi_default, NULL},
+        {"networkUnresolved", NULL, fn_network_unresolved, NULL, NULL, NULL, napi_default, NULL},
+        {"networkInventory", NULL, fn_network_inventory, NULL, NULL, NULL, napi_default, NULL},
+        {"networkResources", NULL, fn_network_resources, NULL, NULL, NULL, napi_default, NULL},
+        {"networkAllowReenrollment", NULL, fn_network_allow_reenrollment, NULL, NULL, NULL, napi_default, NULL},
+        {"networkBindDevice", NULL, fn_network_bind_device, NULL, NULL, NULL, napi_default, NULL},
+        {"networkInterests", NULL, fn_network_interests, NULL, NULL, NULL, napi_default, NULL},
+        {"networkArchiveLimit", NULL, fn_network_archive_limit, NULL, NULL, NULL, napi_default, NULL},
+        {"networkAnnounce", NULL, fn_network_announce, NULL, NULL, NULL, napi_default, NULL},
+        {"groupOpen", NULL, fn_group_open, NULL, NULL, NULL, napi_default, NULL},
+        {"topicEvict", NULL, fn_topic_evict, NULL, NULL, NULL, napi_default, NULL},
+        {"subscriberAcknowledge", NULL, fn_subscriber_acknowledge, NULL, NULL, NULL, napi_default, NULL},
+        {"recoveryStage", NULL, fn_recovery_stage, NULL, NULL, NULL, napi_default, NULL},
+        {"recoveryReconcile", NULL, fn_recovery_reconcile, NULL, NULL, NULL, napi_default, NULL},
+        {"recoveryAbandon", NULL, fn_recovery_abandon, NULL, NULL, NULL, napi_default, NULL},
+        {"recoveryRetire", NULL, fn_recovery_retire, NULL, NULL, NULL, napi_default, NULL},
+        {"recoveryArchive", NULL, fn_recovery_archive, NULL, NULL, NULL, napi_default, NULL},
         {"networkInvite", NULL, fn_network_invite, NULL, NULL, NULL, napi_default, NULL},
         {"networkAccept", NULL, fn_network_accept, NULL, NULL, NULL, napi_default, NULL},
         {"networkPair", NULL, fn_network_pair, NULL, NULL, NULL, napi_default, NULL},

@@ -783,6 +783,121 @@ impl Mesh {
         Ok(id)
     }
 
+    /// Add or update a standalone contact on an unmanaged mesh in place without
+    /// disrupting live sessions for other peers.
+    ///
+    /// Preserves strict per-peer `path_revision` monotonicity across updates and
+    /// across remove-then-readd cycles.
+    pub fn upsert_contact(&mut self, contact: Contact) -> Result<Id> {
+        if self.policy != HostPolicy::Standard || self.is_managed() {
+            return Err(Error::Denied);
+        }
+        let peer = Peer::parse(contact)?;
+        let id = peer.id;
+        if id == self.identity.id {
+            return Err(Error::Configuration);
+        }
+        if let Some(via) = peer.via.or(peer.meet)
+            && self
+                .peers
+                .get(&via)
+                .is_none_or(|r| r.peer.via.is_some() || r.peer.meet.is_some())
+        {
+            return Err(Error::Configuration);
+        }
+        if self.peers.contains_key(&id) {
+            if (peer.via.is_some() || peer.meet.is_some())
+                && self
+                    .peers
+                    .values()
+                    .any(|e| e.peer.id != id && (e.peer.via == Some(id) || e.peer.meet == Some(id)))
+            {
+                return Err(Error::Configuration);
+            }
+            let Some(existing) = self.peers.get_mut(&id) else {
+                return Err(Error::State);
+            };
+            if existing.peer.contact == peer.contact {
+                return Ok(id);
+            }
+            let same_transport = existing.peer.contact.access == peer.contact.access
+                && existing.peer.contact.automatic == peer.contact.automatic
+                && existing.peer.contact.endpoint == peer.contact.endpoint
+                && existing.peer.contact.via == peer.contact.via
+                && existing.peer.contact.meet == peer.contact.meet;
+            if same_transport {
+                existing.peer.contact.name = peer.contact.name;
+                return Ok(id);
+            }
+            let next_rev = existing
+                .path_revision
+                .max(self.admissions)
+                .saturating_add(1);
+            self.admissions = next_rev;
+            let service_ok = peer.contact.access.service();
+            let mut replacement = Entry::new(peer);
+            replacement.path_revision = next_rev;
+            **existing = replacement;
+            if self.shared == Some(id) && !service_ok {
+                self.shared = None;
+                self.service_grant = None;
+            }
+            return Ok(id);
+        }
+
+        if self.peers.len() >= LIMIT {
+            return Err(Error::Capacity);
+        }
+        let plan = &self.config.address_plan;
+        if self
+            .peers
+            .keys()
+            .chain([&self.identity.id])
+            .any(|existing| {
+                plan.ipv4_of(*existing) == plan.ipv4_of(id)
+                    || plan.mac_of(*existing) == plan.mac_of(id)
+            })
+        {
+            return Err(Error::Configuration);
+        }
+        self.admissions = self.admissions.saturating_add(1);
+        let mut entry = Entry::new(peer);
+        entry.path_revision = self.admissions;
+        self.peers.insert(id, Box::new(entry));
+        Ok(id)
+    }
+
+    /// Remove a contact from an unmanaged mesh in place without disrupting live
+    /// sessions for other peers. Advances the monotonic admission epoch so a
+    /// removed peer cannot reuse an older `path_revision` if re-added later.
+    pub fn remove_contact(&mut self, id: Id) -> Result<bool> {
+        if self.policy != HostPolicy::Standard || self.is_managed() {
+            return Err(Error::Denied);
+        }
+        if !self.peers.contains_key(&id) {
+            return Ok(false);
+        }
+        if self
+            .peers
+            .values()
+            .any(|e| e.peer.id != id && (e.peer.via == Some(id) || e.peer.meet == Some(id)))
+        {
+            return Err(Error::Configuration);
+        }
+        let removed = self.peers.remove(&id);
+        let prior_rev = removed.as_ref().map_or(0, |e| e.path_revision);
+        self.admissions = self.admissions.max(prior_rev).saturating_add(1);
+        #[cfg(feature = "channel")]
+        self.app_scopes.remove(&id);
+        self.requests.retain(|&(a, b), _| a != id && b != id);
+        self.relay_requests.retain(|&(a, b), _| a != id && b != id);
+        if self.shared == Some(id) {
+            self.shared = None;
+            self.service_grant = None;
+        }
+        Ok(true)
+    }
+
     /// Pass on frames in `scope` from peers without a grant, so that the caller
     /// can decide who may open a channel. It grants nothing: replies need
     /// [`Self::grant_app_scope`].

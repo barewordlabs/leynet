@@ -156,32 +156,64 @@ impl Call {
     }
 }
 
+fn is_blocked_dir_entry(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Create and verify a relative destination directory strictly inside `inbox`.
 fn safe_dest_dir(inbox: &std::path::Path, folder: Option<&str>) -> Result<PathBuf> {
+    let inbox_canon = inbox.canonicalize()?;
+    if inbox_canon != inbox {
+        return Err("The destination folder escaped the inbox.".into());
+    }
     let Some(rel) = folder else {
-        return Ok(inbox.to_path_buf());
+        return Ok(inbox_canon);
     };
     let segments = transfers::folder_segments(rel).ok_or("That folder name is not accepted.")?;
-    let mut cur = inbox.to_path_buf();
+    let mut cur = inbox_canon.clone();
     for seg in segments {
-        cur.push(seg);
-        match cur.symlink_metadata() {
+        let candidate = cur.join(seg);
+        match candidate.symlink_metadata() {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if is_blocked_dir_entry(&meta) {
                     return Err("A file or symlink blocks that destination folder.".into());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur)?;
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = candidate.symlink_metadata()?;
+                        if is_blocked_dir_entry(&meta) {
+                            return Err("A file or symlink blocks that destination folder.".into());
+                        }
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             Err(e) => return Err(e.into()),
         }
+        // Verify each canonicalized step stays a direct child of `cur` inside `inbox`.
+        // This blocks symlink/junction escapes while tolerating case-preserving
+        // filesystems (macOS APFS, Windows NTFS) when an existing directory differs in case.
+        let next = candidate.canonicalize()?;
+        if next.parent() != Some(cur.as_path()) || !next.starts_with(&inbox_canon) {
+            return Err("The destination folder escaped the inbox.".into());
+        }
+        cur = next;
     }
-    let canon = cur.canonicalize()?;
-    if canon != cur || !canon.starts_with(inbox) {
-        return Err("The destination folder escaped the inbox.".into());
-    }
-    Ok(canon)
+    Ok(cur)
 }
 
 struct Server {
@@ -1030,5 +1062,37 @@ mod tests {
         let parsed: AuthenticatedJob = serde_json::from_slice(&payload).unwrap();
         assert!(token_matches(&parsed.token, &token));
         assert!(matches!(parsed.job, Job::Transfers));
+    }
+
+    #[test]
+    fn safe_dest_dir_handles_case_differing_dirs_and_blocks_escapes() {
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().canonicalize().unwrap();
+
+        // Pre-create an uppercase directory, then resolve a lowercase nested path into it.
+        // On case-insensitive filesystems (macOS APFS, Windows NTFS), `photos` resolves to
+        // `Photos` on disk; on case-sensitive filesystems, `photos` is created as a sibling.
+        // In both cases `safe_dest_dir` must succeed and remain strictly inside `inbox`.
+        std::fs::create_dir(inbox.join("Photos")).unwrap();
+        let dest = safe_dest_dir(&inbox, Some("photos/day1")).unwrap();
+        assert!(dest.starts_with(&inbox));
+        assert!(dest.is_dir());
+
+        // A regular file blocking a directory segment must be rejected.
+        std::fs::write(inbox.join("blocked"), b"x").unwrap();
+        assert!(safe_dest_dir(&inbox, Some("blocked/sub")).is_err());
+
+        // Path traversal must be rejected.
+        assert!(safe_dest_dir(&inbox, Some("../outside")).is_err());
+
+        // Symlink inside inbox pointing outside (or even inside) must be rejected.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), inbox.join("escape")).unwrap();
+            assert!(safe_dest_dir(&inbox, Some("escape/sub")).is_err());
+            std::os::unix::fs::symlink(inbox.join("Photos"), inbox.join("alias")).unwrap();
+            assert!(safe_dest_dir(&inbox, Some("alias/sub")).is_err());
+        }
     }
 }

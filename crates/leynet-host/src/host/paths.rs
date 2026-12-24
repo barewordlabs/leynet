@@ -2,9 +2,10 @@
 //! and optionally runs RFC 8489 STUN Binding on the exact UDP socket carrying
 //! peer traffic.
 
+use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
-
 use std::time::{Duration, Instant};
 
 use leynet_core::Result;
@@ -14,6 +15,21 @@ use leynet_core::stun::{
 };
 
 use super::channels::{Channels, Event};
+use super::portmap::{Lease, PortMapper};
+
+/// A question to the router, which holds the mapper until it is answered.
+type Mapping = Pin<Box<dyn Future<Output = (PortMapper, Option<Lease>)> + Send>>;
+
+/// The result of a look-up. Pending while there is none, so that a loop can
+/// wait for packets and look-ups together.
+async fn finished<F: Future + Unpin>(slot: &mut Option<F>) -> F::Output {
+    let result = match slot {
+        Some(lookup) => lookup.await,
+        None => std::future::pending().await,
+    };
+    *slot = None;
+    result
+}
 
 impl Channels {
     pub(super) fn direct(&mut self, socket: UdpSocket, ipv6: Option<UdpSocket>) -> Result<()> {
@@ -54,66 +70,50 @@ impl Channels {
             let mut global = None;
             let mut reported = ([0u8; 12], None);
             let mut expire = next;
-            let mut mapper = (port_mapping && network.0.is_none())
-                .then(|| super::portmap::PortMapper::new(port));
+            let mut mapper = (port_mapping && network.0.is_none()).then(|| PortMapper::new(port));
+            // DNS and routers can take seconds to answer. Peers' packets must
+            // not wait for that, so look-ups only ever run beside this loop.
+            let mut located = false;
+            let mut locating = None;
+            let mut resolving = None;
+            let mut mapping: Option<Mapping> = None;
+            let mut mapped = [0u8; 6];
             while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                 let now = Instant::now();
-                if now >= next {
+                if now >= next && locating.is_none() {
                     next = now + Duration::from_secs(3);
                     let local = network.clone();
                     let provider = ip_provider.clone();
-                    let Ok((local_v4, lan, address)) = tokio::task::spawn_blocking(move || {
+                    locating = Some(tokio::task::spawn_blocking(move || {
                         let (ip, ipv6) = match &local.0 {
                             Some(net) => (net.local_ipv4(), net.local_ipv6()),
                             None => (provider.local_ipv4(), provider.local_ipv6()),
                         };
                         let lan = ip.map(|ip| encode_ipv4_hint(ip, port));
                         (ip, lan.unwrap_or_default(), ipv6.zip(port_ipv6))
-                    })
-                    .await
-                    else {
-                        break;
-                    };
-                    global = address;
-                    if hints[..6] != lan {
-                        hints[..6].copy_from_slice(&lan);
-                        hints[6..].fill(0);
-                        pending = None;
-                        refresh = now;
-                    }
-                    if let Some(ref mut port_mapper) = mapper
-                        && let Some(lease) = port_mapper.poll(now, local_v4).await
-                    {
-                        hints[6..].copy_from_slice(&encode_ipv4_hint(
-                            *lease.external.ip(),
-                            lease.external.port(),
-                        ));
-                        expire = lease.expires_at;
-                    }
-                    if let Some(ref resolver) = stun
-                        && now >= refresh
-                    {
-                        if now >= resolve {
-                            let dns = network.clone();
-                            let resolver = resolver.clone();
-                            server = tokio::task::spawn_blocking(move || {
-                                resolver.rsplit_once(':').and_then(|(host, port)| {
-                                    dns.resolve(host, port.parse().ok()?)
-                                        .ok()?
-                                        .into_iter()
-                                        .find(SocketAddr::is_ipv4)
-                                })
+                    }));
+                }
+                if let Some(ref resolver) = stun
+                    && located
+                    && now >= refresh
+                {
+                    if now >= resolve && resolving.is_none() {
+                        resolve = now + Duration::from_secs(15);
+                        let dns = network.clone();
+                        let resolver = resolver.clone();
+                        resolving = Some(tokio::task::spawn_blocking(move || {
+                            resolver.rsplit_once(':').and_then(|(host, port)| {
+                                dns.resolve(host, port.parse().ok()?)
+                                    .ok()?
+                                    .into_iter()
+                                    .find(SocketAddr::is_ipv4)
                             })
-                            .await
-                            .ok()
-                            .flatten();
-                            resolve =
-                                now + Duration::from_secs(if server.is_some() { 180 } else { 15 });
-                        }
+                        }));
+                    }
+                    if let Some(addr) = server {
                         refresh =
                             now + Duration::from_secs(if hints[6..] == [0; 6] { 6 } else { 18 });
-                        if let Some(addr) = server
-                            && let Ok(nonce) = crate::random::<12>()
+                        if let Ok(nonce) = crate::random::<12>()
                             && !stop.load(Ordering::Acquire)
                             && fence.valid()
                             && network.valid()
@@ -122,9 +122,9 @@ impl Channels {
                             pending = Some((addr, nonce, now + Duration::from_secs(5)));
                         }
                     }
-                    if now >= expire {
-                        hints[6..].fill(0);
-                    }
+                }
+                if now >= expire {
+                    hints[6..].fill(0);
                 }
                 if (hints, global) != reported
                     && tx.try_send(Event::Addresses(hints, global)).is_ok()
@@ -140,6 +140,46 @@ impl Channels {
                 let (result, over_ipv6) = tokio::select! {
                     result = socket.recv_from(&mut buffer) => (result, false),
                     result = next_ipv6 => (result, true),
+                    found = finished(&mut locating) => {
+                        let Ok((local_v4, lan, address)) = found else {
+                            break;
+                        };
+                        located = true;
+                        global = address;
+                        if hints[..6] != lan {
+                            hints[..6].copy_from_slice(&lan);
+                            hints[6..].fill(0);
+                            pending = None;
+                            refresh = Instant::now();
+                        }
+                        if let Some(mut asking) = mapper.take() {
+                            mapping = Some(Box::pin(async move {
+                                let lease = asking.poll(Instant::now(), local_v4).await;
+                                (asking, lease)
+                            }));
+                            mapped = lan;
+                        }
+                        continue;
+                    }
+                    found = finished(&mut resolving) => {
+                        server = found.ok().flatten();
+                        if server.is_some() {
+                            resolve = Instant::now() + Duration::from_secs(180);
+                        }
+                        continue;
+                    }
+                    (answered, lease) = finished(&mut mapping) => {
+                        mapper = Some(answered);
+                        // An answer for an address this device has left is stale.
+                        if let Some(lease) = lease.filter(|_| hints[..6] == mapped) {
+                            hints[6..].copy_from_slice(&encode_ipv4_hint(
+                                *lease.external.ip(),
+                                lease.external.port(),
+                            ));
+                            expire = lease.expires_at;
+                        }
+                        continue;
+                    }
                     () = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 };
                 match result {
@@ -175,10 +215,99 @@ impl Channels {
                     _ => {}
                 }
             }
-            if let Some(ref mut port_mapper) = mapper {
+            if let Some(asking) = mapping {
+                mapper = Some(asking.await.0);
+            }
+            if let Some(mut port_mapper) = mapper {
                 port_mapper.release().await;
             }
         }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use super::*;
+    use crate::{Fence, HostConfig, LeaseStart, NetworkIo};
+    use leynet_core::identity::Identity;
+
+    /// Answers DNS only once the test says so.
+    struct SlowDns {
+        asked: mpsc::Sender<()>,
+        answer: Mutex<mpsc::Receiver<SocketAddr>>,
+    }
+
+    impl NetworkIo for SlowDns {
+        fn valid(&self) -> bool {
+            true
+        }
+        fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> {
+            let _ = self.asked.send(());
+            let answer = self.answer.lock().unwrap().recv();
+            answer.map(|addr| vec![addr]).map_err(std::io::Error::other)
+        }
+        fn bind_udp(&self, local: SocketAddr) -> std::io::Result<UdpSocket> {
+            UdpSocket::bind(local)
+        }
+        fn connect_tcp(&self, _: SocketAddr, _: Duration) -> std::io::Result<TcpStream> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn local_ipv4(&self) -> Option<Ipv4Addr> {
+            Some(Ipv4Addr::new(192, 168, 7, 7))
+        }
+    }
+
+    #[tokio::test]
+    async fn packets_arrive_while_dns_is_slow() -> Result<()> {
+        let (asked, was_asked) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let config = HostConfig {
+            network: Some(Arc::new(SlowDns {
+                asked,
+                answer: Mutex::new(answers),
+            })),
+            stun: Some(format!("stun.example:{}", stun.local_addr()?.port())),
+            ..Default::default()
+        };
+        let fence = Fence::leased(LeaseStart::now(), Duration::from_secs(60));
+        let id = Identity::generate()?.into();
+        let (mut channels, mut inbox) = Channels::start(&id, &[], "meet.example", &config, fence)?;
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        channels.direct(socket, None)?;
+        tokio::task::spawn_blocking(move || was_asked.recv_timeout(Duration::from_secs(10)))
+            .await
+            .map_err(|_| leynet_core::Error::State)?
+            .map_err(|_| leynet_core::Error::Expired)?;
+
+        // DNS has not answered, and will not until the peer's packet is here.
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let packet = [&MAGIC[..], b"from a peer"].concat();
+        peer.send_to(&packet, address).await?;
+        let wait = Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout(wait, inbox.recv()).await {
+                Ok(Some(Event::Direct(from, bytes))) => {
+                    assert_eq!((from, bytes), (peer.local_addr()?, packet));
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => panic!("a slow look-up held up a packet"),
+            }
+        }
+
+        // The late answer still counts.
+        let _ = answer.send(stun.local_addr()?);
+        let mut request = [0; 64];
+        let (n, from) = tokio::time::timeout(wait, stun.recv_from(&mut request))
+            .await
+            .map_err(|_| leynet_core::Error::Expired)??;
+        assert!(n >= 20 && from == address);
         Ok(())
     }
 }
