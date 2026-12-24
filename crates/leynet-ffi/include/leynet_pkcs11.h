@@ -56,7 +56,7 @@ static inline bool leynet_slot_check(LeyNetSlot *slot) {
 static inline bool leynet_slot_public(void *ctx, const uint8_t *salt, uint8_t *out) {
     LeyNetPkcs11 *p = (LeyNetPkcs11 *)ctx;
     LeyNetSlot slot = {0};
-    if (!p || !p->resolve || !p->finish || !p->resolve(ctx, salt, &slot)) return false;
+    if (!out || !p || !p->resolve || !p->finish || !p->resolve(ctx, salt, &slot)) return false;
     bool ok = leynet_slot_check(&slot);
     if (ok) memcpy(out, slot.public_key, 32);
     p->finish(ctx, &slot, false);
@@ -108,6 +108,10 @@ static inline bool leynet_slot_agree(void *ctx, const uint8_t *salt, const uint8
 }
 
 static inline LeyNetKeyStore leynet_pkcs11_store(LeyNetPkcs11 *p) {
+    if (!p) {
+        LeyNetKeyStore empty = {0};
+        return empty;
+    }
     LeyNetKeyStore keys = {p, p->retain, p->release, leynet_slot_public, leynet_slot_agree, true};
     return keys;
 }

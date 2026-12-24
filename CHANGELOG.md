@@ -231,3 +231,28 @@ Initial public release of LeyNet v1.
 - An owner whose store is full refuses the change and keeps running.
 - `leynetd status` works for a full network.
 - Planned handover between owners no longer leaves a gap of several seconds.
+- Folder sync no longer takes a file for deleted when it arrives during a scan.
+  An unmounted drive no longer deletes the folder's files on other devices, and
+  a private file stays private when a newer version replaces it.
+- Folder sync finishes large files on slow connections and then goes on with the
+  others. A folder with many files uses much less traffic while nothing changes,
+  and one above the file limit keeps syncing.
+- A partial file that a crash damaged is discarded, so sending the file again
+  works. Large files on slow disks no longer time out before they start.
+- LeyNet closes the port that it opened on the router when the network stops.
+- A device that changes networks reaches its peers through the meeting point at
+  once, not only after the old connection there has timed out.
+- An invitation code keeps working when the inviting device loses its connection
+  to the meeting point for a moment.
+- Two lost probes far apart no longer make LeyNet treat a path as too small for
+  normal packets.
+- An ordered topic opens again after a full disk or a power cut stopped it in
+  the middle of a write.
+- Cancelling a stream of a channel no longer blocks the messages after it.
+- Closing a Kotlin `Network` or `Call` stops a call that is still waiting. It
+  could hang until an invitation expired.
+- Python `Peer` objects can be used in sets and as dictionary keys.
+- `leynet service install` on Windows accepts folders that contain a space and
+  end in a backslash.
+- A service that finishes its answer no longer hears that the call was cancelled
+  when the caller leaves right after reading it.

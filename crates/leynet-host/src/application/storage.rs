@@ -274,7 +274,14 @@ impl Storage for FileStorage {
         let file = self.directory.join(DIRECTORY);
         match file.symlink_metadata() {
             Ok(m) if m.is_file() && m.len() <= crate::DIRECTORY_BYTES as u64 => {
-                Ok(Some(fs::read(file)?))
+                let mut bytes = Vec::new();
+                File::open(file)?
+                    .take(crate::DIRECTORY_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > crate::DIRECTORY_BYTES {
+                    return Ok(None);
+                }
+                Ok(Some(bytes))
             }
             _ => Ok(None),
         }
@@ -917,27 +924,27 @@ impl LeyNet {
                     lifecycle.blocked.insert(key.clone());
                 }
             }
-            let local = station.is_some();
-            s.host
-                .change_role(owner, peers, graph.clone(), |profiles| {
-                    let store = &mut s.store;
-                    std::mem::swap(&mut store.jobs, &mut jobs);
-                    std::mem::swap(&mut store.lifecycle, &mut lifecycle);
+            let mut local = station.is_some();
+            let mut graph_next = graph.clone();
+            s.host.change_role(owner, peers, graph, |profiles| {
+                let store = &mut s.store;
+                std::mem::swap(&mut store.jobs, &mut jobs);
+                std::mem::swap(&mut store.lifecycle, &mut lifecycle);
+                std::mem::swap(&mut store.devices, &mut devices);
+                std::mem::swap(&mut store.revoked, &mut revoked);
+                std::mem::swap(&mut store.interests, &mut graph_next);
+                std::mem::swap(&mut store.local, &mut local);
+                if let Err(e) = store.save(profiles) {
+                    store.lifecycle = lifecycle;
+                    store.jobs = jobs;
                     store.devices = devices;
                     store.revoked = revoked;
-                    store.interests = graph;
+                    store.interests = graph_next;
                     store.local = local;
-                    if let Err(e) = store.save(profiles) {
-                        store.lifecycle = lifecycle;
-                        store.jobs = jobs;
-                        store.devices.clear();
-                        store.revoked.clear();
-                        store.interests = None;
-                        store.local = false;
-                        return Err(e);
-                    }
-                    Ok(())
-                })?;
+                    return Err(e);
+                }
+                Ok(())
+            })?;
             s.station = station;
             rt.epoch.fetch_add(1, Ordering::Release);
             rt.signal(NetworkEvent::Forgotten {

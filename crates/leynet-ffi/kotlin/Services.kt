@@ -15,7 +15,7 @@ class Transfer : AutoCloseable {
     private val handle = Handle(api.leynet_transfer_create(), api::leynet_transfer_free)
     fun pause() = handle.access { checked(api.leynet_transfer_command(it, 0)) }
     fun resume() = handle.access { checked(api.leynet_transfer_command(it, 1)) }
-    fun cancel() = handle.access { checked(api.leynet_transfer_command(it, 2)) }
+    fun cancel() = handle.signal { checked(api.leynet_transfer_command(it, 2)) }
 
     fun transferProgress(): TransferProgress = JSONObject(progress()).run {
         TransferProgress(unsigned("bytes"), unsigned("total"), unsigned("resumed_from"), getBoolean("published"))
@@ -113,7 +113,7 @@ class Service internal constructor(raw: Pointer) : AutoCloseable {
     }
 
     suspend fun callAsync(data: ByteArray, timeoutMs: Int = 30000) = openIO { call(data, timeoutMs) }
-    suspend fun acceptAsync(timeoutMs: Int = 30000) = openIO { accept(timeoutMs) }
+    suspend fun acceptAsync(timeoutMs: Int = 30000) = pollRead(timeoutMs, ::accept)
 
     fun call(data: ByteArray, timeoutMs: Int = 30000) = handle.access { s ->
         Call(pointer { api.leynet_service_call(s, data, data.size.toLong(), timeoutMs.duration(), it) })
@@ -127,9 +127,9 @@ class Service internal constructor(raw: Pointer) : AutoCloseable {
 }
 
 class Call internal constructor(raw: Pointer) : AutoCloseable {
-    private val handle = Handle(raw, api::leynet_call_free)
+    private val handle = Handle(raw, api::leynet_call_free, api::leynet_call_cancel)
     fun caller() = handle.access { c -> string { api.leynet_call_peer(c, it) } }
-    fun cancel() = handle.access { checked(api.leynet_call_cancel(it)) }
+    fun cancel() = handle.signal { checked(api.leynet_call_cancel(it)) }
 
     fun replies(): Flow<ByteArray> = flow {
         try {
@@ -177,8 +177,13 @@ class Call internal constructor(raw: Pointer) : AutoCloseable {
                     api.leynet_bytes_free(p, size.value)
                 }
             }
-            val before = take(state, stateSize)
-            val next = reduce(before, take(command, commandSize))
+            val (before, cmd) = try {
+                take(state, stateSize) to take(command, commandSize)
+            } catch (err: Throwable) {
+                command.value?.let { api.leynet_bytes_free(it, commandSize.value) }
+                throw err
+            }
+            val next = reduce(before, cmd)
             checked(api.leynet_call_commit(c, next, next.size.toLong()))
             true
         }

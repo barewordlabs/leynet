@@ -106,7 +106,7 @@ pub(crate) fn install(
     let key = match recovery {
         Some((previous, _, true)) => {
             let bytes = private_file(previous, 32)?;
-            if bytes.as_slice() == current.as_slice() {
+            if bytes.as_slice() == [0; 32] || bytes.as_slice() == current.as_slice() {
                 return Err(Failure::Config);
             }
             Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| Failure::Config)?)

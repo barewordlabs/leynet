@@ -50,7 +50,11 @@ impl Store {
             .connect_timeout(DATABASE_TIMEOUT);
         if let Some(path) = &db.password_file {
             let password = private_file(path, 4096)?;
-            config.password(password.strip_suffix(b"\n").unwrap_or(&password));
+            let trimmed = password
+                .strip_suffix(b"\r\n")
+                .or_else(|| password.strip_suffix(b"\n"))
+                .unwrap_or(&password);
+            config.password(trimmed);
         }
         let mut roots = rustls::RootCertStore::empty();
         if db.host.starts_with('/') {

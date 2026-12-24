@@ -42,6 +42,10 @@ pub(super) struct Channels {
     fallback: Option<String>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) direct_task: Option<tokio::task::JoinHandle<()>>,
+    /// Wakes the direct task to notice `stop`.
+    pub(super) stopped: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    pub(super) router: Option<std::net::SocketAddrV4>,
     outgoing: BTreeMap<Id, Channel>,
     // Legs to other members while the owner relay is away, with the last time
     // the mesh asked for each. They linger so a flapping owner costs nothing.
@@ -135,7 +139,7 @@ impl RelayPacer {
     fn new(budget: u32) -> Self {
         Self {
             due: tokio::time::Instant::now(),
-            rate: budget - budget / 8,
+            rate: (budget - budget / 8).max(256),
         }
     }
     fn charge(&mut self, now: tokio::time::Instant, bytes: usize) {
@@ -327,6 +331,9 @@ impl Channels {
             fence,
             stop: Arc::new(AtomicBool::new(false)),
             direct_task: None,
+            stopped: Default::default(),
+            #[cfg(test)]
+            router: None,
             outgoing: BTreeMap::new(),
             rooms: BTreeMap::new(),
             relay_budget: config.relay_bytes_per_second,
@@ -477,12 +484,19 @@ impl Channels {
     }
 }
 
+impl Channels {
+    /// Stop using the direct socket. The task ends by itself, after it has asked
+    /// the router to close the port that it opened.
+    pub(super) fn end_direct(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.stop.store(true, Ordering::Release);
+        self.stopped.notify_one();
+        self.direct_task.take()
+    }
+}
+
 impl Drop for Channels {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(task) = self.direct_task.take() {
-            task.abort();
-        }
+        self.end_direct();
     }
 }
 

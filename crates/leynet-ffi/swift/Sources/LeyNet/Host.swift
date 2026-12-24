@@ -7,6 +7,8 @@ public final class LeyNetHostHandle: @unchecked Sendable {
 
     public init(secret32: Data, configJSON: String? = nil, profilesJSON: String? = nil) throws {
         guard secret32.count == 32 else { throw LeyNetError.invalidArgument }
+        if let configJSON, configJSON.utf8.contains(0) { throw LeyNetError.invalidArgument }
+        if let profilesJSON, profilesJSON.utf8.contains(0) { throw LeyNetError.invalidArgument }
         var created: OpaquePointer?
         let status: LeyNetStatus = secret32.withUnsafeBytes { rawSecret in
             let ptr = rawSecret.bindMemory(to: UInt8.self).baseAddress
@@ -27,7 +29,8 @@ public final class LeyNetHostHandle: @unchecked Sendable {
     }
 
     public static func validateContactCard(_ card: String) -> Bool {
-        card.withCString { leynet_contact_validate($0) == LEYNET_OK }
+        guard !card.utf8.contains(0) else { return false }
+        return card.withCString { leynet_contact_validate($0) == LEYNET_OK }
     }
 
     /// Store this opaque value alongside the same protected identity.
@@ -43,6 +46,7 @@ public final class LeyNetHostHandle: @unchecked Sendable {
 
     public func start(optionsJSON: String? = nil) throws {
         guard let raw else { throw LeyNetError.state }
+        if let optionsJSON, optionsJSON.utf8.contains(0) { throw LeyNetError.invalidArgument }
         let status = Self.withOptionalCString(optionsJSON) { leynet_host_start(raw, $0) }
         try checked(status)
     }

@@ -343,9 +343,13 @@ impl Worker {
                                     | std::io::ErrorKind::TimedOut
                                     | std::io::ErrorKind::ConnectionRefused
                                     | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::InvalidInput
                             ) =>
                         {
-                            break;
+                            // Interface transitions can surface transient socket errors
+                            // (e.g. ENETUNREACH/EHOSTUNREACH); back off instead of killing
+                            // the worker permanently.
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                         }
                         _ => {}
                     }
@@ -462,6 +466,13 @@ impl Worker {
         if let Ok(mut core) = self.core() {
             core.farewell();
         }
+    }
+
+    /// Wait for the router to close the port, if one was opened.
+    pub(super) fn unmap(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let mut core = self.core.lock().ok()?;
+        let channels = core.channels.as_mut().filter(|c| c.port_mapping)?;
+        channels.end_direct()
     }
 
     pub(super) fn drain(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {

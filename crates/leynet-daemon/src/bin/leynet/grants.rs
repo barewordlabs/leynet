@@ -759,7 +759,7 @@ impl GrantStore {
         self.persist_locked(&mut state, next)
     }
 
-    fn rename(&self, peer: Id, name: &str) -> Result<()> {
+    pub fn rename(&self, peer: Id, name: &str) -> Result<()> {
         let peer_id = peer.text();
         let mut state = self.lock()?;
         self.reload_locked(&mut state)?;

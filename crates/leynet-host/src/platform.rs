@@ -185,7 +185,14 @@ impl PacketDevice for TunPacketDevice {
         match self.device.recv(buf) {
             Ok(n) if n > 0 => Ok(Some(n)),
             Ok(_) => Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
             Err(_) => Err(Error::Interface),
         }
     }

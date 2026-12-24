@@ -109,6 +109,9 @@ class Peer:
             return NotImplemented
         return self.network is other.network and self.id == other.id
 
+    def __hash__(self) -> int:
+        return hash((id(self.network), self.id))
+
     def channel(
         self,
         name: str,
@@ -337,7 +340,11 @@ class Network:
             out = ctypes.c_void_p()
             status = self._lib.leynet_network_create(ctypes.byref(opts), ctypes.byref(out))
             check_status(self._lib, status)
-            self._handle = NativeHandle(int(out.value), self._lib.leynet_network_free)
+            self._handle = NativeHandle(
+                int(out.value),
+                self._lib.leynet_network_free,
+                cancel_fn=self._lib.leynet_network_shutdown,
+            )
         finally:
             if secret_buf is not None:
                 ctypes.memset(ctypes.addressof(secret_buf), 0, 32)
@@ -555,7 +562,7 @@ class Network:
             card = take_c_string(self._lib, card_out.value)
             return Approval(int(approval_out.value), card, int(access_out.value), self)
 
-    def pending(self) -> list[dict[str, Any]]:
+    def pending(self) -> list[str]:
         """Return pending enrollments awaiting confirmation or reconciliation."""
         with self._handle.borrow() as ptr:
             out = ctypes.c_void_p()

@@ -229,7 +229,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let switch = Switch::new(limits)?;
     let traffic = switch.traffic();
-    let fence = Fence::default();
+    let fence = Fence::revocable();
     let listener = TcpListener::bind(args.listen)?;
     if let Some(address) = args.stun_listen {
         let reflector = Reflector::bind(address)?;

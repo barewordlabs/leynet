@@ -458,8 +458,7 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
         let status = leynet_network_read(raw, &layer, &bytes, &count)
         if status == LEYNET_EMPTY { return nil }
         try checked(status)
-        guard let bytes else { throw LeyNetError.internalError }
         defer { leynet_bytes_free(bytes, count) }
-        return (layer, Data(bytes: bytes, count: count))
+        return (layer, bytes.map { Data(bytes: $0, count: count) } ?? Data())
     }
 }

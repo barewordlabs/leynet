@@ -181,6 +181,8 @@ pub fn private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
             return Err(Failure::Permissions);
         }
     }
+    #[cfg(windows)]
+    crate::windows::private(&file)?;
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max || bytes.is_empty() {

@@ -32,7 +32,7 @@ pub struct Node {
     /// One client per device, because a service has one calling side.
     services: tokio::sync::Mutex<HashMap<Id, Slot>>,
     pub net: LeyNet,
-    station: Option<Server>,
+    station: tokio::sync::Mutex<Option<Server>>,
     /// This device created its network, even if no other device joined yet.
     creator: bool,
 }
@@ -106,14 +106,15 @@ impl Node {
             transfers,
             grants,
             arrivals: Default::default(),
-            station,
+            station: tokio::sync::Mutex::new(station),
             creator,
         })
     }
     /// Why other devices may be unable to use the meeting point that this
     /// device hosts. None if it answers, or if the meeting point is elsewhere.
     pub async fn blocked(&self) -> Option<String> {
-        let station = self.station.as_ref()?;
+        let guard = self.station.lock().await;
+        let station = guard.as_ref()?;
         if station.reachable(Duration::from_secs(8)).await {
             return None;
         }
@@ -129,13 +130,20 @@ impl Node {
         ))
     }
     pub fn hosts(&self) -> Option<std::net::SocketAddr> {
-        self.station.as_ref().map(Server::address)
+        self.station
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Server::address))
+    }
+    pub async fn shutdown_station(&self) {
+        let station = self.station.lock().await.take();
+        if let Some(station) = station {
+            let _ = station.shutdown().await;
+        }
     }
     pub async fn close(self) {
         let _ = self.net.shutdown().await;
-        if let Some(station) = self.station {
-            let _ = station.shutdown().await;
-        }
+        self.shutdown_station().await;
     }
 
     /// Whether this device owns its network. None while it has not joined one.

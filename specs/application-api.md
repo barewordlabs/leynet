@@ -613,10 +613,12 @@ the contents. Each receipt contains `bytes`, `resumed_from` and `sha256`.
 The transfer reads in 64 KiB chunks and uses bounded channel queues. It
 reads the source once to compute the offer and again to verify and send.
 The transfer stops after 120 seconds waiting for an incoming record, in
-addition to the channel deadlines. A missing receipt leaves publication
+addition to the channel deadlines. It waits one second more for each 16 MiB
+that the other device reads before it can answer. A missing receipt leaves publication
 uncertain. Interrupted transfers retain their partial files. Account for
 them in local disk quotas and remove abandoned partials only when idle.
-An inconsistent prefix fails closed. Choose a fresh destination to restart.
+An inconsistent prefix fails that attempt and empties the partial file, so
+the next attempt starts over.
 
 Use `TransferControl::default()` once per attempt. Pass a reference to
 `send_file_with(name, source, &control)` or

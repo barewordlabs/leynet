@@ -92,6 +92,8 @@ struct PendingOutbound {
     stream_id: u32,
     encoded: Vec<u8>,
     is_mutation: bool,
+    /// The first fragment of its message.
+    begins: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -338,16 +340,27 @@ impl ChannelSession {
         .encode()
     }
 
-    /// Builds a `CANCEL` frame for one logical stream and drops unsent queued fragments.
+    /// Builds a `CANCEL` frame for one logical stream and drops its messages that
+    /// have not begun. A message that is on its way still arrives whole, because
+    /// every stream shares one sequence. The peer decides what to do with it.
     pub fn cancel_stream(&mut self, stream_id: u32) -> Result<Vec<u8>> {
         if !self.is_active() {
             return Err(Error::State);
         }
-        self.queued.retain(|item| item.stream_id != stream_id);
-        if let Some(removed) = self.stream_assemblies.remove(&stream_id) {
-            self.total_assembly_bytes = self
-                .total_assembly_bytes
-                .saturating_sub(removed.bytes.len());
+        if let Some(first) = self.queued.front().map(|item| item.seq) {
+            let mut begun = true;
+            self.queued.retain(|item| {
+                begun &= !item.begins;
+                begun || item.stream_id != stream_id
+            });
+            // The peer waits for every number, so leave no gap.
+            let mut next = first;
+            for item in &mut self.queued {
+                item.seq = next;
+                item.encoded[16..20].copy_from_slice(&next.to_be_bytes());
+                next += 1;
+            }
+            self.next_send_seq = next;
         }
         ChannelFrame {
             version: VERSION,
@@ -437,6 +450,7 @@ impl ChannelSession {
                 stream_id,
                 encoded,
                 is_mutation,
+                begins: idx == 0,
             });
         }
         Ok(self.flush_credited(now))
@@ -521,17 +535,10 @@ impl ChannelSession {
                 self.handle_data(frame)
             }
             FrameKind::Ack => self.handle_ack(frame, now),
-            FrameKind::Cancel => {
-                if let Some(removed) = self.stream_assemblies.remove(&frame.stream_id) {
-                    self.total_assembly_bytes = self
-                        .total_assembly_bytes
-                        .saturating_sub(removed.bytes.len());
-                }
-                self.queued.retain(|item| item.stream_id != frame.stream_id);
-                Ok(ChannelEvent::StreamCancelled {
-                    stream_id: frame.stream_id,
-                })
-            }
+            // This can overtake fragments, so it changes nothing about them.
+            FrameKind::Cancel => Ok(ChannelEvent::StreamCancelled {
+                stream_id: frame.stream_id,
+            }),
             FrameKind::Close => {
                 self.state = SessionState::Closed;
                 self.queued.clear();
@@ -671,13 +678,15 @@ impl ChannelSession {
         // Bit n covers the frame n + 2 past the cumulative ACK. The frame right
         // after it is always the first gap. Omit trailing zero words.
         let mut sack = vec![0u64];
-        for &seq in self.recv_window.keys() {
-            if let Some(bit) = seq.checked_sub(self.expected_recv_seq + 1) {
-                let word = bit as usize / 64;
-                if word >= sack.len() {
-                    sack.resize(word + 1, 0);
+        if let Some(base) = self.expected_recv_seq.checked_add(1) {
+            for &seq in self.recv_window.keys() {
+                if let Some(bit) = seq.checked_sub(base) {
+                    let word = bit as usize / 64;
+                    if word >= sack.len() {
+                        sack.resize(word + 1, 0);
+                    }
+                    sack[word] |= 1 << (bit % 64);
                 }
-                sack[word] |= 1 << (bit % 64);
             }
         }
         ChannelFrame {
@@ -867,4 +876,42 @@ impl ChannelSession {
 pub fn random_channel_id() -> Result<u32> {
     let raw: [u8; 4] = random()?;
     Ok(u32::from_le_bytes(raw).max(1))
+}
+
+#[cfg(test)]
+mod ack_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn build_ack_frame_handles_expected_recv_seq_u32_max_without_overflow() {
+        let profile = ChannelProfile {
+            max_message_bytes: 64 * 1024,
+            initial_credit: 16,
+            max_outbound_queue: 64,
+            retransmit_interval: Duration::from_millis(200),
+            max_retransmits: 5,
+        };
+        let mut session = ChannelSession::new(
+            Id::from_bytes([1; 8]),
+            AppScope::try_new(1).unwrap(),
+            1,
+            1,
+            profile,
+        )
+        .unwrap();
+        session.expected_recv_seq = u32::MAX;
+        session.recv_window.insert(
+            u32::MAX,
+            BufferedData {
+                stream_id: 1,
+                flags: 0,
+                payload: vec![1],
+            },
+        );
+        let encoded = session.build_ack_frame().unwrap();
+        let decoded = ChannelFrame::decode(&encoded).unwrap();
+        assert_eq!(decoded.kind, FrameKind::Ack);
+        assert_eq!(decoded.ack_seq, u32::MAX - 1);
+        assert_eq!(decoded.payload, [0u8; 8]);
+    }
 }

@@ -1312,3 +1312,29 @@ test("10. Removing a contact or closing the client ends every wait at once", asy
   await assert.rejects(waiting, /closed while waiting/);
   await assert.rejects(alice.nextMessage(), /is closed/);
 });
+
+test("11. Concurrent nextMessage waiters consume distinct messages in FIFO order and revokeScope ends pending waits", async () => {
+  const { alice, bob } = await connectedPair();
+  try {
+    alice.openChannel(bob.id, 3, 1);
+    const p1 = bob.nextMessage(undefined, 5_000);
+    const p2 = bob.nextMessage(undefined, 5_000);
+    const p3 = bob.nextMessage(undefined, 5_000);
+
+    alice.sendMessage(bob.id, 3, 1, "first");
+    alice.sendMessage(bob.id, 3, 1, "second");
+    alice.sendMessage(bob.id, 3, 1, "third");
+
+    const got = (await Promise.all([p1, p2, p3])).map(text);
+    assert.deepEqual(got, ["first", "second", "third"]);
+
+    // revokeScope ends pending RPC/blob calls immediately and purges queued unread messages.
+    bob.createRpcServer(alice.id, 3, 1, () => new Promise(() => {}));
+    const rpcCall = alice.createRpcClient(bob.id, 3, 1).call("hang", 30_000).collect();
+    alice.revokeScope(bob.id, 3);
+    await assert.rejects(rpcCall, /RPC channel terminated: closed/);
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});

@@ -377,7 +377,7 @@ pub unsafe extern "C" fn leynet_host_inject(
     len: usize,
 ) -> LeyNetStatus {
     clear_last_error();
-    if host.is_null() || data.is_null() || len == 0 {
+    if host.is_null() || data.is_null() || len == 0 || len > 65_536 {
         return fail(
             LeyNetStatus::InvalidArgument,
             "Invalid packet buffer or host handle.",
@@ -467,8 +467,11 @@ pub unsafe extern "C" fn leynet_host_read_packet(
         Ok(None) => LeyNetStatus::Empty,
         Ok(Some((layer, bytes))) => {
             let len = bytes.len();
-            let boxed = bytes.into_boxed_slice();
-            let ptr = Box::into_raw(boxed) as *mut u8;
+            let ptr = if bytes.is_empty() {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(bytes.into_boxed_slice()) as *mut u8
+            };
             // SAFETY: out-pointers checked non-null.
             unsafe {
                 *out_layer = encode_layer(layer);
@@ -632,10 +635,10 @@ pub unsafe extern "C" fn leynet_channel_send(
     len: usize,
 ) -> LeyNetStatus {
     clear_last_error();
-    if channel.is_null() || frame.is_null() || len == 0 {
+    if channel.is_null() || frame.is_null() || len == 0 || len > 65_536 {
         return fail(
             LeyNetStatus::InvalidArgument,
-            "Invalid channel handle or empty frame.",
+            "Invalid channel handle or invalid frame length.",
         );
     }
     // SAFETY: caller guarantees `frame` is readable for `len` bytes.
@@ -687,7 +690,11 @@ pub unsafe extern "C" fn leynet_channel_recv(
                 path_revision,
             }) => {
                 let len = body.len();
-                let ptr = Box::into_raw(body.into_boxed_slice()) as *mut u8;
+                let ptr = if body.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    Box::into_raw(body.into_boxed_slice()) as *mut u8
+                };
                 // SAFETY: out-pointers checked non-null.
                 unsafe {
                     *out_is_reset = false;

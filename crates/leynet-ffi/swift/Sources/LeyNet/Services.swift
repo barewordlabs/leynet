@@ -70,9 +70,9 @@ public final class LeyNetServiceHandle: @unchecked Sendable {
     }
 
     public func accept(timeoutMilliseconds: UInt32 = 30000) async throws -> LeyNetCallHandle {
-        try await offload {
+        try await pollRead(timeoutMilliseconds) { slice in
             var call: OpaquePointer?
-            try checked(leynet_service_accept(self.raw, timeoutMilliseconds, &call))
+            try checked(leynet_service_accept(self.raw, slice, &call))
             guard let call else { throw LeyNetError.internalError }
             return LeyNetCallHandle(call, self)
         }
@@ -137,7 +137,8 @@ public final class LeyNetCallHandle: @unchecked Sendable {
     /// command was applied before. Use one private directory per service and peer.
     @discardableResult
     public func apply(directory: String, _ reduce: @escaping @Sendable (Data, Data) throws -> Data) async throws -> Bool {
-        try await operation {
+        guard !directory.utf8.contains(0) else { throw LeyNetError.invalidArgument }
+        return try await operation {
             var state: UnsafeMutablePointer<UInt8>?, command: UnsafeMutablePointer<UInt8>?
             var stateCount = 0, commandCount = 0
             let status = directory.withCString {

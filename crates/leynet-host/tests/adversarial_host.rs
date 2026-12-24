@@ -332,8 +332,8 @@ async fn file_transfer_concurrent_zero_byte_resume_tamper_and_offer_rejection() 
     assert!(s_tam.is_err());
     assert!(!tam_dst.exists(), "corrupted .part must never be published");
 
-    // Removing the corrupted partial allows a clean verified transfer to succeed.
-    tokio::fs::remove_file(&part).await?;
+    // The next attempt discards the corrupted partial and starts over.
+    assert_eq!(tokio::fs::metadata(&part).await?.len(), 0);
     let (sr, rr) = tokio::try_join!(
         to_member.send_file("tamper-resume-clean", &tam_src),
         to_owner.receive_file("tamper-resume-clean", &tam_dst, 512 * 1024),
@@ -537,4 +537,42 @@ async fn meeting_switch_resists_hostile_ws_flood_while_serving_honest_pair() -> 
     member.shutdown().await?;
     drop(server);
     Ok(())
+}
+
+/// A caller that has the whole answer may leave at once. The server must not
+/// take that for a cancelled call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_answer_is_not_reported_as_cancelled() -> Result<()> {
+    let owner = make_node("com.example.adv.leave", None).await?;
+    let member = make_node("com.example.adv.leave", None).await?;
+    let (_, to_owner) = pair_networks(&owner, &member).await?;
+    let mut services = owner.serve("answer").allow_members();
+    let server = tokio::spawn(async move {
+        let mut failed = Vec::new();
+        for _ in 0..150 {
+            let mut request = services.accept().await?;
+            request.chunk(b"answer").await?;
+            if let Err(e) = request.finish().await {
+                failed.push(e);
+            }
+        }
+        Ok::<_, Error>(failed)
+    });
+    for _ in 0..150 {
+        let client = loop {
+            match to_owner.service_client("answer").await {
+                // The previous channel is still closing.
+                Err(Error::State) => tokio::time::sleep(Duration::from_millis(5)).await,
+                result => break result?,
+            }
+        };
+        let mut answer = client.call(b"ask", Duration::from_secs(20)).await?;
+        while answer.next().await?.is_some() {}
+        // Ends the channel while the last receipt may still be on its way.
+        drop((answer, client));
+    }
+    let failed = server.await.map_err(|_| Error::State)??;
+    assert!(failed.is_empty(), "{} of 150: {failed:?}", failed.len());
+    owner.shutdown().await?;
+    member.shutdown().await
 }

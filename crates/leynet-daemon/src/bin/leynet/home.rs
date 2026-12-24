@@ -382,8 +382,18 @@ impl Home {
     pub fn remove_network(&self) -> Result<()> {
         self.check()?;
         let net = self.network();
-        if net.exists() {
-            fs::remove_dir_all(&net)?;
+        match net.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::remove_file(&net)?;
+            }
+            Ok(meta) if meta.is_dir() => {
+                fs::remove_dir_all(&net)?;
+            }
+            Ok(_) => {
+                fs::remove_file(&net)?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         for name in [
             "settings.json",
@@ -552,7 +562,10 @@ pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    }
     let mut file = options.open(&next)?;
     file.write_all(data)?;
     file.sync_all()?;

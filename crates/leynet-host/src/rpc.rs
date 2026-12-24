@@ -220,13 +220,6 @@ impl Request {
     pub async fn cancelled(&mut self) {
         let _ = self.cancelled.wait_for(|v| *v).await;
     }
-    async fn send(&mut self, op: u8, bytes: &[u8]) -> Result<()> {
-        let frame = encode(op, self.id, bytes)?;
-        tokio::select! {biased;
-            _=self.cancelled.wait_for(|v|*v)=>Err(Error::Cancelled),
-            result=self.channel.send(frame)=>result
-        }
-    }
     pub async fn chunk(&mut self, bytes: impl AsRef<[u8]>) -> Result<()> {
         let credit = self.credit.clone();
         let permit = tokio::select! { biased;
@@ -243,7 +236,16 @@ impl Request {
         Ok(())
     }
     pub async fn finish(mut self) -> Result<()> {
-        self.send(END, &[]).await?;
+        if self.cancelled.has_changed().unwrap_or(true) {
+            return Err(Error::Cancelled);
+        }
+        let frame = encode(END, self.id, &[])?;
+        // A caller that has everything may leave at once. Its receipt then
+        // arrives together with the end of the channel, and the receipt counts.
+        tokio::select! {biased;
+            result=self.channel.send(frame)=>result?,
+            _=self.cancelled.wait_for(|v|*v)=>return Err(Error::Cancelled)
+        }
         self.completed = true;
         Ok(())
     }

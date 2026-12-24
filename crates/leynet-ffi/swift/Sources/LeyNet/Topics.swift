@@ -133,8 +133,9 @@ public final class ManagedTransport: @unchecked Sendable {
         if result == LEYNET_EMPTY { return nil }
         try checked(result)
         defer { leynet_string_free(peer); leynet_bytes_free(bytes, length) }
-        guard let peer, let bytes else { throw LeyNetError.internalError }
-        return (String(cString: peer), Data(bytes: bytes, count: length))
+        guard let peer else { throw LeyNetError.internalError }
+        let payload = bytes.map { Data(bytes: $0, count: length) } ?? Data()
+        return (String(cString: peer), payload)
     }
 }
 

@@ -52,12 +52,17 @@ impl Channels {
         let switch_marker = self.switch_marker;
         let network = self.network.clone();
         let ip_provider = self.local_ip_provider.clone();
-        let (tx, stop, stun, port_mapping) = (
+        let (tx, stop, stopped, stun) = (
             self.tx.clone(),
             self.stop.clone(),
+            self.stopped.clone(),
             self.stun.clone(),
-            self.port_mapping,
         );
+        let mut mapper = (self.port_mapping && network.0.is_none()).then(|| PortMapper::new(port));
+        #[cfg(test)]
+        if let Some(router) = self.router {
+            mapper = Some(PortMapper::with_endpoints(port, router, None));
+        }
         self.direct_task = Some(runtime.spawn(async move {
             let mut buffer = [0u8; DATAGRAM + 1];
             let mut buffer_ipv6 = [0u8; DATAGRAM + 1];
@@ -70,7 +75,6 @@ impl Channels {
             let mut global = None;
             let mut reported = ([0u8; 12], None);
             let mut expire = next;
-            let mut mapper = (port_mapping && network.0.is_none()).then(|| PortMapper::new(port));
             // DNS and routers can take seconds to answer. Peers' packets must
             // not wait for that, so look-ups only ever run beside this loop.
             let mut located = false;
@@ -180,6 +184,7 @@ impl Channels {
                         }
                         continue;
                     }
+                    () = stopped.notified() => continue,
                     () = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 };
                 match result {
@@ -215,6 +220,7 @@ impl Channels {
                     _ => {}
                 }
             }
+            drop((socket, ipv6, tx));
             if let Some(asking) = mapping {
                 mapper = Some(asking.await.0);
             }
@@ -308,6 +314,62 @@ mod tests {
             .await
             .map_err(|_| leynet_core::Error::Expired)??;
         assert!(n >= 20 && from == address);
+        Ok(())
+    }
+
+    /// A router that speaks PCP and reports each lifetime that it is asked for.
+    async fn router(asked: tokio::sync::mpsc::UnboundedSender<u32>) -> Result<SocketAddr> {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let address = socket.local_addr()?;
+        tokio::spawn(async move {
+            let mut request = [0; 1200];
+            while let Ok((60, from)) = socket.recv_from(&mut request).await {
+                let lifetime = u32::from_be_bytes([request[4], request[5], request[6], request[7]]);
+                let _ = asked.send(lifetime);
+                let mut reply = [0; 60];
+                reply.copy_from_slice(&request[..60]);
+                reply[1] = 0x81;
+                reply[2..4].fill(0);
+                reply[4..8].copy_from_slice(&lifetime.min(180).to_be_bytes());
+                reply[8..24].fill(0);
+                reply[42..44].copy_from_slice(&40_000u16.to_be_bytes());
+                reply[44..60].copy_from_slice(&Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped().octets());
+                let _ = socket.send_to(&reply, from).await;
+            }
+        });
+        Ok(address)
+    }
+
+    #[tokio::test]
+    async fn stopping_closes_the_port_on_the_router() -> Result<()> {
+        let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let SocketAddr::V4(address) = router(asked).await? else {
+            return Err(leynet_core::Error::Configuration);
+        };
+        let config = HostConfig {
+            stun: Some(String::new()),
+            ..Default::default()
+        };
+        let fence = Fence::leased(LeaseStart::now(), Duration::from_secs(60));
+        let id = Identity::generate()?.into();
+        let (mut channels, mut inbox) = Channels::start(&id, &[], "meet.example", &config, fence)?;
+        channels.router = Some(address);
+        channels.direct(UdpSocket::bind("127.0.0.1:0")?, None)?;
+        let wait = Duration::from_secs(10);
+        let mapped = async {
+            loop {
+                if let Some(Event::Addresses(hints, _)) = inbox.recv().await
+                    && hints[6..] == [8, 8, 8, 8, 156, 64]
+                {
+                    break;
+                }
+            }
+        };
+        assert!(tokio::time::timeout(wait, mapped).await.is_ok());
+        assert!(requests.recv().await.is_some_and(|lifetime| lifetime > 0));
+        drop(channels);
+        let last = tokio::time::timeout(wait, requests.recv()).await;
+        assert_eq!(last, Ok(Some(0)));
         Ok(())
     }
 }

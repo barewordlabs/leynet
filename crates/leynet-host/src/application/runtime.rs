@@ -513,10 +513,14 @@ impl Pace {
     /// Reserve the next slot at `rate` bytes per second. Idle time earns at
     /// most three frames or one timer period of credit.
     pub(crate) fn reserve(&mut self, now: Instant, bytes: usize, rate: f64) -> Instant {
-        let burst = Duration::from_secs_f64(3600.0 / rate).max(TIMER);
+        if !rate.is_finite() || rate <= 0.0 {
+            return now;
+        }
+        let burst = Duration::from_secs_f64((3600.0 / rate).min(60.0)).max(TIMER);
         let earliest = now.checked_sub(burst).unwrap_or(now);
         let at = self.0.map_or(now, |next| next.max(earliest));
-        self.0 = Some(at + Duration::from_secs_f64(bytes as f64 / rate));
+        let delta = Duration::from_secs_f64((bytes as f64 / rate).min(60.0));
+        self.0 = Some(at + delta);
         at
     }
 }
@@ -903,5 +907,17 @@ mod tests {
         assert_eq!(history[0].channel, Some(5));
         assert_eq!(history[127].sequence, 132);
         Ok(())
+    }
+
+    #[test]
+    fn pace_reserve_guards_non_finite_and_non_positive_rates() {
+        let now = Instant::now();
+        let mut pace = Pace::default();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(pace.reserve(now, 1024, bad), now);
+        }
+        // Very small positive rate clamps duration cleanly without overflowing Duration.
+        let slot = pace.reserve(now, 1_000_000, 1e-300);
+        assert_eq!(slot, now);
     }
 }

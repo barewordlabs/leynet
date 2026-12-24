@@ -495,11 +495,14 @@ def main() -> None:
             env=py_env,
         )
 
-        print("==> 5. Run Node.js / TypeScript test suite", flush=True)
+        print("==> 5. Run Node.js / TypeScript test suite (unit + adversarial)", flush=True)
         node_env = os.environ.copy()
         node_env["LEYNET_NODE_ADDON"] = str(addon_path)
         node_env["LEYNET_NODE_MODULE"] = str(dist_entry)
-        run([node_bin, "--test", NODE_DIR / "test.mjs"], env=node_env)
+        run(
+            [node_bin, "--test", NODE_DIR / "test.mjs", NODE_DIR / "adversarial.test.mjs"],
+            env=node_env,
+        )
 
         print("==> 6. Run live Python <-> Node.js cross-process interop verification", flush=True)
         run_live_py_node_interop(

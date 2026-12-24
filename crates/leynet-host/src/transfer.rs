@@ -138,6 +138,11 @@ impl TransferControl {
 
 const IDLE: Duration = Duration::from_secs(120);
 
+/// How long to wait for a peer that first has to read this much of a file.
+fn reading(bytes: u64) -> Duration {
+    IDLE + Duration::from_secs((bytes >> 24).min(86_400))
+}
+
 /// Both endpoints return the same receipt. Only the suffix after
 /// `resumed_from` was transferred on this attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -149,7 +154,11 @@ pub struct TransferReceipt {
 }
 
 async fn next(ch: &MessageChannel) -> Result<Vec<u8>> {
-    let m = tokio::time::timeout(IDLE, ch.receive_message())
+    next_within(ch, IDLE).await
+}
+
+async fn next_within(ch: &MessageChannel, limit: Duration) -> Result<Vec<u8>> {
+    let m = tokio::time::timeout(limit, ch.receive_message())
         .await
         .map_err(|_| Error::Unavailable)??;
     if m.stream_id != 1 {
@@ -182,7 +191,16 @@ fn record(op: &[u8; 4], value: &[u8]) -> Vec<u8> {
 }
 
 async fn expect(ch: &MessageChannel, op: &[u8; 4], size: usize) -> Result<Vec<u8>> {
-    let mut msg = next(ch).await?;
+    expect_within(ch, op, size, IDLE).await
+}
+
+async fn expect_within(
+    ch: &MessageChannel,
+    op: &[u8; 4],
+    size: usize,
+    limit: Duration,
+) -> Result<Vec<u8>> {
+    let mut msg = next_within(ch, limit).await?;
     if msg.len() != size + 4 || !msg.starts_with(op) {
         return Err(Error::Packet);
     }
@@ -242,7 +260,7 @@ impl Peer {
         }
         let prefix = hash_prefix(&mut file, resumed_from).await?.finalize();
         ch.send(record(b"LFP1", &prefix)).await?;
-        expect(&ch, b"LFA1", 0).await?;
+        expect_within(&ch, b"LFA1", 0, reading(resumed_from)).await?;
         // Fill the path instead of waiting a round trip per chunk. Report only
         // acknowledged bytes, and finish what is in flight before a pause.
         let (mut unread, mut left) = (bytes - resumed_from, bytes - resumed_from);
@@ -328,7 +346,8 @@ impl Peer {
             },
         )
         .await?;
-        let offer = expect(&ch, b"LFT1", 40).await?;
+        // The sender computes the digest of the whole file first.
+        let offer = expect_within(&ch, b"LFT1", 40, reading(limit)).await?;
         let bytes = number(&offer[..8])?;
         if bytes > limit {
             return Err(Error::Capacity);
@@ -350,8 +369,12 @@ impl Peer {
         ch.send(record(b"LFO1", &resumed_from.to_be_bytes()))
             .await?;
         let mut hash = hash_prefix(&mut file, resumed_from).await?;
-        let prefix = expect(&ch, b"LFP1", 32).await?;
+        let prefix = expect_within(&ch, b"LFP1", 32, reading(resumed_from)).await?;
         if prefix != <[u8; 32]>::from(hash.clone().finalize()) {
+            // A crash can damage the partial file. Let the next attempt start over.
+            if stage.is_some() {
+                file.set_len(0).await?;
+            }
             return Err(Error::State);
         }
         ch.send(b"LFA1").await?;
@@ -369,6 +392,10 @@ impl Peer {
         }
         if expect(&ch, b"LFE1", 32).await? != sha256 || <[u8; 32]>::from(hash.finalize()) != sha256
         {
+            // The source changed on the way, so none of this can be used.
+            if stage.is_some() {
+                file.set_len(0).await?;
+            }
             return Err(Error::Packet);
         }
         if let Some(stage) = stage {
@@ -426,11 +453,27 @@ impl Peer {
                         return Err(Error::Denied);
                     }
                 }
-                OpenOptions::new()
+                let opened = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&stage)
-                    .await?
+                    .await?;
+                let opened_meta = opened.metadata().await?;
+                if !opened_meta.is_file() || opened_meta.len() > size {
+                    return Err(Error::State);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if opened_meta.ino() != meta.ino()
+                        || opened_meta.dev() != meta.dev()
+                        || opened_meta.nlink() != 1
+                        || opened_meta.mode() & 0o077 != 0
+                    {
+                        return Err(Error::Denied);
+                    }
+                }
+                opened
             }
             Err(e) => return Err(e.into()),
         };

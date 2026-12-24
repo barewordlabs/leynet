@@ -351,5 +351,30 @@ fn ffi_status_mapping_last_error_and_shutdown() {
         assert_eq!(leynet_network_shutdown(io_net), LeyNetStatus::Ok);
         leynet_network_free(io_net);
         assert_eq!(refs.load(Ordering::SeqCst), 0);
+
+        // Stale last_error must never leak across subsequent InvalidArgument or Ok calls.
+        assert_eq!(
+            leynet_network_create(&opts, &mut net),
+            LeyNetStatus::Configuration
+        );
+        assert!(
+            CStr::from_ptr(leynet_last_error())
+                .to_str()
+                .unwrap()
+                .contains("unknown_setting")
+        );
+        assert_eq!(
+            leynet_network_set_on_demand(ptr::null(), 9),
+            LeyNetStatus::InvalidArgument
+        );
+        let err_after_invalid = CStr::from_ptr(leynet_last_error()).to_str().unwrap();
+        assert!(!err_after_invalid.contains("unknown_setting"));
+        assert!(!err_after_invalid.is_empty());
+
+        let ctrl = leynet_transfer_create();
+        assert!(!ctrl.is_null());
+        assert_eq!(leynet_transfer_command(ctrl, 0), LeyNetStatus::Ok);
+        assert_eq!(CStr::from_ptr(leynet_last_error()).to_str().unwrap(), "");
+        leynet_transfer_free(ctrl);
     }
 }

@@ -262,6 +262,25 @@ impl<K> Invitation<K> {
         let flag = stop.clone();
         let server = endpoint.clone();
         crate::meeting::data::runtime()?.spawn(async move {
+            // The digits stay the same, so a lost connection only needs a new one.
+            // Losing it costs no attempt, because nobody could try the code.
+            let rejoin = || async {
+                loop {
+                    if flag.load(Ordering::Acquire) || Instant::now() >= end {
+                        return Err(Error::CodeExpired);
+                    }
+                    let (server, secret, network) = (server.clone(), code.clone(), network.clone());
+                    let joined = tokio::task::spawn_blocking(move || {
+                        Wire::register_rendezvous_on(
+                            &server, app_domain, purpose, true, &secret, network,
+                        )
+                    });
+                    match joined.await.map_err(|_| Error::State)? {
+                        Ok(wire) => return Ok(wire),
+                        Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                    }
+                }
+            };
             let result = async {
                 for attempt in 0..3 {
                     let mut ping = Instant::now();
@@ -269,16 +288,19 @@ impl<K> Invitation<K> {
                         if flag.load(Ordering::Acquire) || Instant::now() >= end {
                             return Err(Error::CodeExpired);
                         }
-                        let (next, matched) = tokio::task::spawn_blocking(move || {
+                        let polled = tokio::task::spawn_blocking(move || {
                             wire.fast()?;
                             let matched = wire.poll_match(&mut ping)?;
-                            Ok::<_, Error>((wire, (matched, ping)))
-                        })
-                        .await
-                        .map_err(|_| Error::State)??;
-                        wire = next;
-                        ping = matched.1;
-                        if matched.0 {
+                            Ok::<_, Error>((wire, matched, ping))
+                        });
+                        let Ok((next, matched, pinged)) = polled.await.map_err(|_| Error::State)?
+                        else {
+                            wire = rejoin().await?;
+                            ping = Instant::now();
+                            continue;
+                        };
+                        (wire, ping) = (next, pinged);
+                        if matched {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -298,14 +320,7 @@ impl<K> Invitation<K> {
                     if attempt == 2 || Instant::now() >= end || flag.load(Ordering::Acquire) {
                         return Err(Error::CodeExpired);
                     }
-                    let (server, secret, network) = (server.clone(), code.clone(), network.clone());
-                    wire = tokio::task::spawn_blocking(move || {
-                        Wire::register_rendezvous_on(
-                            &server, app_domain, purpose, true, &secret, network,
-                        )
-                    })
-                    .await
-                    .map_err(|_| Error::State)??;
+                    wire = rejoin().await?;
                 }
                 Err(Error::CodeExpired)
             }
@@ -353,5 +368,60 @@ impl<K> Invitation<K> {
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(_) => Err(Error::CodeExpired),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meeting::Server;
+
+    /// A phone changes from Wi-Fi to mobile data while somebody types the code.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_outlives_a_lost_connection_to_the_meeting_point() -> Result<()> {
+        let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+        let address = server.address();
+        let (owner, guest) = (Identity::generate()?, Identity::generate()?);
+        let (owner_key, guest_key) = (owner.public_key(), guest.public_key());
+        let (invitation, code) = tokio::task::spawn_blocking(move || {
+            Invitation::start(
+                address.to_string(),
+                [0; 8],
+                2,
+                SelectorPolicy::unrestricted(),
+                owner,
+                Duration::from_secs(60),
+            )
+        })
+        .await
+        .map_err(|_| Error::State)??;
+        server.shutdown().await?;
+        let server = Server::bind(address)?;
+        let claim = tokio::task::spawn_blocking(move || {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let endpoint = address.to_string();
+                match claim_invite(&endpoint, [0; 8], code.clone(), 2, guest_key) {
+                    Err(_) if Instant::now() < end => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    result => return result,
+                }
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(25);
+        let mut pairing = loop {
+            if let Some(pairing) = invitation.poll()? {
+                break pairing;
+            }
+            assert!(Instant::now() < end);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_eq!(pairing.peer, guest_key);
+        tokio::task::spawn_blocking(move || pairing.confirm())
+            .await
+            .map_err(|_| Error::State)??;
+        assert_eq!(claim.await.map_err(|_| Error::State)??.peer, owner_key);
+        server.shutdown().await
     }
 }

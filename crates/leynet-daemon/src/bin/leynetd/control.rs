@@ -478,7 +478,25 @@ impl Listeners {
             let status = monitor.clone();
             tokio::select! {
                 incoming = self.health.accept() => {
-                    let (stream, _) = incoming?;
+                    let (stream, _) = match incoming {
+                        Ok(v) => v,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::Interrupted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
                     if let Ok(permit) = http_slots.clone().try_acquire_owned() {
                         tokio::spawn(async move {
                             let _hold = permit;
@@ -487,7 +505,25 @@ impl Listeners {
                     }
                 }
                 incoming = self.control.accept() => {
-                    let (stream, _) = incoming?;
+                    let (stream, _) = match incoming {
+                        Ok(v) => v,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::Interrupted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
                     if let Ok(permit) = ctl_slots.clone().try_acquire_owned() {
                         #[cfg(not(unix))]
                         let token = self.token.clone();

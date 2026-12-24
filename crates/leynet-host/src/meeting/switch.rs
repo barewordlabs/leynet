@@ -181,8 +181,24 @@ impl Switch {
                 accepted = listener.accept() => {
                     let (socket, address) = match accepted {
                         Ok(v) => v,
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => continue,
-                        Err(e) => return Err(e.into()),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::InvalidInput
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            // Transient resource pressure (e.g. EMFILE/ENFILE) must not
+                            // tear down the entire meeting switch for existing pairs.
+                            sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
                     };
                     let Ok(handshake) = pending.clone().try_acquire_owned() else {
                         traffic.refused_total.fetch_add(1, Ordering::Relaxed);
@@ -276,13 +292,13 @@ impl Switch {
                     app_domain: reg.app_domain,
                     room: reg.room,
                 };
-                if let Some(other) = rooms.get(&key) {
-                    if host == other.host {
-                        return Err(Error::Denied);
-                    }
-                    return Ok(Slot::Match(rooms.remove(&key).ok_or(Error::State)?.deliver));
+                // Only the pair knows this label. A second registration from the
+                // same side means that the device lost the first one, which can
+                // look alive for a long time after a change of network.
+                match rooms.remove(&key) {
+                    Some(other) if other.host != host => return Ok(Slot::Match(other.deliver)),
+                    _ => key,
                 }
-                key
             }
             KIND_RENDEZVOUS if reg.role == ROLE_RESERVE => {
                 let policy = reg.selector_policy()?;

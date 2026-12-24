@@ -777,7 +777,10 @@ impl Mesh {
             {
                 return Err(Error::Configuration);
             }
-            self.peers.insert(id, Box::new(Entry::new(peer)));
+            self.admissions = self.admissions.saturating_add(1);
+            let mut entry = Entry::new(peer);
+            entry.path_revision = self.admissions;
+            self.peers.insert(id, Box::new(entry));
         }
         self.app_scopes.entry(id).or_default().insert(scope);
         Ok(id)
@@ -835,9 +838,19 @@ impl Mesh {
                 .saturating_add(1);
             self.admissions = next_rev;
             let service_ok = peer.contact.access.service();
+            existing.link.reset();
             let mut replacement = Entry::new(peer);
+            replacement.link = std::mem::take(&mut existing.link);
+            if let (Some(new_sc), Some(old_sc)) =
+                (&mut replacement.shortcut, &mut existing.shortcut)
+            {
+                old_sc.reset();
+                **new_sc = std::mem::take(old_sc);
+            }
             replacement.path_revision = next_rev;
             **existing = replacement;
+            self.requests.retain(|&(a, b), _| a != id && b != id);
+            self.relay_requests.retain(|&(a, b), _| a != id && b != id);
             if self.shared == Some(id) && !service_ok {
                 self.shared = None;
                 self.service_grant = None;

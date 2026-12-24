@@ -625,6 +625,7 @@ impl WasmMesh {
         self.app_scopes.remove(&peer_id);
         self.channels.retain(|&(id, _, _), _| id != peer_id);
         self.pending_outbound.retain(|d| d.peer_id != peer_id);
+        self.inbound_messages.retain(|m| m.peer_id != peer_id);
         Ok(true)
     }
 
@@ -682,6 +683,8 @@ impl WasmMesh {
         }
         self.channels
             .retain(|&(id, sc, _), _| !(id == peer_id && sc == scope));
+        self.inbound_messages
+            .retain(|m| !(m.peer_id == peer_id && m.scope == scope));
     }
 
     /// Return current peer statuses at `now_ms`.

@@ -239,11 +239,15 @@ private final class RecoveryWatch: @unchecked Sendable {
     deinit { leynet_recovery_watch_free(raw) }
     func wait(_ milliseconds: UInt32) async throws -> Bool {
         try await withTaskCancellationHandler {
-            let status = try await offload { leynet_recovery_wait(self.raw, milliseconds) }
+            let ready = try await offload { () throws -> Bool in
+                let status = leynet_recovery_wait(self.raw, milliseconds)
+                if status == LEYNET_EMPTY || status == LEYNET_CANCELLED { return false }
+                try checked(status)
+                return true
+            }
+            // Report a cancelled task as that, not as a failed wait.
             try Task.checkCancellation()
-            if status == LEYNET_EMPTY { return false }
-            try checked(status)
-            return true
+            return ready
         } onCancel: {
             leynet_recovery_cancel(self.raw)
         }

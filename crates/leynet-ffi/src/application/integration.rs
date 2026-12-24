@@ -118,7 +118,7 @@ pub unsafe extern "C" fn leynet_recovery_archive(
     n: *const LeyNetNetwork,
     key: *const c_char,
 ) -> Status {
-    unsafe { status((|| run(network(n)?.recovery().archive(read_c_str(key)?)))()) }
+    run_status(|| unsafe { run(network(n)?.recovery().archive(read_c_str(key)?)) })
 }
 /// # Safety
 /// Live network for the duration of this call.
@@ -127,9 +127,9 @@ pub unsafe extern "C" fn leynet_network_archive_limit(
     n: *const LeyNetNetwork,
     limit: u32,
 ) -> Status {
-    status(
-        unsafe { network(n) }.and_then(|net| run(net.recovery().set_archive_limit(limit as usize))),
-    )
+    run_status(|| {
+        unsafe { network(n) }.and_then(|net| run(net.recovery().set_archive_limit(limit as usize)))
+    })
 }
 /// # Safety
 /// Live network for the duration of this call.
@@ -144,20 +144,22 @@ pub unsafe extern "C" fn leynet_network_conditions(
     interactive_weight: u8,
     channel_kinds: u8,
 ) -> Status {
-    if flags & !7 != 0 {
-        return Status::InvalidArgument;
-    }
-    status(unsafe { network(n) }.and_then(|net| {
-        Ok(net.set_conditions(leynet_host::NetworkConditions {
-            generation,
-            metered,
-            low_battery: flags & 1 != 0,
-            thermal_pressure: flags & 2 != 0,
-            background: flags & 4 != 0,
-            weights: [background_weight, normal_weight, interactive_weight],
-            channel_kinds,
-        })?)
-    }))
+    run_status(|| {
+        if flags & !7 != 0 {
+            return Err(Status::InvalidArgument);
+        }
+        unsafe { network(n) }.and_then(|net| {
+            Ok(net.set_conditions(leynet_host::NetworkConditions {
+                generation,
+                metered,
+                low_battery: flags & 1 != 0,
+                thermal_pressure: flags & 2 != 0,
+                background: flags & 4 != 0,
+                weights: [background_weight, normal_weight, interactive_weight],
+                channel_kinds,
+            })?)
+        })
+    })
 }
 
 /// # Safety
@@ -208,17 +210,15 @@ pub unsafe extern "C" fn leynet_network_peer_limits(
     kinds: u8,
     rate: u32,
 ) -> Status {
-    unsafe {
-        status((|| {
-            network(n)?
-                .peer(Id::parse(read_c_str(id)?)?)?
-                .set_limits(leynet_host::PeerLimits {
-                    channel_kinds: kinds,
-                    bytes_per_second: rate,
-                })?;
-            Ok(())
-        })())
-    }
+    run_status(|| unsafe {
+        network(n)?
+            .peer(Id::parse(read_c_str(id)?)?)?
+            .set_limits(leynet_host::PeerLimits {
+                channel_kinds: kinds,
+                bytes_per_second: rate,
+            })?;
+        Ok(())
+    })
 }
 /// # Safety
 /// Live network and writable JSON output. Release with leynet_string_free.
@@ -254,17 +254,15 @@ pub unsafe extern "C" fn leynet_network_validate_discovery(
     generation: u64,
     hints: *const c_char,
 ) -> Status {
-    unsafe {
-        status((|| {
-            let data = read_c_str(hints)?;
-            if data.len() > 2 * 1024 * 1024 {
-                return Err(Status::Capacity);
-            }
-            let devices = serde_json::from_str(data).map_err(|_| Status::Configuration)?;
-            network(n)?.validate_discovery(generation, devices)?;
-            Ok(())
-        })())
-    }
+    run_status(|| unsafe {
+        let data = read_c_str(hints)?;
+        if data.len() > 2 * 1024 * 1024 {
+            return Err(Status::Capacity);
+        }
+        let devices = serde_json::from_str(data).map_err(|_| Status::Configuration)?;
+        network(n)?.validate_discovery(generation, devices)?;
+        Ok(())
+    })
 }
 
 /// # Safety
@@ -276,25 +274,23 @@ pub unsafe extern "C" fn leynet_key_store_check(
     salts: *const u8,
     count: usize,
 ) -> Status {
-    unsafe {
-        status((|| {
-            if count >= leynet_host::MAX_NETWORKS {
-                return Err(Status::Capacity);
-            }
-            let profiles = if count == 0 {
-                &[]
-            } else if salts.is_null() {
-                return Err(Status::InvalidArgument);
-            } else {
-                slice::from_raw_parts(salts.cast::<[u8; 16]>(), count)
-            };
-            let device = keys
-                .as_ref()
-                .and_then(|table| table.acquire())
-                .ok_or(Status::InvalidArgument)?;
-            Ok(leynet_host::check_key_store(&device, profiles)?)
-        })())
-    }
+    run_status(|| unsafe {
+        if count >= leynet_host::MAX_NETWORKS {
+            return Err(Status::Capacity);
+        }
+        let profiles = if count == 0 {
+            &[]
+        } else if salts.is_null() {
+            return Err(Status::InvalidArgument);
+        } else {
+            slice::from_raw_parts(salts.cast::<[u8; 16]>(), count)
+        };
+        let device = keys
+            .as_ref()
+            .and_then(|table| table.acquire())
+            .ok_or(Status::InvalidArgument)?;
+        Ok(leynet_host::check_key_store(&device, profiles)?)
+    })
 }
 
 /// A coalescing cursor, independent of the network's lifetime. A cancelled
@@ -329,25 +325,28 @@ pub unsafe extern "C" fn leynet_recovery_wait(
     watch: *const LeyNetRecoveryWatch,
     timeout_ms: u32,
 ) -> Status {
+    clear_last_error();
     let Some(watch) = (unsafe { watch.as_ref() }) else {
-        return Status::InvalidArgument;
+        return finish(Status::InvalidArgument);
     };
     let Ok(mut cursor) = watch.cursor.try_lock() else {
-        return Status::State;
+        return finish(Status::State);
     };
     let mut cancelled = watch.cancelled.subscribe();
-    match run(async {
-        tokio::select! {
-            biased;
-            _ = cancelled.wait_for(|stop| *stop) => Err(Error::Cancelled),
-            changed = cursor.changed() => Ok(changed),
-            _ = tokio::time::sleep(Duration::from_millis(timeout_ms.into())) => Ok(true),
-        }
-    }) {
-        Ok(true) => Status::Ok,
-        Ok(false) => Status::Empty,
-        Err(e) => e,
-    }
+    finish(
+        match run(async {
+            tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|stop| *stop) => Err(Error::Cancelled),
+                changed = cursor.changed() => Ok(changed),
+                _ = tokio::time::sleep(Duration::from_millis(timeout_ms.into())) => Ok(true),
+            }
+        }) {
+            Ok(true) => Status::Ok,
+            Ok(false) => Status::Empty,
+            Err(e) => e,
+        },
+    )
 }
 
 /// # Safety

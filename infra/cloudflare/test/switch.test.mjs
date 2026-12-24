@@ -314,7 +314,7 @@ test("DATA match forwards duplex 1690-byte LNM1 frames across hibernation and is
   assert.equal(b2.ws.closed, null);
 });
 
-test("same-polarity DATA registration rejects newcomer without disturbing waiter", async () => {
+test("same-polarity DATA registration replaces the waiter that its device lost", async () => {
   const h = createHarness();
   const room = new Uint8Array(32).fill(0xcd);
 
@@ -324,12 +324,23 @@ test("same-polarity DATA registration rejects newcomer without disturbing waiter
 
   await h.core.handleMessage(host1.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
   await h.core.handleMessage(host2.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
-  assert.ok(host2.ws.closed);
-  assert.equal(host1.ws.closed, null);
+  assert.ok(host1.ws.closed);
+  assert.equal(host2.ws.closed, null);
 
   await h.core.handleMessage(joiner.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
-  assert.deepEqual(host1.ws.sent, [new Uint8Array([1]), new Uint8Array([2])]);
+  assert.deepEqual(host2.ws.sent, [new Uint8Array([1]), new Uint8Array([2])]);
   assert.deepEqual(joiner.ws.sent, [new Uint8Array([1]), new Uint8Array([2])]);
+});
+
+test("same-polarity rendezvous registration is refused without disturbing waiter", async () => {
+  const h = createHarness();
+  const host1 = await h.connect("198.51.100.1");
+  const host2 = await h.connect("198.51.100.2");
+  const offer = registration(KIND_RENDEZVOUS, ROLE_OFFERER, 0, APP_A, joinRoom("4", "2"));
+  await h.core.handleMessage(host1.ws, offer);
+  await h.core.handleMessage(host2.ws, offer);
+  assert.ok(host2.ws.closed);
+  assert.equal(host1.ws.closed, null);
 });
 
 test("ROLE_RESERVE enforces SelectorPolicy, wraps around, isolates app_domain, and returns [0,0,0] when full", async () => {
@@ -574,4 +585,25 @@ test("hibernation preserves admission state and matching clears both room labels
     assert.equal(state.phase, "forwarding");
     assert.equal(state.roomKey, null);
   }
+});
+
+test("global handshakes limit caps concurrent opening sockets across distinct IPs and sanitizes multi-byte UTF-8 close reasons", async () => {
+  const h = createHarness({ handshakes: 2, connections: 16, perSource: 4 });
+  const c1 = await h.connect("198.51.100.1");
+  const c2 = await h.connect("198.51.100.2");
+  const c3 = await h.connect("198.51.100.3");
+  assert.equal(c1.ok, true);
+  assert.equal(c2.ok, true);
+  assert.equal(c3.ok, false, "third distinct IP must be refused when global handshakes cap is full");
+
+  // Completing registration frees an opening slot.
+  const room = new Uint8Array(32).fill(0x55);
+  await h.core.handleMessage(c1.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  const c4 = await h.connect("198.51.100.4");
+  assert.equal(c4.ok, true);
+
+  // Match c1 and c4, then close c1 with a 50-emoji reason (200 UTF-8 bytes > 123-byte RFC 6455 cap).
+  await h.core.handleMessage(c4.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+  h.core.handleClose(c1.ws, 1000, "🚀".repeat(50));
+  assert.equal(c4.ws.closed?.reason, "peer closed");
 });

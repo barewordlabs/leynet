@@ -336,6 +336,48 @@ class TestLeyNetPythonAdversarial(unittest.TestCase):
             owner.shutdown()
             guest.shutdown()
 
+    def test_peers_can_be_collected_in_a_set(self) -> None:
+        with Network(os.urandom(32), "com.example.py.adv.peers") as net:
+            peers = {net.peer("0123456789abcdef"), net.peer("0123456789abcdef")}
+            self.assertEqual(peers, {net.peer("0123456789abcdef")})
+
+    def test_close_unblocks_concurrent_waiters(self) -> None:
+        """close() from another thread cancels & unwinds blocked accept() and recovery_watch.wait()."""
+        with Network(os.urandom(32), "com.example.py.adv.close_unblock") as close_net:
+            close_net.invite(Access.SERVICES)
+            watch = close_net.recovery_watch()
+            wait_errs: list[BaseException] = []
+            accept_errs: list[BaseException] = []
+
+            def block_watch() -> None:
+                try:
+                    watch.wait(timeout_ms=60000)
+                except BaseException as exc:
+                    wait_errs.append(exc)
+
+            def block_accept() -> None:
+                try:
+                    close_net.accept()
+                except BaseException as exc:
+                    accept_errs.append(exc)
+
+            tw = threading.Thread(target=block_watch, daemon=True)
+            ta = threading.Thread(target=block_accept, daemon=True)
+            tw.start()
+            ta.start()
+            time.sleep(0.1)
+
+            t_close = time.monotonic()
+            watch.close()
+            close_net.close()
+            tw.join(timeout=5.0)
+            ta.join(timeout=5.0)
+            self.assertFalse(tw.is_alive(), "watch.close() deadlocked blocked wait()")
+            self.assertFalse(ta.is_alive(), "network.close() deadlocked blocked accept()")
+            self.assertLess(time.monotonic() - t_close, 5.0)
+            self.assertEqual(len(wait_errs), 1)
+            self.assertEqual(len(accept_errs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

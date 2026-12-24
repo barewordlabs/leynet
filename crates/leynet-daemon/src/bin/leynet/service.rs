@@ -100,6 +100,12 @@ fn build_args(home: &Home, up: &UpArgs) -> Result<Vec<String>> {
             return Err("Each shared service needs its own name.".into());
         }
     }
+    let mut sync_names = std::collections::BTreeSet::new();
+    for sync in &up.sync {
+        if !sync_names.insert(sync.name()) {
+            return Err("Each synced folder needs its own name.".into());
+        }
+    }
     let mut args = Vec::new();
     if home.has_explicit_home() {
         args.push("--home".into());
@@ -223,6 +229,26 @@ fn systemd_quote(input: &str) -> String {
     out
 }
 
+/// Windows programs split their own command line. Backslashes only count before
+/// a quote, so a folder that ends in one would swallow the closing quote.
+fn windows_quote(input: &str) -> String {
+    if !input.contains([' ', '"', '\t']) {
+        return input.to_owned();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in input.chars() {
+        if c == '"' {
+            out.extend(std::iter::repeat_n('\\', slashes + 1));
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', slashes));
+    out.push('"');
+    out
+}
+
 fn powershell_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "''"))
 }
@@ -292,13 +318,7 @@ pub fn render(target: Target, home: &Home, exe: &Path, args: &[String]) -> Resul
             let task = windows_task_name(home);
             let arg_list = args
                 .iter()
-                .map(|a| {
-                    if a.contains([' ', '"', '\t']) {
-                        format!("\"{}\"", a.replace('"', "\\\""))
-                    } else {
-                        a.clone()
-                    }
-                })
+                .map(|a| windows_quote(a))
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut out = String::new();
@@ -492,6 +512,19 @@ fn current_uid() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_arguments_survive_the_command_line() {
+        for (input, quoted) in [
+            (r"C:\Inbox\", r"C:\Inbox\"),
+            (r"C:\My Files", r#""C:\My Files""#),
+            (r"C:\My Files\", r#""C:\My Files\\""#),
+            (r#"a "b" c"#, r#""a \"b\" c""#),
+            (r#"a\"b c"#, r#""a\\\"b c""#),
+        ] {
+            assert_eq!(windows_quote(input), quoted);
+        }
+    }
 
     #[test]
     fn renders_escaped_service_definitions_for_all_platforms() -> Result<()> {

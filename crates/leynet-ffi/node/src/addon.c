@@ -68,7 +68,7 @@ static void ln_cond_wait(LnCond *c, LnMutex *m) { pthread_cond_wait(c, m); }
 static void ln_cond_signal(LnCond *c) { pthread_cond_signal(c); }
 static void ln_cond_wait_for(LnCond *c, LnMutex *m, unsigned seconds) {
     struct timespec until;
-    timespec_get(&until, TIME_UTC);
+    clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += (time_t)seconds;
     pthread_cond_timedwait(c, m, &until);
 }
@@ -198,7 +198,12 @@ typedef struct Job {
     void (*run)(struct Job *job);
     /* On the JS thread. Owns the job. */
     void (*done)(napi_env env, struct Job *job);
+    /* Called if the JS environment ended before `done` could run. Owns the job. */
+    void (*abort)(struct Job *job);
 } Job;
+
+static LnMutex g_cb_count_mu;
+static int32_t g_active_cb_bridges = 0;
 
 static struct {
     LnMutex mu;
@@ -223,13 +228,17 @@ static void mailbox_unref(Mailbox *m) {
 static void mailbox_deliver(napi_env env, napi_value cb, void *context, void *data) {
     (void)cb;
     Mailbox *m = (Mailbox *)context;
+    Job *job = (Job *)data;
     if (env == NULL) {
-        return; /* Shutting down. The process or worker is about to go. */
+        if (job != NULL && job->abort != NULL) {
+            job->abort(job);
+        }
+        mailbox_unref(m);
+        return;
     }
     if (--m->pending == 0) {
         napi_unref_threadsafe_function(env, m->tsfn);
     }
-    Job *job = (Job *)data;
     job->done(env, job);
     mailbox_unref(m);
 }
@@ -253,7 +262,10 @@ static void pool_run(Job *job) {
                 napi_call_threadsafe_function(m->tsfn, job, napi_tsfn_nonblocking) == napi_ok;
     ln_mutex_unlock(&m->mu);
     if (!sent) {
-        /* The environment ended first. Its handles must not be touched now. */
+        /* The environment ended first; release native inputs/outputs without touching V8. */
+        if (job->abort != NULL) {
+            job->abort(job);
+        }
         mailbox_unref(m);
     }
 }
@@ -369,6 +381,7 @@ static bool submit_job(napi_env env, Job *job) {
 static void pool_init(void) {
     ln_mutex_init(&g_pool.mu);
     ln_cond_init(&g_pool.work);
+    ln_mutex_init(&g_cb_count_mu);
 #ifdef _WIN32
     HMODULE self = NULL;
     GetModuleHandleExW(
@@ -446,13 +459,14 @@ typedef enum {
 typedef void (*HandleFreeFn)(void *);
 
 typedef struct {
+    LnMutex mu;
     HandleKind kind;
     void *ptr;
     HandleFreeFn free_fn;
-    int active_ops; /* Accessed strictly on the JS main thread. */
+    int active_ops;
     bool closed;
     bool finalized;
-    bool async_free; /* Run free_fn on a worker thread to avoid callback deadlock. */
+    bool async_free; /* Run free_fn on a worker thread to avoid blocking JS or callback deadlock. */
 } HandleBox;
 
 typedef struct {
@@ -474,6 +488,10 @@ static void free_job_done(napi_env env, Job *job) {
     free(job);
 }
 
+static void free_job_abort(Job *job) {
+    free(job);
+}
+
 /*
  * Free a handle on a worker thread. With `env`, the process stays alive until
  * that is done. Without it, this is safe inside a finalizer.
@@ -486,6 +504,7 @@ static void free_on_worker(napi_env env, void *ptr, HandleFreeFn free_fn) {
     if (f != NULL) {
         f->job.run = free_job_run;
         f->job.done = free_job_done;
+        f->job.abort = free_job_abort;
         f->ptr = ptr;
         f->free_fn = free_fn;
         if (env != NULL && submit_job(env, &f->job)) {
@@ -498,19 +517,6 @@ static void free_on_worker(napi_env env, void *ptr, HandleFreeFn free_fn) {
         free(f);
     }
     free_fn(ptr);
-}
-
-static void dispatch_handle_free(napi_env env, HandleBox *box) {
-    if (box == NULL || box->ptr == NULL) {
-        return;
-    }
-    void *p = box->ptr;
-    box->ptr = NULL;
-    if (box->async_free) {
-        free_on_worker(env, p, box->free_fn);
-        return;
-    }
-    box->free_fn(p);
 }
 
 static void free_network_ptr(void *p) { leynet_network_free((LeyNetNetwork *)p); }
@@ -531,9 +537,24 @@ static void close_handle_box(napi_env env, HandleBox *box) {
     if (box == NULL) {
         return;
     }
+    void *to_free = NULL;
+    HandleFreeFn free_fn = NULL;
+    bool async_free = false;
+    ln_mutex_lock(&box->mu);
     box->closed = true;
     if (box->active_ops == 0 && box->ptr != NULL) {
-        dispatch_handle_free(env, box);
+        to_free = box->ptr;
+        box->ptr = NULL;
+        free_fn = box->free_fn;
+        async_free = box->async_free;
+    }
+    ln_mutex_unlock(&box->mu);
+    if (to_free != NULL && free_fn != NULL) {
+        if (async_free) {
+            free_on_worker(env, to_free, free_fn);
+        } else {
+            free_fn(to_free);
+        }
     }
 }
 
@@ -541,14 +562,34 @@ static void release_handle_op(napi_env env, HandleBox *box) {
     if (box == NULL) {
         return;
     }
+    void *to_free = NULL;
+    HandleFreeFn free_fn = NULL;
+    bool async_free = false;
+    bool destroy_box = false;
+    ln_mutex_lock(&box->mu);
     box->active_ops--;
     if (box->active_ops == 0) {
         if (box->closed && box->ptr != NULL) {
-            dispatch_handle_free(env, box);
+            to_free = box->ptr;
+            box->ptr = NULL;
+            free_fn = box->free_fn;
+            async_free = box->async_free;
         }
         if (box->finalized) {
-            free(box);
+            destroy_box = true;
         }
+    }
+    ln_mutex_unlock(&box->mu);
+    if (to_free != NULL && free_fn != NULL) {
+        if (async_free) {
+            free_on_worker(env, to_free, free_fn);
+        } else {
+            free_fn(to_free);
+        }
+    }
+    if (destroy_box) {
+        ln_mutex_destroy(&box->mu);
+        free(box);
     }
 }
 
@@ -559,19 +600,33 @@ static void finalize_handle_box(napi_env env, void *data, void *hint) {
     if (box == NULL) {
         return;
     }
+    void *to_free = NULL;
+    HandleFreeFn free_fn = NULL;
+    bool async_free = false;
+    bool destroy_box = false;
+    ln_mutex_lock(&box->mu);
     box->closed = true;
     box->finalized = true;
     if (box->active_ops == 0) {
         if (box->ptr != NULL) {
-            void *p = box->ptr;
+            to_free = box->ptr;
             box->ptr = NULL;
-            if (box->async_free) {
-                /* Never touch V8 allocations or block the GC thread while JS callbacks may run. */
-                free_on_worker(NULL, p, box->free_fn);
-            } else {
-                box->free_fn(p);
-            }
+            free_fn = box->free_fn;
+            async_free = box->async_free;
         }
+        destroy_box = true;
+    }
+    ln_mutex_unlock(&box->mu);
+    if (to_free != NULL && free_fn != NULL) {
+        if (async_free) {
+            /* Never touch V8 allocations or block the GC thread while JS callbacks may run. */
+            free_on_worker(NULL, to_free, free_fn);
+        } else {
+            free_fn(to_free);
+        }
+    }
+    if (destroy_box) {
+        ln_mutex_destroy(&box->mu);
         free(box);
     }
 }
@@ -588,9 +643,14 @@ static napi_value wrap_handle_ex(
     }
     HandleBox *box = (HandleBox *)calloc(1, sizeof(HandleBox));
     if (box == NULL) {
-        free_fn(ptr);
+        if (async_free) {
+            free_on_worker(NULL, ptr, free_fn);
+        } else {
+            free_fn(ptr);
+        }
         return throw_leynet_error(env, LEYNET_INTERNAL, "Out of memory allocating handle box.");
     }
+    ln_mutex_init(&box->mu);
     box->kind = kind;
     box->ptr = ptr;
     box->free_fn = free_fn;
@@ -599,8 +659,13 @@ static napi_value wrap_handle_ex(
     napi_value external = NULL;
     napi_status st = napi_create_external(env, box, finalize_handle_box, NULL, &external);
     if (st != napi_ok) {
-        free_fn(ptr);
+        ln_mutex_destroy(&box->mu);
         free(box);
+        if (async_free) {
+            free_on_worker(NULL, ptr, free_fn);
+        } else {
+            free_fn(ptr);
+        }
         return throw_leynet_error(env, LEYNET_INTERNAL, "Failed to create native external handle.");
     }
     return external;
@@ -632,7 +697,10 @@ static bool unwrap_handle(
         throw_leynet_error(env, LEYNET_INVALID_ARGUMENT, "Native handle type mismatch.");
         return false;
     }
-    if (require_open && (box->closed || box->ptr == NULL)) {
+    ln_mutex_lock(&box->mu);
+    bool is_open = !box->closed && box->ptr != NULL;
+    ln_mutex_unlock(&box->mu);
+    if (require_open && !is_open) {
         throw_leynet_error(env, LEYNET_STATE, "Handle is closed.");
         return false;
     }
@@ -711,16 +779,17 @@ static bool get_js_u8(
         *out_val = default_val;
         return true;
     }
-    int32_t v = 0;
     napi_valuetype t = napi_undefined;
+    double d = 0.0;
     if (napi_typeof(env, val, &t) != napi_ok || t != napi_number ||
-        napi_get_value_int32(env, val, &v) != napi_ok || v < 0 || v > 255) {
+        napi_get_value_double(env, val, &d) != napi_ok ||
+        !(d >= 0.0 && d <= 255.0) || (double)(uint8_t)d != d) {
         char msg[128];
         snprintf(msg, sizeof(msg), "%s must be an integer in 0..255.", field_name);
         throw_leynet_error(env, LEYNET_INVALID_ARGUMENT, msg);
         return false;
     }
-    *out_val = (uint8_t)v;
+    *out_val = (uint8_t)d;
     return true;
 }
 
@@ -736,16 +805,17 @@ static bool get_js_u16(
         *out_val = default_val;
         return true;
     }
-    int32_t v = 0;
     napi_valuetype t = napi_undefined;
+    double d = 0.0;
     if (napi_typeof(env, val, &t) != napi_ok || t != napi_number ||
-        napi_get_value_int32(env, val, &v) != napi_ok || v < 0 || v > 65535) {
+        napi_get_value_double(env, val, &d) != napi_ok ||
+        !(d >= 0.0 && d <= 65535.0) || (double)(uint16_t)d != d) {
         char msg[128];
         snprintf(msg, sizeof(msg), "%s must be an integer in 0..65535.", field_name);
         throw_leynet_error(env, LEYNET_INVALID_ARGUMENT, msg);
         return false;
     }
-    *out_val = (uint16_t)v;
+    *out_val = (uint16_t)d;
     return true;
 }
 
@@ -765,7 +835,7 @@ static bool get_js_u32(
     double d = 0.0;
     if (napi_typeof(env, val, &t) != napi_ok || t != napi_number ||
         napi_get_value_double(env, val, &d) != napi_ok ||
-        d < 0.0 || d > 4294967295.0 || (double)(uint32_t)d != d) {
+        !(d >= 0.0 && d <= 4294967295.0) || (double)(uint32_t)d != d) {
         char msg[128];
         snprintf(msg, sizeof(msg), "%s must be an unsigned 32-bit integer.", field_name);
         throw_leynet_error(env, LEYNET_INVALID_ARGUMENT, msg);
@@ -807,7 +877,7 @@ static bool get_js_u64(
     if (t == napi_number) {
         double d = 0.0;
         if (napi_get_value_double(env, val, &d) != napi_ok ||
-            d < 0.0 || d > 9007199254740991.0 || (double)(uint64_t)d != d) {
+            !(d >= 0.0 && d <= 9007199254740991.0) || (double)(uint64_t)d != d) {
             char msg[128];
             snprintf(msg, sizeof(msg), "%s must be a non-negative safe integer.", field_name);
             throw_leynet_error(env, LEYNET_INVALID_ARGUMENT, msg);
@@ -1092,7 +1162,7 @@ static napi_value fn_network_create(napi_env env, napi_callback_info info) {
     if (status != LEYNET_OK) {
         return throw_last_leynet_error(env, status);
     }
-    return wrap_handle(env, HANDLE_NETWORK, net, free_network_ptr);
+    return wrap_handle_ex(env, HANDLE_NETWORK, net, free_network_ptr, true);
 }
 
 static napi_value fn_network_owner(napi_env env, napi_callback_info info) {
@@ -1916,14 +1986,7 @@ static napi_value fn_transport_free(napi_env env, napi_callback_info info) {
 /* Thread-safe JS callback bridges (`LeyNetKeyStore` & `LeyNetExtensions`)   */
 /* ------------------------------------------------------------------------- */
 
-static LnMutex g_cb_count_mu;
-static bool g_cb_count_init = false;
-static int32_t g_active_cb_bridges = 0;
-
 static void cb_bridge_count_delta(int32_t delta) {
-    if (!g_cb_count_init) {
-        return;
-    }
     ln_mutex_lock(&g_cb_count_mu);
     g_active_cb_bridges += delta;
     ln_mutex_unlock(&g_cb_count_mu);
@@ -1931,12 +1994,9 @@ static void cb_bridge_count_delta(int32_t delta) {
 
 static napi_value fn_active_callback_count(napi_env env, napi_callback_info info) {
     (void)info;
-    int32_t count = 0;
-    if (g_cb_count_init) {
-        ln_mutex_lock(&g_cb_count_mu);
-        count = g_active_cb_bridges;
-        ln_mutex_unlock(&g_cb_count_mu);
-    }
+    ln_mutex_lock(&g_cb_count_mu);
+    int32_t count = g_active_cb_bridges;
+    ln_mutex_unlock(&g_cb_count_mu);
     napi_value out = NULL;
     napi_create_int32(env, count, &out);
     return out;
@@ -3609,14 +3669,21 @@ static void async_complete(napi_env env, Job *job) {
                 w->out_handle_kind,
                 h,
                 w->out_handle_free,
-                network_has_callbacks
+                true
             );
             ok = (result != NULL);
             break;
         }
 
         case OP_CHANNEL_OPEN:
-        case OP_LISTENER_ACCEPT:
+        case OP_LISTENER_ACCEPT: {
+            void *h = w->out_handle;
+            w->out_handle = NULL;
+            result = wrap_handle_ex(env, w->out_handle_kind, h, w->out_handle_free, true);
+            ok = (result != NULL);
+            break;
+        }
+
         case OP_SERVICE_OPEN:
         case OP_SERVE_OPEN:
         case OP_SERVICE_CALL:
@@ -3749,6 +3816,15 @@ static void async_complete(napi_env env, Job *job) {
     free(w);
 }
 
+static void async_abort(Job *job) {
+    AsyncWorkData *w = (AsyncWorkData *)job;
+    free_async_inputs(w);
+    discard_async_outputs(w, true);
+    release_handle_op(NULL, w->box);
+    release_handle_op(NULL, w->box2);
+    free(w);
+}
+
 static napi_value queue_async_op2(
     napi_env env,
     AsyncWorkData *w,
@@ -3764,17 +3840,22 @@ static napi_value queue_async_op2(
 
     w->box = box;
     if (box != NULL) {
+        ln_mutex_lock(&box->mu);
         w->raw_ptr = box->ptr;
         box->active_ops++;
+        ln_mutex_unlock(&box->mu);
     }
     if (box2 != NULL) {
         w->box2 = box2;
+        ln_mutex_lock(&box2->mu);
         w->raw_ptr2 = box2->ptr;
         box2->active_ops++;
+        ln_mutex_unlock(&box2->mu);
     }
 
     w->job.run = async_execute;
     w->job.done = async_complete;
+    w->job.abort = async_abort;
     if (!submit_job(env, &w->job)) {
         release_handle_op(env, box);
         release_handle_op(env, box2);
@@ -5059,16 +5140,17 @@ static napi_value fn_key_store_check_async(napi_env env, napi_callback_info info
                 const uint8_t *raw = NULL;
                 size_t raw_len = 0;
                 if (napi_get_element(env, argv[1], i, &elem) != napi_ok ||
-                    !borrow_js_bytes(env, elem, false, "salt", &raw, &raw_len) ||
-                    raw_len != 16) {
+                    !borrow_js_bytes(env, elem, false, "salt", &raw, &raw_len)) {
                     free_async_inputs(w);
                     free(w);
-                    if (raw_len != 16) {
-                        return throw_leynet_error(
-                            env, LEYNET_INVALID_ARGUMENT, "Each key store salt must be exactly 16 bytes."
-                        );
-                    }
                     return NULL;
+                }
+                if (raw_len != 16) {
+                    free_async_inputs(w);
+                    free(w);
+                    return throw_leynet_error(
+                        env, LEYNET_INVALID_ARGUMENT, "Each key store salt must be exactly 16 bytes."
+                    );
                 }
                 memcpy(w->in_bytes + (size_t)i * 16, raw, 16);
             }
@@ -5082,10 +5164,6 @@ static napi_value fn_key_store_check_async(napi_env env, napi_callback_info info
 /* ------------------------------------------------------------------------- */
 
 static napi_value init_module(napi_env env, napi_value exports) {
-    if (!g_cb_count_init) {
-        ln_mutex_init(&g_cb_count_mu);
-        g_cb_count_init = true;
-    }
     if (!open_mailbox(env)) {
         return throw_leynet_error(env, LEYNET_INTERNAL, "Could not prepare worker threads.");
     }

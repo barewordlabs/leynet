@@ -1030,3 +1030,30 @@ fn impaired_fleet_convergence_revocation_and_partition_survival_across_seeds() {
         }
     }
 }
+
+#[cfg(feature = "channel")]
+#[test]
+fn add_channel_peer_monotonic_path_revision_after_remove_and_readd() {
+    use leynet_core::channel::AppScope;
+
+    let cfg = MeshConfig::default();
+    let scope = AppScope::try_new(3).unwrap();
+    let alice_id = Identity::from_secret([41u8; 32]).unwrap();
+    let bob_id = Identity::from_secret([42u8; 32]).unwrap();
+    let bob_card = bob_id.contact();
+
+    let mut mesh = Mesh::new(alice_id, vec![], cfg).unwrap();
+    let id1 = mesh
+        .add_channel_peer("Bob".into(), &bob_card, scope)
+        .unwrap();
+    let rev1 = mesh.peer_path_revision(id1).unwrap();
+    assert!(mesh.remove_contact(bob_id.id).unwrap());
+    let id2 = mesh
+        .add_channel_peer("Bob".into(), &bob_card, scope)
+        .unwrap();
+    let rev2 = mesh.peer_path_revision(id2).unwrap();
+    assert!(
+        rev2 > rev1,
+        "add_channel_peer must never rewind path_revision across remove/readd: {rev2} <= {rev1}"
+    );
+}

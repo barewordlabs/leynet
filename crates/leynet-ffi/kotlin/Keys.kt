@@ -7,6 +7,7 @@ import com.sun.jna.Memory
 import com.sun.jna.Native
 import com.sun.jna.Pointer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 enum class DeploymentProfile { DESKTOP, CONSTRAINED, MOBILE, SERVER }
@@ -60,10 +61,22 @@ internal object Slots {
     private fun interface Agree : Callback {
         fun invoke(id: Pointer, salt: Pointer?, card: Pointer, peer: Pointer, out: Pointer): Byte
     }
+    private class Entry(val device: StaticKeys, val refs: AtomicInteger = AtomicInteger(1))
     private val next = AtomicLong(1)
-    private val live = ConcurrentHashMap<Long, StaticKeys>()
-    private val retain = Lifetime { /* inserted before create, held through release */ }
-    private val release = Lifetime { live.remove(Pointer.nativeValue(it)) }
+    private val live = ConcurrentHashMap<Long, Entry>()
+    private val retain = Lifetime { id ->
+        live[Pointer.nativeValue(id)]?.refs?.incrementAndGet()
+    }
+    private val release = Lifetime { id ->
+        releaseId(Pointer.nativeValue(id))
+    }
+
+    private fun releaseId(id: Long) {
+        val entry = live[id] ?: return
+        if (entry.refs.decrementAndGet() <= 0) {
+            live.remove(id, entry)
+        }
+    }
 
     private fun write(out: Pointer, secret: Boolean, operation: () -> ByteArray): Byte = try {
         val bytes = operation()
@@ -79,11 +92,11 @@ internal object Slots {
     }
 
     private val publicKey = Public { id, salt, out ->
-        write(out, false) { live.getValue(Pointer.nativeValue(id)).publicKey(salt?.getByteArray(0, 16)) }
+        write(out, false) { live.getValue(Pointer.nativeValue(id)).device.publicKey(salt?.getByteArray(0, 16)) }
     }
     private val agree = Agree { id, salt, card, peer, out ->
         write(out, true) {
-            live.getValue(Pointer.nativeValue(id)).agree(
+            live.getValue(Pointer.nativeValue(id)).device.agree(
                 salt?.getByteArray(0, 16),
                 card.getByteArray(0, 32),
                 peer.getByteArray(0, 32)
@@ -133,42 +146,71 @@ internal object Slots {
             listOf<Callback>(retain, release, publicKey, agree).forEachIndexed { i, cb ->
                 table.setPointer((i + 1L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
             }
-            live[id] = device
+            live[id] = Entry(device)
             try {
                 operation(table)
-            } catch (failure: Throwable) {
-                live.remove(id)
-                throw failure
+            } finally {
+                releaseId(id)
             }
         }
     }
 }
 
 internal object Adapters {
-    private class Context(val hooks: NetworkExtensions, var pending: ByteArray? = null)
+    private class Context(
+        val hooks: NetworkExtensions,
+        val refs: AtomicInteger = AtomicInteger(1),
+        val lock: Any = Any(),
+        var pendingProfile: ByteArray? = null,
+        var pendingDirectory: ByteArray? = null
+    )
     private val next = AtomicLong(1)
     private val live = ConcurrentHashMap<Long, Context>()
     private fun interface Lifetime : Callback { fun invoke(id: Pointer) }
     private fun interface Load : Callback { fun invoke(id: Pointer, buffer: Pointer?, length: Long): Long }
-    private fun interface Commit : Callback { fun invoke(id: Pointer, buffer: Pointer, length: Long): Byte }
+    private fun interface Commit : Callback { fun invoke(id: Pointer, buffer: Pointer?, length: Long): Byte }
     private fun interface Allow : Callback { fun invoke(id: Pointer, peer: Pointer, name: Pointer, kind: Byte): Byte }
-    private val retain = Lifetime { }
-    private val release = Lifetime { live.remove(Pointer.nativeValue(it)) }
+    private val retain = Lifetime { id ->
+        live[Pointer.nativeValue(id)]?.refs?.incrementAndGet()
+    }
+    private val release = Lifetime { id ->
+        releaseId(Pointer.nativeValue(id))
+    }
 
-    private fun reader(read: (ProfileStore) -> ByteArray?) = Load { id, buffer, length ->
+    private fun releaseId(id: Long) {
+        val ctx = live[id] ?: return
+        if (ctx.refs.decrementAndGet() <= 0) {
+            live.remove(id, ctx)
+        }
+    }
+
+    private fun reader(directory: Boolean, read: (ProfileStore) -> ByteArray?) = Load { id, buffer, length ->
         try {
             val ctx = live.getValue(Pointer.nativeValue(id))
-            if (buffer == null) {
-                val data = ctx.hooks.storage?.let(read) ?: return@Load 0L
-                require(data.isNotEmpty())
-                ctx.pending = data
-                data.size.toLong()
-            } else {
-                val data = checkNotNull(ctx.pending)
-                ctx.pending = null
-                require(data.size.toLong() == length)
-                buffer.write(0, data, 0, data.size)
-                length
+            synchronized(ctx.lock) {
+                if (buffer == null) {
+                    val data = ctx.hooks.storage?.let(read)
+                    if (data == null || data.isEmpty()) {
+                        if (directory) ctx.pendingDirectory = null else ctx.pendingProfile = null
+                        return@Load 0L
+                    }
+                    if (directory) ctx.pendingDirectory = data else ctx.pendingProfile = data
+                    data.size.toLong()
+                } else {
+                    val data = if (directory) {
+                        val value = ctx.pendingDirectory
+                        ctx.pendingDirectory = null
+                        value
+                    } else {
+                        val value = ctx.pendingProfile
+                        ctx.pendingProfile = null
+                        value
+                    }
+                    val nonNull = checkNotNull(data)
+                    require(nonNull.size.toLong() == length)
+                    buffer.write(0, nonNull, 0, nonNull.size)
+                    length
+                }
             }
         } catch (_: Throwable) {
             -1L
@@ -178,21 +220,27 @@ internal object Adapters {
     private fun writer(write: (ProfileStore, ByteArray) -> Unit) = Commit { id, buffer, length ->
         try {
             val storage = checkNotNull(live.getValue(Pointer.nativeValue(id)).hooks.storage)
-            write(storage, buffer.getByteArray(0, Math.toIntExact(length)))
+            val bytes = if (length == 0L) {
+                byteArrayOf()
+            } else {
+                checkNotNull(buffer).getByteArray(0, Math.toIntExact(length))
+            }
+            write(storage, bytes)
             1
         } catch (_: Throwable) {
             0
         }
     }
 
-    private val load = reader(ProfileStore::load)
+    private val load = reader(false, ProfileStore::load)
     private val commit = writer(ProfileStore::commit)
-    private val loadDirectory = reader(ProfileStore::loadDirectory)
+    private val loadDirectory = reader(true, ProfileStore::loadDirectory)
     private val commitDirectory = writer(ProfileStore::commitDirectory)
     private val allow = Allow { id, peer, name, kind ->
         try {
             val action = checkNotNull(live.getValue(Pointer.nativeValue(id)).hooks.allow)
-            action(peer.getString(0, "UTF-8"), name.getString(0, "UTF-8"), ChannelKind.entries[kind.toInt()]).byte()
+            val channelKind = ChannelKind.entries.getOrNull(kind.toInt() and 0xFF) ?: return@Allow 0
+            action(peer.getString(0, "UTF-8"), name.getString(0, "UTF-8"), channelKind).byte()
         } catch (_: Throwable) {
             0
         }
@@ -231,17 +279,17 @@ internal object Adapters {
             live[id] = Context(hooks)
             try {
                 create(namespace, directory, meeting, config, profile, key, required, wrapped, keys, table, networkIo)
-            } catch (failure: Throwable) {
-                live.remove(id)
-                throw failure
+            } finally {
+                releaseId(id)
             }
         }
     }
 }
 
 internal object NetworkIos {
+    private class Entry(val provider: NetworkIo, val refs: AtomicInteger = AtomicInteger(1))
     private val next = AtomicLong(1)
-    private val live = ConcurrentHashMap<Long, NetworkIo>()
+    private val live = ConcurrentHashMap<Long, Entry>()
     private fun interface Lifetime : Callback { fun invoke(id: Pointer) }
     private fun interface Valid : Callback { fun invoke(id: Pointer): Byte }
     private fun interface Resolve : Callback {
@@ -251,11 +299,23 @@ internal object NetworkIos {
     private fun interface ConnectTcp : Callback { fun invoke(id: Pointer, addr: Pointer, timeoutMs: Int): Long }
     private fun interface LocalIp : Callback { fun invoke(id: Pointer, out: Pointer, capacity: Long): Long }
 
-    private val retain = Lifetime { }
-    private val release = Lifetime { live.remove(Pointer.nativeValue(it)) }
+    private val retain = Lifetime { id ->
+        live[Pointer.nativeValue(id)]?.refs?.incrementAndGet()
+    }
+    private val release = Lifetime { id ->
+        releaseId(Pointer.nativeValue(id))
+    }
+
+    private fun releaseId(id: Long) {
+        val entry = live[id] ?: return
+        if (entry.refs.decrementAndGet() <= 0) {
+            live.remove(id, entry)
+        }
+    }
+
     private val valid = Valid { id ->
         try {
-            live.getValue(Pointer.nativeValue(id)).isValid().byte()
+            live.getValue(Pointer.nativeValue(id)).provider.isValid().byte()
         } catch (_: Throwable) {
             0
         }
@@ -269,7 +329,7 @@ internal object NetworkIos {
     }
     private val resolve = Resolve { id, host, port, out, capacity ->
         try {
-            val addrs = live.getValue(Pointer.nativeValue(id))
+            val addrs = live.getValue(Pointer.nativeValue(id)).provider
                 .resolve(host.getString(0, "UTF-8"), port.toInt() and 0xFFFF)
             writeUtf8(addrs.joinToString("\n"), out, capacity)
         } catch (_: Throwable) {
@@ -278,28 +338,28 @@ internal object NetworkIos {
     }
     private val bindUdp = BindUdp { id, addr ->
         try {
-            live.getValue(Pointer.nativeValue(id)).bindUdp(addr.getString(0, "UTF-8"))
+            live.getValue(Pointer.nativeValue(id)).provider.bindUdp(addr.getString(0, "UTF-8"))
         } catch (_: Throwable) {
             -1L
         }
     }
     private val connectTcp = ConnectTcp { id, addr, timeout ->
         try {
-            live.getValue(Pointer.nativeValue(id)).connectTcp(addr.getString(0, "UTF-8"), timeout)
+            live.getValue(Pointer.nativeValue(id)).provider.connectTcp(addr.getString(0, "UTF-8"), timeout)
         } catch (_: Throwable) {
             -1L
         }
     }
     private val localIpv4 = LocalIp { id, out, capacity ->
         try {
-            writeUtf8(live.getValue(Pointer.nativeValue(id)).localIpv4(), out, capacity)
+            writeUtf8(live.getValue(Pointer.nativeValue(id)).provider.localIpv4(), out, capacity)
         } catch (_: Throwable) {
             0L
         }
     }
     private val localIpv6 = LocalIp { id, out, capacity ->
         try {
-            writeUtf8(live.getValue(Pointer.nativeValue(id)).localIpv6(), out, capacity)
+            writeUtf8(live.getValue(Pointer.nativeValue(id)).provider.localIpv6(), out, capacity)
         } catch (_: Throwable) {
             0L
         }
@@ -320,12 +380,11 @@ internal object NetworkIos {
                 .forEachIndexed { i, cb ->
                     table.setPointer((i + 2L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
                 }
-            live[id] = provider
+            live[id] = Entry(provider)
             try {
                 operation(table)
-            } catch (failure: Throwable) {
-                live.remove(id)
-                throw failure
+            } finally {
+                releaseId(id)
             }
         }
     }

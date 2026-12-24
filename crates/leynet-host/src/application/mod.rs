@@ -1115,17 +1115,22 @@ impl LeyNet {
             let _ = tokio::time::timeout(Duration::from_millis(500), last).await;
         }
         let rt = self.runtime.clone();
-        let (station, storage) = self
+        let (station, storage, unmapped) = self
             .update(move |s| {
                 rt.epoch.fetch_add(1, Ordering::Release);
                 rt.suspended.store(false, Ordering::Release);
                 rt.signal(NetworkEvent::Shutdown);
                 s.closed = true;
                 let _ = s.save_directory(true);
+                let unmapped = s.host.unmap();
                 s.host.stop();
-                Ok((s.station.take(), s.store.storage.take()))
+                Ok((s.station.take(), s.store.storage.take(), unmapped))
             })
             .await?;
+        // The process may exit next, and the port must not stay open.
+        if let Some(task) = unmapped {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
         Self::finish_shutdown(station, storage).await
     }
 

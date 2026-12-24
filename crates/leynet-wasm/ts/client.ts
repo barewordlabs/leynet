@@ -382,8 +382,12 @@ export class LeyNetWebClient {
   /** Messages that arrived while nothing was listening for them. */
   private readonly unread: InboundChannelMessage[] = [];
   private unreadBytes = 0;
-  /** Rejects a waiting {@link nextMessage} when the client closes. */
-  private readonly waitingReaders = new Set<(err: Error) => void>();
+  /** FIFO queue of pending {@link nextMessage} waiters (each message satisfies at most one). */
+  private readonly nextMessageWaiters: Array<{
+    readonly filter?: MessageFilter;
+    readonly deliver: (msg: InboundChannelMessage) => void;
+    readonly fail: (err: Error) => void;
+  }> = [];
   /** Open channels, so that calls waiting on one always hear that it ended. */
   private readonly openChannels = new Map<
     string,
@@ -497,6 +501,7 @@ export class LeyNetWebClient {
         this.nextStreamByChannel.delete(key);
       }
     }
+    this.purgeUnread((msg) => msg.peerId === peerId);
     const removed = this.mesh.removeContact(peerId);
     this.endChannels((channel) => channel.peerId === peerId);
     return removed;
@@ -507,9 +512,17 @@ export class LeyNetWebClient {
     this.mesh.grantScope(peerId, scope);
   }
 
-  /** Revoke an `AppScope` (`1..=255`) from `peerId`. */
+  /** Revoke an `AppScope` (`1..=255`) from `peerId` and end its open channels. */
   revokeScope(peerId: string, scope: number): void {
+    const prefix = `${peerId}:${scope}:`;
+    for (const key of this.nextStreamByChannel.keys()) {
+      if (key.startsWith(prefix)) {
+        this.nextStreamByChannel.delete(key);
+      }
+    }
+    this.purgeUnread((msg) => msg.peerId === peerId && msg.scope === scope);
     this.mesh.revokeScope(peerId, scope);
+    this.endChannels((channel) => channel.peerId === peerId && channel.scope === scope);
   }
 
   /** Current non-secret mesh and peer status snapshot. */
@@ -886,24 +899,33 @@ export class LeyNetWebClient {
       return Promise.reject(new Error("LeyNetWebClient is closed"));
     }
     return new Promise<InboundChannelMessage>((resolve, reject) => {
-      const stop = () => {
-        clearTimeout(timer);
-        unsub();
-        this.waitingReaders.delete(fail);
+      let settled = false;
+      const removeWaiter = () => {
+        const idx = this.nextMessageWaiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.nextMessageWaiters.splice(idx, 1);
+        }
       };
       const fail = (err: Error) => {
-        stop();
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        removeWaiter();
         reject(err);
       };
+      const deliver = (msg: InboundChannelMessage) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        removeWaiter();
+        resolve(msg);
+      };
+      const waiter = { filter, deliver, fail };
       const timer = setTimeout(
         () => fail(new Error("timed out waiting for inbound LNC1 message")),
         timeoutMs,
       );
-      const unsub = this.onMessage((msg) => {
-        stop();
-        resolve(msg);
-      }, filter);
-      this.waitingReaders.add(fail);
+      this.nextMessageWaiters.push(waiter);
       // Something may still be buffered inside the WASM mesh.
       this.flushInbound();
     });
@@ -983,9 +1005,10 @@ export class LeyNetWebClient {
     }
     this.carriers.clear();
     this.endChannels(() => true);
-    for (const fail of [...this.waitingReaders]) {
-      fail(new Error("LeyNetWebClient closed while waiting for a message"));
+    for (const waiter of [...this.nextMessageWaiters]) {
+      waiter.fail(new Error("LeyNetWebClient closed while waiting for a message"));
     }
+    this.nextMessageWaiters.length = 0;
     this.nextStreamByChannel.clear();
     this.unread.length = 0;
     this.unreadBytes = 0;
@@ -1140,6 +1163,20 @@ export class LeyNetWebClient {
     }
   }
 
+  private purgeUnread(matches: (msg: InboundChannelMessage) => boolean): void {
+    let write = 0;
+    let total = 0;
+    for (let read = 0; read < this.unread.length; read++) {
+      const msg = this.unread[read]!;
+      if (!matches(msg)) {
+        this.unread[write++] = msg;
+        total += msg.payload.byteLength;
+      }
+    }
+    this.unread.length = write;
+    this.unreadBytes = total;
+  }
+
   private dispatchMessage(msg: InboundChannelMessage): void {
     let taken = false;
     for (const [listener, filter] of this.messageListeners) {
@@ -1150,6 +1187,14 @@ export class LeyNetWebClient {
       } catch (err) {
         reportHandlerError(err);
       }
+    }
+    const waiterIdx = this.nextMessageWaiters.findIndex(
+      (waiter) => !waiter.filter || waiter.filter(msg),
+    );
+    if (waiterIdx >= 0) {
+      const waiter = this.nextMessageWaiters.splice(waiterIdx, 1)[0]!;
+      taken = true;
+      waiter.deliver(msg);
     }
     if (taken) return;
     this.unread.push(msg);

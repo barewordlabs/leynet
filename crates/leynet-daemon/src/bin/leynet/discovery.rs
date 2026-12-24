@@ -1703,8 +1703,9 @@ fn verify_csrf_and_origin(
     parsed: &ParsedHttpHead,
     listen_port: u16,
     expected_token: &str,
+    peer_is_loopback: bool,
 ) -> std::result::Result<(), CsrfFailure> {
-    if !is_loopback_host_header(&parsed.host) {
+    if !peer_is_loopback || !is_loopback_host_header(&parsed.host) {
         return Err(CsrfFailure::Forbidden(
             "Control actions are only permitted via localhost.",
         ));
@@ -2444,6 +2445,7 @@ fn require_owner_node(node: &Node) -> std::result::Result<(), &'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_control_post(
     node: &Arc<Node>,
     control: &Arc<DashboardControl>,
@@ -2452,8 +2454,11 @@ async fn handle_control_post(
     initial_body: &[u8],
     listen_port: u16,
     path: &str,
+    peer_is_loopback: bool,
 ) {
-    if let Err(err) = verify_csrf_and_origin(parsed, listen_port, &control.csrf_token) {
+    if let Err(err) =
+        verify_csrf_and_origin(parsed, listen_port, &control.csrf_token, peer_is_loopback)
+    {
         match err {
             CsrfFailure::Forbidden(msg) => write_json_error(socket, 403, "Forbidden", msg).await,
             CsrfFailure::UnsupportedMediaType => {
@@ -2796,6 +2801,7 @@ async fn handle_control_post(
                 write_json_error(socket, 409, "Conflict", &e.to_string()).await;
                 return;
             }
+            let _ = node.grants.rename(peer.id(), &name);
             write_json_ok(socket, &serde_json::json!({ "ok": true, "name": name })).await;
         }
         "/_leynet/api/transfers/cancel" => {
@@ -2863,6 +2869,7 @@ async fn handle_landing(
     parsed: &ParsedHttpHead,
     initial_body: &[u8],
     listen_port: u16,
+    peer_is_loopback: bool,
 ) {
     let path = parsed.target.split('?').next().unwrap_or(&parsed.target);
     let is_control_post = matches!(
@@ -2898,6 +2905,7 @@ async fn handle_landing(
             initial_body,
             listen_port,
             path,
+            peer_is_loopback,
         )
         .await;
         let _ = socket.shutdown().await;
@@ -3100,7 +3108,8 @@ async fn handle_landing(
                 return;
             }
         };
-        let csrf = is_loopback_host_header(&parsed.host).then_some(control.csrf_token.as_str());
+        let csrf = (peer_is_loopback && is_loopback_host_header(&parsed.host))
+            .then_some(control.csrf_token.as_str());
         let html = render_dashboard_html(&overview, csrf);
         let _ = write_http_response(
             socket,
@@ -3123,6 +3132,9 @@ async fn handle_http_connection(
     listen_port: u16,
 ) {
     let _ = socket.set_nodelay(true);
+    let peer_is_loopback = socket
+        .peer_addr()
+        .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
 
     let (buf, header_end) =
         match tokio::time::timeout(HEADER_READ_TIMEOUT, read_http_head(&mut socket)).await {
@@ -3225,6 +3237,7 @@ async fn handle_http_connection(
                 &parsed,
                 initial_body,
                 listen_port,
+                peer_is_loopback,
             )
             .await;
         }
@@ -3678,7 +3691,8 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             )
             .is_ok()
         );
@@ -3692,7 +3706,8 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             )
             .is_ok()
         );
@@ -3706,10 +3721,28 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             )
             .is_ok()
         );
+
+        // Non-loopback remote peer spoofing Host: localhost must fail closed.
+        assert!(matches!(
+            verify_csrf_and_origin(
+                &make(
+                    "localhost:8080",
+                    Some("http://localhost:8080"),
+                    Some("same-origin"),
+                    Some("application/json"),
+                    Some(token)
+                ),
+                8080,
+                token,
+                false
+            ),
+            Err(CsrfFailure::Forbidden(_))
+        ));
 
         // Non-loopback host, cross-origin, cross-site, wrong Content-Type, missing/bad token must fail.
         assert!(matches!(
@@ -3722,7 +3755,8 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             ),
             Err(CsrfFailure::Forbidden(_))
         ));
@@ -3736,7 +3770,8 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             ),
             Err(CsrfFailure::Forbidden(_))
         ));
@@ -3750,7 +3785,8 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             ),
             Err(CsrfFailure::Forbidden(_))
         ));
@@ -3764,7 +3800,8 @@ mod tests {
                     Some(token)
                 ),
                 8080,
-                token
+                token,
+                true
             ),
             Err(CsrfFailure::UnsupportedMediaType)
         );
@@ -3778,7 +3815,8 @@ mod tests {
                     None
                 ),
                 8080,
-                token
+                token,
+                true
             ),
             Err(CsrfFailure::Forbidden(_))
         ));
@@ -3792,7 +3830,8 @@ mod tests {
                     Some("wrong")
                 ),
                 8080,
-                token
+                token,
+                true
             ),
             Err(CsrfFailure::Forbidden(_))
         ));

@@ -18,6 +18,11 @@ do {
             fatalError("accepted an unknown profile format")
         } catch LeyNetError.configuration {}
     }
+    do {
+        _ = try LeyNetHostHandle(secret32: key, configJSON: "{\"local_discovery\":false}\0trailing")
+        fatalError("accepted embedded NUL in configJSON")
+    } catch LeyNetError.invalidArgument {}
+    precondition(!LeyNetHostHandle.validateContactCard("lyn1-\(String(repeating: "0", count: 64))\0junk"))
 }
 print("Swift profile round trip and rejection passed")
 
@@ -133,15 +138,27 @@ func verifyPublication(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
 final class AppStore: LeyNetProfileStore, @unchecked Sendable {
     private let lock = NSLock()
     private var record: Data?
+    private var directory: Data?
     func load() -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        return record
+        // Return empty Data() when unset to prove empty buffers are treated as absent.
+        return record ?? Data()
     }
     func commit(_ profile: Data) {
         lock.lock()
         defer { lock.unlock() }
         record = profile
+    }
+    func loadDirectory() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return directory ?? Data()
+    }
+    func commitDirectory(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        directory = data
     }
 }
 
@@ -353,6 +370,16 @@ func verifyServices(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
 func verifyRPC(_ a: LeyNetNetworkHandle, _ b: LeyNetNetworkHandle,
                _ first: String, _ second: String, _ data: Data) async throws {
     let listener = try await a.serve("pages", allow: [second])
+    let cancelledAccept = Task { try await listener.accept(timeoutMilliseconds: 30000) }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    let cancelStart = DispatchTime.now().uptimeNanoseconds
+    cancelledAccept.cancel()
+    do {
+        _ = try await cancelledAccept.value
+        fatalError("cancelled service.accept did not cancel")
+    } catch is CancellationError {}
+    let cancelElapsedMs = (DispatchTime.now().uptimeNanoseconds - cancelStart) / 1_000_000
+    precondition(cancelElapsedMs < 2000, "service.accept cancellation stalled: \(cancelElapsedMs) ms")
     async let firstRequest = listener.accept()
     let rpc = try await b.service("pages", peer: first)
     let pages = try await rpc.call(Data([7]))

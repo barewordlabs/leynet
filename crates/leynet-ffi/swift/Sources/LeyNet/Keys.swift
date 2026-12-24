@@ -96,8 +96,9 @@ public struct NetworkExtensions: Sendable {
 
 internal final class ExtensionContext {
     let hooks: NetworkExtensions
-    // Profile reads are serialized by the Rust single-writer store.
-    var pending: Data?
+    private let lock = NSLock()
+    private var pendingProfile: Data?
+    private var pendingDirectory: Data?
     init(_ hooks: NetworkExtensions) { self.hooks = hooks }
     static func context(_ p: UnsafeMutableRawPointer) -> Unmanaged<ExtensionContext> {
         Unmanaged<ExtensionContext>.fromOpaque(p)
@@ -106,22 +107,35 @@ internal final class ExtensionContext {
         _ p: UnsafeMutableRawPointer?,
         _ buffer: UnsafeMutablePointer<UInt8>?,
         _ length: Int,
+        directory: Bool,
         _ load: (any LeyNetProfileStore) throws -> Data?
     ) -> Int64 {
         guard let p else { return -1 }
         let ctx = context(p).takeUnretainedValue()
+        ctx.lock.lock()
+        defer { ctx.lock.unlock() }
         if let buffer {
-            defer { ctx.pending = nil }
-            guard let data = ctx.pending, data.count == length else { return -1 }
+            let pending = directory ? ctx.pendingDirectory : ctx.pendingProfile
+            if directory { ctx.pendingDirectory = nil } else { ctx.pendingProfile = nil }
+            guard let data = pending, data.count == length else { return -1 }
             data.copyBytes(to: buffer, count: length)
             return Int64(length)
         }
         do {
-            guard let store = ctx.hooks.storage, let data = try load(store) else { return 0 }
-            guard !data.isEmpty else { return -1 }
-            ctx.pending = data
+            guard let store = ctx.hooks.storage, let data = try load(store) else {
+                if directory { ctx.pendingDirectory = nil } else { ctx.pendingProfile = nil }
+                return 0
+            }
+            if data.isEmpty {
+                if directory { ctx.pendingDirectory = nil } else { ctx.pendingProfile = nil }
+                return 0
+            }
+            if directory { ctx.pendingDirectory = data } else { ctx.pendingProfile = data }
             return Int64(data.count)
-        } catch { return -1 }
+        } catch {
+            if directory { ctx.pendingDirectory = nil } else { ctx.pendingProfile = nil }
+            return -1
+        }
     }
     private static func write(
         _ p: UnsafeMutableRawPointer?,
@@ -129,9 +143,11 @@ internal final class ExtensionContext {
         _ length: Int,
         _ commit: (any LeyNetProfileStore, Data) throws -> Void
     ) -> Bool {
-        guard let p, let bytes, let store = context(p).takeUnretainedValue().hooks.storage else { return false }
+        guard let p, let store = context(p).takeUnretainedValue().hooks.storage else { return false }
+        if length > 0 && bytes == nil { return false }
+        let payload = (length == 0 || bytes == nil) ? Data() : Data(bytes: bytes!, count: length)
         do {
-            try commit(store, Data(bytes: bytes, count: length))
+            try commit(store, payload)
             return true
         } catch { return false }
     }
@@ -141,10 +157,12 @@ internal final class ExtensionContext {
         table.retain = { if let p = $0 { _ = ExtensionContext.context(p).retain() } }
         table.release = { if let p = $0 { ExtensionContext.context(p).release() } }
         if hooks.storage != nil {
-            table.load = { p, buffer, length in ExtensionContext.read(p, buffer, length) { try $0.load() } }
+            table.load = { p, buffer, length in
+                ExtensionContext.read(p, buffer, length, directory: false) { try $0.load() }
+            }
             table.commit = { p, bytes, length in ExtensionContext.write(p, bytes, length) { try $0.commit($1) } }
             table.load_directory = { p, buffer, length in
-                ExtensionContext.read(p, buffer, length) { try $0.loadDirectory() }
+                ExtensionContext.read(p, buffer, length, directory: true) { try $0.loadDirectory() }
             }
             table.commit_directory = { p, bytes, length in
                 ExtensionContext.write(p, bytes, length) { try $0.commitDirectory($1) }
@@ -265,8 +283,15 @@ extension LeyNetNetworkHandle {
         guard SecKeyIsAlgorithmSupported(wrappingKey, .decrypt, algorithm),
               let decrypted = SecKeyCreateDecryptedData(wrappingKey, algorithm, wrappedIdentity as CFData, nil)
         else { throw LeyNetError.authentication }
-        var secret = decrypted as Data
-        defer { secret.resetBytes(in: 0..<secret.count) }
+        let decryptedLen = CFDataGetLength(decrypted)
+        guard decryptedLen == 32, let decryptedPtr = CFDataGetBytePtr(decrypted) else {
+            throw LeyNetError.authentication
+        }
+        var secret = Data(count: 32)
+        secret.withUnsafeMutableBytes { dst in
+            dst.copyMemory(from: UnsafeRawBufferPointer(start: decryptedPtr, count: 32))
+        }
+        defer { secret.resetBytes(in: 0..<32) }
         try self.init(
             secret32: secret,
             namespace: namespace,

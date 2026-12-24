@@ -191,7 +191,11 @@ class Call:
     def __init__(self, raw_ptr: int, parent: object) -> None:
         self._lib = get_lib()
         self._parent = parent
-        self._handle = NativeHandle(raw_ptr, self._lib.leynet_call_free)
+        self._handle = NativeHandle(
+            raw_ptr,
+            self._lib.leynet_call_free,
+            cancel_fn=self._lib.leynet_call_cancel,
+        )
 
     def __enter__(self) -> Call:
         return self

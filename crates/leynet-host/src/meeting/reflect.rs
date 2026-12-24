@@ -38,8 +38,27 @@ impl Reflector {
             else {
                 continue;
             };
-            // An unreachable client reports its error here on some systems.
-            let Ok((n, address)) = result else { continue };
+            // An unreachable client reports its error here on some systems;
+            // back off on persistent socket errors to avoid spinning CPU.
+            let (n, address) = match result {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let IpAddr::V4(ip) = address.ip().to_canonical() else {
                 continue;
             };

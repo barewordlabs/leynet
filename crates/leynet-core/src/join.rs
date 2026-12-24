@@ -51,7 +51,9 @@ impl Exchange {
         card: &[u8; 32],
         purpose: u8,
     ) -> Result<(Self, [u8; HELLO])> {
-        if !code.iter().all(u8::is_ascii_digit) || *card == [0; 32] {
+        if !code.iter().all(u8::is_ascii_digit)
+            || crate::identity::validate_public_key(card).is_err()
+        {
             return Err(Error::Configuration);
         }
         let offerer = Identity::new(OFFERER_ID);
@@ -74,7 +76,10 @@ impl Exchange {
     pub fn finish(self, other: &[u8; HELLO]) -> Result<(Confirmation, [u8; PROOF])> {
         let mut peer = [0u8; 32];
         peer.copy_from_slice(&other[1..33]);
-        if other[0] != self.hello[0] || peer == [0; 32] || peer == self.hello[1..33] {
+        if other[0] != self.hello[0]
+            || crate::identity::validate_public_key(&peer).is_err()
+            || peer == self.hello[1..33]
+        {
             return Err(Error::Authentication);
         }
         let shared = Zeroizing::new(
@@ -170,6 +175,20 @@ mod tests {
             assert!(left.verify(if case == 4 { &pa } else { &pb }).is_err());
             assert!(right.verify(if case == 4 { &pb } else { &pa }).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_canonical_and_low_order_x25519_keys() -> Result<()> {
+        let low_order = [0u8; 32];
+        let non_canonical = [0xffu8; 32];
+        assert!(Exchange::start(Role::Offerer, b"12345678", &low_order, 0).is_err());
+        assert!(Exchange::start(Role::Offerer, b"12345678", &non_canonical, 0).is_err());
+
+        let (offerer, _) = Exchange::start(Role::Offerer, b"12345678", &[3; 32], 0)?;
+        let (_, mut joiner_hello) = Exchange::start(Role::Joiner, b"12345678", &[4; 32], 0)?;
+        joiner_hello[1..33].copy_from_slice(&non_canonical);
+        assert!(offerer.finish(&joiner_hello).is_err());
         Ok(())
     }
 }

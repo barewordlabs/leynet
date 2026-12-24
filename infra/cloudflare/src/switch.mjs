@@ -47,6 +47,7 @@ const EXCHANGE_LENGTHS = Object.freeze([4, 66, 98, 32]);
 const ACK_REGISTERED = new Uint8Array([1]);
 const ACK_MATCHED = new Uint8Array([2]);
 const ACK_RESERVE_FULL = new Uint8Array([0, 0, 0]);
+const TEXT_ENCODER = new TextEncoder();
 
 export const LIMITS_DEFAULT = Object.freeze({
   connections: 1024,
@@ -444,6 +445,7 @@ export class MeetingSwitchCore {
     this.stateByWs = new WeakMap();
     this.waitingByRoomKey = new Map();
     this.sourceCounts = new Map();
+    this.totalOpening = 0;
     this.rateBuckets = new Map();
     this.lastSweepMs = adapter.now();
     this.nextAlarmMs = null;
@@ -454,6 +456,7 @@ export class MeetingSwitchCore {
     this.socketsById.clear();
     this.waitingByRoomKey.clear();
     this.sourceCounts.clear();
+    this.totalOpening = 0;
 
     for (const ws of this.adapter.getWebSockets()) {
       const att = this.readAttachment(ws);
@@ -507,8 +510,10 @@ export class MeetingSwitchCore {
 
   adjustSourceCount(sourceKey, activeDelta, openingDelta, offersDelta) {
     const cur = this.sourceCounts.get(sourceKey) ?? { active: 0, opening: 0, offers: 0 };
+    const nextOpening = Math.max(0, cur.opening + openingDelta);
+    this.totalOpening = Math.max(0, this.totalOpening + (nextOpening - cur.opening));
     cur.active = Math.max(0, cur.active + activeDelta);
-    cur.opening = Math.max(0, cur.opening + openingDelta);
+    cur.opening = nextOpening;
     cur.offers = Math.max(0, cur.offers + offersDelta);
     if (cur.active === 0 && cur.opening === 0 && cur.offers === 0) {
       this.sourceCounts.delete(sourceKey);
@@ -534,6 +539,7 @@ export class MeetingSwitchCore {
 
     if (
       this.socketsById.size >= this.limits.connections ||
+      this.totalOpening >= this.limits.handshakes ||
       (this.rateBuckets.size >= this.limits.connections * 8 && !this.rateBuckets.has(sourceKey))
     ) {
       return false;
@@ -730,6 +736,11 @@ export class MeetingSwitchCore {
       const waitingAtt = this.getState(waitingWs);
       if (!waitingAtt || waitingAtt.phase !== "waiting" || waitingAtt.roomKey !== key) {
         this.waitingByRoomKey.delete(key);
+      } else if (waitingAtt.host === reg.host && reg.kind === KIND_DATA) {
+        // Only the pair knows this label. A second registration from the same
+        // side means that the device lost the first one, which can look alive
+        // for a long time after a change of network.
+        this.teardown(waitingWs, 1000, "replaced");
       } else if (waitingAtt.host === reg.host) {
         this.adapter.log("switch.rejected", { reason: "same_polarity", kind: reg.kind });
         this.teardown(ws, 1008, "denied");
@@ -896,7 +907,10 @@ export class MeetingSwitchCore {
   handleClose(ws, code = 1000, reason = "peer closed") {
     this.ensureRehydrated();
     const safeCode = normalizeCloseCode(code);
-    const safeReason = typeof reason === "string" && reason.length <= 123 ? reason : "peer closed";
+    const safeReason =
+      typeof reason === "string" && TEXT_ENCODER.encode(reason).byteLength <= 123
+        ? reason
+        : "peer closed";
     this.teardown(ws, safeCode, safeReason, true);
   }
 

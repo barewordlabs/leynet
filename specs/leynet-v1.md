@@ -652,7 +652,8 @@ private keys.
   4. Offerer verifies `joiner_proof` first; only on success sends
      `offerer_proof` (32 B).
 - **Budgets:** Max 3 attempts per issued code, `180 s` total offer lifetime,
-  `9..15 s` per exchange step.
+  `9..15 s` per exchange step. An offerer that loses its connection while it
+  waits registers the same selector again. That costs no attempt.
 
 ---
 
@@ -750,7 +751,10 @@ First binary WebSocket message after upgrade:
 | Source admission bucketing | IPv4 `/32`, IPv6 `/64` |
 | Default limits (`Limits::default()`) | `1024` connections, `128` handshakes, `128` per source, `480/min` attempts, `100` offers/source, `4 MiB/s` per leg |
 
-- Duplicate same-side registrations for an occupied room are refused.
+- A same-side registration for an occupied `Data` room replaces the one that
+  waits, and the switch closes the older leg. Only the pair can derive the
+  label, and a device that changed networks cannot close its old leg itself.
+  A same-side registration for an occupied `Rendezvous` room is refused.
 - Switch application logs MUST omit room labels, app domains, peer IDs, source
   addresses, join codes and payloads. No historical room or address database is kept.
 - Source buckets (IPv4 /32 or IPv6 /64) are needed for admission. An inactive

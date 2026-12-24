@@ -45,7 +45,8 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                     Adapters.open(extensions, key, wrapped, null, ioTable, namespace, directory, meeting, config, profile, requiring)
                 }
             },
-            api::leynet_network_free
+            api::leynet_network_free,
+            api::leynet_network_shutdown
         )
     )
 
@@ -62,7 +63,8 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     ) : this(
         Handle(
             Slots.open(keyStore, namespace, directory, meeting, config, profile, requiring, extensions, networkIo),
-            api::leynet_network_free
+            api::leynet_network_free,
+            api::leynet_network_shutdown
         )
     )
 
@@ -202,8 +204,14 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                 emit(resumeSafe(timeoutMs))
                 // Do not keep the network's read lock while waiting. The
                 // scope joins the native call even if the collector cancels.
-                val status = coroutineScope {
-                    val wait = async(Dispatchers.IO) { api.leynet_recovery_wait(cursor, intervalSeconds * 1000) }
+                val keepGoing = coroutineScope {
+                    val wait = async(Dispatchers.IO) {
+                        val status = api.leynet_recovery_wait(cursor, intervalSeconds * 1000)
+                        // The collector stopped it. Its own cancellation says so.
+                        if (status == Status.EMPTY.ordinal || status == Status.CANCELLED.ordinal) return@async false
+                        checked(status)
+                        true
+                    }
                     try {
                         wait.await()
                     } catch (e: CancellationException) {
@@ -211,8 +219,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                         throw e
                     }
                 }
-                if (status == Status.EMPTY.ordinal) break
-                checked(status)
+                if (!keepGoing) break
             }
         } finally {
             api.leynet_recovery_watch_free(cursor)
@@ -274,7 +281,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                 getJSONObject("directory").run {
                     DirectoryStatus(
                         DirectoryState.valueOf(getString("state").uppercase()),
-                        if (has("remaining_seconds")) unsigned("remaining_seconds") else null
+                        maybeUnsigned("remaining_seconds")
                     )
                 }
             )
@@ -401,7 +408,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     suspend fun bindDeviceAsync(peer: String, account: String, delegate: Boolean = false) =
         durableIO { bindDevice(peer, account, delegate) }
 
-    fun cancelInvite() = handle.access { checked(api.leynet_network_cancel_invite(it)) }
+    fun cancelInvite() = handle.signal { checked(api.leynet_network_cancel_invite(it)) }
     fun accept() = handle.access { n -> string { api.leynet_network_accept(n, it) } }
     fun pair(code: String) = handle.access { n -> string { api.leynet_network_pair(n, code.valid(), it) } }
 

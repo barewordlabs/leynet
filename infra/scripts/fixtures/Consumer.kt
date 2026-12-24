@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlin.concurrent.thread
 import kotlinx.coroutines.withTimeout
 
 // A JCA software slot for interoperability. A token provider can keep
@@ -35,8 +38,12 @@ private class TestSlots : StaticKeys {
 
 private class TestStore : ProfileStore {
     @Volatile private var record: ByteArray? = null
-    override fun load() = record?.clone()
+    @Volatile private var directory: ByteArray? = null
+    // Return empty ByteArray(0) when unset to verify empty arrays are treated as absent.
+    override fun load() = record?.clone() ?: ByteArray(0)
     override fun commit(profile: ByteArray) { record = profile.clone() }
+    override fun loadDirectory() = directory?.clone() ?: ByteArray(0)
+    override fun commitDirectory(directory: ByteArray) { this.directory = directory.clone() }
 }
 
 private class TestNetworkIo : NetworkIo {
@@ -47,7 +54,24 @@ private class TestNetworkIo : NetworkIo {
     override fun localIpv4() = "127.0.0.1"
 }
 
+// Closing stops a call that would otherwise wait for minutes, and a cancelled
+// coroutine can still stop its own call while close() waits for it.
+private suspend fun closesWhileBusy() = coroutineScope {
+    val net = Network(ByteArray(32) { 94 }, "org.example.closing")
+    net.invite()
+    val waiting = async(Dispatchers.IO) { runCatching { net.accept() } }
+    delay(300)
+    val closing = thread(isDaemon = true) { net.close() }
+    closing.join(15_000)
+    check(!closing.isAlive) { "close() waits for a call that nobody stops" }
+    check(waiting.await().isFailure && runCatching { net.snapshot() }.isFailure)
+}
+
 fun main(args: Array<String>) = runBlocking {
+    val folder = Files.createTempDirectory("leynet-").resolve("caf\u00e9")
+    Network(ByteArray(32) { 91 }, "org.example.folder", directory = folder.toString()).close()
+    check(Files.isDirectory(folder)) { "the folder's name was changed" }
+    closesWhileBusy()
     val badConfig = runCatching {
         Network(ByteArray(32) { 92 }, "org.example.badcfg", config = "{\"unknown_option\":1}")
     }.exceptionOrNull() as? LeyNetException
@@ -116,7 +140,7 @@ fun main(args: Array<String>) = runBlocking {
             check(a.pendingEnrollments() == "[]")
             a.reconcile(guest)
             check(events.use { it.nextAsync() }.peer == guest && a.pendingDevices().isEmpty())
-            check(store.load() != null)
+            check(store.load().isNotEmpty())
             check(a.snapshotAsync().directory.state == DirectoryState.CURRENT)
             a.health().run {
                 check(state == HealthState.READY && offline.restart == RestartReadiness.NOT_APPLICABLE)
@@ -133,6 +157,9 @@ fun main(args: Array<String>) = runBlocking {
             // A counter that survives. A repeated command is answered, not applied.
             coroutineScope {
                 a.serve("counter").use { server ->
+                    val cancelledAccept = async(start = CoroutineStart.UNDISPATCHED) { server.acceptAsync(30000) }
+                    kotlinx.coroutines.delay(50)
+                    withTimeout(2000) { cancelledAccept.cancelAndJoin() }
                     val firstRequest = async { server.acceptAsync() }
                     b.rpcAsync(owner, "counter").use { client ->
                     val folder = args[1] + ".state"

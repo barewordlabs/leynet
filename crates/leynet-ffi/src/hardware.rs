@@ -67,6 +67,7 @@ impl KeyStore for Store {
         if !unsafe { get(table.context, profile(&salt), public.as_mut_ptr()) } {
             return Err(Error::Unavailable);
         }
+        leynet_core::identity::validate_public_key(&public)?;
         Ok(Arc::new(Slot {
             callbacks: self.0.clone(),
             salt,
@@ -95,5 +96,44 @@ impl StaticKey for Slot {
             return Err(Error::Unavailable);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn noop(_ctx: *mut c_void) {}
+
+    unsafe extern "C" fn bad_public(_ctx: *mut c_void, _salt: *const u8, out: *mut u8) -> bool {
+        unsafe { ptr::write_bytes(out, 0xff, 32) };
+        true
+    }
+
+    unsafe extern "C" fn dummy_agree(
+        _ctx: *mut c_void,
+        _salt: *const u8,
+        _pub: *const u8,
+        _peer: *const u8,
+        out: *mut u8,
+    ) -> bool {
+        unsafe { ptr::write_bytes(out, 1, 32) };
+        true
+    }
+
+    #[test]
+    fn key_store_rejects_non_canonical_public_key() {
+        let bad_ks = LeyNetKeyStore {
+            context: ptr::null_mut(),
+            retain: Some(noop),
+            release: Some(noop),
+            public_key: Some(bad_public),
+            agree: Some(dummy_agree),
+            hardware: 1,
+        };
+        assert_ne!(
+            unsafe { leynet_key_store_check(&bad_ks, ptr::null(), 0) },
+            LeyNetStatus::Ok
+        );
     }
 }

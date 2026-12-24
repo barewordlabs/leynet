@@ -460,11 +460,14 @@ export class RpcIncomingCall {
     if (this.completed) {
       throw new Error("RPC call already completed");
     }
-    while (this.credit <= 0 && !this._cancelled) {
+    while (this.credit <= 0 && !this._cancelled && !this.completed) {
       await new Promise<void>((resolve) => this.creditWaiters.push(resolve));
     }
     if (this._cancelled) {
       throw new Error("RPC call cancelled by client");
+    }
+    if (this.completed) {
+      throw new Error("RPC call already completed");
     }
     this.credit -= 1;
     const payload = typeof data === "string" ? TEXT_ENCODER.encode(data) : data;
@@ -475,6 +478,10 @@ export class RpcIncomingCall {
   finish(): void {
     if (this.completed) return;
     this.completed = true;
+    while (this.creditWaiters.length > 0) {
+      const wake = this.creditWaiters.shift()!;
+      wake();
+    }
     this.onFinish(this.callId);
     if (!this._cancelled) {
       this.sender.post(encodeRpcFrame(RpcOpcode.END, this.callId));
@@ -491,6 +498,10 @@ export class RpcIncomingCall {
   fail(): void {
     if (this.completed) return;
     this.completed = true;
+    while (this.creditWaiters.length > 0) {
+      const wake = this.creditWaiters.shift()!;
+      wake();
+    }
     this.onFinish(this.callId);
     if (!this._cancelled) {
       this.sender.post(encodeRpcFrame(RpcOpcode.FAIL, this.callId));

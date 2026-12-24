@@ -17,7 +17,13 @@ impl LeaseStart {
     }
 }
 
-type Deadline = Option<(LeaseStart, Duration)>;
+#[derive(Clone, Copy)]
+enum Lease {
+    Expiring(LeaseStart, Duration),
+    Manual,
+}
+
+type Deadline = Option<Lease>;
 
 /// An unrestricted local host has no external lease. A managed generation may
 /// renew only before expiry. Revocation is terminal across all clones.
@@ -26,15 +32,22 @@ pub struct Fence(Option<Arc<Mutex<Deadline>>>);
 
 impl Fence {
     pub fn leased(start: LeaseStart, span: Duration) -> Self {
-        Self(Some(Arc::new(Mutex::new(Some((start, span))))))
+        Self(Some(Arc::new(Mutex::new(Some(Lease::Expiring(
+            start, span,
+        ))))))
+    }
+
+    /// A non-expiring fence whose [`Self::revoke`] terminates all clones.
+    pub fn revocable() -> Self {
+        Self(Some(Arc::new(Mutex::new(Some(Lease::Manual)))))
     }
 
     pub fn valid(&self) -> bool {
         self.0.as_ref().is_none_or(|clock| {
-            clock.lock().is_ok_and(|mut slot| {
-                if slot.is_some_and(|(start, span)| start.fresh(span)) {
-                    true
-                } else {
+            clock.lock().is_ok_and(|mut slot| match *slot {
+                Some(Lease::Manual) => true,
+                Some(Lease::Expiring(start, span)) if start.fresh(span) => true,
+                _ => {
                     *slot = None;
                     false
                 }
@@ -45,12 +58,12 @@ impl Fence {
     pub fn renew(&self, start: LeaseStart) -> bool {
         self.0.as_ref().is_some_and(|clock| {
             clock.lock().is_ok_and(|mut slot| {
-                if let Some((previous, span)) = *slot
-                    && start.0 > previous.0
+                if let Some(Lease::Expiring(previous, span)) = *slot
+                    && start.0 >= previous.0
                     && previous.fresh(span)
                     && start.fresh(span)
                 {
-                    *slot = Some((start, span));
+                    *slot = Some(Lease::Expiring(start, span));
                     return true;
                 }
                 *slot = None;
@@ -82,5 +95,22 @@ mod tests {
         live.revoke();
         assert!(!worker.valid());
         assert!(!live.renew(LeaseStart::now()));
+    }
+
+    #[test]
+    fn revocable_fence_and_same_tick_renewal_work_reliably() {
+        let start = LeaseStart::now();
+        let live = Fence::leased(start, Duration::from_secs(10));
+        // Consecutive renewals on the same coarse clock tick must succeed.
+        assert!(live.renew(start));
+        assert!(live.valid());
+
+        let manual = Fence::revocable();
+        let clone = manual.clone();
+        assert!(manual.valid());
+        assert!(clone.valid());
+        manual.revoke();
+        assert!(!manual.valid());
+        assert!(!clone.valid());
     }
 }

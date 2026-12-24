@@ -310,6 +310,31 @@ fn sync_burst_edits_unicode_zero_byte_symlinks_and_crash_recovery() -> Result<()
         Ok(fresh.is_file() && std::fs::read(&fresh)? == b"fresh-after-restart")
     })?;
 
+    // 3) A single locally-blocked path (e.g. a symlink on the receiver blocking
+    // an incoming file whose name sorts first) must NEVER starve sibling files!
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir_b.join("00_blocked.txt"))?;
+        std::fs::write(
+            dir_a.join("00_blocked.txt"),
+            b"should-not-overwrite-outside",
+        )?;
+        std::fs::write(
+            dir_a.join("zz_sibling.txt"),
+            b"must-still-sync-past-blocker",
+        )?;
+
+        wait("sibling file syncs past blocked symlink path", || {
+            let p = dir_b.join("zz_sibling.txt");
+            Ok(p.is_file() && std::fs::read(&p)? == b"must-still-sync-past-blocker")
+        })?;
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt"))?,
+            b"do-not-sync-me",
+            "blocked symlink target outside sync root was modified!"
+        );
+    }
+
     Ok(())
 }
 

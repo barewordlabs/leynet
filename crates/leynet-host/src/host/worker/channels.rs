@@ -180,11 +180,15 @@ impl ChannelHandle {
         let core = handle.lock().ok()?;
         let channels = core.channels.as_ref()?;
         let status = core.node.peer_status(self.peer, core.now())?;
-        let id = match status.via {
-            Some(owner) => Id::parse(&owner).ok()?,
-            None => self.peer,
-        };
-        channels.drain_leg(id)
+        // Prefer an active direct/bilateral meeting room for this peer (used when
+        // the owner is offline) and fall back to the owner relay leg.
+        channels.drain_leg(self.peer).or_else(|| {
+            status
+                .via
+                .as_deref()
+                .and_then(|owner| Id::parse(owner).ok())
+                .and_then(|owner| channels.drain_leg(owner))
+        })
     }
 
     pub(crate) fn send_prioritized(

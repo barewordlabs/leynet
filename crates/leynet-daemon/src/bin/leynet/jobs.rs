@@ -89,7 +89,9 @@ pub fn show(event: &Event) {
         Event::Output(text) => writeln!(std::io::stdout().lock(), "{text}"),
         Event::Note(text) => writeln!(err, "{text}"),
         Event::Progress { name, bytes, total } if err.is_terminal() => {
-            let percent = (bytes * 100).checked_div(*total).unwrap_or(100);
+            let percent = (u128::from(*bytes) * 100)
+                .checked_div(u128::from(*total))
+                .unwrap_or(100);
             write!(err, "\r{name}  {percent}%").and_then(|()| err.flush())
         }
         Event::Confirm(text) => write!(err, "{text} [y/N] ").and_then(|()| err.flush()),
@@ -196,6 +198,7 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
             node.net
                 .set_member(peer.id(), name.as_str(), status.access)
                 .await?;
+            let _ = node.grants.rename(peer.id(), &name);
             console
                 .emit(Event::Note(format!("{} is now {name}.", status.name)))
                 .await
@@ -380,28 +383,47 @@ pub async fn join(
     let raw_code = line().await.ok_or("No code was entered.")?;
     let parsed = parse_invitation(&raw_code)?;
     let normalized = Zeroizing::new(parsed.expose().to_owned());
+    let primary_endpoint = normalized.split('/').nth(1).unwrap_or_default();
+    let candidate = match &before {
+        None => Settings {
+            format_version: 1,
+            meeting: None,
+            lan: false,
+            stun: stun.clone(),
+            backup_relay: backup_relay.clone(),
+            port_mapping,
+            offline_hours: 24,
+        },
+        Some(old) => Settings {
+            stun: stun.clone().or_else(|| old.stun.clone()),
+            backup_relay: backup_relay.clone().or_else(|| old.backup_relay.clone()),
+            port_mapping: old.port_mapping || port_mapping,
+            ..old.clone()
+        },
+    };
+    leynet_host::HostConfig {
+        stun: candidate.stun.clone(),
+        ..leynet_host::HostConfig::default()
+    }
+    .validate()
+    .map_err(|_| Failure::from("Use HOST:PORT for the STUN server."))?;
+    candidate.check_relays(primary_endpoint)?;
     // An earlier attempt may have left settings behind. These count now.
     let preloaded = match &before {
         None => home.create_member(stun, backup_relay, port_mapping, protect)?,
-        Some(old) => {
+        Some(_) => {
             if protect && !home.is_protected() {
                 return Err(
                     "An unencrypted key already exists in this folder. Run leynet key protect after joining."
                         .into(),
                 );
             }
-            home.save(&Settings {
-                stun: stun.or_else(|| old.stun.clone()),
-                backup_relay: backup_relay.or_else(|| old.backup_relay.clone()),
-                port_mapping: old.port_mapping || port_mapping,
-                ..old.clone()
-            })?;
+            home.save(&candidate)?;
             None
         }
     };
     let ready = async {
-        home.settings()?
-            .check_relays(normalized.split('/').nth(1).unwrap_or_default())?;
+        home.settings()?.check_relays(primary_endpoint)?;
         let node = Node::open_with_identity(home, preloaded).await?;
         if node.snapshot()?.owner.is_none() {
             return Ok(node);

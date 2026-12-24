@@ -41,14 +41,14 @@ def system(target):
 
 def built_for(data):
     """The system and processor that an executable or shared library needs."""
-    if data[:4] == b"\xcf\xfa\xed\xfe":
+    if len(data) >= 8 and data[:4] == b"\xcf\xfa\xed\xfe":
         cpu = {0x01000007: "x86_64", 0x0100000C: "aarch64"}.get(struct.unpack_from("<I", data, 4)[0])
         return "macos", cpu
-    if data[:6] == b"\x7fELF\x02\x01":
+    if len(data) >= 20 and data[:6] == b"\x7fELF\x02\x01":
         return "linux", {62: "x86_64", 183: "aarch64"}.get(struct.unpack_from("<H", data, 18)[0])
-    if data[:2] == b"MZ":
+    if len(data) >= 64 and data[:2] == b"MZ":
         header = struct.unpack_from("<I", data, 60)[0]
-        if data[header:header + 4] == b"PE\0\0":
+        if header + 6 <= len(data) and data[header:header + 4] == b"PE\0\0":
             machine = struct.unpack_from("<H", data, header + 4)[0]
             return "windows", {0x8664: "x86_64", 0xAA64: "aarch64"}.get(machine)
     raise ValueError("not a 64-bit program or shared library")

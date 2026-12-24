@@ -219,10 +219,9 @@ pub unsafe extern "C" fn leynet_network_migrate(
     n: *const LeyNetNetwork,
     io: *const LeyNetNetworkIo,
 ) -> Status {
-    clear_last_error();
-    status((|| {
+    run_status(|| {
         let net = unsafe { network(n) }?;
         let provider = unsafe { LeyNetNetworkIo::acquire(io) }?;
         run(net.migrate(provider))
-    })())
+    })
 }

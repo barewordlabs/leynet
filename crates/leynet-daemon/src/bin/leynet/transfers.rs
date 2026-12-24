@@ -731,7 +731,8 @@ pub async fn deliver(node: &Node, entry: &Sending, console: &mut Console) -> Res
         }
         work.delivered.insert(entry.token.clone());
     }
-    let from = match (receipt.resumed_from * 100).checked_div(receipt.bytes) {
+    let from = match (u128::from(receipt.resumed_from) * 100).checked_div(u128::from(receipt.bytes))
+    {
         Some(percent) if receipt.resumed_from > 0 => format!(", continued at {percent}%"),
         _ => String::new(),
     };

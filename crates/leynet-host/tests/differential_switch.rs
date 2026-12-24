@@ -209,7 +209,7 @@ fn assert_parity(name: &str, limits: Limits, ops: &[Op]) -> Result<()> {
 }
 
 #[test]
-fn differential_multi_app_data_matching_forwarding_and_same_polarity_rejection() -> Result<()> {
+fn differential_multi_app_data_matching_forwarding_and_same_side_replacement() -> Result<()> {
     let app_a = app_domain_from_namespace("diff-a.example/v1");
     let app_b = app_domain_from_namespace("diff-b.example/v1");
     let room = [0x42u8; 32];
@@ -234,23 +234,26 @@ fn differential_multi_app_data_matching_forwarding_and_same_polarity_rejection()
     let ops = vec![
         Op::Connect { client: "a_host" },
         Op::Connect {
-            client: "a_dup_host",
+            client: "a_lost_host",
         },
         Op::Connect { client: "b_joiner" },
         Op::Connect { client: "a_joiner" },
         // App A host registers -> [1]
         Op::Send {
+            client: "a_lost_host",
+            bytes: reg(ROLE_OFFERER, app_a),
+        },
+        Op::Drain {
+            client: "a_lost_host",
+        },
+        // The same device registers again, and its first leg closes
+        Op::Send {
             client: "a_host",
             bytes: reg(ROLE_OFFERER, app_a),
         },
         Op::Drain { client: "a_host" },
-        // Duplicate App A host rejected (closed), original waiter untouched
-        Op::Send {
-            client: "a_dup_host",
-            bytes: reg(ROLE_OFFERER, app_a),
-        },
         Op::Drain {
-            client: "a_dup_host",
+            client: "a_lost_host",
         },
         // App B joiner with same room bytes waits in App B's own pool -> [1], no cross-match
         Op::Send {

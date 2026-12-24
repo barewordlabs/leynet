@@ -538,3 +538,67 @@ fn rejects_data_before_open_open_hijack_forged_ack_and_stream_oom_dos() {
         Err(Error::Capacity)
     ));
 }
+
+#[test]
+fn cancelling_a_stream_neither_stalls_nor_corrupts_the_channel() -> Result<()> {
+    let now = Instant::now();
+    let profile = ChannelProfile {
+        initial_credit: 2,
+        ..default_test_profile()
+    };
+    let mut ends = [
+        ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, profile)?,
+        ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, profile)?,
+    ];
+    let open = ends[0].open_frame()?;
+    let mut wire = VecDeque::from([(1, open)]);
+    let mut received = [Vec::new(), Vec::new()];
+    let mut run = |ends: &mut [ChannelSession; 2], wire: &mut VecDeque<(usize, Vec<u8>)>| {
+        while let Some((to, frame)) = wire.pop_front() {
+            match ends[to].receive_frame(&frame, 0, now)? {
+                ChannelEvent::Opened { ack_frame } | ChannelEvent::AckOnly { ack_frame } => {
+                    wire.push_back((1 - to, ack_frame));
+                }
+                ChannelEvent::Messages {
+                    messages,
+                    ack_frame,
+                } => {
+                    received[to].extend(messages.into_iter().map(|m| (m.stream_id, m.payload)));
+                    wire.push_back((1 - to, ack_frame));
+                }
+                ChannelEvent::OutboundReady { frames } => {
+                    wire.extend(frames.into_iter().map(|f| (1 - to, f)));
+                }
+                ChannelEvent::StreamCancelled { stream_id } => assert_eq!(stream_id, 1),
+                other => panic!("{other:?}"),
+            }
+        }
+        Ok::<_, Error>(received.clone())
+    };
+    run(&mut ends, &mut wire)?;
+
+    let (begun, unsent) = (vec![1; 6000], vec![2; 6000]);
+    // Both sides are busy when one of them cancels.
+    for from in [0, 1] {
+        for (stream, body) in [(1, &begun), (1, &unsent), (2, &vec![3; 3000])] {
+            let frames = ends[from].send_message(stream, body, false, now)?;
+            wire.extend(frames.into_iter().map(|f| (1 - from, f)));
+        }
+    }
+    let cancel = ends[0].cancel_stream(1)?;
+    wire.push_front((1, cancel));
+    let frames = ends[0].send_message(1, b"after", false, now)?;
+    wire.extend(frames.into_iter().map(|f| (1, f)));
+    assert_eq!(ends[0].last_sequence(), 5 + 3 + 1);
+
+    let [answers, messages] = run(&mut ends, &mut wire)?;
+    // A message that had begun arrives whole. One that had not never does.
+    let expected = [
+        (1, begun.clone()),
+        (2, vec![3; 3000]),
+        (1, b"after".to_vec()),
+    ];
+    assert_eq!(messages, expected);
+    assert_eq!(answers, [(1, begun), (1, unsent), (2, vec![3; 3000])]);
+    Ok(())
+}

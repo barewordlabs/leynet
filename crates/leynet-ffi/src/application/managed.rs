@@ -11,7 +11,7 @@ pub unsafe extern "C" fn leynet_recovery_abandon(
     n: *const LeyNetNetwork,
     key: *const c_char,
 ) -> Status {
-    unsafe { status((|| run(network(n)?.recovery().abandon(read_c_str(key)?)))()) }
+    run_status(|| unsafe { run(network(n)?.recovery().abandon(read_c_str(key)?)) })
 }
 /// # Safety
 /// Live later-epoch subscriber, NUL-terminated key and writable position.
@@ -47,22 +47,20 @@ pub unsafe extern "C" fn leynet_network_path_preferences(
     carrier: u32,
     direct: u32,
 ) -> Status {
-    if low_power > 1 {
-        return Status::InvalidArgument;
-    }
-    unsafe {
-        status((|| {
-            Ok(
-                network(n)?.set_path_preferences(leynet_host::PathPreferences {
-                    allowed,
-                    metered,
-                    low_power: low_power == 1,
-                    history: history as usize,
-                    costs: [primary, carrier, direct],
-                })?,
-            )
-        })())
-    }
+    run_status(|| unsafe {
+        if low_power > 1 {
+            return Err(Status::InvalidArgument);
+        }
+        Ok(
+            network(n)?.set_path_preferences(leynet_host::PathPreferences {
+                allowed,
+                metered,
+                low_power: low_power == 1,
+                history: history as usize,
+                costs: [primary, carrier, direct],
+            })?,
+        )
+    })
 }
 /// # Safety
 /// Live network and writable JSON output. Release with leynet_string_free.
@@ -87,15 +85,9 @@ pub unsafe extern "C" fn leynet_network_bind_device(
     id: *const c_char,
     delegate: bool,
 ) -> Status {
-    unsafe {
-        status((|| {
-            run(network(n)?.bind_device(
-                read_c_str(account)?,
-                Id::parse(read_c_str(id)?)?,
-                delegate,
-            ))
-        })())
-    }
+    run_status(|| unsafe {
+        run(network(n)?.bind_device(read_c_str(account)?, Id::parse(read_c_str(id)?)?, delegate))
+    })
 }
 /// # Safety
 /// Live network and NUL-terminated owner and independently verified candidate card.
@@ -109,30 +101,28 @@ pub unsafe extern "C" fn leynet_network_vote(
     previous: *const c_char,
     timeout_ms: u32,
 ) -> Status {
-    unsafe {
-        status((|| {
-            let old = if previous.is_null() {
-                None
-            } else {
-                Some(Id::parse(read_c_str(previous)?)?)
-            };
-            let peer = network(n)?.peer(Id::parse(read_c_str(owner)?)?)?;
-            let key = parse_contact_card(read_c_str(card)?)?;
-            let role = parse_access(access)?;
-            run(async {
-                tokio::time::timeout(
-                    Duration::from_millis(timeout_ms.into()),
-                    peer.review_trust(|r| async move {
-                        r.candidate.public_key == key
-                            && r.candidate.access == role
-                            && r.replacement_for == old
-                    }),
-                )
-                .await
-                .map_err(|_| Error::Expired)?
-            })
-        })())
-    }
+    run_status(|| unsafe {
+        let old = if previous.is_null() {
+            None
+        } else {
+            Some(Id::parse(read_c_str(previous)?)?)
+        };
+        let peer = network(n)?.peer(Id::parse(read_c_str(owner)?)?)?;
+        let key = parse_contact_card(read_c_str(card)?)?;
+        let role = parse_access(access)?;
+        run(async {
+            tokio::time::timeout(
+                Duration::from_millis(timeout_ms.into()),
+                peer.review_trust(|r| async move {
+                    r.candidate.public_key == key
+                        && r.candidate.access == role
+                        && r.replacement_for == old
+                }),
+            )
+            .await
+            .map_err(|_| Error::Expired)?
+        })
+    })
 }
 
 struct Serving {
@@ -225,17 +215,15 @@ pub unsafe extern "C" fn leynet_topic_advance(
 /// Live topic and a NUL-terminated reader ID. Waives that reader's unread rows.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_topic_evict(t: *const LeyNetTopic, id: *const c_char) -> Status {
-    unsafe {
-        status((|| {
-            let topic = t.as_ref().ok_or(Status::InvalidArgument)?;
-            let guard = topic.active.lock().map_err(|_| Status::State)?;
-            run(guard
-                .as_ref()
-                .ok_or(Status::State)?
-                .log
-                .evict(Id::parse(read_c_str(id)?)?))
-        })())
-    }
+    run_status(|| unsafe {
+        let topic = t.as_ref().ok_or(Status::InvalidArgument)?;
+        let guard = topic.active.lock().map_err(|_| Status::State)?;
+        run(guard
+            .as_ref()
+            .ok_or(Status::State)?
+            .log
+            .evict(Id::parse(read_c_str(id)?)?))
+    })
 }
 
 pub struct LeyNetSubscriber(BroadcastClient);
@@ -307,11 +295,11 @@ pub unsafe extern "C" fn leynet_subscriber_publish(
     len: usize,
     out: *mut u64,
 ) -> Status {
-    if len > 60 * 1024 || len > 0 && data.is_null() {
-        return Status::InvalidArgument;
-    }
     unsafe {
         output(out, || {
+            if len > 60 * 1024 || (len > 0 && data.is_null()) {
+                return Err(Status::InvalidArgument);
+            }
             let bytes = if len == 0 {
                 &[]
             } else {
@@ -337,25 +325,22 @@ pub unsafe extern "C" fn leynet_subscriber_next(
     data: *mut *mut u8,
     len: *mut usize,
 ) -> Status {
-    if pos.is_null() || author.is_null() || seq.is_null() || data.is_null() || len.is_null() {
-        return Status::InvalidArgument;
-    }
-    unsafe {
-        status((|| {
-            let row =
-                run(s.as_ref().ok_or(Status::InvalidArgument)?.0.next())?.ok_or(Status::Empty)?;
-            author.write(into_c_string(row.author.text())?);
-            pos.write(row.position);
-            seq.write(row.sequence);
-            len.write(row.payload.len());
-            data.write(if row.payload.is_empty() {
-                ptr::null_mut()
-            } else {
-                Box::into_raw(row.payload.into_boxed_slice()).cast()
-            });
-            Ok(())
-        })())
-    }
+    run_status(|| unsafe {
+        if pos.is_null() || author.is_null() || seq.is_null() || data.is_null() || len.is_null() {
+            return Err(Status::InvalidArgument);
+        }
+        let row = run(s.as_ref().ok_or(Status::InvalidArgument)?.0.next())?.ok_or(Status::Empty)?;
+        author.write(into_c_string(row.author.text())?);
+        pos.write(row.position);
+        seq.write(row.sequence);
+        len.write(row.payload.len());
+        data.write(if row.payload.is_empty() {
+            ptr::null_mut()
+        } else {
+            Box::into_raw(row.payload.into_boxed_slice()).cast()
+        });
+        Ok(())
+    })
 }
 /// # Safety
 /// Pass a live subscriber.
@@ -364,15 +349,13 @@ pub unsafe extern "C" fn leynet_subscriber_acknowledge(
     s: *const LeyNetSubscriber,
     pos: u64,
 ) -> Status {
-    unsafe {
-        status((|| {
-            run(s
-                .as_ref()
-                .ok_or(Status::InvalidArgument)?
-                .0
-                .acknowledge(pos))
-        })())
-    }
+    run_status(|| unsafe {
+        run(s
+            .as_ref()
+            .ok_or(Status::InvalidArgument)?
+            .0
+            .acknowledge(pos))
+    })
 }
 /// # Safety
 /// Free once after all calls finish.
@@ -450,19 +433,17 @@ pub unsafe extern "C" fn leynet_transport_path(
     loss: u16,
     metered: bool,
 ) -> Status {
-    unsafe {
-        status((|| {
-            Ok(t.as_ref().ok_or(Status::InvalidArgument)?.paths.update(
-                index.into(),
-                PathQuality {
-                    mtu: mtu.into(),
-                    rtt: Duration::from_millis(rtt_ms.into()),
-                    loss_per_mille: loss,
-                    metered,
-                },
-            )?)
-        })())
-    }
+    run_status(|| unsafe {
+        Ok(t.as_ref().ok_or(Status::InvalidArgument)?.paths.update(
+            index.into(),
+            PathQuality {
+                mtu: mtu.into(),
+                rtt: Duration::from_millis(rtt_ms.into()),
+                loss_per_mille: loss,
+                metered,
+            },
+        )?)
+    })
 }
 /// # Safety
 /// Live transport and len readable bytes.
@@ -473,22 +454,20 @@ pub unsafe extern "C" fn leynet_transport_ingest(
     data: *const u8,
     len: usize,
 ) -> Status {
-    if data.is_null() || len > leynet_host::mesh::DATAGRAM {
-        return Status::InvalidArgument;
-    }
-    unsafe {
-        status((|| {
-            let port = t
-                .as_ref()
-                .and_then(|v| v.ports.get(index as usize))
-                .ok_or(Status::InvalidArgument)?;
-            let packet = slice::from_raw_parts(data, len);
-            if !leynet_host::mesh::framed(packet) {
-                return Err(Status::Packet);
-            }
-            Ok(push(&port.incoming, packet.to_vec())?)
-        })())
-    }
+    run_status(|| unsafe {
+        if data.is_null() || len > leynet_host::mesh::DATAGRAM {
+            return Err(Status::InvalidArgument);
+        }
+        let port = t
+            .as_ref()
+            .and_then(|v| v.ports.get(index as usize))
+            .ok_or(Status::InvalidArgument)?;
+        let packet = slice::from_raw_parts(data, len);
+        if !leynet_host::mesh::framed(packet) {
+            return Err(Status::Packet);
+        }
+        Ok(push(&port.incoming, packet.to_vec())?)
+    })
 }
 /// # Safety
 /// Live transport and distinct outputs. Free as for leynet_subscriber_next.
@@ -500,29 +479,31 @@ pub unsafe extern "C" fn leynet_transport_egress(
     data: *mut *mut u8,
     len: *mut usize,
 ) -> Status {
-    if peer.is_null() || data.is_null() || len.is_null() {
-        return Status::InvalidArgument;
-    }
-    unsafe {
-        status((|| {
-            let port = t
-                .as_ref()
-                .and_then(|v| v.ports.get(index as usize))
-                .ok_or(Status::InvalidArgument)?;
-            let packet = port
-                .outgoing
-                .lock()
-                .map_err(|_| Status::State)?
-                .pop_front()
-                .ok_or(Status::Empty)?;
-            peer.write(into_c_string(
-                leynet_host::mesh::packet_destination(&packet)?.text(),
-            )?);
-            len.write(packet.len());
-            data.write(Box::into_raw(packet.into_boxed_slice()).cast());
-            Ok(())
-        })())
-    }
+    run_status(|| unsafe {
+        if peer.is_null() || data.is_null() || len.is_null() {
+            return Err(Status::InvalidArgument);
+        }
+        let port = t
+            .as_ref()
+            .and_then(|v| v.ports.get(index as usize))
+            .ok_or(Status::InvalidArgument)?;
+        let packet = port
+            .outgoing
+            .lock()
+            .map_err(|_| Status::State)?
+            .pop_front()
+            .ok_or(Status::Empty)?;
+        peer.write(into_c_string(
+            leynet_host::mesh::packet_destination(&packet)?.text(),
+        )?);
+        len.write(packet.len());
+        data.write(if packet.is_empty() {
+            ptr::null_mut()
+        } else {
+            Box::into_raw(packet.into_boxed_slice()).cast()
+        });
+        Ok(())
+    })
 }
 /// # Safety
 /// Free once after all queue calls finish.
@@ -536,7 +517,7 @@ pub unsafe extern "C" fn leynet_transport_free(t: *mut LeyNetTransport) {
 /// Live network. Zero restores the normal pacing cap.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_network_rate_limit(n: *const LeyNetNetwork, rate: u32) -> Status {
-    unsafe { status((|| Ok(network(n)?.set_rate_limit(rate)?))()) }
+    run_status(|| unsafe { Ok(network(n)?.set_rate_limit(rate)?) })
 }
 
 /// # Safety
@@ -565,25 +546,23 @@ pub unsafe extern "C" fn leynet_network_interests(
     n: *const LeyNetNetwork,
     list: *const c_char,
 ) -> Status {
-    unsafe {
-        status((|| {
-            let mut graph = leynet_host::Interests::default();
-            let list = read_c_str(list)?;
-            if list.len() > 34 * leynet_host::mesh::LIMIT * 8 {
-                return Err(Status::Capacity);
+    run_status(|| unsafe {
+        let mut graph = leynet_host::Interests::default();
+        let list = read_c_str(list)?;
+        if list.len() > 34 * leynet_host::mesh::LIMIT * 8 {
+            return Err(Status::Capacity);
+        }
+        if !list.is_empty() {
+            let mut ids = list.split(',');
+            while let Some(first) = ids.next() {
+                graph.connect(
+                    Id::parse(first)?,
+                    Id::parse(ids.next().ok_or(Status::InvalidArgument)?)?,
+                )?;
             }
-            if !list.is_empty() {
-                let mut ids = list.split(',');
-                while let Some(first) = ids.next() {
-                    graph.connect(
-                        Id::parse(first)?,
-                        Id::parse(ids.next().ok_or(Status::InvalidArgument)?)?,
-                    )?;
-                }
-            }
-            run(network(n)?.set_interests(graph))
-        })())
-    }
+        }
+        run(network(n)?.set_interests(graph))
+    })
 }
 
 /// # Safety
@@ -597,24 +576,22 @@ pub unsafe extern "C" fn leynet_recovery_stage(
     data: *const u8,
     len: usize,
 ) -> Status {
-    if len > leynet_host::MAX_MESSAGE || (len > 0 && data.is_null()) {
-        return Status::InvalidArgument;
-    }
-    unsafe {
-        status((|| {
-            let net = network(n)?;
-            let ids = members(read_c_str(ids)?, leynet_host::GroupJob::MAX_RECIPIENTS)?;
-            let bytes = if len == 0 {
-                &[]
-            } else {
-                slice::from_raw_parts(data, len)
-            };
-            run(net
-                .recovery()
-                .stage(read_c_str(key)?, read_c_str(name)?, ids, bytes))
-            .map(drop)
-        })())
-    }
+    run_status(|| unsafe {
+        if len > leynet_host::MAX_MESSAGE || (len > 0 && data.is_null()) {
+            return Err(Status::InvalidArgument);
+        }
+        let net = network(n)?;
+        let ids = members(read_c_str(ids)?, leynet_host::GroupJob::MAX_RECIPIENTS)?;
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(data, len)
+        };
+        run(net
+            .recovery()
+            .stage(read_c_str(key)?, read_c_str(name)?, ids, bytes))
+        .map(drop)
+    })
 }
 
 /// # Safety
@@ -646,15 +623,13 @@ pub unsafe extern "C" fn leynet_recovery_reconcile(
     id: *const c_char,
     received: u8,
 ) -> Status {
-    if received > 1 {
-        return Status::InvalidArgument;
-    }
-    unsafe {
-        status((|| {
-            let job = run(network(n)?.recovery().publication(read_c_str(key)?))?;
-            run(job.reconcile(Id::parse(read_c_str(id)?)?, received == 1)).map(drop)
-        })())
-    }
+    run_status(|| unsafe {
+        if received > 1 {
+            return Err(Status::InvalidArgument);
+        }
+        let job = run(network(n)?.recovery().publication(read_c_str(key)?))?;
+        run(job.reconcile(Id::parse(read_c_str(id)?)?, received == 1)).map(drop)
+    })
 }
 
 /// # Safety
@@ -664,7 +639,7 @@ pub unsafe extern "C" fn leynet_recovery_retire(
     n: *const LeyNetNetwork,
     key: *const c_char,
 ) -> Status {
-    unsafe { status((|| run(network(n)?.recovery().retire(read_c_str(key)?)))()) }
+    run_status(|| unsafe { run(network(n)?.recovery().retire(read_c_str(key)?)) })
 }
 
 /// # Safety
@@ -712,11 +687,7 @@ pub unsafe extern "C" fn leynet_network_retire_owner(
     n: *const LeyNetNetwork,
     id: *const c_char,
 ) -> Status {
-    unsafe {
-        status((|| {
-            run(network(n)?.retire_owner(Id::parse(read_c_str(id)?)?))
-        })())
-    }
+    run_status(|| unsafe { run(network(n)?.retire_owner(Id::parse(read_c_str(id)?)?)) })
 }
 /// # Safety
 /// Live network and NUL-terminated trusted retired profile directory.
@@ -725,11 +696,9 @@ pub unsafe extern "C" fn leynet_network_assume_ownership(
     n: *const LeyNetNetwork,
     dir: *const c_char,
 ) -> Status {
-    unsafe {
-        status((|| {
-            run(network(n)?.assume_ownership(FileStorage::open(read_c_str(dir)?)?))
-        })())
-    }
+    run_status(|| unsafe {
+        run(network(n)?.assume_ownership(FileStorage::open(read_c_str(dir)?)?))
+    })
 }
 /// # Safety
 /// Live network, NUL-terminated previous owner ID and independently verified new card.
@@ -739,11 +708,9 @@ pub unsafe extern "C" fn leynet_network_follow_owner(
     previous: *const c_char,
     card: *const c_char,
 ) -> Status {
-    unsafe {
-        status((|| {
-            run(network(n)?.follow_owner(Id::parse(read_c_str(previous)?)?, read_c_str(card)?))
-        })())
-    }
+    run_status(|| unsafe {
+        run(network(n)?.follow_owner(Id::parse(read_c_str(previous)?)?, read_c_str(card)?))
+    })
 }
 
 pub struct LeyNetListener(tokio::sync::Mutex<leynet_host::Listener>);

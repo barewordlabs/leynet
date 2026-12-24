@@ -38,8 +38,9 @@ fn run<T>(future: impl Future<Output = leynet_host::Result<T>>) -> Call<T> {
     rt.block_on(future).map_err(Into::into)
 }
 
-fn status(res: Call<()>) -> Status {
-    finish(res.err().unwrap_or(Status::Ok))
+fn run_status(make: impl FnOnce() -> Call<()>) -> Status {
+    clear_last_error();
+    finish(make().err().unwrap_or(Status::Ok))
 }
 
 // SAFETY: each exported call requires valid, nonoverlapping inputs and writable
@@ -49,7 +50,12 @@ unsafe fn output<T>(out: *mut T, make: impl FnOnce() -> Call<T>) -> Status {
     if out.is_null() {
         return fail(Status::InvalidArgument, "Output pointer is null.");
     }
-    status(make().map(|v| unsafe { out.write(v) }))
+    finish(
+        make()
+            .map(|v| unsafe { out.write(v) })
+            .err()
+            .unwrap_or(Status::Ok),
+    )
 }
 
 /// Every options structure starts with its size. Refuse any other size, so a
@@ -166,7 +172,7 @@ pub unsafe extern "C" fn leynet_network_accept(
 /// Pass a live network.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_network_cancel_invite(n: *const LeyNetNetwork) -> Status {
-    status(unsafe { network(n) }.and_then(|n| run(n.cancel_invite())))
+    run_status(|| unsafe { network(n) }.and_then(|n| run(n.cancel_invite())))
 }
 
 fn parse_access(access: u8) -> Call<Access> {
@@ -187,13 +193,15 @@ pub unsafe extern "C" fn leynet_network_set_member(
     name: *const c_char,
     access: u8,
 ) -> Status {
-    status(unsafe { network(n) }.and_then(|n| unsafe {
-        run(n.set_member(
-            Id::parse(read_c_str(id)?)?,
-            read_c_str(name)?,
-            parse_access(access)?,
-        ))
-    }))
+    run_status(|| {
+        unsafe { network(n) }.and_then(|n| unsafe {
+            run(n.set_member(
+                Id::parse(read_c_str(id)?)?,
+                read_c_str(name)?,
+                parse_access(access)?,
+            ))
+        })
+    })
 }
 
 /// # Safety
@@ -203,9 +211,9 @@ pub unsafe extern "C" fn leynet_network_forget(
     n: *const LeyNetNetwork,
     id: *const c_char,
 ) -> Status {
-    status(
-        unsafe { network(n) }.and_then(|n| run(n.forget(Id::parse(unsafe { read_c_str(id) }?)?))),
-    )
+    run_status(|| {
+        unsafe { network(n) }.and_then(|n| run(n.forget(Id::parse(unsafe { read_c_str(id) }?)?)))
+    })
 }
 
 /// # Safety
@@ -233,15 +241,16 @@ pub unsafe extern "C" fn leynet_network_inject(
     data: *const u8,
     len: usize,
 ) -> Status {
-    if data.is_null() || len == 0 || len > 1518 {
-        return Status::InvalidArgument;
-    }
-    status(unsafe { network(n) }.and_then(|n| {
+    run_status(|| {
+        if data.is_null() || len == 0 || len > 1518 {
+            return Err(Status::InvalidArgument);
+        }
+        let n = unsafe { network(n) }?;
         n.inject(parse_layer(layer)?, unsafe {
             slice::from_raw_parts(data, len)
         })
         .map_err(Into::into)
-    }))
+    })
 }
 
 /// # Safety
@@ -253,18 +262,23 @@ pub unsafe extern "C" fn leynet_network_read(
     data: *mut *mut u8,
     len: *mut usize,
 ) -> Status {
-    if layer.is_null() || data.is_null() || len.is_null() {
-        return Status::InvalidArgument;
-    }
-    status(unsafe { network(n) }.and_then(|n| {
+    run_status(|| {
+        if layer.is_null() || data.is_null() || len.is_null() {
+            return Err(Status::InvalidArgument);
+        }
+        let n = unsafe { network(n) }?;
         let (kind, bytes) = n.read()?.ok_or(Status::Empty)?;
         unsafe {
             layer.write(encode_layer(kind));
             len.write(bytes.len());
-            data.write(Box::into_raw(bytes.into_boxed_slice()).cast());
+            data.write(if bytes.is_empty() {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(bytes.into_boxed_slice()).cast()
+            });
         }
         Ok(())
-    }))
+    })
 }
 
 #[repr(C)]
@@ -366,7 +380,8 @@ pub unsafe extern "C" fn leynet_messages_send(
     len: usize,
     timeout_ms: u32,
 ) -> Status {
-    status(unsafe { channel(ch) }.and_then(|ch| {
+    run_status(|| {
+        let ch = unsafe { channel(ch) }?;
         let data = unsafe { payload(data, len) }?;
         run(async {
             match deadline(timeout_ms) {
@@ -374,7 +389,7 @@ pub unsafe extern "C" fn leynet_messages_send(
                 None => ch.send_on(stream, data).await,
             }
         })
-    }))
+    })
 }
 
 /// # Safety
@@ -386,7 +401,7 @@ pub unsafe extern "C" fn leynet_messages_queue(
     data: *const u8,
     len: usize,
 ) -> Status {
-    status((|| {
+    run_status(|| {
         let ch = unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)?;
         let data = unsafe { payload(data, len) }?;
         run(async {
@@ -401,7 +416,7 @@ pub unsafe extern "C" fn leynet_messages_queue(
             pending.push_back(Box::pin(receipt.delivered()));
             Ok(())
         })
-    })())
+    })
 }
 
 /// # Safety
@@ -411,7 +426,7 @@ pub unsafe extern "C" fn leynet_messages_flush(
     ch: *const LeyNetMessages,
     timeout_ms: u32,
 ) -> Status {
-    status((|| {
+    run_status(|| {
         let ch = unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)?;
         run(async {
             let end = deadline(timeout_ms);
@@ -433,7 +448,7 @@ pub unsafe extern "C" fn leynet_messages_flush(
         })?
         .then_some(())
         .ok_or(Status::Timeout)
-    })())
+    })
 }
 
 /// # Safety
@@ -446,10 +461,11 @@ pub unsafe extern "C" fn leynet_messages_receive(
     data: *mut *mut u8,
     len: *mut usize,
 ) -> Status {
-    if stream.is_null() || data.is_null() || len.is_null() {
-        return Status::InvalidArgument;
-    }
-    status(unsafe { channel(ch) }.and_then(|ch| {
+    run_status(|| {
+        if stream.is_null() || data.is_null() || len.is_null() {
+            return Err(Status::InvalidArgument);
+        }
+        let ch = unsafe { channel(ch) }?;
         let m = run(async {
             Ok(tokio::time::timeout(
                 Duration::from_millis(timeout_ms.into()),
@@ -469,7 +485,7 @@ pub unsafe extern "C" fn leynet_messages_receive(
             });
         }
         Ok(())
-    }))
+    })
 }
 
 /// # Safety
@@ -557,12 +573,14 @@ pub unsafe extern "C" fn leynet_network_lifecycle(
     n: *const LeyNetNetwork,
     operation: u8,
 ) -> Status {
-    status(unsafe { network(n) }.and_then(|n| match operation {
-        0 => run(n.suspend()),
-        1 => run(n.resume()),
-        2 => run(n.rebind()),
-        _ => Err(Status::InvalidArgument),
-    }))
+    run_status(|| {
+        unsafe { network(n) }.and_then(|n| match operation {
+            0 => run(n.suspend()),
+            1 => run(n.resume()),
+            2 => run(n.rebind()),
+            _ => Err(Status::InvalidArgument),
+        })
+    })
 }
 /// # Safety
 /// Input is a NUL-terminated invitation or deep link. Free the output with leynet_code_free.
@@ -631,16 +649,16 @@ pub extern "C" fn leynet_transfer_create() -> *mut LeyNetTransfer {
 /// Pass a live transfer handle. May run concurrently with leynet_transfer_run.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_transfer_command(t: *const LeyNetTransfer, op: u8) -> Status {
-    let Some(t) = (unsafe { t.as_ref() }) else {
-        return Status::InvalidArgument;
-    };
-    match op {
-        0 => t.0.pause(),
-        1 => t.0.resume(),
-        2 => t.0.cancel(),
-        _ => return Status::InvalidArgument,
-    }
-    Status::Ok
+    run_status(|| {
+        let t = unsafe { t.as_ref() }.ok_or(Status::InvalidArgument)?;
+        match op {
+            0 => t.0.pause(),
+            1 => t.0.resume(),
+            2 => t.0.cancel(),
+            _ => return Err(Status::InvalidArgument),
+        }
+        Ok(())
+    })
 }
 /// # Safety
 /// Pass a live transfer and writable string output.
@@ -758,14 +776,16 @@ pub unsafe extern "C" fn leynet_network_announce(
     name: *const c_char,
     address: *const c_char,
 ) -> Status {
-    status(unsafe { network(n) }.and_then(|n| unsafe {
-        run(n.announce(
-            read_c_str(name)?,
-            read_c_str(address)?
-                .parse()
-                .map_err(|_| Status::Configuration)?,
-        ))
-    }))
+    run_status(|| {
+        unsafe { network(n) }.and_then(|n| unsafe {
+            run(n.announce(
+                read_c_str(name)?,
+                read_c_str(address)?
+                    .parse()
+                    .map_err(|_| Status::Configuration)?,
+            ))
+        })
+    })
 }
 /// # Safety
 /// Pass a live network, UTF-8 bind address and writable string output.
@@ -826,11 +846,11 @@ pub unsafe extern "C" fn leynet_network_review(
     access: *mut u8,
     out: *mut *mut LeyNetApproval,
 ) -> Status {
-    if card.is_null() || access.is_null() {
-        return Status::InvalidArgument;
-    }
     unsafe {
         output(out, || {
+            if card.is_null() || access.is_null() {
+                return Err(Status::InvalidArgument);
+            }
             let pending = run(network(n)?.review())?;
             let req = pending.enrollment();
             card.write(into_c_string(leynet_host::identity::format_contact_card(
@@ -915,13 +935,15 @@ pub unsafe extern "C" fn leynet_network_reconcile(
     id: *const c_char,
     timeout_ms: u32,
 ) -> Status {
-    status(unsafe { network(n) }.and_then(|net| unsafe {
-        run(net.reconcile(
-            Id::parse(read_c_str(id)?)?,
-            Duration::from_millis(timeout_ms.into()),
-        ))
-        .map(|_| ())
-    }))
+    run_status(|| {
+        unsafe { network(n) }.and_then(|net| unsafe {
+            run(net.reconcile(
+                Id::parse(read_c_str(id)?)?,
+                Duration::from_millis(timeout_ms.into()),
+            ))
+            .map(|_| ())
+        })
+    })
 }
 
 /// # Safety
@@ -931,9 +953,9 @@ pub unsafe extern "C" fn leynet_network_revoke(
     n: *const LeyNetNetwork,
     id: *const c_char,
 ) -> Status {
-    status(
-        unsafe { network(n) }.and_then(|n| run(n.revoke(Id::parse(unsafe { read_c_str(id) }?)?))),
-    )
+    run_status(|| {
+        unsafe { network(n) }.and_then(|n| run(n.revoke(Id::parse(unsafe { read_c_str(id) }?)?)))
+    })
 }
 
 /// # Safety
@@ -943,10 +965,10 @@ pub unsafe extern "C" fn leynet_network_allow_reenrollment(
     n: *const LeyNetNetwork,
     id: *const c_char,
 ) -> Status {
-    status(
+    run_status(|| {
         unsafe { network(n) }
-            .and_then(|n| run(n.allow_reenrollment(Id::parse(unsafe { read_c_str(id) }?)?))),
-    )
+            .and_then(|n| run(n.allow_reenrollment(Id::parse(unsafe { read_c_str(id) }?)?)))
+    })
 }
 
 /// # Safety
@@ -1023,11 +1045,11 @@ pub unsafe extern "C" fn leynet_group_send(
     len: usize,
     out: *mut *mut c_char,
 ) -> Status {
-    if len > leynet_host::MAX_MESSAGE || (len > 0 && data.is_null()) {
-        return Status::InvalidArgument;
-    }
     unsafe {
         output(out, || {
+            if len > leynet_host::MAX_MESSAGE || (len > 0 && data.is_null()) {
+                return Err(Status::InvalidArgument);
+            }
             let group = g.as_ref().ok_or(Status::InvalidArgument)?;
             let bytes = if len == 0 {
                 &[][..]
@@ -1055,12 +1077,12 @@ pub unsafe extern "C" fn leynet_network_set_on_demand(
     n: *const LeyNetNetwork,
     enabled: u8,
 ) -> Status {
-    if enabled > 1 {
-        return Status::InvalidArgument;
-    }
-    status(
-        unsafe { network(n) }.and_then(|net| net.set_on_demand(enabled == 1).map_err(Into::into)),
-    )
+    run_status(|| {
+        if enabled > 1 {
+            return Err(Status::InvalidArgument);
+        }
+        unsafe { network(n) }.and_then(|net| net.set_on_demand(enabled == 1).map_err(Into::into))
+    })
 }
 
 mod extensions;

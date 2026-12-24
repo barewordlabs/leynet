@@ -150,6 +150,9 @@ where
     F: FnOnce() -> WasmResult<i32>,
 {
     clear_last_error();
+    if let Ok(mut guard) = error_buf().lock() {
+        guard.clear();
+    }
     match f() {
         Ok(code) => code,
         Err(err) => {

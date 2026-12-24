@@ -180,7 +180,8 @@ def main():
                     for key, value in summary.items():
                         print(f"{key:<28} {value}")
                     for row in report.get("history", []):
-                        print(f"{row['elapsed_ms']:>8} ms   {row['channel'] or 'network'}   {row['cause']}")
+                        channel = "network" if row["channel"] is None else row["channel"]
+                        print(f"{row['elapsed_ms']:>8} ms   {channel}   {row['cause']}")
                     for action in report["actions"]:
                         print(f"* {action}")
                     sys.stdout.flush()

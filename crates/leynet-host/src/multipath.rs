@@ -221,12 +221,15 @@ impl Monitor {
         };
         self.data.samples = self.data.samples.saturating_add(1);
         self.data.loss_per_mille = self.data.loss_per_mille * 3 / 4;
+        if size >= self.data.verified_size {
+            // Only losses in a row mean that the path got smaller.
+            self.failures = 0;
+        }
         if size > self.data.verified_size {
             self.data.verified_size = size;
             if self.data.ceiling.is_some() {
                 self.data.ceiling = (size < 1690).then_some(size);
             }
-            self.failures = 0;
         }
     }
 }
@@ -555,6 +558,25 @@ mod tests {
         assert_eq!(m.data.missed, 2);
         assert!(m.data.loss_per_mille > 0);
         assert_eq!(m.quality(PathQuality::default()).mtu, 1280);
+    }
+    #[test]
+    fn a_rare_loss_does_not_shrink_a_working_path() {
+        let mut m = Monitor::default();
+        let mut now = Instant::now();
+        // One probe in twenty is lost, never two in a row.
+        for n in 0..400 {
+            let (token, _) = m.issue(now, 1690).unwrap();
+            if n > 20 && n % 20 == 1 {
+                now += Duration::from_secs(2);
+                continue;
+            }
+            m.complete(token, now + Duration::from_millis(10));
+            now += Duration::from_secs(1);
+            if n > 20 {
+                assert_eq!(m.quality(PathQuality::default()).mtu, 65535, "{n}");
+            }
+        }
+        assert!(m.data.missed > 10);
     }
     #[test]
     fn respects_mtu_and_never_duplicates_uncertain_packets() -> Result<()> {

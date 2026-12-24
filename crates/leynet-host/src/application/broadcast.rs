@@ -260,7 +260,19 @@ impl Log {
             self.snapshot(base)?;
             let mut chain: [u8; 32] = base[n - 32..].try_into().map_err(|_| Error::Packet)?;
             self.journal.replay = true;
+            let mut torn = false;
             while !frames.is_empty() {
+                // A full disk or a power cut can end the file inside its last
+                // record. No writer got a receipt for that one.
+                let whole = frames.first_chunk::<4>().map(|n| u32::from_be_bytes(*n));
+                torn = match whole {
+                    Some(n) if n as usize > 9 + MAX_BODY => return Err(Error::Packet),
+                    Some(n) => frames.len() < 44 + n as usize,
+                    None => true,
+                };
+                if torn {
+                    break;
+                }
                 let start = frames;
                 let len = u32::from_be_bytes(take(&mut frames)?) as usize;
                 let id = Id::from_bytes(take(&mut frames)?);
@@ -282,7 +294,7 @@ impl Log {
                 size: data.len(),
                 replay: false,
             };
-            Ok(())
+            if torn { self.persist() } else { Ok(()) }
         } else {
             // Written by a store without appends. The next write starts a journal.
             self.snapshot(&data)
@@ -415,11 +427,17 @@ impl Log {
         let request = input;
         let [op] = take(&mut input)?;
         let n = u64::from_be_bytes(take(&mut input)?);
-        let overhead = 76 + self.previous.iter().map(|g|2+56*g.len()).sum::<usize>()+usize::from(self.previous.len()>1)
+        let overhead = 79
+            + self
+                .previous
+                .iter()
+                .map(|g| 2 + 56 * g.len())
+                .sum::<usize>()
             + self.readers.len() * 64
             + self.rows.len() * 28
             // Reserve room to retire every reader, even when the log is full.
-            + 2 + 8*self.readers.len() + 8*usize::from(self.store.incremental());
+            + 8 * self.readers.len()
+            + 8 * usize::from(self.store.incremental());
         let c = self.readers.get_mut(&id).ok_or(Error::Denied)?;
         let mut reply = vec![0];
         match op {
@@ -1192,6 +1210,94 @@ mod tests {
         assert_eq!(log.rows.len(), ROWS);
         assert_eq!(log.rows[0].position, 2);
         assert_eq!(log.bytes, 4);
+        Ok(())
+    }
+
+    /// A full disk or a power cut can end the file in the middle of a record.
+    #[test]
+    fn a_record_that_was_cut_off_does_not_lose_the_topic() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("topic");
+        let id = Id::from_bytes([1; 8]);
+        let path = dir.join("broadcast.bin");
+        let mut log = journal(FileStorage::open_broadcast(&dir)?);
+        log.restore(false)?;
+        log.execute(id, &request(APPEND, 1, b"kept"))?;
+        let kept = std::fs::read(&path)?.len();
+        log.execute(id, &request(APPEND, 2, b"cut off"))?;
+        drop(log);
+        let whole = std::fs::read(&path)?;
+        for end in kept + 1..whole.len() {
+            std::fs::write(&path, &whole[..end])?;
+            let mut log = journal(FileStorage::open_broadcast(&dir)?);
+            log.restore(false)?;
+            assert_eq!(log.high, 1, "{end}");
+            // The writer never got a receipt, so it sends this again.
+            log.execute(id, &request(APPEND, 2, b"cut off"))?;
+            drop(log);
+            let mut log = journal(FileStorage::open_broadcast(&dir)?);
+            log.restore(false)?;
+            assert_eq!(log.rows[1].payload, b"cut off");
+        }
+        // Damage inside a complete record is still refused.
+        let mut damaged = whole;
+        damaged[kept + 20] ^= 1;
+        std::fs::write(&path, damaged)?;
+        let mut log = journal(FileStorage::open_broadcast(&dir)?);
+        assert!(log.restore(false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_capacity_boundary_append_never_poisons_log() -> Result<()> {
+        struct BoundedStore {
+            inner: MemoryStorage,
+            cap: usize,
+        }
+        impl Storage for BoundedStore {
+            fn load(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+                self.inner.load()
+            }
+            fn commit(&mut self, bytes: &[u8]) -> Result<()> {
+                self.inner.commit(bytes)
+            }
+            fn capacity(&self) -> usize {
+                self.cap
+            }
+        }
+        let id = Id::from_bytes([1; 8]);
+        let other = Id::from_bytes([2; 8]);
+        // Exact checkpoint overhead for 2 readers + 1 row (10-byte payload) + eviction reserve:
+        // 79 (fixed) + 2*64 (readers) + (28 + 10) (row) + 2*8 (eviction reserve) = 261 bytes.
+        // With cap = 260, execute() must fail cleanly with Error::Capacity BEFORE persisting
+        // (never poisoning the log). With cap = 261, append AND evicting both readers must fit.
+        let payload = [7u8; 10];
+        let mut tight = journal(BoundedStore {
+            inner: MemoryStorage::default(),
+            cap: 260,
+        });
+        tight.restore(false)?;
+        assert!(matches!(
+            tight.execute(id, &request(APPEND, 1, &payload)),
+            Err(Error::Capacity)
+        ));
+        assert!(
+            !tight.poisoned,
+            "rejected boundary append must not poison log"
+        );
+
+        let mut exact = journal(BoundedStore {
+            inner: MemoryStorage::default(),
+            cap: 261,
+        });
+        exact.restore(false)?;
+        assert_eq!(
+            exact.execute(id, &request(APPEND, 1, &payload))?[1..],
+            1u64.to_be_bytes()
+        );
+        exact.evict(id)?;
+        exact.evict(other)?;
+        assert!(!exact.poisoned);
         Ok(())
     }
 }

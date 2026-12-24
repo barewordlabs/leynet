@@ -171,22 +171,22 @@ pub unsafe extern "C" fn leynet_service_accept(
 /// May run concurrently with next or reply. Do not free until both return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn leynet_call_cancel(c: *const LeyNetCall) -> Status {
-    let Some(call) = (unsafe { c.as_ref() }) else {
-        return Status::InvalidArgument;
-    };
-    call.1.send_replace(true);
-    if let Ok(mut guard) = call.0.try_lock() {
-        match &mut *guard {
-            CallState::Outgoing(rx) => rx.cancel(),
-            CallState::Incoming(request, _) => {
-                request.take();
-            }
-            CallState::Command(transition) => {
-                transition.take();
+    run_status(|| {
+        let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
+        call.1.send_replace(true);
+        if let Ok(mut guard) = call.0.try_lock() {
+            match &mut *guard {
+                CallState::Outgoing(rx) => rx.cancel(),
+                CallState::Incoming(request, _) => {
+                    request.take();
+                }
+                CallState::Command(transition) => {
+                    transition.take();
+                }
             }
         }
-    }
-    Status::Ok
+        Ok(())
+    })
 }
 /// # Safety
 /// Pass a live call and distinct writable outputs. Free bytes once. EMPTY denotes stream end.
@@ -196,10 +196,10 @@ pub unsafe extern "C" fn leynet_call_next(
     data: *mut *mut u8,
     len: *mut usize,
 ) -> Status {
-    if data.is_null() || len.is_null() {
-        return Status::InvalidArgument;
-    }
-    status((|| {
+    run_status(|| {
+        if data.is_null() || len.is_null() {
+            return Err(Status::InvalidArgument);
+        }
         let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
         let mut cancelled = call.1.subscribe();
         let mut state = call.0.try_lock().map_err(|_| Status::State)?;
@@ -219,7 +219,7 @@ pub unsafe extern "C" fn leynet_call_next(
         };
         unsafe { give(bytes, data, len) }
         Ok(())
-    })())
+    })
 }
 /// Pass ownership of the bytes to C. Free them with leynet_bytes_free.
 unsafe fn give(bytes: Vec<u8>, data: *mut *mut u8, len: *mut usize) {
@@ -244,10 +244,10 @@ pub unsafe extern "C" fn leynet_call_begin(
     command: *mut *mut u8,
     command_len: *mut usize,
 ) -> Status {
-    if state.is_null() || state_len.is_null() || command.is_null() || command_len.is_null() {
-        return Status::InvalidArgument;
-    }
-    status((|| {
+    run_status(|| {
+        if state.is_null() || state_len.is_null() || command.is_null() || command_len.is_null() {
+            return Err(Status::InvalidArgument);
+        }
         let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
         let directory = unsafe { read_c_str(directory) }?;
         let mut current = call.0.try_lock().map_err(|_| Status::State)?;
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn leynet_call_begin(
                 Ok(())
             }
         }
-    })())
+    })
 }
 /// # Safety
 /// Pass a live call after leynet_call_begin returned OK, and len readable bytes.
@@ -276,7 +276,7 @@ pub unsafe extern "C" fn leynet_call_commit(
     state: *const u8,
     len: usize,
 ) -> Status {
-    status((|| {
+    run_status(|| {
         let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
         let state = unsafe { payload(state, len) }?.to_vec();
         let mut current = call.0.try_lock().map_err(|_| Status::State)?;
@@ -285,7 +285,7 @@ pub unsafe extern "C" fn leynet_call_commit(
         };
         let transition = transition.take().ok_or(Status::State)?;
         run(transition.commit(state)).map(drop)
-    })())
+    })
 }
 /// # Safety
 /// Pass a live incoming call. Supply len readable bytes for a chunk or NULL and 0 to finish.
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn leynet_call_reply(
     len: usize,
     finish: bool,
 ) -> Status {
-    status((|| {
+    run_status(|| {
         let call = unsafe { c.as_ref() }.ok_or(Status::InvalidArgument)?;
         let mut cancelled = call.1.subscribe();
         let mut state = call.0.try_lock().map_err(|_| Status::State)?;
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn leynet_call_reply(
             request.take();
         }
         result
-    })())
+    })
 }
 /// # Safety
 /// Free exactly once after all operations on this call have returned.

@@ -871,14 +871,22 @@ class NativeHandle:
     once after all in-flight operations on this handle have completed.
     """
 
-    def __init__(self, ptr: int, free_fn: Callable[[ctypes.c_void_p], None]) -> None:
+    def __init__(
+        self,
+        ptr: int,
+        free_fn: Callable[[ctypes.c_void_p], None],
+        *,
+        cancel_fn: Callable[[ctypes.c_void_p], object] | None = None,
+    ) -> None:
         if not ptr:
             raise LeyNetError(Status.INTERNAL, "internal", "Native library returned a null handle.")
         self._cond = threading.Condition()
         self._ptr: int | None = ptr
         self._free_fn = free_fn
+        self._cancel_fn = cancel_fn
         self._in_use = 0
         self._closing = False
+        self._cancelled = False
 
     @property
     def is_closed(self) -> bool:
@@ -901,10 +909,25 @@ class NativeHandle:
                     self._cond.notify_all()
 
     def close(self) -> None:
+        cancel_ptr: int | None = None
+        cancel_fn = self._cancel_fn
         with self._cond:
             if self._ptr is None:
                 return
             self._closing = True
+            if self._in_use > 0 and cancel_fn is not None and not self._cancelled:
+                self._cancelled = True
+                self._in_use += 1
+                cancel_ptr = self._ptr
+        if cancel_ptr is not None and cancel_fn is not None:
+            try:
+                cancel_fn(ctypes.c_void_p(cancel_ptr))
+            finally:
+                with self._cond:
+                    self._in_use -= 1
+                    if self._in_use == 0:
+                        self._cond.notify_all()
+        with self._cond:
             while self._in_use > 0:
                 self._cond.wait()
             ptr = self._ptr

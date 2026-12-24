@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use leynet_host::{Error, Peer, Request, ServiceClient, identity::Id};
+use leynet_host::{Error, Peer, Request, Responses, ServiceClient, identity::Id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,7 +30,8 @@ const MAX_MANIFEST_ENTRIES: usize = MAX_FILES + MAX_TOMBSTONES;
 const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
 const MAX_MANIFEST_BYTES: usize = 768 * 1024;
-const MAX_STATE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+// Room for every entry with the longest path and a full clock.
+const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VCLOCK_PEERS: usize = 64;
 const MAX_REL_PATH_LEN: usize = 441;
 const CHUNK_SIZE: usize = 32 * 1024;
@@ -40,8 +41,13 @@ const SYNC_INTERVAL: Duration = Duration::from_millis(600);
 const SUPERVISOR_INTERVAL: Duration = Duration::from_millis(500);
 const SCAN_COALESCE: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
-const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest silence in an answer that has not ended. A change of path can lose
+/// an answer, and asking again is quick.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bytes per second that a connection must manage on average.
+const SLOWEST: u64 = 8 * 1024;
+/// Bytes per second to spend on asking for a list that has not changed.
+const POLL_RATE: u64 = 32 * 1024;
 const PEER_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 const PEER_BACKOFF_MAX: Duration = Duration::from_secs(15);
 
@@ -207,6 +213,8 @@ struct ScanResult {
     warnings: Vec<String>,
     hit_file_limit: bool,
     had_dir_error: bool,
+    /// Records that a peer changed while the folder was being read.
+    raced: BTreeSet<String>,
 }
 
 enum FetchOutcome {
@@ -225,6 +233,13 @@ impl TempFileGuard {
     }
 
     fn persist(mut self, dest: &Path) -> std::io::Result<()> {
+        // A private file stays private when a peer's version replaces it.
+        #[cfg(unix)]
+        if let Ok(meta) = dest.symlink_metadata()
+            && meta.is_file()
+        {
+            fs::set_permissions(&self.path, meta.permissions())?;
+        }
         fs::rename(&self.path, dest)?;
         self.armed = false;
         #[cfg(unix)]
@@ -492,11 +507,16 @@ fn prune_tombstones(entries: &mut BTreeMap<String, LocalRecord>) {
         .filter(|(_, rec)| rec.entry.deleted)
         .map(|(path, rec)| (rec.entry.mtime_ms, path.clone()))
         .collect();
-    if tombstones.len() <= MAX_TOMBSTONES {
+    // Peers and a restart refuse a longer list.
+    let live = entries.len() - tombstones.len();
+    let room = MAX_MANIFEST_ENTRIES
+        .saturating_sub(live)
+        .min(MAX_TOMBSTONES);
+    if tombstones.len() <= room {
         return;
     }
     tombstones.sort();
-    let excess = tombstones.len().saturating_sub(MAX_TOMBSTONES);
+    let excess = tombstones.len() - room;
     for (_, path) in tombstones.into_iter().take(excess) {
         entries.remove(&path);
     }
@@ -523,8 +543,19 @@ fn apply_local_scan(
     now_ms: u64,
 ) -> bool {
     let mut changed = false;
+    let mut live = state.entries.values().filter(|r| !r.entry.deleted).count();
 
     for (rel_path, scanned) in &scan.files {
+        if scan.raced.contains(rel_path) {
+            continue;
+        }
+        let known = state.entries.get(rel_path);
+        if known.is_none_or(|rec| rec.entry.deleted) {
+            if live >= MAX_FILES {
+                continue;
+            }
+            live += 1;
+        }
         match state.entries.get_mut(rel_path) {
             Some(rec) if !rec.entry.deleted && rec.entry.sha256 == scanned.sha256 => {
                 if rec.disk.as_ref() != Some(&scanned.disk) {
@@ -574,6 +605,7 @@ fn apply_local_scan(
             .iter()
             .filter(|(rel_path, rec)| {
                 !rec.entry.deleted
+                    && !scan.raced.contains(rel_path.as_str())
                     && !scan.files.contains_key(rel_path.as_str())
                     && !path_is_skipped(rel_path, &scan.skipped_paths)
             })
@@ -730,7 +762,8 @@ fn plan_reconcile(
                             }
                             // True concurrent divergent live edits: keep deterministic winner at
                             // original path and preserve loser as a conflict copy.
-                            (false, false) => {
+                            (false, false) if live_count < MAX_MANIFEST_ENTRIES => {
+                                live_count += 1;
                                 if remote_wins_conflict(local, remote) {
                                     if let Some(conflict_rel) =
                                         conflict_rel_path(rel_path, local, local_entries)
@@ -761,6 +794,7 @@ fn plan_reconcile(
                                     });
                                 }
                             }
+                            (false, false) => {}
                         }
                     }
                 }
@@ -813,10 +847,25 @@ fn plan_reconcile(
 // Symlink-safe, canonical-root filesystem helpers
 // ---------------------------------------------------------------------------
 
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn init_sync_root(dir: &Path) -> Result<PathBuf> {
     match dir.symlink_metadata() {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if is_link_or_reparse(&meta) || !meta.is_dir() {
                 return Err(Failure::Message(format!(
                     "Sync path {} must be a real directory, not a file or symlink.",
                     dir.display()
@@ -830,7 +879,7 @@ fn init_sync_root(dir: &Path) -> Result<PathBuf> {
     }
     let root = fs::canonicalize(dir)?;
     let meta = root.symlink_metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err(Failure::Message(format!(
             "Sync path {} is not a real directory.",
             root.display()
@@ -845,7 +894,7 @@ fn verify_root_unchanged(root: &Path) -> Result<()> {
         return Err("A synced folder moved on disk. Restart leynet up.".into());
     }
     let meta = root.symlink_metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err("A synced folder is no longer a directory.".into());
     }
     Ok(())
@@ -894,7 +943,7 @@ fn safe_resolve_existing_file(
             cur.push(seg);
             match cur.symlink_metadata() {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if is_link_or_reparse(&meta) || !meta.is_dir() {
                         return Err("Refused symlink or non-directory in sync path.".into());
                     }
                 }
@@ -909,7 +958,7 @@ fn safe_resolve_existing_file(
     cur.push(name);
     match cur.symlink_metadata() {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if is_link_or_reparse(&meta) || !meta.is_file() {
                 return Err("Refused symlink or non-regular file in sync path.".into());
             }
         }
@@ -942,7 +991,7 @@ fn safe_ensure_parent_dir(root: &Path, rel_path: &str) -> Result<(PathBuf, Strin
             cur.push(seg);
             match cur.symlink_metadata() {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                    if is_link_or_reparse(&meta) || !meta.is_dir() {
                         return Err("A file or symlink blocks a synced subfolder.".into());
                     }
                 }
@@ -962,7 +1011,7 @@ fn safe_ensure_parent_dir(root: &Path, rel_path: &str) -> Result<(PathBuf, Strin
 
 fn ensure_dest_not_symlink_or_dir(dest: &Path) -> Result<()> {
     match dest.symlink_metadata() {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+        Ok(meta) if is_link_or_reparse(&meta) || !meta.is_file() => {
             Err("A symlink or directory blocks the sync destination.".into())
         }
         Ok(_) => Ok(()),
@@ -1025,6 +1074,8 @@ fn copy_file_to_temp_verifying(
         hasher.update(&buf[..n]);
         dst.write_all(&buf[..n])?;
     }
+    #[cfg(unix)]
+    dst.set_permissions(src.metadata()?.permissions())?;
     dst.sync_all()?;
     drop(dst);
     let digest = hex::encode(hasher.finalize());
@@ -1071,7 +1122,7 @@ fn disk_is_absent(root: &Path, rel_path: &str) -> Result<bool> {
             }
             cur.push(seg);
             match cur.symlink_metadata() {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                Ok(meta) if !is_link_or_reparse(&meta) && meta.is_dir() => {}
                 Ok(_) => return Err("A file or symlink blocks a synced subfolder.".into()),
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
                 Err(e) => return Err(e.into()),
@@ -1137,7 +1188,7 @@ fn cleanup_stale_temps(root: &Path) {
 
 fn check_state_file_safe(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+        Ok(meta) if is_link_or_reparse(&meta) || !meta.is_file() => {
             Err("Sync state file is a symlink or directory.".into())
         }
         Ok(_) => Ok(()),
@@ -1406,33 +1457,43 @@ impl FolderSync {
             return Ok(());
         }
 
-        let cache: HashMap<String, (DiskStamp, String)> = {
-            let state = self.state.lock().await;
-            state
-                .entries
-                .iter()
-                .filter_map(|(k, rec)| {
-                    if !rec.entry.deleted {
-                        rec.disk
-                            .as_ref()
-                            .map(|d| (k.clone(), (d.clone(), rec.entry.sha256.clone())))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
+        let before = self.state.lock().await.entries.clone();
+        let cache: HashMap<String, (DiskStamp, String)> = before
+            .iter()
+            .filter(|(_, rec)| !rec.entry.deleted)
+            .filter_map(|(k, rec)| {
+                let disk = rec.disk.clone()?;
+                Some((k.clone(), (disk, rec.entry.sha256.clone())))
+            })
+            .collect();
 
         let root = self.root.clone();
-        let scan = tokio::task::spawn_blocking(move || scan_folder_blocking(&root, &cache))
-            .await
-            .map_err(|_| Error::State)??;
+        let known = !before.is_empty();
+        let mut scan = tokio::task::spawn_blocking(move || {
+            let scan = scan_folder_blocking(&root, &cache)?;
+            // An unmounted drive leaves an empty folder behind. Its files are
+            // not deleted, and no other device may delete them.
+            if known && !root.join(STATE_FILE).is_file() {
+                return Err(Failure::Message(format!(
+                    "{STATE_FILE} is gone. Reconnect the drive, or restart leynet up if you removed it."
+                )));
+            }
+            Ok(scan)
+        })
+        .await
+        .map_err(|_| Error::State)??;
 
         for warning in &scan.warnings {
             self.warn_once(warning.clone());
         }
 
         let mut state = self.state.lock().await;
+        // Files kept arriving during the scan, which may have missed them.
+        let paths = before.keys().chain(state.entries.keys());
+        scan.raced = paths
+            .filter(|path| before.get(*path) != state.entries.get(*path))
+            .cloned()
+            .collect();
         if apply_local_scan(&mut state, &self.own_id, scan, now_ms()) {
             let snapshot = state.clone();
             let root = self.root.clone();
@@ -1468,21 +1529,34 @@ impl FolderSync {
         client: &ServiceClient,
         peer_id: &str,
         peer_name: &str,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         self.refresh_local(false).await?;
-        let manifest = fetch_manifest(client, peer_id).await?;
+        let (manifest, size) = fetch_manifest(client, peer_id).await?;
         let actions = {
             let state = self.state.lock().await;
             plan_reconcile(&state.entries, &manifest.entries)
         };
         if actions.is_empty() {
-            return Ok(());
+            // Asking for a long list all the time would use up the connection.
+            let pause = Duration::from_millis(size as u64 * 1000 / POLL_RATE);
+            return Ok(pause.max(SYNC_INTERVAL));
         }
         let display_peer = sanitize_label(peer_name);
         for action in actions {
-            self.execute_action(client, &display_peer, action).await?;
+            if let Err(err) = self.execute_action(client, &display_peer, action).await {
+                // Keep transport/protocol errors fatal so the peer loop reconnects,
+                // while isolating per-path local filesystem blockers (such as a user
+                // symlink, file-vs-directory collision, or case-colliding directory)
+                // so one blocked path never starves all other files in the folder.
+                match &err {
+                    Failure::Network(_) => return Err(err),
+                    Failure::Message(_) | Failure::Io(_) => {
+                        self.warn_once(format!("Skipped path during sync: {err}"));
+                    }
+                }
+            }
         }
-        Ok(())
+        Ok(SYNC_INTERVAL)
     }
 
     async fn execute_action(
@@ -1891,6 +1965,7 @@ async fn serve_folder(
     } else {
         services.allow(allowed.iter().copied())
     };
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let request = match services.accept().await {
             Ok(request) => request,
@@ -1900,10 +1975,14 @@ async fn serve_folder(
                 continue;
             }
         };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
         let folder = folder.clone();
         let allowed = allowed.clone();
         let node = node.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let cap = format!("sync:{}", folder.name);
             if !node.grants.permits(request.peer().id(), &cap) {
                 return;
@@ -1945,18 +2024,27 @@ async fn handle_request(folder: Arc<FolderSync>, allowed: BTreeSet<Id>, mut requ
                     .map(|(p, e)| (e.mtime_ms, p.clone()))
                     .collect();
                 tombstones.sort();
+                let mut size = bytes.len();
                 for (_, path) in tombstones {
-                    manifest.entries.remove(&path);
-                    let Ok(next) = serde_json::to_vec(&manifest) else {
-                        return;
-                    };
-                    bytes = next;
-                    if bytes.len() <= MAX_MANIFEST_BYTES {
+                    if size <= MAX_MANIFEST_BYTES {
                         break;
                     }
+                    if let Some(entry) = manifest.entries.remove(&path) {
+                        size = size.saturating_sub(
+                            path.len() + serde_json::to_vec(&entry).map_or(0, |e| e.len()) + 4,
+                        );
+                    }
                 }
+                let Ok(next) = serde_json::to_vec(&manifest) else {
+                    return;
+                };
+                bytes = next;
             }
             if bytes.len() > MAX_MANIFEST_BYTES {
+                folder.warn_once(
+                    "The list of files is too long to share. Use shorter names or fewer files."
+                        .into(),
+                );
                 return;
             }
             for slice in bytes.chunks(CHUNK_SIZE) {
@@ -2052,11 +2140,28 @@ async fn handle_request(folder: Arc<FolderSync>, allowed: BTreeSet<Id>, mut requ
     }
 }
 
-async fn fetch_manifest(client: &ServiceClient, expected_peer: &str) -> Result<ManifestResponse> {
+/// A deadline that a slow connection can still meet.
+fn time_for(bytes: u64) -> Duration {
+    Duration::from_secs(60 + bytes / SLOWEST)
+}
+
+/// The next part of an answer. Fails early when nothing arrives any more.
+async fn part(responses: &mut Responses) -> Result<Option<Vec<u8>>> {
+    let part = tokio::time::timeout(IDLE_TIMEOUT, responses.next()).await;
+    Ok(part.map_err(|_| Error::Unavailable)??)
+}
+
+async fn fetch_manifest(
+    client: &ServiceClient,
+    expected_peer: &str,
+) -> Result<(ManifestResponse, usize)> {
     let body = serde_json::to_vec(&SyncRequest::Manifest)?;
-    let mut responses = client.call(body, MANIFEST_TIMEOUT).await?;
+    let limit = time_for(MAX_MANIFEST_BYTES as u64);
+    let mut responses = tokio::time::timeout(IDLE_TIMEOUT, client.call(body, limit))
+        .await
+        .map_err(|_| Error::Unavailable)??;
     let mut raw = Vec::new();
-    while let Some(chunk) = responses.next().await? {
+    while let Some(chunk) = part(&mut responses).await? {
         if raw.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
             return Err(Error::Packet.into());
         }
@@ -2076,7 +2181,7 @@ async fn fetch_manifest(client: &ServiceClient, expected_peer: &str) -> Result<M
     {
         return Err(Error::Packet.into());
     }
-    Ok(manifest)
+    Ok((manifest, raw.len()))
 }
 
 async fn fetch_file_to_temp(
@@ -2097,14 +2202,17 @@ async fn fetch_file_to_temp(
         expected_sha256: expected_sha256.to_owned(),
     };
     let body = serde_json::to_vec(&req)?;
-    let mut responses = client.call(body, FETCH_TIMEOUT).await?;
-    let Some(header_bytes) = responses.next().await? else {
+    let mut responses =
+        tokio::time::timeout(IDLE_TIMEOUT, client.call(body, time_for(expected_size)))
+            .await
+            .map_err(|_| Error::Unavailable)??;
+    let Some(header_bytes) = part(&mut responses).await? else {
         return Ok(FetchOutcome::RetryLater);
     };
     if header_bytes.len() > MAX_REQUEST_BYTES {
         return Err(Error::Packet.into());
     }
-    let header: FetchHeader = serde_json::from_slice(&header_bytes)?;
+    let header: FetchHeader = serde_json::from_slice(&header_bytes).map_err(|_| Error::Packet)?;
     match header {
         FetchHeader::NotFound | FetchHeader::Changed => {
             while responses.next().await?.is_some() {}
@@ -2134,7 +2242,7 @@ async fn fetch_file_to_temp(
     let mut async_file = tokio::fs::File::from_std(std_file);
     let mut hasher = Sha256::new();
     let mut received = 0u64;
-    while let Some(chunk) = responses.next().await? {
+    while let Some(chunk) = part(&mut responses).await? {
         received = received.saturating_add(chunk.len() as u64);
         if received > expected_size || received > MAX_FILE_SIZE {
             return Err(Error::Packet.into());
@@ -2181,9 +2289,9 @@ async fn peer_sync_loop(folder: Arc<FolderSync>, peer: Peer, peer_id: String, pe
             .reconcile_with_peer(active, &peer_id, &peer_name)
             .await
         {
-            Ok(()) => {
+            Ok(pause) => {
                 backoff = PEER_BACKOFF_INITIAL;
-                tokio::time::sleep(SYNC_INTERVAL).await;
+                tokio::time::sleep(pause).await;
             }
             Err(_) => {
                 client = None;
@@ -2652,5 +2760,123 @@ mod tests {
         // Oldest tombstones (f0..f24) were pruned, newest remain.
         assert!(!entries.contains_key("f0.txt"));
         assert!(entries.contains_key(&format!("f{}.txt", MAX_TOMBSTONES + 24)));
+    }
+
+    fn folder(root: &Path) -> Result<Arc<FolderSync>> {
+        let spec = SyncSpec {
+            name: "notes".into(),
+            dir: root.to_owned(),
+        };
+        Ok(Arc::new(FolderSync::open(&spec, PEER_A.into())?))
+    }
+
+    #[tokio::test]
+    async fn a_file_that_arrives_during_a_scan_is_not_taken_for_deleted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = folder(dir.path())?;
+        fs::write(folder.root.join("old.txt"), b"old")?;
+        folder.refresh_local(true).await?;
+
+        let mut scan = Box::pin(folder.refresh_local(true));
+        let started =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(scan.as_mut().poll(cx).is_pending()));
+        assert!(started.await);
+        // The scan has read the folder, and its result waits.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let arrived = live_entry(b"new", 1000, PEER_B, &[(PEER_B, 1)]);
+        fs::write(folder.root.join("new.txt"), b"new")?;
+        fs::write(folder.root.join("old.txt"), b"newer")?;
+        let update = live_entry(b"newer", 2000, PEER_B, &[(PEER_A, 1), (PEER_B, 1)]);
+        {
+            let mut state = folder.state.lock().await;
+            state.entries.insert("new.txt".into(), rec(arrived.clone()));
+            state.entries.insert("old.txt".into(), rec(update.clone()));
+        }
+        scan.await?;
+        for _ in 0..2 {
+            assert_eq!(folder.lookup_entry("new.txt").await, Some(arrived.clone()));
+            assert_eq!(folder.lookup_entry("old.txt").await, Some(update.clone()));
+            folder.refresh_local(true).await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_large_file_may_take_longer_on_a_slow_connection() {
+        let minutes = |bytes| time_for(bytes).as_secs() / 60;
+        assert_eq!(minutes(0), 1);
+        // 64 MiB at 1 Mbit/s takes nine minutes.
+        assert!(minutes(MAX_FILE_SIZE) > 60);
+    }
+
+    #[tokio::test]
+    async fn an_unmounted_folder_deletes_nothing_elsewhere() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = folder(dir.path())?;
+        fs::write(folder.root.join("keep.txt"), b"keep")?;
+        folder.refresh_local(true).await?;
+        // An unmounted drive leaves its empty mount point behind.
+        fs::remove_file(folder.root.join("keep.txt"))?;
+        fs::remove_file(folder.root.join(STATE_FILE))?;
+        assert!(folder.refresh_local(true).await.is_err());
+        let entry = folder.lookup_entry("keep.txt").await;
+        assert!(entry.is_some_and(|e| !e.deleted));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_stays_private_when_it_is_replaced() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("diary.txt");
+        fs::write(&dest, b"old")?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+        let (temp, mut file) = create_temp_in_dir(dir.path())?;
+        file.write_all(b"new")?;
+        temp.persist(&dest)?;
+        assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o777, 0o600);
+        let copy = copy_file_to_temp_verifying(&mut File::open(&dest)?, dir.path(), &sha(b"new"))?;
+        let copied = copy.ok_or("no copy")?;
+        assert_eq!(
+            fs::metadata(&copied.path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_list_never_outgrows_what_peers_and_a_restart_accept() -> Result<()> {
+        let mut state = PersistedState::new();
+        for i in 0..MAX_TOMBSTONES {
+            let entry = tombstone_entry(b"x", i as u64 + 1, PEER_A, &[(PEER_A, 2)]);
+            state.entries.insert(format!("gone{i}"), rec(entry));
+        }
+        // A folder above the limit, where other names come first every time.
+        for round in 0..3 {
+            let mut scan = ScanResult {
+                hit_file_limit: true,
+                ..Default::default()
+            };
+            for i in 0..MAX_FILES {
+                let file = ScannedFile {
+                    sha256: sha(b"x"),
+                    disk: DiskStamp {
+                        size: 1,
+                        mtime_secs: 1,
+                        mtime_nanos: 0,
+                    },
+                    mtime_ms: 1000,
+                };
+                scan.files.insert(format!("r{round}-{i}"), file);
+            }
+            apply_local_scan(&mut state, PEER_A, scan, 5000);
+        }
+        assert!(state.entries.len() <= MAX_MANIFEST_ENTRIES);
+        let dir = tempfile::tempdir()?;
+        let root = init_sync_root(dir.path())?;
+        save_state(&root, &state)?;
+        assert_eq!(load_state(&root)?, state);
+        Ok(())
     }
 }

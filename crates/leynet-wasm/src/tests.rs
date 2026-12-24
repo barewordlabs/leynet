@@ -625,6 +625,8 @@ fn c_abi_allocator_handles_errors_and_roundtrip() {
     // Generate identity via C-ABI and clear result buffer afterward.
     let res_len = abi::leynet_wasm_identity_generate();
     assert!(res_len > 0);
+    // Succeeding ABI calls must clear the raw last_error buffer too.
+    assert_eq!(abi::leynet_wasm_last_error_len(), 0);
     let result_bytes = unsafe {
         std::slice::from_raw_parts(abi::leynet_wasm_result_ptr(), abi::leynet_wasm_result_len())
             .to_vec()
@@ -634,4 +636,78 @@ fn c_abi_allocator_handles_errors_and_roundtrip() {
     let parsed: serde_json::Value = serde_json::from_slice(&result_bytes).unwrap();
     assert!(parsed["card"].as_str().unwrap().starts_with("lyn1-"));
     assert_eq!(parsed["id"].as_str().unwrap().len(), 16);
+}
+
+#[test]
+fn revoke_scope_and_remove_contact_purge_queued_inbound_messages() {
+    let app_domain = app_domain_from_namespace("example.org/purge-inbound/v1");
+    let alice_id = generate_identity().unwrap();
+    let bob_id = generate_identity().unwrap();
+    let scope_a = AppScope::try_new(5).unwrap();
+    let scope_b = AppScope::try_new(6).unwrap();
+
+    let mut alice = WasmMesh::new(
+        *crate::identity::decode_secret_hex(&alice_id.secret_hex).unwrap(),
+        app_domain,
+        vec![WasmContactInput {
+            name: "Bob".into(),
+            card: bob_id.card.clone(),
+            access: Access::Full,
+        }],
+        AddressPlan::default(),
+        ChannelProfileConfig::default(),
+    )
+    .unwrap();
+    let mut bob = WasmMesh::new(
+        *crate::identity::decode_secret_hex(&bob_id.secret_hex).unwrap(),
+        app_domain,
+        vec![WasmContactInput {
+            name: "Alice".into(),
+            card: alice_id.card.clone(),
+            access: Access::Full,
+        }],
+        AddressPlan::default(),
+        ChannelProfileConfig::default(),
+    )
+    .unwrap();
+
+    let now = 1_766_000_000_000u64;
+    let _ = alice.tick(now).unwrap();
+    let _ = bob.tick(now).unwrap();
+    exchange_between(&mut alice, &mut bob, now);
+    for sc in [scope_a, scope_b] {
+        alice.grant_app_scope(bob.id(), sc).unwrap();
+        bob.grant_app_scope(alice.id(), sc).unwrap();
+    }
+    alice
+        .open_channel(bob.id(), scope_a, 1, ChannelProfileConfig::default(), now)
+        .unwrap();
+    alice
+        .open_channel(bob.id(), scope_b, 2, ChannelProfileConfig::default(), now)
+        .unwrap();
+    exchange_between(&mut alice, &mut bob, now);
+
+    // Queue messages on both scopes on Bob without draining them yet.
+    alice
+        .send_message(bob.id(), scope_a, 1, 1, b"revoked-scope", false, now)
+        .unwrap();
+    alice
+        .send_message(bob.id(), scope_b, 2, 1, b"kept-scope", false, now)
+        .unwrap();
+    exchange_between(&mut alice, &mut bob, now);
+
+    // Revoking scope_a must purge only scope_a's queued message.
+    bob.revoke_app_scope(alice.id(), scope_a);
+    let kept = bob.recv_message().expect("scope_b message should remain");
+    assert_eq!(kept.scope, scope_b);
+    assert_eq!(kept.payload, b"kept-scope");
+    assert!(bob.recv_message().is_none());
+
+    // Queue another message on scope_b and remove contact -> must purge it.
+    alice
+        .send_message(bob.id(), scope_b, 2, 2, b"removed-peer", false, now)
+        .unwrap();
+    exchange_between(&mut alice, &mut bob, now);
+    assert!(bob.remove_contact(alice.id()).unwrap());
+    assert!(bob.recv_message().is_none());
 }

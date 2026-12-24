@@ -138,8 +138,9 @@ A store that can append uses `LNW1`, a u32 checkpoint length, the checkpoint
 and then a record for each change. A record is a u32 request length, the 8-byte
 caller, the append or acknowledge request and SHA-256 over the previous digest
 and this record. The chain starts at the checkpoint's digest. Opening replays
-the records through the ordinary checks, and a damaged or incomplete one stops
-it. The writer starts a fresh checkpoint before the file passes 8 MiB.
+the records through the ordinary checks, and a damaged one stops it. An
+incomplete last record was never acknowledged, so it is dropped and the file
+starts over with a fresh checkpoint. The writer starts a fresh checkpoint before the file passes 8 MiB.
 
 The digests find damage. They cannot detect that someone put back an older
 valid file, so protect the store.

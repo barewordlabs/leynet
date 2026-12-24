@@ -10,9 +10,8 @@ import com.sun.jna.ptr.ByteByReference
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.LongByReference
 import com.sun.jna.ptr.PointerByReference
-import java.util.concurrent.locks.ReentrantReadWriteLock
-import kotlin.concurrent.read
-import kotlin.concurrent.write
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -300,10 +299,53 @@ internal fun create(
     }
 }
 
-internal class Handle(private var raw: Pointer?, val free: (Pointer) -> Unit) {
-    private val lock = ReentrantReadWriteLock()
-    fun <T> access(block: (Pointer) -> T): T = lock.read { block(checkNotNull(raw)) }
-    fun close() = lock.write { raw?.let(free); raw = null }
+// Calls may overlap. The native object must outlive all of them, so closing
+// first interrupts the ones that could take long and then waits.
+internal class Handle(
+    private var raw: Pointer?,
+    private val free: (Pointer) -> Unit,
+    private val interrupt: ((Pointer) -> Unit)? = null
+) {
+    private val lock = ReentrantLock()
+    private val idle = lock.newCondition()
+    private var calls = 0
+    private var closing = false
+
+    fun <T> access(block: (Pointer) -> T): T {
+        val pointer = lock.withLock {
+            check(!closing) { "This handle is closed." }
+            calls++
+            checkNotNull(raw)
+        }
+        return use(pointer, block)
+    }
+
+    // For stopping another call. Works while close() waits for that call, and
+    // does nothing once it is over.
+    fun signal(block: (Pointer) -> Unit) {
+        val pointer = lock.withLock { raw?.also { calls++ } } ?: return
+        use(pointer, block)
+    }
+
+    fun close() {
+        val busy = lock.withLock {
+            val first = !closing
+            closing = true
+            first && calls > 0
+        }
+        if (busy) interrupt?.let(::signal)
+        val last = lock.withLock {
+            while (calls > 0) idle.awaitUninterruptibly()
+            raw.also { raw = null }
+        }
+        last?.let(free)
+    }
+
+    private fun <T> use(pointer: Pointer, block: (Pointer) -> T): T = try {
+        block(pointer)
+    } finally {
+        lock.withLock { if (--calls == 0) idle.signalAll() }
+    }
 }
 
 // Check cancellation at admission. Once a durable operation starts, return

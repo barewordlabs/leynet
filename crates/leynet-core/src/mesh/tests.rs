@@ -1579,3 +1579,57 @@ fn either_answer_connects_a_peer_that_asked_twice() -> crate::Result<()> {
     }
     Ok(())
 }
+
+/// A firewall or radio wake-up can hold several handshake retries and release
+/// them together. Answering a small burst of strictly newer initiations lets
+/// the active attempt finish immediately without relaxing the sustained rate
+/// limit or replay shelter.
+#[test]
+fn buffered_fresh_hello_burst_connects_without_extra_retry_and_still_caps_flood()
+-> crate::Result<()> {
+    let (mut left, mut right) = pair()?;
+    let (a, b) = (left.id(), right.id());
+    let start = Instant::now();
+    let h1 = left.tick(start).remove(0).1;
+    let h2 = left.tick(start + Duration::from_secs(3)).remove(0).1;
+    let h3 = left.tick(start + Duration::from_secs(6)).remove(0).1;
+
+    // All three queued retries arrive together at t = 7s; h3 is still active.
+    let burst_at = start + Duration::from_secs(7);
+    let _r1 = answer(&mut right, SRC, &h1, burst_at)?;
+    let _r2 = answer(&mut right, SRC, &h2, burst_at)?;
+    let r3 = answer(&mut right, SRC, &h3, burst_at)?;
+
+    // A 4th fresh initiation in the same instant hits the leaky-bucket cap.
+    let mut left_extra = left.tick(start + Duration::from_secs(9));
+    let h4 = left_extra.remove(0).1;
+    assert!(matches!(
+        right.receive(SRC, &h4, burst_at),
+        Err(crate::Error::Capacity)
+    ));
+
+    // Replays of h1..h3 remain blocked by SHELTER.
+    assert!(right.receive(SRC, &h1, burst_at).is_err());
+    assert!(right.receive(SRC, &h3, burst_at).is_err());
+
+    // After SPACING (200ms), one fresh initiation token has refilled.
+    let _r4 = answer(&mut right, SRC, &h4, burst_at + Duration::from_millis(200))?;
+
+    // Meanwhile a second pair proves the 3rd reply in a burst establishes immediately.
+    let (mut left2, mut right2) = pair()?;
+    let (a2, b2) = (left2.id(), right2.id());
+    let q1 = left2.tick(start).remove(0).1;
+    let q2 = left2.tick(start + Duration::from_secs(3)).remove(0).1;
+    let q3 = left2.tick(start + Duration::from_secs(6)).remove(0).1;
+    let _ = answer(&mut right2, SRC, &q1, burst_at)?;
+    let _ = answer(&mut right2, SRC, &q2, burst_at)?;
+    let reply3 = answer(&mut right2, SRC, &q3, burst_at)?;
+    left2.receive(DST, &reply3, burst_at)?;
+    let ping = left2.tick(burst_at).remove(0).1;
+    assert!(!super::Packet::parse(&ping)?.is_hello());
+    right2.receive(SRC, &ping, burst_at)?;
+    assert!(right2.peers[&a2].link.selection(burst_at).is_some());
+    assert!(left2.peers[&b2].link.selection(burst_at).is_some());
+    let _ = (a, b, r3);
+    Ok(())
+}

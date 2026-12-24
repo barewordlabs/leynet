@@ -220,6 +220,7 @@ struct Server {
     node: Arc<Node>,
     up: Up,
     allowed: BTreeSet<Id>,
+    tunnels: Arc<tokio::sync::Semaphore>,
 }
 
 impl Server {
@@ -331,6 +332,11 @@ impl Server {
                     .iter()
                     .find(|s| s.name == name)
                     .ok_or("That device does not share this service.")?;
+                let permit = self
+                    .tunnels
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Failure::from("That device has reached its tunnel limit."))?;
                 let socket = tokio::time::timeout(
                     Duration::from_secs(10),
                     TcpStream::connect(share.target.as_str()),
@@ -339,11 +345,15 @@ impl Server {
                 .ok()
                 .and_then(|r| r.ok())
                 .ok_or("The shared service is not running.")?;
+                let _ = socket.set_nodelay(true);
                 let mut id = [0; 4];
                 getrandom::fill(&mut id).map_err(|_| Error::Entropy)?;
                 let stream = u32::from_be_bytes(id) | 1;
                 let peer = peer.clone();
-                tokio::spawn(async move { tunnel::run(peer, stream, socket).await });
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = tunnel::run(peer, stream, socket).await;
+                });
                 Ok(stream)
             }
         }
@@ -493,6 +503,7 @@ impl Server {
             };
             let (server, forward) = (self.clone(), forward.clone());
             tokio::spawn(async move {
+                let _ = socket.set_nodelay(true);
                 match server.open(&forward).await {
                     Ok((peer, stream)) => {
                         let _ = tunnel::run(peer, stream, socket).await;
@@ -597,6 +608,7 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         node,
         up,
         allowed: allowed.clone(),
+        tunnels: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(server.clone().follow());
@@ -662,8 +674,10 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     let _ = std::fs::remove_file(home.socket());
     #[cfg(not(unix))]
     drop(_control_guard);
+    tasks.shutdown().await;
     // Tell other devices at once instead of leaving them to a timeout.
     let _ = server.node.net.shutdown().await;
+    server.node.shutdown_station().await;
     result
 }
 
@@ -780,7 +794,25 @@ impl Server {
     /// Run commands from this user. The folder keeps everyone else out.
     async fn listen(self: Arc<Self>, listener: UnixListener) -> Result<()> {
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let server = self.clone();
             tokio::spawn(async move {
                 let (read, write) = stream.into_split();
@@ -796,7 +828,25 @@ impl Server {
         token: Arc<Zeroizing<String>>,
     ) -> Result<()> {
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(v) => v,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let server = self.clone();
             let token = token.clone();
             tokio::spawn(async move {

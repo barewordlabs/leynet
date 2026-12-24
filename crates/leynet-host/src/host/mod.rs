@@ -768,6 +768,10 @@ impl Host {
             worker.farewell();
         }
     }
+    pub(crate) fn unmap(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.running.as_ref()?.unmap()
+    }
+
     pub(crate) fn drain(&self) -> Option<impl Future<Output = ()> + Send + 'static + use<>> {
         self.running.as_ref()?.drain()
     }
@@ -1442,7 +1446,11 @@ pub fn direct_psk_exchange(
                 return Err(Error::Unavailable);
             }
             socket.set_read_timeout(Some(remaining))?;
-            let n = socket.recv(&mut buffer).map_err(|_| Error::Unavailable)?;
+            let n = match socket.recv(&mut buffer) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Error::Unavailable),
+            };
             if expected.matches(&buffer[..n]) {
                 return Ok(buffer[..n].to_vec());
             }

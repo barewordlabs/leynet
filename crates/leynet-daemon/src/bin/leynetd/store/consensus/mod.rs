@@ -476,8 +476,23 @@ impl Node {
                     None=>return Ok(()),
                 },
                 conn=listener.accept(), if self.io.len()<48=>{
-                    let (stream,_)=conn?;
-                    self.io.spawn(self.network.clone().incoming(stream));
+                    match conn {
+                        Ok((stream, _)) => {
+                            self.io.spawn(self.network.clone().incoming(stream));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::InvalidInput
+                            ) => {}
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
                 }
                 Some(event)=self.io.join_next()=>match event.map_err(|_|Failure::Consensus)?{
                     Event::Incoming(msg,route)=>{

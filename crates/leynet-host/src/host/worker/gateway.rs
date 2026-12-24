@@ -100,7 +100,13 @@ impl Gateway {
                 && self.pending.get(&id).is_some_and(|(peer, _)| *peer == from) => {}
             _ => return Err(Error::Denied),
         }
-        self.dest.send(bytes)
+        if let Err(err) = self.dest.send(bytes) {
+            if kind == 0 {
+                self.pending.remove(&id);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) fn poll(&mut self, core: &mut Core, now: Instant) {

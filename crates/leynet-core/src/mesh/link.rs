@@ -47,6 +47,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const RECIPROCAL: Duration = Duration::from_secs(9);
 /// Minimum spacing of authenticated initiations from one peer.
 const SPACING: Duration = Duration::from_millis(200);
+/// Fresh initiations allowed in one burst when a middlebox flushes queued retries.
+const FRESH_BURST: u32 = 3;
 /// A stale initiation cannot replace an unconfirmed attempt younger than this.
 /// Keep it below RETRY so a peer whose clock went backwards still connects.
 const SHELTER: Duration = Duration::from_secs(2);
@@ -232,6 +234,7 @@ pub(super) struct Link {
     heard: u64,
     stamped: u64,
     accepted: Option<Instant>,
+    fresh_debt: Duration,
     accepted_stale: Option<Instant>,
     incompatible: Option<Instant>,
     #[cfg(test)]
@@ -539,8 +542,18 @@ impl Link {
             0 => {
                 let body = authentic(identity, peer, p)?;
                 let fresh = p.sequence > self.heard;
-                let gate = if fresh {
-                    &mut self.accepted
+                if fresh {
+                    // Allow a small burst of strictly newer initiations so queued
+                    // retries released together by a NAT/firewall still answer the
+                    // active attempt, while keeping the sustained rate at 1/SPACING.
+                    let debt = self.accepted.map_or(Duration::ZERO, |last| {
+                        self.fresh_debt.saturating_sub(now.duration_since(last))
+                    });
+                    if debt + SPACING > SPACING * FRESH_BURST {
+                        return Err(Error::Capacity);
+                    }
+                    self.fresh_debt = debt + SPACING;
+                    self.accepted = Some(now);
                 } else {
                     // Either a replay, or a peer whose clock moved backwards.
                     // Never let it displace an attempt that may still confirm.
@@ -551,12 +564,14 @@ impl Link {
                     {
                         return Err(Error::Authentication);
                     }
-                    &mut self.accepted_stale
-                };
-                if gate.is_some_and(|last| now.duration_since(last) < SPACING) {
-                    return Err(Error::Capacity);
+                    if self
+                        .accepted_stale
+                        .is_some_and(|last| now.duration_since(last) < SPACING)
+                    {
+                        return Err(Error::Capacity);
+                    }
+                    self.accepted_stale = Some(now);
                 }
-                *gate = Some(now);
                 // The peer is there now. An attempt it has not answered may
                 // have come too early, so do not wait out the whole retry.
                 if self.opening.is_some()
