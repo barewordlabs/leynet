@@ -92,6 +92,9 @@ pub struct FileStorage {
     directory: PathBuf,
     file: &'static str,
     _lock: File,
+    #[cfg(unix)]
+    dir_handle: File,
+    append_file: Option<(File, u64)>,
 }
 impl FileStorage {
     /// A separate, exclusively locked directory for a broadcast sequencer.
@@ -143,10 +146,15 @@ impl FileStorage {
         }
         let directory = fs::canonicalize(dir)?;
         let lock = lock_profiles(&directory, true)?;
+        #[cfg(unix)]
+        let dir_handle = File::open(&directory)?;
         Ok(Self {
             directory,
             file: "network.json",
             _lock: lock,
+            #[cfg(unix)]
+            dir_handle,
+            append_file: None,
         })
     }
 }
@@ -189,7 +197,7 @@ impl PayloadStore for FileStorage {
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(path).map_err(|e| e.error)?;
         #[cfg(unix)]
-        File::open(&self.directory)?.sync_all()?;
+        self.dir_handle.sync_all()?;
         Ok(())
     }
     fn retain(&mut self, live: &payloads::References) -> Result<()> {
@@ -237,14 +245,26 @@ impl Storage for FileStorage {
         if !self.incremental() {
             return Err(Error::Denied);
         }
-        let path = self.directory.join(self.file);
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() || meta.len().saturating_add(data.len() as u64) > MAX as u64 {
+        if self.append_file.is_none() {
+            let path = self.directory.join(self.file);
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() {
+                return Err(Error::Capacity);
+            }
+            let file = fs::OpenOptions::new().append(true).open(&path)?;
+            self.append_file = Some((file, meta.len()));
+        }
+        let Some((file, size)) = self.append_file.as_mut() else {
+            return Err(Error::State);
+        };
+        if size.saturating_add(data.len() as u64) > MAX as u64 {
             return Err(Error::Capacity);
         }
-        let mut file = fs::OpenOptions::new().append(true).open(path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+        if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+            self.append_file = None;
+            return Err(e.into());
+        }
+        *size = size.saturating_add(data.len() as u64);
         Ok(())
     }
     fn load(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>> {
@@ -268,6 +288,8 @@ impl Storage for FileStorage {
         if data.len() > MAX {
             return Err(Error::Capacity);
         }
+        // Replacing the file invalidates any cached append handle.
+        self.append_file = None;
         self.publish(self.file, data)
     }
     fn load_directory(&mut self) -> Result<Option<Vec<u8>>> {
@@ -302,7 +324,7 @@ impl FileStorage {
         tmp.persist(self.directory.join(file))
             .map_err(|e| e.error)?;
         #[cfg(unix)]
-        File::open(&self.directory)?.sync_all()?;
+        self.dir_handle.sync_all()?;
         Ok(())
     }
 }

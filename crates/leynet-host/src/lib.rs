@@ -38,6 +38,7 @@ mod multipath;
 mod network;
 mod rpc;
 mod transfer;
+mod waiting;
 
 pub mod fence;
 pub mod host;
@@ -100,6 +101,7 @@ pub use profiles::{
     Group, KeyProtection, KeyStore, MAX_NETWORKS, PROFILE_BYTES, Profiles, RESIDENT_BYTES,
     STORE_BYTES, check_key_store, lock_profiles,
 };
+pub use waiting::{block_on, serve_while_waiting};
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0u8; N];

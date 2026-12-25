@@ -88,6 +88,19 @@ Run at least three times on a quiet machine and report every run. Record the
 commit, build options, system, load and whether the path was relayed. With
 fewer than 100 echoes the p99 is simply the slowest one.
 
+To compare two builds, move the same amount of data with each. `throughput`
+sends 256 MiB in 64 KiB messages and 1,000 echoes over a direct path, checks
+every byte and refuses to measure a relayed one. Alternate the builds at least
+five times, and measure CPU time, instructions and memory from outside, for
+example with `/usr/bin/time -l` on macOS.
+
+```sh
+target/release/examples/throughput 256 65536 1000
+LEYNET_COUNT_ALLOCS=1 target/release/examples/throughput 64 65536 500
+```
+
+The second line counts memory allocations, which slows the run down.
+
 For a large number of devices, `roster` opens real members on one machine and
 checks lists, delivery and removal. Its arguments are the number of members, 3
 to 256, and how many seconds to hold them.

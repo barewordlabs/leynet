@@ -148,8 +148,10 @@ channel statistics. Events are transient and carry no message bodies.
 Call `network.suspend().await?` before sleep, then `network.resume().await?`.
 Use `network.rebind().await?` after an interface change or
 `network.migrate(io).await?` (`leynet_network_migrate` in C,
-`migrate(networkIo:)` in Swift and `migrate(networkIo)` in Kotlin) for a new
-platform network generation. A
+`migrate(networkIo:)` in Swift, `migrate(network_io)` in Python and
+`migrate(networkIo)` in Kotlin and Node.js) for a new platform network
+generation. LeyNet asks an app's `valid` at most every 50 ms from C, Swift,
+Kotlin, Python and Node.js, and never again after it said no. A
 restart cancels outstanding invitations, retains the application store and
 reopens managed sockets. Failed migration leaves the network suspended.
 A local loopback station cannot migrate to an external adapter. Idle
@@ -207,12 +209,16 @@ permanent builder policy denial. Eviction ends that member's supervision.
 Choose `Builder::profile(DeploymentProfile::Mobile)` before building. The
 default is Desktop. Read back `network.resource_budget()`.
 
-| Profile | Pumps per host / peer | Messages per queue | Calls per service | Outstanding per peer | Pacing cap |
-|---|---|---|---|---|---|
-| Constrained | 8 / 4 | 2 | 2 | 64 KiB | 1 MiB/s |
-| Mobile | 32 / 8 | 8 | 8 | 512 KiB | 8 MiB/s |
-| Desktop | 128 / 32 | 16 | 32 | 2 MiB | 64 MiB/s |
-| Server | 128 / 32 | 16 | 32 | 4 MiB | 128 MiB/s |
+| Profile | Pumps per host / peer | Messages per queue | Calls per service | Outstanding per peer | Pacing cap | Sustained rate |
+|---|---|---|---|---|---|---|
+| Constrained | 8 / 4 | 2 | 2 | 64 KiB | 1 MiB/s | 1 MiB/s |
+| Mobile | 32 / 8 | 8 | 8 | 512 KiB | 128 MiB/s | 8 MiB/s |
+| Desktop | 128 / 32 | 16 | 32 | 2 MiB | 1 GiB/s | 64 MiB/s |
+| Server | 128 / 32 | 16 | 32 | 4 MiB | 1 GiB/s | 128 MiB/s |
+
+Each channel measures its path and follows it. The pacing cap only bounds a
+wrong estimate. In the background, on a low battery or under heat, a device
+sends at [a part of the sustained rate](#platform-signals) instead.
 
 Counts include pending opens. Outstanding bytes are an admission budget
 with a 4,800-byte short-message reserve. Pacing bounds scheduled writes,
@@ -667,7 +673,7 @@ startup and decides when a device may run background work.
 | Persist an enrollment | `Builder::storage` with `Storage` |
 | Approve a device or named open | `Builder::policy` with `Policy` |
 | Supply platform discovery | `DiscoveryProvider::scan` with the app domain and scan budget |
-| Scope DNS, UDP, TCP and interface selection | `Builder::network_io` with `Arc<dyn NetworkIo>` (C `LeyNetNetworkIo`, Swift `LeyNetNetworkIo`, Kotlin `NetworkIo`) |
+| Scope DNS, UDP, TCP and interface selection | `Builder::network_io` with `Arc<dyn NetworkIo>` (C and Swift `LeyNetNetworkIo`, Kotlin and Python `NetworkIo`, Node.js `networkIo`) |
 | Classify protocol/runtime errors programmatically | `leynet_core::Error::{code, is_retryable, needs_reconciliation, hint}` |
 | Tune write weights and pacing | `Builder::scheduler` with `Scheduler` |
 | Drive a pre-authorized mesh without OS sockets | `Builder::carrier`, `DatagramCarrier::try_send` and `LeyNet::drive` |
@@ -1430,8 +1436,8 @@ and reset live flow estimates. Older generations are refused. Use `rebind`
 separately if sockets need replacing. Signals are session-local.
 
 Metered bits combine with explicit path preferences. Background or low
-battery caps path history at 64 and pacing at half the deployment rate,
-or one quarter when both apply. Thermal pressure selects 32 and one
+battery caps path history at 64 and pacing at half the profile's sustained
+rate, or one quarter when both apply. Thermal pressure selects 32 and one
 eighth. The manual cap and scheduler can lower pacing further. Clearing
 the signals restores the application's base choices. Idle and lossy
 destinations are sampled less often. The three weights select background,

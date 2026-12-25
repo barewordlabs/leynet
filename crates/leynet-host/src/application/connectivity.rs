@@ -138,10 +138,7 @@ impl Peer {
             generation: s.conditions.generation,
             available_channels,
             permitted_kinds,
-            rate_ceiling: limits.cap(
-                s.conditions
-                    .ceiling(s.manual_rate, rt.budget.bytes_per_second),
-            ),
+            rate_ceiling: limits.cap(s.conditions.ceiling(s.manual_rate, rt.budget)),
             limits,
         })
     }

@@ -26,7 +26,7 @@ pub trait DatagramCarrier: Send + Sync {
 }
 
 pub(super) enum Port {
-    Udp(UdpSocket),
+    Udp(Arc<UdpSocket>),
     External(Arc<dyn DatagramCarrier>),
 }
 
@@ -41,7 +41,7 @@ pub(super) struct Core {
     pub(super) paths: Option<Paths>,
     pub(super) socket: Port,
     // For managed direct paths. The socket above serves IPv4.
-    pub(super) ipv6: Option<UdpSocket>,
+    pub(super) ipv6: Option<Arc<UdpSocket>>,
     pub(super) switch_marker: SocketAddr,
     pub(super) channels: Option<Channels>,
     pub(super) inbound: VecDeque<Packet>,
@@ -57,6 +57,9 @@ pub(super) struct Core {
     pub(super) waiting: Vec<PendingPsk>,
     pub(super) channel_inboxes: BTreeMap<InboxKey, ChannelInbox>,
     pub(super) listeners: BTreeMap<(AppScope, Route), Listening>,
+    pub(super) tx_buf: Box<[u8; DATAGRAM]>,
+    // The payload of the packet in hand.
+    body: Vec<u8>,
 }
 
 pub(super) struct Paths {
@@ -276,7 +279,7 @@ impl Core {
         // With the number of frames to hold for a slow consumer.
         route: Option<(Route, usize)>,
         owner: Option<Arc<tokio::sync::Notify>>,
-    ) -> Result<(u64, mpsc::Receiver<ChannelInbound>, Arc<AtomicBool>)> {
+    ) -> Result<Consumer> {
         self.check_scope(scope)?;
         let depth = route.map_or(CHANNEL_INBOX_CAP, |(_, depth)| depth);
         let route = route.map(|(route, _)| route);
@@ -317,6 +320,7 @@ impl Core {
         }
         let (tx, rx) = mpsc::sync_channel(depth);
         let moved = Arc::new(AtomicBool::new(false));
+        let (spend, spent) = mpsc::sync_channel(SPENT);
         let inbox = ChannelInbox {
             revision,
             tx,
@@ -324,6 +328,7 @@ impl Core {
             moved: moved.clone(),
             fenced: false,
             temporary,
+            spent,
         };
         // Answer the frame that rang instead of waiting for the peer's next one.
         if let Some(route) = route
@@ -337,7 +342,12 @@ impl Core {
             });
         }
         self.channel_inboxes.insert(key, inbox);
-        Ok((revision, rx, moved))
+        Ok(Consumer {
+            revision,
+            rx,
+            moved,
+            spent: spend,
+        })
     }
 
     pub(super) fn new(
@@ -378,6 +388,8 @@ impl Core {
             waiting: Vec::new(),
             channel_inboxes: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            tx_buf: Box::new([0u8; DATAGRAM]),
+            body: Vec::new(),
         }
     }
     pub(super) fn now(&self) -> Instant {
@@ -419,6 +431,53 @@ impl Core {
 
     pub(super) fn send(&mut self, datagram: Datagram) -> Result<()> {
         self.send_traffic(datagram, Traffic::Control)
+    }
+
+    pub(super) fn direct_udp_for(&self, to: SocketAddr) -> Option<Arc<UdpSocket>> {
+        if self.channels.is_some() && to == self.switch_marker {
+            return None;
+        }
+        match &self.socket {
+            Port::Udp(socket) => Some(match &self.ipv6 {
+                Some(ipv6) if to.is_ipv6() => Arc::clone(ipv6),
+                _ => Arc::clone(socket),
+            }),
+            Port::External(_) => None,
+        }
+    }
+
+    pub(super) fn send_tx_buf(
+        &mut self,
+        to: SocketAddr,
+        len: usize,
+        traffic: Traffic,
+    ) -> Result<()> {
+        if !self.authorized() {
+            return Err(Error::State);
+        }
+        let bytes = &self.tx_buf[..len];
+        if let Some(channels) = &self.channels
+            && to == self.switch_marker
+        {
+            return channels.send(bytes.to_vec(), traffic);
+        }
+        match &self.socket {
+            Port::Udp(socket) => {
+                let socket = match &self.ipv6 {
+                    Some(ipv6) if to.is_ipv6() => ipv6,
+                    _ => socket,
+                };
+                if !matches!(socket.send_to(bytes, to), Ok(n) if n == bytes.len()) {
+                    self.errors = self.errors.saturating_add(1);
+                    return Err(Error::Unavailable);
+                }
+            }
+            Port::External(port) => port.try_send(to, bytes.to_vec())?,
+        }
+        if let Traffic::Ip(n) = traffic {
+            self.bytes.direct_tx = self.bytes.direct_tx.saturating_add(n);
+        }
+        Ok(())
     }
 
     pub(super) fn send_traffic(
@@ -489,24 +548,61 @@ impl Core {
         #[cfg(feature = "psk-gateway")] gateway: &mut Option<Gateway>,
         now: Instant,
     ) -> Result<()> {
-        let action = self.node.receive(from, data, now)?;
-        self.dispatch(
-            action,
-            from,
-            #[cfg(feature = "psk-gateway")]
-            gateway,
-            now,
-        )
+        let mut body = std::mem::take(&mut self.body);
+        let result = self
+            .node
+            .receive_into(from, data, now, &mut body)
+            .and_then(|action| {
+                self.dispatch(
+                    action,
+                    &mut body,
+                    from,
+                    #[cfg(feature = "psk-gateway")]
+                    gateway,
+                    now,
+                )
+            });
+        self.body = body;
+        result
     }
-    pub(super) fn dispatch(
+
+    /// Like [`Self::receive`], for a packet from an application's carrier.
+    pub(super) fn receive_carried(
         &mut self,
-        action: Action,
+        data: &[u8],
+        #[cfg(feature = "psk-gateway")] gateway: &mut Option<Gateway>,
+        now: Instant,
+    ) -> Result<()> {
+        let mut body = std::mem::take(&mut self.body);
+        let marker = self.switch_marker;
+        let result = self
+            .node
+            .receive_carried_into(data, now, &mut body)
+            .and_then(|action| {
+                self.dispatch(
+                    action,
+                    &mut body,
+                    marker,
+                    #[cfg(feature = "psk-gateway")]
+                    gateway,
+                    now,
+                )
+            });
+        self.body = body;
+        result
+    }
+
+    /// Acts on a packet. Takes the payload out of `body` where it is kept.
+    fn dispatch(
+        &mut self,
+        action: ReceivedAction,
+        body: &mut Vec<u8>,
         from: SocketAddr,
         #[cfg(feature = "psk-gateway")] gateway: &mut Option<Gateway>,
         now: Instant,
     ) -> Result<()> {
         match action {
-            Action::PathSample { peer, token } => {
+            ReceivedAction::PathSample { peer, token } => {
                 if let Port::External(port) = &self.socket {
                     port.path_sample(peer, token, now);
                 }
@@ -521,12 +617,12 @@ impl Core {
                     }
                 }
             }
-            Action::Send(packet) => self.send(packet)?,
-            Action::Introduce(a, b) => {
+            ReceivedAction::Send(packet) => self.send(packet)?,
+            ReceivedAction::Introduce(a, b) => {
                 self.send(a)?;
                 self.send(b)?;
             }
-            Action::Frame(layer, bytes) => {
+            ReceivedAction::Frame(layer) => {
                 if !self.authorized() {
                     return Err(Error::State);
                 }
@@ -540,10 +636,10 @@ impl Core {
                     } else {
                         &mut self.bytes.relay_rx
                     };
-                    *counter = counter.saturating_add(bytes.len() as u64);
+                    *counter = counter.saturating_add(body.len() as u64);
                 }
                 if let Some(sink) = self.ip_sink.as_ref() {
-                    if layer != Layer::Ip || !sink(&bytes) {
+                    if layer != Layer::Ip || !sink(body) {
                         return Err(Error::Denied);
                     }
                     return Ok(());
@@ -552,14 +648,10 @@ impl Core {
                     self.inbound.pop_front();
                     self.errors = self.errors.saturating_add(1);
                 }
-                self.inbound.push_back((layer, bytes));
+                self.inbound.push_back((layer, std::mem::take(body)));
             }
             #[cfg(feature = "psk-gateway")]
-            Action::Service {
-                from,
-                reply: false,
-                body,
-            } => {
+            ReceivedAction::Service { from, reply: false } => {
                 if !self.authorized() {
                     return Err(Error::State);
                 }
@@ -567,45 +659,45 @@ impl Core {
                     if from != *owner {
                         return Err(Error::Denied);
                     }
-                    local.send(from, &body, now)?;
+                    local.send(from, body, now)?;
                 } else {
                     gateway
                         .as_mut()
                         .ok_or(Error::Denied)?
-                        .send(from, &body, now)?;
+                        .send(from, body, now)?;
                 }
             }
             #[cfg(feature = "psk-gateway")]
-            Action::Service {
-                from,
-                reply: true,
-                body,
-            } => {
+            ReceivedAction::Service { from, reply: true } => {
                 if let Some(p) = self
                     .waiting
                     .iter()
-                    .find(|p| p.peer == from && p.expected.matches(&body))
+                    .find(|p| p.peer == from && p.expected.matches(body))
                 {
-                    let _ = p.reply.try_send(body);
+                    let _ = p.reply.try_send(std::mem::take(body));
                 }
             }
             #[cfg(not(feature = "psk-gateway"))]
-            Action::Service { .. } => {
+            ReceivedAction::Service { .. } => {
                 return Err(Error::Denied);
             }
-            Action::Channel {
+            ReceivedAction::Channel {
                 from,
                 scope,
                 path_revision,
-                body,
             } => {
-                let (route, opens) = if body.starts_with(routed::PREFIX) {
-                    let packet = routed::Packet::decode(&body)?;
-                    (Some(packet.route), packet.opens())
+                let (route, opens, unknown) = if body.starts_with(routed::PREFIX) {
+                    let packet = routed::Packet::decode(body)?;
+                    let inbox = (from, scope, Some(packet.route));
+                    let lost = !self.channel_inboxes.contains_key(&inbox);
+                    let unknown = lost.then(|| packet.unknown()).flatten();
+                    (Some(packet.route), packet.opens(), unknown)
                 } else {
-                    (None, false)
+                    (None, false, None)
                 };
                 if let Some(inbox) = self.channel_inboxes.get(&(from, scope, route)) {
+                    let spare = inbox.spent.try_recv().unwrap_or_default();
+                    let body = std::mem::replace(body, spare);
                     if !inbox.push(ChannelInbound::Frame {
                         path_revision,
                         body,
@@ -624,14 +716,41 @@ impl Core {
                         at: now,
                         queued: false,
                     });
-                    (opening.revision, opening.body, opening.at) = (path_revision, body, now);
+                    (opening.revision, opening.body, opening.at) =
+                        (path_revision, std::mem::take(body), now);
                     if !std::mem::replace(&mut opening.queued, true) {
                         listening.queue.push_back(from);
                         listening.signal.notify_one();
                     }
+                } else if let Some(unknown) = unknown {
+                    // Otherwise the peer repeats itself until it gives up. Who
+                    // could not open this channel learns nothing.
+                    let granted = self.node.has_app_scope(from, scope);
+                    let admitted = self.node.peer_access(from).is_some_and(|a| a.service())
+                        && route
+                            .and_then(|route| self.listeners.get(&(scope, route)))
+                            .is_some_and(|listening| listening.allowed.admits(from));
+                    if !granted && !admitted {
+                        return Ok(());
+                    }
+                    if !granted {
+                        self.node.grant_app_scope(from, scope)?;
+                    }
+                    let sealed = self.node.send_channel_frame_into(
+                        from,
+                        scope,
+                        &unknown,
+                        now,
+                        &mut self.tx_buf,
+                    );
+                    if !granted {
+                        self.node.revoke_app_scope(from, scope);
+                    }
+                    let (to, _, len) = sealed?;
+                    self.send_tx_buf(to, len, Traffic::Protocol)?;
                 }
             }
-            Action::None => {}
+            ReceivedAction::None => {}
         }
         Ok(())
     }

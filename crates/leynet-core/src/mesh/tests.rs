@@ -1114,7 +1114,7 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
             .receive_interest(wake, owner.id().as_bytes(), now)
             .is_err()
     );
-    let Action::Send(hint) = owner.interest(wake, target.id(), now)? else {
+    let super::ReceivedAction::Send(hint) = owner.interest(wake, target.id(), now)? else {
         panic!("missing connection hint")
     };
     target.receive(marker, &hint.1, now)?;

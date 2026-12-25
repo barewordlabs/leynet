@@ -106,16 +106,16 @@ fn selective_ack_does_not_overcommit_remaining_delivery_slots() -> Result<()> {
         frames.push(tx.send_message(1, &[id], true, now)?.remove(0));
     }
     let last = ChannelFrame::decode(&frames[2])?;
-    assert!(!rx.can_receive(&last, 2));
-    assert!(rx.can_receive(&last, 3));
+    assert!(!rx.can_receive(&last.as_ref(), 2));
+    assert!(rx.can_receive(&last.as_ref(), 3));
     rx.receive_frame(&frames[2], 0, now)?;
     rx.receive_frame(&frames[0], 0, now)?;
-    assert!(rx.can_receive(&ChannelFrame::decode(&frames[1])?, 2));
+    assert!(rx.can_receive(&ChannelFrameRef::decode(&frames[1])?, 2));
     let ChannelEvent::Messages { messages, .. } = rx.receive_frame(&frames[1], 0, now)? else {
         return Err(Error::State);
     };
     assert_eq!(messages.len(), 2);
-    assert!(rx.can_receive(&last, 0));
+    assert!(rx.can_receive(&last.as_ref(), 0));
     Ok(())
 }
 

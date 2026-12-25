@@ -19,7 +19,33 @@ pub struct ChannelHandle {
     pub(super) rx: mpsc::Receiver<ChannelInbound>,
     pub(crate) signal: Arc<tokio::sync::Notify>,
     pub(super) moved: Arc<AtomicBool>,
+    pub(super) spent: mpsc::SyncSender<Vec<u8>>,
     pub(super) core: std::sync::Weak<Mutex<Core>>,
+}
+
+/// How many processed buffers wait for the next frames of a channel.
+pub(super) const SPENT: usize = 64;
+
+/// A received frame. Its buffer returns to the inbox after use.
+pub(crate) struct Body<'a>(Vec<u8>, &'a mpsc::SyncSender<Vec<u8>>);
+impl std::ops::Deref for Body<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Drop for Body<'_> {
+    fn drop(&mut self) {
+        let _ = self.1.try_send(std::mem::take(&mut self.0));
+    }
+}
+
+/// The receiving end of a new inbox.
+pub(super) struct Consumer {
+    pub(super) revision: u64,
+    pub(super) rx: mpsc::Receiver<ChannelInbound>,
+    pub(super) moved: Arc<AtomicBool>,
+    pub(super) spent: mpsc::SyncSender<Vec<u8>>,
 }
 
 pub(super) struct ChannelInbox {
@@ -31,6 +57,7 @@ pub(super) struct ChannelInbox {
     // A path reset was already announced to this consumer.
     pub(super) fenced: bool,
     pub(super) temporary: bool,
+    pub(super) spent: mpsc::Receiver<Vec<u8>>,
 }
 
 impl ChannelInbox {
@@ -148,6 +175,10 @@ impl ChannelHandle {
         Ok(core.node.peer_path_revision(self.peer) == Some(self.path_revision))
     }
 
+    pub(crate) fn body(&self, frame: Vec<u8>) -> Body<'_> {
+        Body(frame, &self.spent)
+    }
+
     /// Whether the route changed since the last call.
     pub(crate) fn take_moved(&self) -> bool {
         self.moved.swap(false, Ordering::AcqRel)
@@ -196,6 +227,16 @@ impl ChannelHandle {
         frame: &[u8],
         priority: Option<crate::Priority>,
     ) -> Result<()> {
+        let mut wire_buf = [0u8; DATAGRAM];
+        self.send_prioritized_into(frame, priority, &mut wire_buf)
+    }
+
+    pub(crate) fn send_prioritized_into(
+        &self,
+        frame: &[u8],
+        priority: Option<crate::Priority>,
+        wire_buf: &mut [u8; DATAGRAM],
+    ) -> Result<()> {
         let handle = self.core.upgrade().ok_or(Error::State)?;
         let mut core = handle.lock().map_err(|_| Error::State)?;
         if !self.owns(&core)
@@ -218,6 +259,45 @@ impl ChannelHandle {
         };
         let mut last = Error::NoRoute;
         for route in choices.into_iter().flatten() {
+            if route == ChannelRoute::Automatic {
+                let (addr, len) = match core
+                    .node
+                    .send_channel_frame_into(self.peer, self.scope, frame, now, wire_buf)
+                {
+                    Ok((addr, _, len)) => (addr, len),
+                    Err(Error::Unavailable) => continue,
+                    Err(e) => return Err(e),
+                };
+                if let Some(udp) = core.direct_udp_for(addr) {
+                    // Release the Core mutex before the kernel send_to syscall so
+                    // inbound worker decryption never contends with outbound UDP I/O.
+                    drop(core);
+                    if matches!(udp.send_to(&wire_buf[..len], addr), Ok(n) if n == len) {
+                        return Ok(());
+                    }
+                    core = handle.lock().map_err(|_| Error::State)?;
+                    core.errors = core.errors.saturating_add(1);
+                    // The network can have ended or moved in the meantime.
+                    if !self.owns(&core)
+                        || !core.authorized()
+                        || core.node.peer_path_revision(self.peer) != Some(self.path_revision)
+                    {
+                        return Err(Error::State);
+                    }
+                    // A dead direct path must not hold up what the relay can
+                    // still carry.
+                    last = Error::Unavailable;
+                    continue;
+                }
+                let traffic = priority.map_or(Traffic::Protocol, Traffic::Scope);
+                core.tx_buf[..len].copy_from_slice(&wire_buf[..len]);
+                let result = core.send_tx_buf(addr, len, traffic);
+                match result {
+                    Err(e @ (Error::Capacity | Error::NoRoute | Error::Unavailable)) => last = e,
+                    done => return done,
+                }
+                continue;
+            }
             let datagram = match core
                 .node
                 .channel_route(self.peer, self.scope, frame, now, route)

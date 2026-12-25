@@ -17,7 +17,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use snow::{HandshakeState, StatelessTransportState};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::Peer;
 use crate::compat::{Offer, Protocol, Selection};
@@ -99,15 +99,63 @@ impl<'a> Packet<'a> {
     }
 }
 
-fn header(from: Id, to: Id, token: Token, sequence: u64, kind: u8) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(HEADER);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(from.as_bytes());
-    bytes.extend_from_slice(to.as_bytes());
-    bytes.extend_from_slice(&token);
-    bytes.extend_from_slice(&sequence.to_be_bytes());
-    bytes.push(kind);
+fn header_bytes(from: Id, to: Id, token: Token, sequence: u64, kind: u8) -> [u8; HEADER] {
+    let mut bytes = [0u8; HEADER];
+    bytes[..4].copy_from_slice(MAGIC);
+    bytes[4..12].copy_from_slice(from.as_bytes());
+    bytes[12..20].copy_from_slice(to.as_bytes());
+    bytes[20..28].copy_from_slice(&token);
+    bytes[28..36].copy_from_slice(&sequence.to_be_bytes());
+    bytes[36] = kind;
     bytes
+}
+
+/// Buffers that every packet reuses. Plaintext is erased after each use.
+pub(super) struct Scratch {
+    pub(super) plain: Box<[u8; MAX]>,
+    /// A frame for another member, while it is sealed again for the relay.
+    /// Absent during that step, like the next two during theirs.
+    pub(super) relay: Option<Box<[u8; MAX]>>,
+    /// What the relay delivered, and the frame inside it.
+    pub(super) outer: Option<Box<[u8; MAX]>>,
+    pub(super) inner: Option<Box<[u8; MAX]>>,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        let buffer = || Box::new([0; MAX]);
+        Self {
+            plain: buffer(),
+            relay: Some(buffer()),
+            outer: Some(buffer()),
+            inner: Some(buffer()),
+        }
+    }
+}
+
+/// Drop guard that zeroizes only the exact decrypted bytes written into
+/// a borrowed `[u8; MAX]` buffer on every normal or error exit path.
+pub(super) struct PlainGuard<'a> {
+    buf: &'a mut [u8; MAX],
+    dirty: usize,
+}
+
+impl<'a> PlainGuard<'a> {
+    pub(super) fn new(buf: &'a mut [u8; MAX]) -> Self {
+        Self { buf, dirty: 0 }
+    }
+
+    pub(super) fn as_slice(&self, len: usize) -> &[u8] {
+        &self.buf[..len]
+    }
+}
+
+impl Drop for PlainGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty > 0 {
+            self.buf[..self.dirty].zeroize();
+        }
+    }
 }
 
 struct Opening {
@@ -153,12 +201,13 @@ impl Opening {
 }
 
 impl Session {
-    fn open(
+    fn open_into(
         &mut self,
         p: &Packet<'_>,
         now: Instant,
         managed: bool,
-    ) -> Result<(Vec<u8>, Option<PathEcho>)> {
+        scratch: &mut PlainGuard<'_>,
+    ) -> Result<(usize, Option<PathEcho>)> {
         if p.token != self.token
             || now.duration_since(self.created) > LIFE
             || p.sequence == u64::MAX
@@ -169,49 +218,52 @@ impl Session {
         if age >= 128 || (self.seen & (1u128 << age) != 0 && self.high >= p.sequence) {
             return Err(Error::Authentication);
         }
-        let mut out = vec![0u8; p.body.len()];
-        let n = self
-            .state
-            .read_message_with_additional_data(p.sequence, p.header, p.body, &mut out)?;
+        let n = self.state.read_message_with_additional_data(
+            p.sequence,
+            p.header,
+            p.body,
+            &mut scratch.buf[..p.body.len()],
+        )?;
+        scratch.dirty = scratch.dirty.max(n);
         if p.sequence > self.high {
             let shift = p.sequence - self.high;
             self.seen = if shift >= 128 { 0 } else { self.seen << shift };
             self.high = p.sequence;
         }
         self.seen |= 1u128 << age;
-        out.truncate(n);
+        let mut len = n;
         let mut echo = None;
         let extended = managed
-            && match out.as_slice() {
-                [0, 0..=1, ..] => out.len() == 18,
-                [0, 2, ..] => out.len() == 34,
+            && match &scratch.buf[..len] {
+                [0, 0..=1, ..] => len == 18,
+                [0, 2, ..] => len == 34,
                 _ => false,
             };
         if extended {
-            let body = out.len() - 16;
-            let (token, seq) = out[body..].split_at(8);
+            let body = len - 16;
+            let (token, seq) = scratch.buf[body..len].split_at(8);
             echo = Some(PathEcho {
                 token: token.try_into().map_err(|_| Error::Packet)?,
                 sequence: u64::from_be_bytes(seq.try_into().map_err(|_| Error::Packet)?),
             });
-            out.truncate(body);
+            len = body;
         }
-        let grant = matches!(out.as_slice(), [0, 2, ..] if out.len() == 18);
-        if (grant || matches!(out.as_slice(), [0, 0..=1]))
+        let grant = matches!(&scratch.buf[..len], [0, 2, ..] if len == 18);
+        if (grant || matches!(&scratch.buf[..len], [0, 0..=1]))
             && self
                 .advertisement
                 .is_none_or(|(seq, _, _)| p.sequence > seq)
         {
-            self.advertisement = Some((p.sequence, out[1] != 0, now));
+            self.advertisement = Some((p.sequence, scratch.buf[1] != 0, now));
             self.service_grant = if grant {
-                let key = out[2..].try_into().map_err(|_| Error::Packet)?;
-                out[2..].fill(0);
+                let key = scratch.buf[2..len].try_into().map_err(|_| Error::Packet)?;
+                scratch.buf[2..len].zeroize();
                 Some(Zeroizing::new(key))
             } else {
                 None
             };
         }
-        Ok((out, echo))
+        Ok((len, echo))
     }
 }
 
@@ -250,7 +302,7 @@ pub(super) enum Event {
     Reply(Vec<u8>),
     Established(Instant),
     Data {
-        bytes: Vec<u8>,
+        len: usize,
         /// No later frame of this session arrived first.
         newest: bool,
     },
@@ -287,14 +339,18 @@ fn handshake(
     } else {
         (peer.id, identity.id)
     };
-    let mut prologue = header(from, to, token, stamp, 0);
-    if private_direct {
-        prologue.extend_from_slice(MANAGED_UDP_PROLOGUE);
-    }
+    let mut prologue = [0u8; HEADER + MANAGED_UDP_PROLOGUE.len()];
+    prologue[..HEADER].copy_from_slice(&header_bytes(from, to, token, stamp, 0));
+    let prologue_slice = if private_direct {
+        prologue[HEADER..].copy_from_slice(MANAGED_UDP_PROLOGUE);
+        &prologue[..]
+    } else {
+        &prologue[..HEADER]
+    };
     let builder = identity
         .handshake()?
         .remote_public_key(&peer.key)?
-        .prologue(&prologue)?;
+        .prologue(prologue_slice)?;
     let state = if initiator {
         builder.build_initiator()?
     } else {
@@ -324,17 +380,23 @@ fn send_hello(
     kind: u8,
     offer: Offer,
 ) -> Result<Vec<u8>> {
-    let mut frame = header(identity.id, peer.id, opening.token, opening.stamp, kind);
-    frame.resize(HEADER + NOISE, 0);
+    let mut frame = vec![0u8; HEADER + NOISE + TAG];
+    frame[..HEADER].copy_from_slice(&header_bytes(
+        identity.id,
+        peer.id,
+        opening.token,
+        opening.stamp,
+        kind,
+    ));
     if opening
         .state
-        .write_message(&offer.encode(), &mut frame[HEADER..])?
+        .write_message(&offer.encode(), &mut frame[HEADER..HEADER + NOISE])?
         != NOISE
     {
         return Err(Error::Packet);
     }
-    let tag = authenticator(peer.gate(identity)?, &[&frame])?;
-    frame.extend_from_slice(&tag);
+    let tag = authenticator(peer.gate(identity)?, &[&frame[..HEADER + NOISE]])?;
+    frame[HEADER + NOISE..].copy_from_slice(&tag);
     Ok(frame)
 }
 
@@ -470,6 +532,7 @@ impl Link {
         peer: &Peer,
         now: Instant,
         advertisement: &[u8],
+        plain_scratch: &mut [u8; MAX],
     ) -> Result<Option<Vec<u8>>> {
         let refresh = self.return_refresh
             || self.outbound.as_ref().is_none_or(|s| {
@@ -500,43 +563,89 @@ impl Link {
             if self.private_direct
                 && let Some(inbound) = &self.inbound
             {
-                let mut message = Zeroizing::new(Vec::with_capacity(advertisement.len() + 16));
-                message.extend_from_slice(advertisement);
-                message.extend_from_slice(&inbound.token);
-                message.extend_from_slice(&inbound.high.to_be_bytes());
-                return self.seal(identity.id, peer.id, &message, now).map(Some);
+                let mut suffix = [0u8; 16];
+                suffix[..8].copy_from_slice(&inbound.token);
+                suffix[8..].copy_from_slice(&inbound.high.to_be_bytes());
+                return self
+                    .seal(
+                        (identity.id, peer.id),
+                        [advertisement, &suffix],
+                        now,
+                        plain_scratch,
+                    )
+                    .map(Some);
             }
             return self
-                .seal(identity.id, peer.id, advertisement, now)
+                .seal(
+                    (identity.id, peer.id),
+                    [&[], advertisement],
+                    now,
+                    plain_scratch,
+                )
                 .map(Some);
         }
         Ok(None)
     }
 
-    pub fn seal(&mut self, from: Id, to: Id, data: &[u8], now: Instant) -> Result<Vec<u8>> {
-        if data.len() + HEADER + 16 > MAX {
-            return Err(Error::Packet);
-        }
+    /// Seals `parts`, one after the other, as one frame. `ends` is the sender and
+    /// the recipient.
+    pub fn seal(
+        &mut self,
+        ends: (Id, Id),
+        parts: [&[u8]; 2],
+        now: Instant,
+        plain: &mut [u8; MAX],
+    ) -> Result<Vec<u8>> {
+        let mut out = [0; MAX];
+        let len = self.seal_into(ends, parts, now, plain, &mut out)?;
+        Ok(out[..len].to_vec())
+    }
+
+    /// Like [`Self::seal`], but writes to `out` and returns the length.
+    pub fn seal_into(
+        &mut self,
+        (from, to): (Id, Id),
+        [prefix, data]: [&[u8]; 2],
+        now: Instant,
+        plain: &mut [u8; MAX],
+        out: &mut [u8; MAX],
+    ) -> Result<usize> {
+        let length = prefix.len().checked_add(data.len()).ok_or(Error::Packet)?;
+        let total = length
+            .checked_add(HEADER + 16)
+            .filter(|&n| n <= MAX)
+            .ok_or(Error::Packet)?;
         let s = self.outbound.as_mut().ok_or(Error::Unavailable)?;
         if now.duration_since(s.created) > LIFE {
             return Err(Error::Unavailable);
         }
         let nonce = s.high;
         s.high = nonce.checked_add(1).ok_or(Error::State)?;
-        let mut bytes = header(from, to, s.token, nonce, 2);
-        bytes.resize(HEADER + data.len() + 16, 0);
-        let (ad, cipher) = bytes.split_at_mut(HEADER);
-        s.state
-            .write_message_with_additional_data(nonce, ad, data, cipher)?;
-        Ok(bytes)
+        let (header, cipher) = out[..total].split_at_mut(HEADER);
+        header.copy_from_slice(&header_bytes(from, to, s.token, nonce, 2));
+        if prefix.is_empty() {
+            s.state
+                .write_message_with_additional_data(nonce, header, data, cipher)?;
+        } else {
+            let plain = &mut plain[..length];
+            plain[..prefix.len()].copy_from_slice(prefix);
+            plain[prefix.len()..].copy_from_slice(data);
+            let sealed = s
+                .state
+                .write_message_with_additional_data(nonce, header, plain, cipher);
+            plain.zeroize();
+            sealed?;
+        }
+        Ok(total)
     }
 
-    pub fn receive(
+    pub fn receive_into(
         &mut self,
         identity: &KeyHandle,
         peer: &Peer,
         p: &Packet<'_>,
         now: Instant,
+        scratch: &mut PlainGuard<'_>,
     ) -> Result<Event> {
         match p.kind {
             0 => {
@@ -644,10 +753,10 @@ impl Link {
                 Ok(Event::Established(requested_at))
             }
             2 => {
-                let (bytes, echo) = if let Some(active) =
+                let (len, echo) = if let Some(active) =
                     self.inbound.as_mut().filter(|s| s.token == p.token)
                 {
-                    active.open(p, now, self.private_direct)?
+                    active.open_into(p, now, self.private_direct, scratch)?
                 } else {
                     let early = self.replaced.as_ref().is_some_and(|s| s.token == p.token);
                     let slot = if early {
@@ -655,10 +764,11 @@ impl Link {
                     } else {
                         &mut self.offered
                     };
-                    let body = slot.as_mut().ok_or(Error::Authentication)?.open(
+                    let body = slot.as_mut().ok_or(Error::Authentication)?.open_into(
                         p,
                         now,
                         self.private_direct,
+                        scratch,
                     )?;
                     let reciprocal = self.awaiting_return.take().is_some_and(|until| now < until);
                     if self.inbound.is_some()
@@ -701,7 +811,7 @@ impl Link {
                 if newest {
                     self.last_seen = Some(now);
                 }
-                Ok(Event::Data { bytes, newest })
+                Ok(Event::Data { len, newest })
             }
             _ => Err(Error::Packet),
         }

@@ -39,18 +39,19 @@ impl NetworkConditions {
         }
         base
     }
-    pub(super) fn ceiling(self, manual: u32, maximum: u32) -> u32 {
-        let divisor = if self.thermal_pressure {
-            8
+    pub(super) fn ceiling(self, manual: u32, budget: ResourceBudget) -> u32 {
+        let part = budget.sustained_bytes_per_second;
+        let maximum = if self.thermal_pressure {
+            part / 8
         } else if self.background && self.low_battery {
-            4
+            part / 4
         } else if self.background || self.low_battery {
-            2
+            part / 2
         } else {
-            1
+            budget.bytes_per_second
         };
         let cap = if manual == 0 { maximum } else { manual };
-        cap.min((maximum / divisor).max(16384))
+        cap.min(maximum.max(16384))
     }
     pub(super) fn scheduler(self) -> u32 {
         let [bg, normal, interactive] = self.weights;
@@ -184,5 +185,48 @@ impl LeyNet {
             Ok(rows)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_restricted_device_leaves_the_pace_to_a_fixed_rate() {
+        const MIB: u32 = 1024 * 1024;
+        let plain = NetworkConditions::default();
+        let with = |background, low_battery, thermal_pressure| NetworkConditions {
+            background,
+            low_battery,
+            thermal_pressure,
+            ..plain
+        };
+        for (profile, sustained) in [
+            (DeploymentProfile::Constrained, 1),
+            (DeploymentProfile::Mobile, 8),
+            (DeploymentProfile::Desktop, 64),
+            (DeploymentProfile::Server, 128),
+        ] {
+            let budget = profile.budget();
+            let ceiling = |c: NetworkConditions, manual| c.ceiling(manual, budget);
+            assert_eq!(ceiling(plain, 0), budget.bytes_per_second);
+            assert_eq!(ceiling(with(true, false, false), 0), sustained * MIB / 2);
+            assert_eq!(ceiling(with(false, true, false), 0), sustained * MIB / 2);
+            assert_eq!(ceiling(with(true, true, false), 0), sustained * MIB / 4);
+            assert_eq!(ceiling(with(true, true, true), 0), sustained * MIB / 8);
+            // A manual limit can only lower the rate.
+            assert_eq!(ceiling(plain, 20_000), 20_000);
+            assert_eq!(ceiling(with(false, false, true), 20_000), 20_000);
+            assert_eq!(
+                ceiling(with(false, false, true), u32::MAX),
+                sustained * MIB / 8
+            );
+            assert!(budget.bytes_per_second >= budget.sustained_bytes_per_second);
+        }
+        // A gigabit network carries about 110 MiB/s.
+        for fast in [DeploymentProfile::Mobile, DeploymentProfile::Desktop] {
+            assert!(fast.budget().bytes_per_second > 110 * MIB);
+        }
     }
 }

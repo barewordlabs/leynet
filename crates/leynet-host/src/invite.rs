@@ -193,7 +193,7 @@ pub(crate) fn claim_invite_on(
 
 struct Pending {
     stop: Arc<AtomicBool>,
-    ready: std::sync::Mutex<mpsc::Receiver<Result<Pairing>>>,
+    ready: crate::waiting::Mutex<mpsc::Receiver<Result<Pairing>>>,
 }
 
 impl Drop for Pending {
@@ -335,7 +335,7 @@ impl<K> Invitation<K> {
                 end,
                 pending: Pending {
                     stop,
-                    ready: std::sync::Mutex::new(ready),
+                    ready: crate::waiting::Mutex::new(ready),
                 },
             },
             text,

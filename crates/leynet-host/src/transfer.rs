@@ -1,16 +1,15 @@
 //! Receiver-selected file destinations, bounded streaming, and explicit retry.
 //! The final receipt is sent only after publication. No remote path is accepted.
 use crate::{Error, MAX_MESSAGE, MessageChannel, Peer, Result};
+use aws_lc_rs::digest;
 use sha2::{Digest, Sha256};
 use std::{
-    io::{ErrorKind, SeekFrom},
+    fs::File,
+    io::{ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::{
-    fs::{self, File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-};
+use tokio::fs::{self, OpenOptions};
 
 mod jobs;
 pub use jobs::TransferJob;
@@ -173,17 +172,60 @@ fn number(bytes: &[u8]) -> Result<u64> {
     ))
 }
 
-async fn hash_prefix(file: &mut File, mut length: u64) -> Result<Sha256> {
-    file.seek(SeekFrom::Start(0)).await?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0; MAX_MESSAGE];
-    while length > 0 {
-        let n = length.min(MAX_MESSAGE as u64) as usize;
-        file.read_exact(&mut buf[..n]).await?;
-        hash.update(&buf[..n]);
-        length -= n as u64;
+/// Work on a file, away from the threads that serve the network.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| Error::State)?
+}
+
+/// Bytes to read or hash in one go. A cancelled transfer stops after that.
+const BLOCK: usize = 16 * MAX_MESSAGE;
+
+/// A file with the digest of everything up to its position. The digest uses
+/// the processor's own instructions, unlike the portable one for small inputs.
+struct Hashed {
+    file: File,
+    hash: digest::Context,
+}
+impl Hashed {
+    async fn prefix(mut file: File, mut length: u64) -> Result<Self> {
+        file = blocking(move || {
+            file.rewind()?;
+            Ok(file)
+        })
+        .await?;
+        let mut hashed = Self {
+            file,
+            hash: digest::Context::new(&digest::SHA256),
+        };
+        let mut buffer = vec![0; length.min(BLOCK as u64) as usize];
+        while length > 0 {
+            let n = length.min(BLOCK as u64) as usize;
+            (hashed, buffer) = blocking(move || {
+                hashed.file.read_exact(&mut buffer[..n])?;
+                hashed.hash.update(&buffer[..n]);
+                Ok((hashed, buffer))
+            })
+            .await?;
+            length -= n as u64;
+        }
+        Ok(hashed)
     }
-    Ok(hash)
+    async fn append(mut self, data: Vec<u8>) -> Result<Self> {
+        blocking(move || {
+            self.file.write_all(&data)?;
+            self.hash.update(&data);
+            Ok(self)
+        })
+        .await
+    }
+    fn digest(&self) -> Result<[u8; 32]> {
+        let digest = self.hash.clone().finish();
+        digest.as_ref().try_into().map_err(|_| Error::State)
+    }
 }
 
 fn record(op: &[u8; 4], value: &[u8]) -> Vec<u8> {
@@ -204,7 +246,9 @@ async fn expect_within(
     if msg.len() != size + 4 || !msg.starts_with(op) {
         return Err(Error::Packet);
     }
-    Ok(msg.split_off(4))
+    msg.copy_within(4.., 0);
+    msg.truncate(size);
+    Ok(msg)
 }
 
 impl Peer {
@@ -234,8 +278,9 @@ impl Peer {
         if !fs::symlink_metadata(path).await?.is_file() {
             return Err(Error::Configuration);
         }
-        let mut file = File::open(path).await?;
-        let bytes = file.metadata().await?.len();
+        let source = path.to_owned();
+        let file = blocking(move || Ok(File::open(source)?)).await?;
+        let bytes = file.metadata()?.len();
         let ch = MessageChannel::configured(
             self.clone(),
             crate::ChannelKind::File,
@@ -247,7 +292,8 @@ impl Peer {
             },
         )
         .await?;
-        let sha256: [u8; 32] = hash_prefix(&mut file, bytes).await?.finalize().into();
+        let whole = Hashed::prefix(file, bytes).await?;
+        let sha256 = whole.digest()?;
         if let Some(job) = job {
             job.bind(bytes, sha256).await?;
         }
@@ -258,21 +304,31 @@ impl Peer {
         if resumed_from > bytes {
             return Err(Error::Packet);
         }
-        let prefix = hash_prefix(&mut file, resumed_from).await?.finalize();
-        ch.send(record(b"LFP1", &prefix)).await?;
+        let known = Hashed::prefix(whole.file, resumed_from).await?;
+        ch.send(record(b"LFP1", &known.digest()?)).await?;
         expect_within(&ch, b"LFA1", 0, reading(resumed_from)).await?;
         // Fill the path instead of waiting a round trip per chunk. Report only
         // acknowledged bytes, and finish what is in flight before a pause.
         let (mut unread, mut left) = (bytes - resumed_from, bytes - resumed_from);
-        let mut buf = vec![0; MAX_MESSAGE];
+        let mut file = known.file;
+        let (mut block, mut at) = (Vec::new(), 0);
         let mut sent = std::collections::VecDeque::new();
         control.checkpoint(bytes, left, resumed_from).await?;
         while left > 0 {
             while unread > 0 && sent.len() < ch.depth() && !control.paused() {
-                let n = unread.min(MAX_MESSAGE as u64) as usize;
-                file.read_exact(&mut buf[..n]).await?;
-                sent.push_back((n as u64, ch.queue(&buf[..n]).await?));
-                unread -= n as u64;
+                if at == block.len() {
+                    block.resize(unread.min(BLOCK as u64) as usize, 0);
+                    (file, block) = blocking(move || {
+                        file.read_exact(&mut block)?;
+                        Ok((file, block))
+                    })
+                    .await?;
+                    at = 0;
+                }
+                let chunk = &block[at..block.len().min(at + MAX_MESSAGE)];
+                sent.push_back((chunk.len() as u64, ch.queue(chunk).await?));
+                at += chunk.len();
+                unread -= chunk.len() as u64;
             }
             if let Some((n, receipt)) = sent.pop_front() {
                 receipt.delivered().await?;
@@ -284,7 +340,7 @@ impl Peer {
                 control.report(bytes, left, resumed_from);
             }
         }
-        if file.metadata().await?.len() != bytes {
+        if file.metadata()?.len() != bytes {
             return Err(Error::State);
         }
         ch.send(record(b"LFE1", &sha256)).await?;
@@ -361,54 +417,72 @@ impl Peer {
                 .await
                 .map_err(|_| Error::State)??;
         }
-        let (mut file, stage) = self.destination(destination, &sha256, bytes).await?;
-        let resumed_from = file.metadata().await?.len();
+        let (file, stage) = self.destination(destination, &sha256, bytes).await?;
+        let resumed_from = file.metadata()?.len();
         if resumed_from > bytes {
             return Err(Error::State);
         }
         ch.send(record(b"LFO1", &resumed_from.to_be_bytes()))
             .await?;
-        let mut hash = hash_prefix(&mut file, resumed_from).await?;
+        let mut partial = Hashed::prefix(file, resumed_from).await?;
         let prefix = expect_within(&ch, b"LFP1", 32, reading(resumed_from)).await?;
-        if prefix != <[u8; 32]>::from(hash.clone().finalize()) {
+        if prefix != partial.digest()? {
             // A crash can damage the partial file. Let the next attempt start over.
             if stage.is_some() {
-                file.set_len(0).await?;
+                partial.file.set_len(0)?;
             }
             return Err(Error::State);
         }
         ch.send(b"LFA1").await?;
-        let mut left = bytes - resumed_from;
+        let (mut unread, mut left) = (bytes - resumed_from, bytes - resumed_from);
         control.checkpoint(bytes, left, resumed_from).await?;
+        // Write one chunk while the next one arrives.
+        let mut arrived = None;
         while left > 0 {
-            let data = next(&ch).await?;
-            if data.len() != left.min(MAX_MESSAGE as u64) as usize {
-                return Err(Error::Packet);
-            }
-            file.write_all(&data).await?;
-            hash.update(&data);
-            left -= data.len() as u64;
+            let size = arrived.as_ref().map_or(0, Vec::len) as u64;
+            let write = async {
+                match arrived.take() {
+                    Some(data) => partial.append(data).await,
+                    None => Ok(partial),
+                }
+            };
+            let receive = async {
+                if unread == 0 {
+                    return Ok(None);
+                }
+                let data = next(&ch).await?;
+                if data.len() != unread.min(MAX_MESSAGE as u64) as usize {
+                    return Err(Error::Packet);
+                }
+                Ok(Some(data))
+            };
+            let (written, received) = tokio::try_join!(write, receive)?;
+            unread -= received.as_ref().map_or(0, Vec::len) as u64;
+            (partial, arrived, left) = (written, received, left - size);
             control.checkpoint(bytes, left, resumed_from).await?;
         }
-        if expect(&ch, b"LFE1", 32).await? != sha256 || <[u8; 32]>::from(hash.finalize()) != sha256
-        {
+        if expect(&ch, b"LFE1", 32).await? != sha256 || partial.digest()? != sha256 {
             // The source changed on the way, so none of this can be used.
             if stage.is_some() {
-                file.set_len(0).await?;
+                partial.file.set_len(0)?;
             }
             return Err(Error::Packet);
         }
         if let Some(stage) = stage {
-            file.flush().await?;
-            file.sync_all().await?;
-            if file.metadata().await?.len() != bytes {
+            let file = partial.file;
+            let file = blocking(move || {
+                file.sync_all()?;
+                Ok(file)
+            })
+            .await?;
+            if file.metadata()?.len() != bytes {
                 return Err(Error::State);
             }
             // Creating a hard link is atomic and cannot clobber a raced target.
             fs::hard_link(&stage, destination).await?;
             fs::remove_file(&stage).await?;
             #[cfg(unix)]
-            File::open(stage.parent().ok_or(Error::Configuration)?)
+            fs::File::open(stage.parent().ok_or(Error::Configuration)?)
                 .await?
                 .sync_all()
                 .await?;
@@ -430,7 +504,9 @@ impl Peer {
     ) -> Result<(File, Option<PathBuf>)> {
         let stage = TransferControl::partial_path(self.id(), path, digest)?;
         match fs::symlink_metadata(path).await {
-            Ok(m) if m.is_file() && m.len() == size => return Ok((File::open(path).await?, None)),
+            Ok(m) if m.is_file() && m.len() == size => {
+                return Ok((fs::File::open(path).await?.into_std().await, None));
+            }
             Ok(_) => return Err(Error::State),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -479,7 +555,7 @@ impl Peer {
         };
         let file = file.into_std().await;
         file.try_lock().map_err(|_| Error::State)?;
-        Ok((File::from_std(file), Some(stage)))
+        Ok((file, Some(stage)))
     }
 }
 

@@ -13,7 +13,7 @@ mod paths;
 mod tests;
 
 use crate::Instant;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 pub use frame::{Layer, MTU};
 pub use link::MAGIC;
-use link::{Event, Link, Packet};
+use link::{Event, Link, Packet, PlainGuard, Scratch};
 use members::{DIRECTORY, Directory};
 pub use members::{DirectoryState, Interests};
 use paths::PATHS;
@@ -208,6 +208,9 @@ struct Entry {
     learned: Option<(SocketAddr, Instant)>,
     candidate: Option<(SocketAddr, Instant)>,
     candidate_ipv6: Option<(SocketAddr, Instant)>,
+    // Latest accepted remote PATHS hints so local LAN/STUN/IPv6 updates can
+    // immediately compute candidates without waiting for a peer re-announce.
+    remote_hints: Option<([u8; 12], [u8; 18], Instant)>,
     nearby: Option<SocketAddr>,
     asked: Option<Instant>,
     remote_epoch: Option<[u8; 8]>,
@@ -231,6 +234,7 @@ impl Entry {
             learned: None,
             candidate: None,
             candidate_ipv6: None,
+            remote_hints: None,
             nearby: None,
             asked: None,
             remote_epoch: None,
@@ -372,6 +376,54 @@ pub enum Action {
     None,
 }
 
+/// An [`Action`] whose payload is in the buffer given to
+/// [`Mesh::receive_into`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceivedAction {
+    PathSample {
+        peer: Id,
+        token: [u8; 16],
+    },
+    Send(Datagram),
+    Introduce(Datagram, Datagram),
+    Frame(Layer),
+    Service {
+        from: Id,
+        reply: bool,
+    },
+    #[cfg(feature = "channel")]
+    Channel {
+        from: Id,
+        scope: crate::channel::AppScope,
+        path_revision: u64,
+    },
+    None,
+}
+
+impl ReceivedAction {
+    fn with(self, body: Vec<u8>) -> Action {
+        match self {
+            Self::PathSample { peer, token } => Action::PathSample { peer, token },
+            Self::Send(datagram) => Action::Send(datagram),
+            Self::Introduce(a, b) => Action::Introduce(a, b),
+            Self::Frame(layer) => Action::Frame(layer, body),
+            Self::Service { from, reply } => Action::Service { from, reply, body },
+            #[cfg(feature = "channel")]
+            Self::Channel {
+                from,
+                scope,
+                path_revision,
+            } => Action::Channel {
+                from,
+                scope,
+                path_revision,
+                body,
+            },
+            Self::None => Action::None,
+        }
+    }
+}
+
 /// Immutable authority for a managed pair. A scope is an upper bound,
 /// and still requires an explicit grant.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,7 +484,15 @@ pub struct Mesh {
     // Entries learned later never reuse a revision an earlier admission had.
     admissions: u64,
     identity: KeyHandle,
+    local_ipv4: Ipv4Addr,
+    local_mac: [u8; 6],
     peers: BTreeMap<Id, Box<Entry>>,
+    /// Non-dormant peer IDs so `tick()`, `announce_hints()`, and `meeting_peers()`
+    /// run in O(active) instead of scanning up to 65,023 dormant entries.
+    active_peers: std::collections::BTreeSet<Id>,
+    ipv4_peers: HashMap<Ipv4Addr, Id>,
+    mac_peers: HashMap<[u8; 6], Id>,
+    scratch: Scratch,
     gateway: bool,
     shared: Option<Id>,
     service_grant: Option<Zeroizing<[u8; 16]>>,
@@ -465,14 +525,26 @@ impl Mesh {
             return Err(Error::Capacity);
         }
         let plan = &config.address_plan;
+        let local_ipv4 = plan.ipv4_of(identity.id);
+        let local_mac = plan.mac_of(identity.id);
         let mut peers = BTreeMap::<Id, Box<Entry>>::new();
-        let mut ips = std::collections::BTreeSet::from([plan.ipv4_of(identity.id)]);
-        let mut macs = std::collections::BTreeSet::from([plan.mac_of(identity.id)]);
+        let mut active_peers = std::collections::BTreeSet::<Id>::new();
+        let mut ipv4_peers = HashMap::with_capacity(contacts.len());
+        let mut mac_peers = HashMap::with_capacity(contacts.len());
         for contact in contacts {
             let peer = Peer::parse(contact)?;
-            if !ips.insert(plan.ipv4_of(peer.id)) || !macs.insert(plan.mac_of(peer.id)) {
+            let ip = plan.ipv4_of(peer.id);
+            let mac = plan.mac_of(peer.id);
+            if ip == local_ipv4
+                || mac == local_mac
+                || ipv4_peers.contains_key(&ip)
+                || mac_peers.contains_key(&mac)
+            {
                 return Err(Error::Configuration);
             }
+            ipv4_peers.insert(ip, peer.id);
+            mac_peers.insert(mac, peer.id);
+            active_peers.insert(peer.id);
             peers.insert(peer.id, Box::new(Entry::new(peer)));
         }
         for entry in peers.values() {
@@ -487,6 +559,8 @@ impl Mesh {
         Ok(Self {
             config,
             identity,
+            local_ipv4,
+            local_mac,
             interests: None,
             on_demand: false,
             policy: HostPolicy::Standard,
@@ -497,6 +571,10 @@ impl Mesh {
             publication: members::Publication::default(),
             admissions: 0,
             peers,
+            active_peers,
+            ipv4_peers,
+            mac_peers,
+            scratch: Scratch::default(),
             gateway: false,
             shared: None,
             service_grant: None,
@@ -575,8 +653,9 @@ impl Mesh {
     pub fn set_on_demand(&mut self, enabled: bool) {
         self.on_demand = enabled;
         if !enabled {
-            for entry in self.peers.values_mut() {
+            for (&id, entry) in &mut self.peers {
                 entry.dormant = false;
+                self.active_peers.insert(id);
             }
         }
     }
@@ -584,6 +663,7 @@ impl Mesh {
     pub fn request_peer(&mut self, id: Id) -> Result<()> {
         let entry = self.peers.get_mut(&id).ok_or(Error::NoRoute)?;
         entry.dormant = false;
+        self.active_peers.insert(id);
         Ok(())
     }
     pub fn is_managed(&self) -> bool {
@@ -766,20 +846,21 @@ impl Mesh {
             if self.peers.len() >= LIMIT {
                 return Err(Error::Capacity);
             }
-            if self
-                .peers
-                .keys()
-                .chain([&self.identity.id])
-                .any(|existing| {
-                    plan.ipv4_of(*existing) == plan.ipv4_of(id)
-                        || plan.mac_of(*existing) == plan.mac_of(id)
-                })
+            let ip = plan.ipv4_of(id);
+            let mac = plan.mac_of(id);
+            if ip == self.local_ipv4
+                || mac == self.local_mac
+                || self.ipv4_peers.contains_key(&ip)
+                || self.mac_peers.contains_key(&mac)
             {
                 return Err(Error::Configuration);
             }
             self.admissions = self.admissions.saturating_add(1);
             let mut entry = Entry::new(peer);
             entry.path_revision = self.admissions;
+            self.ipv4_peers.insert(ip, id);
+            self.mac_peers.insert(mac, id);
+            self.active_peers.insert(id);
             self.peers.insert(id, Box::new(entry));
         }
         self.app_scopes.entry(id).or_default().insert(scope);
@@ -862,22 +943,39 @@ impl Mesh {
             return Err(Error::Capacity);
         }
         let plan = &self.config.address_plan;
-        if self
-            .peers
-            .keys()
-            .chain([&self.identity.id])
-            .any(|existing| {
-                plan.ipv4_of(*existing) == plan.ipv4_of(id)
-                    || plan.mac_of(*existing) == plan.mac_of(id)
-            })
+        let ip = plan.ipv4_of(id);
+        let mac = plan.mac_of(id);
+        if ip == self.local_ipv4
+            || mac == self.local_mac
+            || self.ipv4_peers.contains_key(&ip)
+            || self.mac_peers.contains_key(&mac)
         {
             return Err(Error::Configuration);
         }
         self.admissions = self.admissions.saturating_add(1);
         let mut entry = Entry::new(peer);
         entry.path_revision = self.admissions;
+        self.ipv4_peers.insert(ip, id);
+        self.mac_peers.insert(mac, id);
+        self.active_peers.insert(id);
         self.peers.insert(id, Box::new(entry));
         Ok(id)
+    }
+
+    pub(super) fn rebuild_address_indexes(&mut self) {
+        let plan = &self.config.address_plan;
+        self.ipv4_peers.clear();
+        self.mac_peers.clear();
+        self.active_peers.clear();
+        self.ipv4_peers.reserve(self.peers.len());
+        self.mac_peers.reserve(self.peers.len());
+        for (&id, entry) in &self.peers {
+            self.ipv4_peers.insert(plan.ipv4_of(id), id);
+            self.mac_peers.insert(plan.mac_of(id), id);
+            if !entry.dormant {
+                self.active_peers.insert(id);
+            }
+        }
     }
 
     /// Remove a contact from an unmanaged mesh in place without disrupting live
@@ -898,6 +996,12 @@ impl Mesh {
             return Err(Error::Configuration);
         }
         let removed = self.peers.remove(&id);
+        if removed.is_some() {
+            let plan = &self.config.address_plan;
+            self.ipv4_peers.remove(&plan.ipv4_of(id));
+            self.mac_peers.remove(&plan.mac_of(id));
+            self.active_peers.remove(&id);
+        }
         let prior_rev = removed.as_ref().map_or(0, |e| e.path_revision);
         self.admissions = self.admissions.max(prior_rev).saturating_add(1);
         #[cfg(feature = "channel")]
@@ -996,6 +1100,29 @@ impl Mesh {
         self.channel_route(to, scope, frame_bytes, now, ChannelRoute::Automatic)
     }
 
+    /// Like [`Self::send_channel_frame`], but writes the datagram to `out` and
+    /// returns its destination, the path revision and its length.
+    #[cfg(feature = "channel")]
+    pub fn send_channel_frame_into(
+        &mut self,
+        to: Id,
+        scope: crate::channel::AppScope,
+        frame_bytes: &[u8],
+        now: Instant,
+        out: &mut [u8; DATAGRAM],
+    ) -> Result<(SocketAddr, u64, usize)> {
+        if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
+            return Err(Error::Denied);
+        }
+        if !Self::valid_channel(frame_bytes) {
+            return Err(Error::Packet);
+        }
+        let revision = self.peer_path_revision(to).ok_or(Error::Denied)?;
+        let parts = [&[CHANNEL, scope.wire_tag()], frame_bytes];
+        let (address, length) = self.seal_into(to, CHANNEL, parts, now, out)?;
+        Ok((address, revision, length))
+    }
+
     /// Route over an application carrier using the negotiated primary session.
     /// The returned bytes must be dispatched only to the specified peer.
     #[cfg(feature = "channel")]
@@ -1014,15 +1141,12 @@ impl Mesh {
             return Err(Error::Packet);
         }
         let rev = self.peer_path_revision(to).ok_or(Error::Denied)?;
-        let mut payload = Vec::with_capacity(2 + frame_bytes.len());
-        payload.push(CHANNEL);
-        payload.push(scope.wire_tag());
-        payload.extend_from_slice(frame_bytes);
+        let parts = [&[CHANNEL, scope.wire_tag()], frame_bytes];
         let dgram = match route {
-            ChannelRoute::Automatic => self.seal_plain(to, CHANNEL, &payload, now)?,
-            ChannelRoute::Carrier => self.carried(to, CHANNEL, &payload, now)?,
+            ChannelRoute::Automatic => self.seal(to, CHANNEL, parts, now)?,
+            ChannelRoute::Carrier => self.carried(to, CHANNEL, parts, now)?,
             ChannelRoute::Primary => {
-                let Datagram(_, bytes) = self.carried(to, CHANNEL, &payload, now)?;
+                let Datagram(_, bytes) = self.carried(to, CHANNEL, parts, now)?;
                 self.wrap(to, bytes, None, now)?
             }
         };
@@ -1057,6 +1181,12 @@ impl Mesh {
             .iter()
             .map(|(&id, peer)| self.describe(id, peer, now))
             .collect()
+    }
+
+    /// The path revision of a member that can be reached now.
+    pub fn online_revision(&self, id: Id, now: Instant) -> Option<u64> {
+        let peer = self.peers.get(&id)?;
+        (self.readiness(peer, now) == PeerState::Online).then(|| self.peer_path_revision(id))?
     }
 
     /// Resolve a single peer without allocating diagnostics for the entire mesh.
@@ -1110,6 +1240,37 @@ impl Mesh {
         }
     }
 
+    fn direct_target(
+        &self,
+        to: Id,
+        packet: &[u8],
+        address: Option<SocketAddr>,
+    ) -> Result<SocketAddr> {
+        let peer = self.peers.get(&to).ok_or(Error::Denied)?;
+        if let Some(addr) = address.or_else(|| {
+            if self.is_managed() {
+                peer.peer.contact.endpoint
+            } else {
+                peer.direct()
+            }
+        }) {
+            Ok(addr)
+        } else if Packet::parse(packet)?.is_hello() {
+            if peer.peer.meet.is_some() {
+                Ok(peer.candidate.ok_or(Error::Unavailable)?.0)
+            } else if self.config.local_discovery {
+                peer.nearby.ok_or(Error::Unavailable)
+            } else {
+                Ok(SocketAddr::from((
+                    Ipv4Addr::BROADCAST,
+                    self.config.port_plan.mesh_udp,
+                )))
+            }
+        } else {
+            Err(Error::Unavailable)
+        }
+    }
+
     fn wrap(
         &mut self,
         to: Id,
@@ -1117,30 +1278,9 @@ impl Mesh {
         address: Option<SocketAddr>,
         now: Instant,
     ) -> Result<Datagram> {
-        let peer = self.peers.get(&to).ok_or(Error::Denied)?;
-        match peer.peer.via {
-            None => {
-                let to = if let Some(addr) = address.or_else(|| {
-                    if self.is_managed() {
-                        peer.peer.contact.endpoint
-                    } else {
-                        peer.direct()
-                    }
-                }) {
-                    addr
-                } else if Packet::parse(&packet)?.is_hello() {
-                    if peer.peer.meet.is_some() {
-                        peer.candidate.ok_or(Error::Unavailable)?.0
-                    } else if self.config.local_discovery {
-                        peer.nearby.ok_or(Error::Unavailable)?
-                    } else {
-                        SocketAddr::from((Ipv4Addr::BROADCAST, self.config.port_plan.mesh_udp))
-                    }
-                } else {
-                    return Err(Error::Unavailable);
-                };
-                Ok(Datagram(to, packet))
-            }
+        let via = self.peers.get(&to).ok_or(Error::Denied)?.peer.via;
+        match via {
+            None => Ok(Datagram(self.direct_target(to, &packet, address)?, packet)),
             // The owner relay is gone but its directory is still valid. The
             // embedding carries this frame over the pair's own meeting room.
             Some(_) if self.owner_offline(now) => {
@@ -1151,40 +1291,84 @@ impl Mesh {
     }
 
     fn envelope(&mut self, to: Id, tag: u8, data: &[u8], now: Instant) -> Result<Datagram> {
-        let mut plain = Vec::with_capacity(data.len() + 1);
-        plain.push(tag);
-        plain.extend_from_slice(data);
-        self.seal_plain(to, tag, &plain, now)
+        self.seal(to, tag, [&[tag], data], now)
     }
-    fn seal_plain(&mut self, to: Id, tag: u8, plain: &[u8], now: Instant) -> Result<Datagram> {
+
+    fn seal(&mut self, to: Id, tag: u8, parts: [&[u8]; 2], now: Instant) -> Result<Datagram> {
+        let mut out = [0; DATAGRAM];
+        let (address, length) = self.seal_into(to, tag, parts, now, &mut out)?;
+        Ok(Datagram(address, out[..length].to_vec()))
+    }
+
+    /// Seals `parts` as one frame of kind `tag` on the best path to the member.
+    fn seal_into(
+        &mut self,
+        to: Id,
+        tag: u8,
+        parts: [&[u8]; 2],
+        now: Instant,
+        out: &mut [u8; DATAGRAM],
+    ) -> Result<(SocketAddr, usize)> {
+        let ends = (self.identity.id, to);
         let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
         if !peer.selected(now).permits(tag, now) {
             return Err(Error::Unavailable);
         }
-        if matches!(tag, RELAY | FORWARD) && peer.peer.via.is_some() {
+        let via = peer.peer.via;
+        if matches!(tag, RELAY | FORWARD) && via.is_some() {
             return Err(Error::Denied);
         }
+        let plain = &mut self.scratch.plain;
         if peer.use_direct(now)
             && let (Some(link), Some((endpoint, _))) = (&mut peer.shortcut, peer.learned)
         {
-            return Ok(Datagram(
-                endpoint,
-                link.seal(self.identity.id, to, plain, now)?,
-            ));
+            return Ok((endpoint, link.seal_into(ends, parts, now, plain, out)?));
         }
-        let packet = peer.link.seal(self.identity.id, to, plain, now)?;
-        self.wrap(to, packet, None, now)
+        if let Some(via) = via
+            && !self.owner_offline(now)
+        {
+            let mut inner = self.scratch.relay.take().ok_or(Error::State)?;
+            let sealed = self
+                .seal_primary(to, parts, now, &mut inner)
+                .and_then(|n| self.seal_into(via, RELAY, [&[RELAY], &inner[..n]], now, out));
+            self.scratch.relay = Some(inner);
+            return sealed;
+        }
+        let length = self.seal_primary(to, parts, now, out)?;
+        let address = match via {
+            // The owner relay is gone but its directory is still valid. The
+            // embedding carries this frame over the pair's own meeting room.
+            Some(_) => self.config.port_plan.switch_marker(),
+            None => self.direct_target(to, &out[..length], None)?,
+        };
+        Ok((address, length))
+    }
+
+    fn seal_primary(
+        &mut self,
+        to: Id,
+        parts: [&[u8]; 2],
+        now: Instant,
+        out: &mut [u8; DATAGRAM],
+    ) -> Result<usize> {
+        let ends = (self.identity.id, to);
+        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
+        peer.link
+            .seal_into(ends, parts, now, &mut self.scratch.plain, out)
     }
 
     /// Seal any content as an authenticated peer, for adversarial tests.
     #[cfg(feature = "simulation")]
     pub fn seal_unchecked(&mut self, to: Id, plain: &[u8], now: Instant) -> Result<Datagram> {
         let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
-        let packet = peer.link.seal(self.identity.id, to, plain, now)?;
+        let ends = (self.identity.id, to);
+        let packet = peer
+            .link
+            .seal(ends, [&[], plain], now, &mut self.scratch.plain)?;
         self.wrap(to, packet, None, now)
     }
 
-    fn carried(&mut self, to: Id, tag: u8, body: &[u8], now: Instant) -> Result<Datagram> {
+    fn carried(&mut self, to: Id, tag: u8, parts: [&[u8]; 2], now: Instant) -> Result<Datagram> {
         if !self.is_managed()
             || !self.directory.authorized(now)
             || self.policy != HostPolicy::Standard
@@ -1197,7 +1381,8 @@ impl Mesh {
         }
         Ok(Datagram(
             carrier_address(to),
-            peer.link.seal(self.identity.id, to, body, now)?,
+            peer.link
+                .seal((self.identity.id, to), parts, now, &mut self.scratch.plain)?,
         ))
     }
     /// Tell every connected peer that this node is leaving, so none of them
@@ -1210,12 +1395,22 @@ impl Mesh {
             };
             if let (Some(link), Some((address, _))) = (&mut entry.shortcut, entry.learned)
                 && link.live(now)
-                && let Ok(bytes) = link.seal(self.identity.id, id, &[BYE], now)
+                && let Ok(bytes) = link.seal(
+                    (self.identity.id, id),
+                    [&[], &[BYE]],
+                    now,
+                    &mut self.scratch.plain,
+                )
             {
                 result.push(Datagram(address, bytes));
             }
             if entry.link.live(now)
-                && let Ok(bytes) = entry.link.seal(self.identity.id, id, &[BYE], now)
+                && let Ok(bytes) = entry.link.seal(
+                    (self.identity.id, id),
+                    [&[], &[BYE]],
+                    now,
+                    &mut self.scratch.plain,
+                )
                 && let Ok(datagram) = self.wrap(id, bytes, None, now)
             {
                 result.push(datagram);
@@ -1251,10 +1446,11 @@ impl Mesh {
         if !(96..=DATAGRAM).contains(&size) {
             return Err(Error::Packet);
         }
-        let mut body = vec![0; size - link::HEADER - 16];
+        let mut body = [0u8; link::MAX - link::HEADER - 16];
+        let body_len = size - link::HEADER - 16;
         body[0] = PROBE;
         body[1..17].copy_from_slice(&token);
-        self.carried(to, PROBE, &body, now)
+        self.carried(to, PROBE, [&[], &body[..body_len]], now)
     }
 
     /// Make a padded, authenticated echo request on a pinned direct carrier.
@@ -1275,10 +1471,11 @@ impl Mesh {
         {
             return Err(Error::Denied);
         }
-        let mut body = vec![0; size - link::HEADER - 16];
+        let mut body = [0u8; link::MAX - link::HEADER - 16];
+        let body_len = size - link::HEADER - 16;
         body[0] = PROBE;
         body[1..17].copy_from_slice(&token);
-        self.seal_plain(to, PROBE, &body, now)
+        self.seal(to, PROBE, [&[], &body[..body_len]], now)
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<Datagram> {
@@ -1290,16 +1487,32 @@ impl Mesh {
         if managed {
             self.announce_hints(now, &mut result);
         }
-        self.relay_requests
-            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(30));
-        self.requests
-            .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(10));
-        for id in self.peers.keys().copied().collect::<Vec<_>>() {
+        if !self.relay_requests.is_empty() {
+            self.relay_requests
+                .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(30));
+        }
+        if !self.requests.is_empty() {
+            self.requests
+                .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(10));
+        }
+        let authorized = self.directory.authorized(now);
+        let local_discovery = self.config.local_discovery;
+        let mut deferred_meet: Vec<(Id, Id)> = Vec::new();
+        let mut deferred_main: Vec<(Id, Vec<u8>)> = Vec::new();
+        if wake {
+            // Nobody can deliver a connection hint while the owner is away.
+            for (&id, peer) in &mut self.peers {
+                if peer.dormant {
+                    peer.dormant = false;
+                    self.active_peers.insert(id);
+                }
+            }
+        }
+        let mut ad = Zeroizing::new([0u8; 18]);
+        for &id in &self.active_peers {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
-            // Nobody can deliver a connection hint while the owner is away.
-            peer.dormant &= !wake;
             if peer.dormant {
                 continue;
             }
@@ -1309,23 +1522,27 @@ impl Mesh {
             {
                 peer.learned = None;
             }
-            let gateway = self.directory.authorized(now)
+            let gateway = authorized
                 && (self.gateway || self.shared == Some(id))
-                && peer.peer.contact.access.service();
-            let gateway = gateway && peer.selected(now).permits(REQUEST, now);
-            let mut ad = Zeroizing::new(vec![0, u8::from(gateway)]);
+                && peer.peer.contact.access.service()
+                && peer.selected(now).permits(REQUEST, now);
+            ad[0] = 0;
+            ad[1] = u8::from(gateway);
+            let mut ad_len = 2usize;
             if gateway {
                 if self.shared == Some(id)
                     && let Some(key) = &self.service_grant
                 {
                     ad[1] = 2;
-                    ad.extend_from_slice(key.as_slice());
+                    ad[2..18].copy_from_slice(key.as_slice());
+                    ad_len = 18;
                 } else if managed
                     && self.gateway
                     && let Some(key) = &self.fleet_service_grant
                 {
                     ad[1] = 2;
-                    ad.extend_from_slice(key.as_slice());
+                    ad[2..18].copy_from_slice(key.as_slice());
+                    ad_len = 18;
                 }
             }
             if managed
@@ -1341,7 +1558,6 @@ impl Mesh {
             {
                 peer.candidate_ipv6 = None;
             }
-            let mut introduce = None;
             if !managed
                 && let Some(helper) = peer.helper()
                 && peer.learned.is_none()
@@ -1355,7 +1571,7 @@ impl Mesh {
                     .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(3))
                 {
                     peer.asked = Some(now);
-                    introduce = Some(helper);
+                    deferred_meet.push((helper, id));
                 }
             }
             let targets = match peer.learned {
@@ -1364,34 +1580,49 @@ impl Mesh {
             };
             if let Some(link) = &mut peer.shortcut
                 && targets.iter().any(Option::is_some)
-                && let Ok(Some(bytes)) = link.tick(&self.identity, &peer.peer, now, &ad)
+                && let Ok(Some(bytes)) = link.tick(
+                    &self.identity,
+                    &peer.peer,
+                    now,
+                    &ad[..ad_len],
+                    &mut self.scratch.plain,
+                )
                 && (peer.learned.is_some() || Packet::parse(&bytes).is_ok_and(|p| p.is_hello()))
             {
-                for (address, _) in targets.into_iter().flatten() {
-                    result.push(Datagram(address, bytes.clone()));
+                match targets {
+                    [Some((a, _)), Some((b, _))] => {
+                        result.push(Datagram(a, bytes.clone()));
+                        result.push(Datagram(b, bytes));
+                    }
+                    [Some((a, _)), None] | [None, Some((a, _))] => {
+                        result.push(Datagram(a, bytes));
+                    }
+                    [None, None] => {}
                 }
             }
-            let main = if peer.direct().is_some()
+            if (peer.direct().is_some()
                 || peer.candidate.is_some()
                 || peer.nearby.is_some()
                 || peer.peer.via.is_some()
-                || (!self.config.local_discovery && peer.peer.meet.is_none())
+                || (!local_discovery && peer.peer.meet.is_none()))
+                && let Ok(Some(bytes)) = peer.link.tick(
+                    &self.identity,
+                    &peer.peer,
+                    now,
+                    &ad[..ad_len],
+                    &mut self.scratch.plain,
+                )
             {
-                peer.link
-                    .tick(&self.identity, &peer.peer, now, &ad)
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            if let Some(helper) = introduce
-                && let Ok(request) = self.envelope(helper, MEET, id.as_bytes(), now)
-            {
+                deferred_main.push((id, bytes));
+            }
+        }
+        for (helper, id) in deferred_meet {
+            if let Ok(request) = self.envelope(helper, MEET, id.as_bytes(), now) {
                 result.push(request);
             }
-            if let Some(bytes) = main
-                && let Ok(datagram) = self.wrap(id, bytes, None, now)
-            {
+        }
+        for (id, bytes) in deferred_main {
+            if let Ok(datagram) = self.wrap(id, bytes, None, now) {
                 result.push(datagram);
             }
         }
@@ -1407,6 +1638,77 @@ impl Mesh {
         }
         let tag = if layer == Layer::Ip { IP } else { ETHERNET };
         let plan = &self.config.address_plan;
+
+        // O(1) unicast fast path avoids scanning the full peer roster on every packet.
+        let unicast_target = match layer {
+            Layer::Ip => {
+                if data.len() < 20 {
+                    return Vec::new();
+                }
+                match data[0] >> 4 {
+                    4 => {
+                        let dst = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
+                        if dst.is_multicast() || dst.is_broadcast() || dst == plan.ipv4_broadcast()
+                        {
+                            None
+                        } else {
+                            let Some(&id) = self.ipv4_peers.get(&dst) else {
+                                return Vec::new();
+                            };
+                            Some(id)
+                        }
+                    }
+                    6 if data.len() >= 40 => {
+                        if data[24] == 0xff {
+                            None
+                        } else {
+                            let Ok(dst): std::result::Result<[u8; 16], _> = data[24..40].try_into()
+                            else {
+                                return Vec::new();
+                            };
+                            let Some(id) = plan.ipv6_peer_id(&dst) else {
+                                return Vec::new();
+                            };
+                            Some(id)
+                        }
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            Layer::Ethernet => {
+                if data.len() < 14 {
+                    return Vec::new();
+                }
+                if data[0] & 1 == 0 {
+                    let Ok(dst_mac): std::result::Result<[u8; 6], _> = data[..6].try_into() else {
+                        return Vec::new();
+                    };
+                    let Some(&id) = self.mac_peers.get(&dst_mac) else {
+                        return Vec::new();
+                    };
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(id) = unicast_target {
+            let permitted = self.peers.get(&id).is_some_and(|p| {
+                p.peer.contact.access.packets()
+                    && self.policy.permits_ip(p.use_direct(now))
+                    && p.selected(now).live(now)
+                    && layer.permits(plan, data, self.identity.id, id)
+            });
+            if !permitted {
+                return Vec::new();
+            }
+            return match self.envelope(id, tag, data, now) {
+                Ok(dgram) => vec![dgram],
+                Err(_) => Vec::new(),
+            };
+        }
+
         let targets: Vec<_> = self
             .peers
             .iter()
@@ -1425,13 +1727,43 @@ impl Mesh {
     }
 
     pub fn receive(&mut self, address: SocketAddr, bytes: &[u8], now: Instant) -> Result<Action> {
-        self.process(address, None, Packet::parse(bytes)?, now, false)
+        let mut body = Vec::new();
+        let action = self.receive_into(address, bytes, now, &mut body)?;
+        Ok(action.with(body))
+    }
+
+    /// Like [`Self::receive`], but writes a payload to `out`, which it clears
+    /// first. `out` holds no payload after any other action.
+    pub fn receive_into(
+        &mut self,
+        address: SocketAddr,
+        bytes: &[u8],
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Result<ReceivedAction> {
+        out.clear();
+        self.process_into(address, None, Packet::parse(bytes)?, now, false, out)
     }
 
     /// Accept encrypted application data only. Enrollment, link establishment
     /// and membership remain exclusively on the managed network.
     #[cfg(feature = "channel")]
     pub fn receive_carried(&mut self, bytes: &[u8], now: Instant) -> Result<Action> {
+        let mut body = Vec::new();
+        let action = self.receive_carried_into(bytes, now, &mut body)?;
+        Ok(action.with(body))
+    }
+
+    /// Like [`Self::receive_carried`], but writes a payload to `out`, which it
+    /// clears first.
+    #[cfg(feature = "channel")]
+    pub fn receive_carried_into(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Result<ReceivedAction> {
+        out.clear();
         let packet = Packet::parse(bytes)?;
         let peer = self.peers.get(&packet.from).ok_or(Error::Denied)?;
         if !self.is_managed()
@@ -1442,27 +1774,49 @@ impl Mesh {
         {
             return Err(Error::Denied);
         }
-        self.process(
-            self.config.port_plan.switch_marker(),
-            peer.peer.via,
-            packet,
-            now,
-            true,
-        )
+        let via = peer.peer.via;
+        let marker = self.config.port_plan.switch_marker();
+        self.process_into(marker, via, packet, now, true, out)
     }
 
-    fn process(
+    fn process_into(
         &mut self,
         address: SocketAddr,
         via: Option<Id>,
         packet: Packet<'_>,
         now: Instant,
         carried: bool,
-    ) -> Result<Action> {
-        let from = packet.from;
+        out: &mut Vec<u8>,
+    ) -> Result<ReceivedAction> {
         if packet.to != self.identity.id {
             return Err(Error::Denied);
         }
+        // A forwarded frame is opened while the frame around it is still in use.
+        let slot = |scratch: &mut Scratch| match via {
+            None => std::mem::take(&mut scratch.outer),
+            Some(_) => std::mem::take(&mut scratch.inner),
+        };
+        let mut plain = slot(&mut self.scratch).ok_or(Error::State)?;
+        let result = self.process_with_rx(address, via, packet, now, carried, out, &mut plain);
+        match via {
+            None => self.scratch.outer = Some(plain),
+            Some(_) => self.scratch.inner = Some(plain),
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_with_rx(
+        &mut self,
+        address: SocketAddr,
+        via: Option<Id>,
+        packet: Packet<'_>,
+        now: Instant,
+        carried: bool,
+        out: &mut Vec<u8>,
+        rx_buf: &mut [u8; link::MAX],
+    ) -> Result<ReceivedAction> {
+        let from = packet.from;
         let managed = self.is_managed();
         let switch_marker = self.config.port_plan.switch_marker();
         let entry = self.peers.get_mut(&from).ok_or(Error::Denied)?;
@@ -1484,8 +1838,13 @@ impl Mesh {
             return Err(Error::Denied);
         };
         let was_live = active.live(now);
-        let received = active.receive(&self.identity, &entry.peer, &packet, now)?;
-        entry.dormant = false;
+        let mut scratch = PlainGuard::new(rx_buf);
+        let received =
+            active.receive_into(&self.identity, &entry.peer, &packet, now, &mut scratch)?;
+        let woke = std::mem::replace(&mut entry.dormant, false);
+        if woke {
+            self.active_peers.insert(from);
+        }
         if managed && !was_live && active.live(now) {
             if let Directory::Owner { next, .. } = &mut self.directory {
                 *next = None;
@@ -1494,26 +1853,29 @@ impl Mesh {
                 self.next_hints = None;
             }
         }
-        let data = match received {
+        let data_len = match received {
             Event::Reply(bytes) if direct || room => {
-                return Ok(Action::Send(Datagram(address, bytes)));
+                return Ok(ReceivedAction::Send(Datagram(address, bytes)));
             }
             Event::Reply(bytes) => {
-                return self.wrap(from, bytes, Some(address), now).map(Action::Send);
+                return self
+                    .wrap(from, bytes, Some(address), now)
+                    .map(ReceivedAction::Send);
             }
             Event::Established(requested_at) => {
                 if learn && entry.learned.is_none_or(|(_, at)| at <= requested_at) {
                     entry.confirmed(address, now);
                 }
-                return Ok(Action::None);
+                return Ok(ReceivedAction::None);
             }
-            Event::Data { bytes, newest } => {
+            Event::Data { len, newest } => {
                 if learn && newest {
                     entry.confirmed(address, now);
                 }
-                bytes
+                len
             }
         };
+        let data = scratch.as_slice(data_len);
         let (&kind, body) = data.split_first().ok_or(Error::Packet)?;
         if carried && !matches!(kind, PROBE | CHANNEL) {
             return Err(Error::Denied);
@@ -1541,11 +1903,11 @@ impl Mesh {
             return Err(Error::Denied);
         }
         match kind {
-            0 if body.len() == 1 && body[0] <= 1 => Ok(Action::None),
-            0 if managed && body.len() == 17 && body[0] == 2 => Ok(Action::None),
+            0 if body.len() == 1 && body[0] <= 1 => Ok(ReceivedAction::None),
+            0 if managed && body.len() == 17 && body[0] == 2 => Ok(ReceivedAction::None),
             BYE if body.is_empty() => {
                 self.disconnect(from, now);
-                Ok(Action::None)
+                Ok(ReceivedAction::None)
             }
             PATHS if managed && !direct => {
                 let order = (packet.token, packet.sequence);
@@ -1562,7 +1924,8 @@ impl Mesh {
                 {
                     return Err(Error::Denied);
                 }
-                Ok(Action::Frame(layer, body.to_vec()))
+                out.extend_from_slice(body);
+                Ok(ReceivedAction::Frame(layer))
             }
             DIRECTORY if via.is_none() => self.roster_page(from, body, packet.token, direct, now),
             members::DELTA if via.is_none() => self.receive_delta(from, body, now),
@@ -1576,7 +1939,7 @@ impl Mesh {
                     if direct && entry.suspect.is_some_and(|(_, asked)| asked == *token) {
                         entry.suspect = None;
                     }
-                    return Ok(Action::PathSample {
+                    return Ok(ReceivedAction::PathSample {
                         peer: from,
                         token: *token,
                     });
@@ -1587,7 +1950,8 @@ impl Mesh {
                 {
                     return Err(Error::Packet);
                 }
-                self.envelope(from, SAMPLE, token, now).map(Action::Send)
+                self.envelope(from, SAMPLE, token, now)
+                    .map(ReceivedAction::Send)
             }
             members::INTEREST if via.is_none() => self.receive_interest(from, body, now),
             members::APPLIED if via.is_none() => self.applied(from, body),
@@ -1610,22 +1974,22 @@ impl Mesh {
                     if inner.is_hello() {
                         return self.interest(from, inner.to, now);
                     }
-                    return Ok(Action::None);
+                    return Ok(ReceivedAction::None);
                 }
                 let datagram = self.envelope(inner.to, FORWARD, body, now)?;
                 self.forwarded = self.forwarded.saturating_add(1);
-                Ok(Action::Send(datagram))
+                Ok(ReceivedAction::Send(datagram))
             }
             FORWARD if via.is_none() => {
-                self.process(address, Some(from), Packet::parse(body)?, now, false)
+                self.process_into(address, Some(from), Packet::parse(body)?, now, false, out)
             }
             REQUEST | RESPONSE
                 if entry.peer.contact.access.service() && body.len() <= MAX_SERVICE_DATAGRAM =>
             {
-                Ok(Action::Service {
+                out.extend_from_slice(body);
+                Ok(ReceivedAction::Service {
                     from,
                     reply: kind == RESPONSE,
-                    body: body.to_vec(),
                 })
             }
             #[cfg(feature = "channel")]
@@ -1638,11 +2002,11 @@ impl Mesh {
                     return Err(Error::Denied);
                 }
                 let path_revision = self.peer_path_revision(from).ok_or(Error::Denied)?;
-                Ok(Action::Channel {
+                out.extend_from_slice(frame_bytes);
+                Ok(ReceivedAction::Channel {
                     from,
                     scope,
                     path_revision,
-                    body: frame_bytes.to_vec(),
                 })
             }
             _ => Err(Error::Denied),

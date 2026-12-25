@@ -76,16 +76,13 @@ pub trait Scheduler: Send + Sync {
             Priority::Background => 1,
         }
     }
-    fn bytes_per_second(&self, _peer: Id) -> u32 {
-        32 * 1024 * 1024
-    }
-}
-struct DefaultScheduler;
-impl Scheduler for DefaultScheduler {
+    /// A ceiling for one peer. The deployment profile applies in any case.
     fn bytes_per_second(&self, _peer: Id) -> u32 {
         u32::MAX
     }
 }
+struct DefaultScheduler;
+impl Scheduler for DefaultScheduler {}
 
 pub trait IdentityProvider: Send + Sync {
     fn load(&self, namespace: &str) -> Result<Identity>;
@@ -166,25 +163,36 @@ pub struct ResourceBudget {
     /// Receive window of each channel in frames of up to 1,200 bytes.
     pub channel_window: u16,
     pub bytes_per_peer: usize,
+    /// Ceiling for one peer. Each channel follows the path below it.
     pub bytes_per_second: u32,
+    /// The rate that background, battery and heat limits are a part of.
+    pub sustained_bytes_per_second: u32,
     pub calls_per_service: usize,
 }
 impl DeploymentProfile {
     pub fn budget(self) -> ResourceBudget {
-        let (channels, channels_per_peer, messages_per_queue, window, kib, mib, calls_per_service) =
+        let (channels, channels_per_peer, messages_per_queue, window, kib, calls_per_service) =
             match self {
-                Self::Constrained => (8, 4, 2, 64, 64, 1, 2),
-                Self::Mobile => (32, 8, 8, 256, 512, 8, 8),
-                Self::Desktop => (128, 32, 16, 1024, 2048, 64, 32),
-                Self::Server => (128, 32, 16, 1024, 4096, 128, 32),
+                Self::Constrained => (8, 4, 2, 64, 64, 2),
+                Self::Mobile => (32, 8, 8, 256, 512, 8),
+                Self::Desktop => (128, 32, 16, 1024, 2048, 32),
+                Self::Server => (128, 32, 16, 1024, 4096, 32),
             };
+        // The path sets the pace. The ceiling only bounds a wrong estimate.
+        let (ceiling, sustained) = match self {
+            Self::Constrained => (1, 1),
+            Self::Mobile => (128, 8),
+            Self::Desktop => (1024, 64),
+            Self::Server => (1024, 128),
+        };
         ResourceBudget {
             channels,
             channels_per_peer,
             messages_per_queue,
             channel_window: window,
             bytes_per_peer: kib * 1024,
-            bytes_per_second: mib * 1024 * 1024,
+            bytes_per_second: ceiling * 1024 * 1024,
+            sustained_bytes_per_second: sustained * 1024 * 1024,
             calls_per_service,
         }
     }
@@ -360,7 +368,7 @@ impl Runtime {
         if value != 0 && value < 16384 {
             return Err(Error::Configuration);
         }
-        let cap = conditions.ceiling(value, self.budget.bytes_per_second);
+        let cap = conditions.ceiling(value, self.budget);
         self.tuning.store(conditions.scheduler(), Ordering::Release);
         let flows = self.flows.lock().map_err(|_| Error::State)?;
         self.rate_cap.store(cap, Ordering::Release);
@@ -645,17 +653,25 @@ impl Flow {
                     s.sampled = Instant::now();
                     s.delivered = 0;
                 }
-                // Two delay products plus room for one whole application message.
-                // Discount queueing, so bulk data cannot fill a deep buffer.
-                let trip = s.minimum.map_or(rtt, |base| rtt.min(2 * base.max(TIMER)));
-                let target = (crate::MAX_MESSAGE
-                    + (2.0 * s.bandwidth as f64 * trip.as_secs_f64()) as usize)
-                    .clamp(
-                        2 * crate::MAX_MESSAGE,
-                        self.maximum.max(2 * crate::MAX_MESSAGE),
-                    )
-                    .min(self.maximum);
-                s.limit = (s.limit + bytes as usize).min(target);
+                if s.bandwidth == 0 {
+                    // Before the first bandwidth window closes, hold the initial
+                    // START window without collapsing to 2 messages or inflating
+                    // blindly to `self.maximum`.
+                    s.limit = START.min(self.maximum);
+                } else {
+                    // Two delay products plus room for one whole application
+                    // message. Discount queueing so bulk data cannot build a
+                    // deep buffer and bloat RSS or tail latency.
+                    let trip = s.minimum.map_or(rtt, |base| rtt.min(2 * base.max(TIMER)));
+                    let target = (crate::MAX_MESSAGE
+                        + (2.0 * s.bandwidth as f64 * trip.as_secs_f64()) as usize)
+                        .clamp(
+                            2 * crate::MAX_MESSAGE,
+                            self.maximum.max(2 * crate::MAX_MESSAGE),
+                        )
+                        .min(self.maximum);
+                    s.limit = (s.limit + bytes as usize).min(target);
+                }
             }
             // Each channel's congestion window answers loss. This limit only
             // shares the peer between channels.

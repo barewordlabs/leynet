@@ -1,9 +1,10 @@
 //! Durable, single-writer, caller-authorized transfer jobs. The journal never
 //! supplies a filesystem path or selects a peer on behalf of the application.
 use super::*;
+use crate::waiting::Mutex;
 use crate::{FileStorage, Storage};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]

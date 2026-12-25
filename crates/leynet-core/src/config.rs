@@ -147,6 +147,15 @@ impl AddressPlan {
         Ipv6Addr::from(bytes)
     }
 
+    /// Reverse a unicast virtual IPv6 address under this plan back to its peer [`Id`].
+    pub fn ipv6_peer_id(&self, addr: &[u8; 16]) -> Option<Id> {
+        if addr[..8] != self.ipv6_prefix {
+            return None;
+        }
+        let id_bytes: [u8; 8] = addr[8..16].try_into().ok()?;
+        Some(Id::from_bytes(id_bytes))
+    }
+
     pub fn mac_of(&self, id: Id) -> [u8; 6] {
         let b = id.as_bytes();
         [
@@ -160,11 +169,8 @@ impl AddressPlan {
     }
 
     pub fn hardware_of(&self, id: Id) -> String {
-        self.mac_of(id)
-            .iter()
-            .map(|x| format!("{x:02x}"))
-            .collect::<Vec<_>>()
-            .join(":")
+        let [a, b, c, d, e, f] = self.mac_of(id);
+        format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
     }
 
     /// Returns `true` if `ip` falls inside this plan's virtual `/16` or any

@@ -4,7 +4,7 @@ use crate::Instant;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use super::{Action, ENDPOINT, Mesh, validate_endpoint};
+use super::{ENDPOINT, Mesh, ReceivedAction, validate_endpoint};
 use crate::identity::Id;
 use crate::{Error, Result};
 
@@ -30,7 +30,7 @@ impl Mesh {
             .is_some_and(|at| now.saturating_duration_since(*at) < Duration::from_secs(30)))
     }
 
-    pub(super) fn introduce(&mut self, a: Id, body: &[u8], now: Instant) -> Result<Action> {
+    pub(super) fn introduce(&mut self, a: Id, body: &[u8], now: Instant) -> Result<ReceivedAction> {
         let b = Id::from_bytes(body.try_into().map_err(|_| Error::Packet)?);
         if a == b {
             return Err(Error::Denied);
@@ -46,7 +46,7 @@ impl Mesh {
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(10))
         {
             self.requests.insert((a, b), now);
-            return Ok(Action::None);
+            return Ok(ReceivedAction::None);
         }
         self.requests.remove(&(a, b));
         let encode = |id: Id, addr: SocketAddr| {
@@ -54,13 +54,18 @@ impl Mesh {
             payload.extend(addr.to_string().bytes());
             payload
         };
-        Ok(Action::Introduce(
+        Ok(ReceivedAction::Introduce(
             self.envelope(a, ENDPOINT, &encode(b, addr_b), now)?,
             self.envelope(b, ENDPOINT, &encode(a, addr_a), now)?,
         ))
     }
 
-    pub(super) fn candidate(&mut self, helper: Id, body: &[u8], now: Instant) -> Result<Action> {
+    pub(super) fn candidate(
+        &mut self,
+        helper: Id,
+        body: &[u8],
+        now: Instant,
+    ) -> Result<ReceivedAction> {
         let (id, data) = body.split_first_chunk::<8>().ok_or(Error::Packet)?;
         let peer = self
             .peers
@@ -81,6 +86,6 @@ impl Mesh {
         validate_endpoint(addr)?;
         peer.asked = None;
         peer.candidate = Some((addr, now));
-        Ok(Action::None)
+        Ok(ReceivedAction::None)
     }
 }

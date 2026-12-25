@@ -100,6 +100,112 @@ impl FrameKind {
     }
 }
 
+/// Zero-copy borrowed view of a decoded `LNC1` wire frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelFrameRef<'a> {
+    pub version: u8,
+    pub kind: FrameKind,
+    pub flags: u16,
+    pub channel_id: u32,
+    pub stream_id: u32,
+    pub seq: u32,
+    pub ack_seq: u32,
+    pub credit: u16,
+    pub payload: &'a [u8],
+}
+
+impl<'a> ChannelFrameRef<'a> {
+    /// Decode and validate an `LNC1` frame without allocating heap memory.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self> {
+        let kind = ChannelFrame::validate_header(bytes)?;
+        let u16_at = |i: usize| -> Result<u16> {
+            Ok(u16::from_be_bytes(
+                bytes[i..i + 2].try_into().map_err(|_| Error::Packet)?,
+            ))
+        };
+        let u32_at = |i: usize| -> Result<u32> {
+            Ok(u32::from_be_bytes(
+                bytes[i..i + 4].try_into().map_err(|_| Error::Packet)?,
+            ))
+        };
+        Ok(Self {
+            version: bytes[4],
+            kind,
+            flags: u16_at(6)?,
+            channel_id: u32_at(8)?,
+            stream_id: u32_at(12)?,
+            seq: u32_at(16)?,
+            ack_seq: u32_at(20)?,
+            credit: u16_at(24)?,
+            payload: &bytes[HEADER_LEN..],
+        })
+    }
+
+    /// Encode this frame into `out` (clearing `out` first), performing zero
+    /// allocations when `out` already has capacity `HEADER_LEN + self.payload.len()`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        ChannelFrame::check_flags(self.kind, self.flags)?;
+        if self.version != VERSION || self.payload.len() > MAX_FRAME_PAYLOAD {
+            return Err(Error::Packet);
+        }
+        out.clear();
+        out.reserve(HEADER_LEN + self.payload.len());
+        write_header_fields(
+            out,
+            self.version,
+            self.kind,
+            self.flags,
+            self.channel_id,
+            self.stream_id,
+            self.seq,
+            self.ack_seq,
+            self.credit,
+        );
+        out.extend_from_slice(self.payload);
+        Ok(())
+    }
+
+    /// Materialize an owned [`ChannelFrame`] by copying `payload`.
+    pub fn to_owned(&self) -> ChannelFrame {
+        ChannelFrame {
+            version: self.version,
+            kind: self.kind,
+            flags: self.flags,
+            channel_id: self.channel_id,
+            stream_id: self.stream_id,
+            seq: self.seq,
+            ack_seq: self.ack_seq,
+            credit: self.credit,
+            payload: self.payload.to_vec(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_header_fields(
+    out: &mut Vec<u8>,
+    version: u8,
+    kind: FrameKind,
+    flags: u16,
+    channel_id: u32,
+    stream_id: u32,
+    seq: u32,
+    ack_seq: u32,
+    credit: u16,
+) {
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[..4].copy_from_slice(MAGIC);
+    hdr[4] = version;
+    hdr[5] = kind as u8;
+    hdr[6..8].copy_from_slice(&flags.to_be_bytes());
+    hdr[8..12].copy_from_slice(&channel_id.to_be_bytes());
+    hdr[12..16].copy_from_slice(&stream_id.to_be_bytes());
+    hdr[16..20].copy_from_slice(&seq.to_be_bytes());
+    hdr[20..24].copy_from_slice(&ack_seq.to_be_bytes());
+    hdr[24..26].copy_from_slice(&credit.to_be_bytes());
+    out.extend_from_slice(&hdr);
+}
+
 /// Decoded `LNC1` wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelFrame {
@@ -127,22 +233,63 @@ impl ChannelFrame {
         Ok(())
     }
 
+    pub fn as_ref(&self) -> ChannelFrameRef<'_> {
+        ChannelFrameRef {
+            version: self.version,
+            kind: self.kind,
+            flags: self.flags,
+            channel_id: self.channel_id,
+            stream_id: self.stream_id,
+            seq: self.seq,
+            ack_seq: self.ack_seq,
+            credit: self.credit,
+            payload: &self.payload,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.encode_payload(&self.payload)
+    }
+
+    /// Encode this frame into `out` (clearing `out` first), performing zero
+    /// allocations when `out` already has enough capacity.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.encode_payload_into(&self.payload, out)
+    }
+
+    pub(super) fn encode_payload_into(&self, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        self.validate(payload.len())?;
+        out.clear();
+        out.reserve(HEADER_LEN + payload.len());
+        write_header_fields(
+            out,
+            self.version,
+            self.kind,
+            self.flags,
+            self.channel_id,
+            self.stream_id,
+            self.seq,
+            self.ack_seq,
+            self.credit,
+        );
+        out.extend_from_slice(payload);
+        Ok(())
     }
 
     pub(super) fn encode_payload(&self, payload: &[u8]) -> Result<Vec<u8>> {
         self.validate(payload.len())?;
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-        out.extend_from_slice(MAGIC);
-        out.push(self.version);
-        out.push(self.kind as u8);
-        out.extend_from_slice(&self.flags.to_be_bytes());
-        out.extend_from_slice(&self.channel_id.to_be_bytes());
-        out.extend_from_slice(&self.stream_id.to_be_bytes());
-        out.extend_from_slice(&self.seq.to_be_bytes());
-        out.extend_from_slice(&self.ack_seq.to_be_bytes());
-        out.extend_from_slice(&self.credit.to_be_bytes());
+        write_header_fields(
+            &mut out,
+            self.version,
+            self.kind,
+            self.flags,
+            self.channel_id,
+            self.stream_id,
+            self.seq,
+            self.ack_seq,
+            self.credit,
+        );
         out.extend_from_slice(payload);
         Ok(out)
     }
@@ -169,27 +316,6 @@ impl ChannelFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let kind = Self::validate_header(bytes)?;
-        let u16_at = |i: usize| -> Result<u16> {
-            Ok(u16::from_be_bytes(
-                bytes[i..i + 2].try_into().map_err(|_| Error::Packet)?,
-            ))
-        };
-        let u32_at = |i: usize| -> Result<u32> {
-            Ok(u32::from_be_bytes(
-                bytes[i..i + 4].try_into().map_err(|_| Error::Packet)?,
-            ))
-        };
-        Ok(Self {
-            version: bytes[4],
-            kind,
-            flags: u16_at(6)?,
-            channel_id: u32_at(8)?,
-            stream_id: u32_at(12)?,
-            seq: u32_at(16)?,
-            ack_seq: u32_at(20)?,
-            credit: u16_at(24)?,
-            payload: bytes[HEADER_LEN..].to_vec(),
-        })
+        Ok(ChannelFrameRef::decode(bytes)?.to_owned())
     }
 }

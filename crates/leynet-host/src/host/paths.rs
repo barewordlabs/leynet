@@ -14,7 +14,7 @@ use leynet_core::stun::{
     binding_request as stun_request, encode_ipv4_hint, parse_xor_mapped_ipv4 as stun_mapped,
 };
 
-use super::channels::{Channels, Event};
+use super::channels::{Arrivals, Channels, Event};
 use super::portmap::{Lease, PortMapper};
 
 /// A question to the router, which holds the mapper until it is answered.
@@ -66,6 +66,7 @@ impl Channels {
         self.direct_task = Some(runtime.spawn(async move {
             let mut buffer = [0u8; DATAGRAM + 1];
             let mut buffer_ipv6 = [0u8; DATAGRAM + 1];
+            let mut arrivals = Arrivals::default();
             let mut next = Instant::now();
             let mut refresh = next;
             let mut server = None;
@@ -82,6 +83,9 @@ impl Channels {
             let mut resolving = None;
             let mut mapping: Option<Mapping> = None;
             let mut mapped = [0u8; 6];
+            let mut housekeep = tokio::time::interval(Duration::from_millis(500));
+            housekeep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            const DIRECT_BATCH: usize = 16;
             while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                 let now = Instant::now();
                 if now >= next && locating.is_none() {
@@ -185,26 +189,58 @@ impl Channels {
                         continue;
                     }
                     () = stopped.notified() => continue,
-                    () = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    _ = housekeep.tick() => continue,
                 };
+                let mut handle_datagram =
+                    |n: usize, source: SocketAddr, over_v6: bool, bytes: &[u8]| {
+                        // A dual-stack socket also reports IPv4. That has its own.
+                        if over_v6 && source.ip().to_canonical().is_ipv4() {
+                            return;
+                        }
+                        if n <= DATAGRAM && source != switch_marker {
+                            if bytes.starts_with(MAGIC) {
+                                let _ = tx.try_send(Event::Direct(source, arrivals.keep(bytes)));
+                            } else if let Some((addr, nonce, until)) = pending
+                                && addr == source
+                                && Instant::now() < until
+                                && let Some(observed) = stun_mapped(bytes, nonce)
+                            {
+                                pending = None;
+                                hints[6..].copy_from_slice(&observed);
+                                expire = Instant::now() + Duration::from_secs(50);
+                            }
+                        }
+                    };
                 match result {
-                    // A dual-stack socket also reports IPv4. That has its own.
-                    Ok((_, source)) if over_ipv6 && source.ip().to_canonical().is_ipv4() => {}
-                    Ok((n, source)) if n <= DATAGRAM && source != switch_marker => {
-                        let bytes = match over_ipv6 {
-                            true => &buffer_ipv6[..n],
-                            false => &buffer[..n],
+                    Ok((n, source)) => {
+                        let bytes = if over_ipv6 {
+                            &buffer_ipv6[..n]
+                        } else {
+                            &buffer[..n]
                         };
-                        if bytes.starts_with(MAGIC) {
-                            let _ = tx.try_send(Event::Direct(source, bytes.to_vec()));
-                        } else if let Some((addr, nonce, until)) = pending
-                            && addr == source
-                            && Instant::now() < until
-                            && let Some(observed) = stun_mapped(bytes, nonce)
-                        {
-                            pending = None;
-                            hints[6..].copy_from_slice(&observed);
-                            expire = Instant::now() + Duration::from_secs(50);
+                        handle_datagram(n, source, over_ipv6, bytes);
+                        // Drain already-queued datagrams in one batch before
+                        // re-entering tokio::select!.
+                        for _ in 1..DIRECT_BATCH {
+                            let next_pkt = if over_ipv6 {
+                                match &ipv6 {
+                                    Some(sock) => sock.try_recv_from(&mut buffer_ipv6),
+                                    None => break,
+                                }
+                            } else {
+                                socket.try_recv_from(&mut buffer)
+                            };
+                            match next_pkt {
+                                Ok((n, source)) => {
+                                    let bytes = if over_ipv6 {
+                                        &buffer_ipv6[..n]
+                                    } else {
+                                        &buffer[..n]
+                                    };
+                                    handle_datagram(n, source, over_ipv6, bytes);
+                                }
+                                Err(_) => break,
+                            }
                         }
                     }
                     Err(e)
@@ -299,7 +335,7 @@ mod tests {
         loop {
             match tokio::time::timeout(wait, inbox.recv()).await {
                 Ok(Some(Event::Direct(from, bytes))) => {
-                    assert_eq!((from, bytes), (peer.local_addr()?, packet));
+                    assert_eq!((from, &bytes[..]), (peer.local_addr()?, &packet[..]));
                     break;
                 }
                 Ok(Some(_)) => {}

@@ -4,7 +4,35 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSock
 use std::sync::Arc;
 use std::time::Duration;
 
+use socket2::SockRef;
+
 use crate::{Error, Result};
+
+/// Best-effort UDP socket buffer sizing. macOS defaults `SO_SNDBUF` to 9 KiB
+/// (`net.inet.udp.maxdgram`), which overflows immediately on paced bursts and
+/// collapses direct-path throughput; Linux/Windows also benefit from >=1 MiB
+/// receive buffers under bursty high-BDP traffic.
+pub(crate) fn tune_udp_buffers(socket: &UdpSocket) {
+    let sock = SockRef::from(socket);
+    // Step down cleanly when the OS caps per-socket buffers (`rmem_max`,
+    // `kern.ipc.maxsockbuf`, or sandboxed limits).
+    const RCV_TARGETS: [usize; 5] = [4 << 20, 2 << 20, 1 << 20, 512 << 10, 256 << 10];
+    const SND_TARGETS: [usize; 5] = [2 << 20, 1 << 20, 512 << 10, 256 << 10, 64 << 10];
+    if sock.recv_buffer_size().unwrap_or(0) < RCV_TARGETS[0] {
+        for size in RCV_TARGETS {
+            if sock.set_recv_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+    }
+    if sock.send_buffer_size().unwrap_or(0) < SND_TARGETS[0] {
+        for size in SND_TARGETS {
+            if sock.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+    }
+}
 
 /// A single externally validated network generation. Implementations must
 /// scope DNS and bind sockets before connect or send. Invalidation is final.
@@ -56,6 +84,7 @@ impl Network {
             Some(net) => net.bind_udp(local)?,
             None => UdpSocket::bind(local)?,
         };
+        tune_udp_buffers(&socket);
         self.check()?;
         Ok(socket)
     }

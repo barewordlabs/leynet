@@ -304,14 +304,30 @@ impl Leg {
     }
 }
 
+/// Copies received packets into shared blocks. A block is used again once
+/// nobody holds a packet from it, so a steady stream allocates next to nothing.
+#[derive(Default)]
+pub(super) struct Arrivals(bytes::BytesMut);
+impl Arrivals {
+    const BLOCK: usize = 32 * 1024;
+
+    pub(super) fn keep(&mut self, packet: &[u8]) -> bytes::Bytes {
+        if self.0.capacity() < packet.len() {
+            self.0.reserve(Self::BLOCK.max(packet.len()));
+        }
+        self.0.extend_from_slice(packet);
+        self.0.split().freeze()
+    }
+}
+
 pub(super) enum Event {
     Reset(Id),
     /// A member room opened under a session that keeps its state.
     Paired(Id),
-    Direct(SocketAddr, Vec<u8>),
+    Direct(SocketAddr, bytes::Bytes),
     /// IPv4 hints, then this device's global IPv6 UDP address.
     Addresses([u8; 12], Option<(std::net::Ipv6Addr, u16)>),
-    Packet(tungstenite::Bytes),
+    Packet(bytes::Bytes),
 }
 
 pub(super) type Inbox = queue::Receiver<Event>;

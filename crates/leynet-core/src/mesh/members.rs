@@ -8,7 +8,7 @@ use crate::Instant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use super::{Access, Action, Contact, Datagram, Entry, LIMIT, Mesh, Peer};
+use super::{Access, Contact, Datagram, Entry, LIMIT, Mesh, Peer, ReceivedAction};
 use crate::config::MAX_OFFLINE_WINDOW;
 use crate::identity::{Id, format_contact_card};
 use crate::{Error, Result, random};
@@ -262,6 +262,7 @@ impl Mesh {
             entry.learned = None;
             entry.candidate = None;
             entry.candidate_ipv6 = None;
+            entry.remote_hints = None;
             if entry.shortcut.is_some() {
                 entry.renew_shortcut();
             }
@@ -333,6 +334,7 @@ impl Mesh {
         self.pending_roster = None;
         self.publication.current = None;
         self.peers.retain(|id, _| *id == owner);
+        self.rebuild_address_indexes();
         self.prune_authorizations();
     }
 
@@ -359,10 +361,14 @@ impl Mesh {
         if !self.owner_offline(now) {
             return Vec::new();
         }
-        self.peers
+        self.active_peers
             .iter()
-            .filter(|(_, e)| e.peer.via.is_some() && !e.dormant)
-            .map(|(&id, _)| id)
+            .copied()
+            .filter(|id| {
+                self.peers
+                    .get(id)
+                    .is_some_and(|e| e.peer.via.is_some() && !e.dormant)
+            })
             .take(super::ROOM_LIMIT)
             .collect()
     }
@@ -471,6 +477,7 @@ impl Mesh {
         }
         self.publication.pending.clear();
         self.peers = next.peers;
+        self.rebuild_address_indexes();
         self.prune_authorizations();
         self.republish();
         self.next_hints = None;
@@ -525,7 +532,7 @@ impl Mesh {
         session: [u8; 8],
         direct: bool,
         now: Instant,
-    ) -> Result<Action> {
+    ) -> Result<ReceivedAction> {
         if !matches!(self.directory, Directory::Member {owner, ..} if owner == from) {
             return Err(Error::Denied);
         }
@@ -589,41 +596,41 @@ impl Mesh {
         pending.received[index] = true;
         pending.remaining -= 1;
         if pending.remaining != 0 {
-            return Ok(Action::None);
+            return Ok(ReceivedAction::None);
         }
         let full = self.pending_roster.take().ok_or(Error::State)?;
         self.roster(from, &full.data, window, now)?;
         Ok(self.acknowledge(from, generation, now))
     }
 
-    fn acknowledge(&mut self, owner: Id, generation: [u8; 8], now: Instant) -> Action {
+    fn acknowledge(&mut self, owner: Id, generation: [u8; 8], now: Instant) -> ReceivedAction {
         self.publication.current = Some(generation);
         self.envelope(owner, APPLIED, &generation, now)
-            .map_or(Action::None, Action::Send)
+            .map_or(ReceivedAction::None, ReceivedAction::Send)
     }
 
     // The owner never forwards an unsolicited relay packet. A small hint
     // lets a dormant recipient initiate its own authenticated connection.
-    pub(super) fn interest(&mut self, from: Id, to: Id, now: Instant) -> Result<Action> {
+    pub(super) fn interest(&mut self, from: Id, to: Id, now: Instant) -> Result<ReceivedAction> {
         if !matches!(self.directory, Directory::Owner { .. }) {
-            return Ok(Action::None);
+            return Ok(ReceivedAction::None);
         }
         let a = self.peers.get(&from).ok_or(Error::Denied)?;
         let b = self.peers.get(&to).ok_or(Error::Denied)?;
         if scope(a.peer.contact.access, b.peer.contact.access).is_none()
             || !b.selected(now).permits(INTEREST, now)
         {
-            return Ok(Action::None);
+            return Ok(ReceivedAction::None);
         }
         self.envelope(to, INTEREST, from.as_bytes(), now)
-            .map(Action::Send)
+            .map(ReceivedAction::Send)
     }
     pub(super) fn receive_interest(
         &mut self,
         from: Id,
         body: &[u8],
         now: Instant,
-    ) -> Result<Action> {
+    ) -> Result<ReceivedAction> {
         let id = Id::from_bytes(body.try_into().map_err(|_| Error::Packet)?);
         if !matches!(self.directory,Directory::Member{owner,..} if owner==from)
             || !self.directory.authorized(now)
@@ -633,9 +640,9 @@ impl Mesh {
             return Err(Error::Denied);
         }
         self.request_peer(id)?;
-        Ok(Action::None)
+        Ok(ReceivedAction::None)
     }
-    pub(super) fn applied(&mut self, from: Id, body: &[u8]) -> Result<Action> {
+    pub(super) fn applied(&mut self, from: Id, body: &[u8]) -> Result<ReceivedAction> {
         if !matches!(self.directory, Directory::Owner { .. })
             || !self.publication.previous.contains_key(&from)
             || !self.publication.current.is_some_and(|id| id == body)
@@ -643,10 +650,15 @@ impl Mesh {
             return Err(Error::Denied);
         }
         self.publication.acknowledged.insert(from);
-        Ok(Action::None)
+        Ok(ReceivedAction::None)
     }
 
-    pub(super) fn receive_delta(&mut self, from: Id, body: &[u8], now: Instant) -> Result<Action> {
+    pub(super) fn receive_delta(
+        &mut self,
+        from: Id,
+        body: &[u8],
+        now: Instant,
+    ) -> Result<ReceivedAction> {
         let Directory::Member {
             owner,
             window,
@@ -808,6 +820,7 @@ impl Mesh {
             self.peers.insert(entry.peer.id, entry);
             self.next_hints = None;
         }
+        self.rebuild_address_indexes();
         let was_authorized = self.directory.authorized(now);
         self.prune_authorizations();
         self.directory = Directory::Member {

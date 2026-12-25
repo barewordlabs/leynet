@@ -514,6 +514,22 @@ impl Host {
         self.on_demand = enabled;
         Ok(())
     }
+    #[cfg(test)]
+    pub(crate) fn lose_channels(&self) -> Result<()> {
+        self.running.as_ref().ok_or(Error::State)?.lose_channels()
+    }
+    #[cfg(test)]
+    pub(crate) fn break_direct(&self) -> Result<()> {
+        self.running.as_ref().ok_or(Error::State)?.break_direct()
+    }
+    /// Like [`Self::peer_status`], for the check that every message needs.
+    pub(crate) fn online_revision(&self, peer: Id) -> Result<Option<u64>> {
+        match &self.running {
+            Some(worker) => worker.online_revision(peer),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn peer_status(&self, peer: Id) -> Result<leynet_core::mesh::Status> {
         if let Some(worker) = &self.running {
             return worker.peer_status(peer);

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,8 +15,8 @@ use leynet_core::channel::{
 };
 use leynet_core::identity::{Id, KeyHandle};
 use leynet_core::mesh::{
-    Access, Action, ChannelRoute, Contact, DATAGRAM, Datagram, DirectoryState, Layer, Mesh, Status,
-    contact_id,
+    Access, ChannelRoute, Contact, DATAGRAM, Datagram, DirectoryState, Layer, Mesh, ReceivedAction,
+    Status, contact_id,
 };
 #[cfg(feature = "psk-gateway")]
 use leynet_core::psk_rpc;
@@ -24,12 +24,13 @@ use leynet_core::{Error, Result};
 #[cfg(feature = "psk-gateway")]
 use zeroize::Zeroizing;
 
-use super::channels::{Channels, Event, Inbox, Traffic};
+use super::channels::{Arrivals, Channels, Event, Inbox, Traffic};
 use super::{CarrierBytes, HostConfig, HostPolicy, Options};
 use crate::network::Network;
 use crate::platform::PacketDevice;
 #[cfg(feature = "psk-gateway")]
 use crate::platform::ServiceTransport;
+use crate::waiting::Mutex;
 
 const INTERVAL: Duration = Duration::from_millis(200);
 const BATCH: usize = 64;
@@ -49,7 +50,7 @@ mod gateway;
 
 pub(crate) use channels::{Allowed, Doorbell};
 pub use channels::{ChannelHandle, ChannelInbound};
-use channels::{ChannelInbox, Listening, Opening};
+use channels::{ChannelInbox, Consumer, Listening, Opening, SPENT};
 pub use core::DatagramCarrier;
 use core::{Core, Paths, Port};
 #[cfg(feature = "psk-gateway")]
@@ -238,8 +239,8 @@ impl Worker {
             channels.direct(socket.try_clone()?, receiver)?;
         }
 
-        let mut core = Core::new(node, Port::Udp(socket), channels, config, &stop);
-        core.ipv6 = ipv6;
+        let mut core = Core::new(node, Port::Udp(Arc::new(socket)), channels, config, &stop);
+        core.ipv6 = ipv6.map(Arc::new);
         let core = Arc::new(Mutex::new(core));
 
         let thread_core = Arc::clone(&core);
@@ -255,7 +256,8 @@ impl Worker {
             let mut buffer = [0u8; DATAGRAM + 1];
             // Handle everything that already arrived under one lock. Resets stay
             // ordered with the packets around them.
-            let mut batch: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(BATCH);
+            let mut batch: Vec<(SocketAddr, bytes::Bytes)> = Vec::with_capacity(BATCH);
+            let mut arrivals = Arrivals::default();
             let mut held = None;
             let mut alone = false;
             let (mut ticked, mut wall) = (Instant::now(), SystemTime::now());
@@ -311,8 +313,8 @@ impl Worker {
                             let mut next = Some(event);
                             while let Some(event) = next.take() {
                                 match event {
-                                    Event::Direct(from, data) => batch.push((data, from)),
-                                    Event::Packet(data) => batch.push((data.into(), switch_marker)),
+                                    Event::Direct(from, data) => batch.push((from, data)),
+                                    Event::Packet(data) => batch.push((switch_marker, data)),
                                     other => {
                                         held = Some(other);
                                         break;
@@ -328,11 +330,11 @@ impl Worker {
                 } else if let Some(io) = &io {
                     match tokio::time::timeout(interval, io.recv_from(&mut buffer)).await {
                         Ok(Ok((n, from))) => {
-                            batch.push((buffer[..n].to_vec(), from));
+                            batch.push((from, arrivals.keep(&buffer[..n])));
                             while batch.len() < BATCH
                                 && let Ok((n, from)) = io.try_recv_from(&mut buffer)
                             {
-                                batch.push((buffer[..n].to_vec(), from));
+                                batch.push((from, arrivals.keep(&buffer[..n])));
                             }
                         }
                         Ok(Err(e))
@@ -369,15 +371,12 @@ impl Worker {
                         let Some(bytes) = port.try_receive() else {
                             break;
                         };
-                        let result = core.node.receive_carried(&bytes, now).and_then(|action| {
-                            core.dispatch(
-                                action,
-                                switch_marker,
-                                #[cfg(feature = "psk-gateway")]
-                                &mut gateway,
-                                now,
-                            )
-                        });
+                        let result = core.receive_carried(
+                            &bytes,
+                            #[cfg(feature = "psk-gateway")]
+                            &mut gateway,
+                            now,
+                        );
                         if result.is_err() {
                             core.errors = core.errors.saturating_add(1);
                         }
@@ -386,7 +385,7 @@ impl Worker {
                 if now >= due {
                     core.probe_routes(now);
                 }
-                for (data, from) in batch.drain(..) {
+                for (from, data) in batch.drain(..) {
                     #[cfg(feature = "psk-gateway")]
                     let res = core.receive(from, &data, &mut gateway, now);
                     #[cfg(not(feature = "psk-gateway"))]
@@ -576,6 +575,33 @@ impl Worker {
         self.core()?.node.set_on_demand(enabled);
         Ok(())
     }
+    /// Loses every channel without a goodbye, as a restart does.
+    #[cfg(test)]
+    pub(crate) fn lose_channels(&self) -> Result<()> {
+        let mut core = self.core()?;
+        for (peer, scope, _) in std::mem::take(&mut core.channel_inboxes).into_keys() {
+            core.node.revoke_app_scope(peer, scope);
+        }
+        Ok(())
+    }
+    /// From now on nothing can be sent over a direct path.
+    #[cfg(test)]
+    pub(crate) fn break_direct(&self) -> Result<()> {
+        // This socket has no way to any other computer.
+        let nowhere = Arc::new(UdpSocket::bind("[::1]:0")?);
+        let mut core = self.core()?;
+        core.socket = Port::Udp(nowhere);
+        core.ipv6 = None;
+        Ok(())
+    }
+    pub(crate) fn online_revision(&self, id: Id) -> Result<Option<u64>> {
+        let core = self.core()?;
+        Ok(core
+            .node
+            .online_revision(id, core.now())
+            .filter(|_| !core.direct_lost))
+    }
+
     pub fn peer_status(&self, id: Id) -> Result<Status> {
         let mut core = self.core()?;
         core.node.request_peer(id)?;
@@ -803,9 +829,14 @@ impl Worker {
         route: Option<(Route, usize)>,
     ) -> Result<ChannelHandle> {
         let signal = Arc::new(tokio::sync::Notify::new());
-        let (path_revision, rx, moved) =
-            self.core()?
-                .register(peer, scope, route, Some(signal.clone()))?;
+        let Consumer {
+            revision: path_revision,
+            rx,
+            moved,
+            spent,
+        } = self
+            .core()?
+            .register(peer, scope, route, Some(signal.clone()))?;
         Ok(ChannelHandle {
             local_id,
             peer,
@@ -815,6 +846,7 @@ impl Worker {
             signal,
             moved,
             rx,
+            spent,
             core: Arc::downgrade(&self.core),
         })
     }
@@ -877,7 +909,7 @@ impl Worker {
         peer: Id,
         scope: AppScope,
     ) -> Result<(u64, mpsc::Receiver<ChannelInbound>)> {
-        let (revision, rx, _) = self.core()?.register(peer, scope, None, None)?;
+        let Consumer { revision, rx, .. } = self.core()?.register(peer, scope, None, None)?;
         Ok((revision, rx))
     }
     #[cfg(feature = "simulation")]

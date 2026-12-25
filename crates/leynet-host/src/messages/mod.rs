@@ -1,5 +1,6 @@
 //! Negotiated named channels. Session transitions take explicit time and are shared
 //! by the live host and the deterministic simulator. Each channel owns one inbox.
+use crate::waiting::Mutex as StdMutex;
 use crate::{
     ChannelHandle, ChannelInbound, ChannelKind, Error, NetworkEvent, Peer, Result,
     application::{
@@ -8,7 +9,7 @@ use crate::{
     },
     channel::routed::Datagram,
     channel::{
-        AppScope, ChannelEvent, ChannelFrame, ChannelProfile, ChannelSession, FrameKind,
+        AppScope, ChannelFrameRef, ChannelProfile, ChannelSession, ChannelStepEvent, FrameKind,
         random_channel_id,
         routed::{Event, Exchange, Route},
     },
@@ -21,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
-    sync::{Arc, Mutex as StdMutex, mpsc::RecvTimeoutError},
+    sync::{Arc, mpsc::RecvTimeoutError},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -32,7 +33,7 @@ use pump::Pump;
 pub const MAX_MESSAGE: usize = 65536;
 const BIND: u32 = u32::MAX;
 /// Largest burst of paced frames before the pump looks at its other work.
-const BURST: usize = 16;
+const BURST: usize = 32;
 // Every message admitted to one channel, split into frames.
 const MAX_QUEUED_FRAMES: usize = 32 * MAX_MESSAGE.div_ceil(crate::channel::MAX_FRAME_PAYLOAD);
 const RETRY: Duration = Duration::from_millis(250);
@@ -118,12 +119,6 @@ impl Binding {
     }
 }
 
-#[derive(Default)]
-struct Output {
-    frames: Vec<Vec<u8>>,
-    messages: Vec<Message>,
-}
-
 struct Driver {
     local: Id,
     peer: Id,
@@ -175,8 +170,12 @@ impl Driver {
             .as_ref()
             .is_some_and(|s| s.inflight_count() != 0 || s.queued_count() != 0)
     }
-    fn tick(&mut self, now: Instant) -> Result<Output> {
-        let mut out = Output::default();
+    fn tick(
+        &mut self,
+        now: Instant,
+        open_frame: &mut Option<Vec<u8>>,
+        seqs: &mut Vec<(u32, usize)>,
+    ) -> Result<()> {
         if self.local < self.peer
             && !self.sent_binding
             && self
@@ -189,44 +188,43 @@ impl Driver {
                 self.retries += 1;
             }
             self.last_open = Some(now);
-            out.frames
-                .push(self.session.as_mut().ok_or(Error::State)?.open_frame()?);
+            *open_frame = Some(self.session.as_mut().ok_or(Error::State)?.open_frame()?);
         }
         if let Some(session) = &mut self.session {
-            let retry = session.poll_retransmits(now)?;
-            self.retries += retry.len() as u64;
-            out.frames.extend(retry);
+            let added = session.poll_retransmit_seqs(now, seqs)?;
+            self.retries += added as u64;
         }
-        Ok(out)
+        Ok(())
     }
-    fn input(&mut self, frame: ChannelFrame, revision: u64, now: Instant) -> Result<Output> {
+    fn input(
+        &mut self,
+        frame: ChannelFrameRef<'_>,
+        revision: u64,
+        now: Instant,
+        seqs: &mut Vec<(u32, usize)>,
+        messages_out: &mut Vec<Message>,
+    ) -> Result<bool> {
         if revision != self.revision {
             return Err(Error::State);
         }
-        let mut out = Output::default();
-
         if self.session.is_none() {
             if self.local < self.peer || frame.kind != FrameKind::Open {
-                return Ok(out);
+                return Ok(false);
             }
             self.session = Some(self.session(frame.channel_id)?);
         }
         let session = self.session.as_mut().ok_or(Error::State)?;
         if frame.channel_id != session.channel_id() {
-            return Ok(out);
+            return Ok(false);
         }
         if frame.kind == FrameKind::Open && self.local < self.peer {
             return Err(Error::State);
         }
-        match session.receive_decoded(frame, revision, now)? {
-            ChannelEvent::Opened { ack_frame } | ChannelEvent::AckOnly { ack_frame } => {
-                out.frames.push(ack_frame)
-            }
-            ChannelEvent::OutboundReady { frames } => out.frames.extend(frames),
-            ChannelEvent::Messages {
-                messages,
-                ack_frame,
-            } => {
+        let mut needs_ack = false;
+        match session.receive_frame_step(frame, revision, now, seqs)? {
+            ChannelStepEvent::Opened => needs_ack = true,
+            ChannelStepEvent::Acked => {}
+            ChannelStepEvent::Data { messages } => {
                 for m in messages {
                     if !self.remote_bound {
                         if m.stream_id != BIND || m.payload != self.binding.bytes {
@@ -239,43 +237,41 @@ impl Driver {
                         {
                             return Err(Error::Packet);
                         }
-                        out.messages.push(Message {
+                        messages_out.push(Message {
                             stream_id: m.stream_id,
                             payload: m.payload,
                         });
                     }
                 }
-                out.frames.push(ack_frame);
+                needs_ack = true;
             }
-            ChannelEvent::Closed | ChannelEvent::RemoteError { .. } => {
+            ChannelStepEvent::Closed | ChannelStepEvent::RemoteError { .. } => {
                 return Err(Error::Unavailable);
             }
-            ChannelEvent::ChannelReset(_) | ChannelEvent::StreamCancelled { .. } => {
+            ChannelStepEvent::ChannelReset(_) | ChannelStepEvent::StreamCancelled { .. } => {
                 return Err(Error::State);
             }
         }
         if !self.sent_binding {
-            out.frames
-                .extend(session.send_message(BIND, &self.binding.bytes, false, now)?);
+            session.enqueue_message_seqs(BIND, &self.binding.bytes, false, now, seqs)?;
             self.sent_binding = true;
         }
         self.ready |= self.remote_bound && !self.pending();
-        Ok(out)
+        Ok(needs_ack)
     }
-    fn send(&mut self, message: &Message, now: Instant) -> Result<Output> {
+    fn send(
+        &mut self,
+        message: &Message,
+        now: Instant,
+        seqs: &mut Vec<(u32, usize)>,
+    ) -> Result<()> {
         if !self.ready {
             return Err(Error::State);
         }
-        let frames = self.session.as_mut().ok_or(Error::State)?.send_message(
-            message.stream_id,
-            &message.payload,
-            true,
-            now,
-        )?;
-        Ok(Output {
-            frames,
-            ..Output::default()
-        })
+        self.session
+            .as_mut()
+            .ok_or(Error::State)?
+            .enqueue_message_seqs(message.stream_id, &message.payload, true, now, seqs)
     }
 }
 
@@ -301,7 +297,7 @@ struct Write {
     // A dropped send() withdraws a message that has not left. A queued one stays.
     withdraw: bool,
     permit: Permit,
-    state: Arc<AtomicU8>,
+    state: Option<Arc<AtomicU8>>,
     ticket: u64,
     expires: u64,
     message: Message,
@@ -312,7 +308,7 @@ struct Write {
 #[must_use = "a dropped receipt hides a failed delivery"]
 pub struct Receipt {
     done: oneshot::Receiver<Result<()>>,
-    state: Arc<AtomicU8>,
+    state: Option<Arc<AtomicU8>>,
     deadline: Option<tokio::time::Instant>,
 }
 impl Receipt {
@@ -322,7 +318,10 @@ impl Receipt {
         let state = self.state;
         let done = async {
             self.done.await.unwrap_or_else(|_| {
-                Err(if state.load(Ordering::Acquire) == SUBMITTED {
+                let submitted = state
+                    .as_ref()
+                    .is_some_and(|s| s.load(Ordering::Acquire) == SUBMITTED);
+                Err(if submitted {
                     Error::DeliveryUncertain
                 } else {
                     Error::State
@@ -334,7 +333,10 @@ impl Receipt {
             Some(end) => tokio::time::timeout_at(end, done)
                 .await
                 .unwrap_or_else(|_| {
-                    if state.swap(CANCELLED, Ordering::AcqRel) == SUBMITTED {
+                    let submitted = state
+                        .as_ref()
+                        .is_some_and(|s| s.swap(CANCELLED, Ordering::AcqRel) == SUBMITTED);
+                    if submitted {
                         Err(Error::DeliveryUncertain)
                     } else {
                         Err(Error::Expired)
@@ -350,6 +352,7 @@ pub struct MessageChannel {
     flow: Arc<Flow>,
     latest: Arc<AtomicU64>,
     replacement: Arc<StdMutex<Option<Delivery>>>,
+    spare_payloads: Arc<StdMutex<Vec<Vec<u8>>>>,
     outgoing: mpsc::Sender<Write>,
     incoming: Mutex<mpsc::Receiver<Delivery>>,
     stats: Arc<StdMutex<ChannelStats>>,
@@ -430,6 +433,7 @@ impl MessageChannel {
         };
         let latest = Arc::new(AtomicU64::new(0));
         let replacement = Arc::new(StdMutex::new(None));
+        let spare_payloads = Arc::new(StdMutex::new(Vec::new()));
         let (outgoing, writes) = mpsc::channel(queue);
         let (delivery, incoming) = mpsc::channel(queue);
         let (stop, quit) = oneshot::channel();
@@ -450,6 +454,7 @@ impl MessageChannel {
             flow: flow.clone(),
             latest: latest.clone(),
             replacement: replacement.clone(),
+            spare_payloads: spare_payloads.clone(),
             epoch: 0,
             binding,
             peer: peer.clone(),
@@ -497,6 +502,7 @@ impl MessageChannel {
             flow,
             latest,
             replacement,
+            spare_payloads,
             outgoing,
             incoming: Mutex::new(incoming),
             stats,
@@ -606,7 +612,7 @@ impl MessageChannel {
                 .runtime
                 .problem(crate::Operation::Channel, "write_tickets", e)
         })?;
-        let state = Arc::new(AtomicU8::new(WAITING));
+        let state = withdraw.then(|| Arc::new(AtomicU8::new(WAITING)));
         let ticket = self
             .latest
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
@@ -620,16 +626,21 @@ impl MessageChannel {
                 .await?;
             drop(admission);
             let (done, rx) = oneshot::channel();
+            let mut payload = self
+                .spare_payloads
+                .lock()
+                .ok()
+                .and_then(|mut pool| pool.pop())
+                .unwrap_or_default();
+            payload.clear();
+            payload.extend_from_slice(data);
             slot.send(Write {
                 withdraw,
                 permit,
                 state: state.clone(),
                 ticket,
                 expires,
-                message: Message {
-                    stream_id,
-                    payload: data.to_vec(),
-                },
+                message: Message { stream_id, payload },
                 done,
             });
             Ok(Receipt {
@@ -674,8 +685,7 @@ impl MessageChannel {
                     continue;
                 }
             }
-            let status = self.peer.status()?;
-            if status.path_revision != entry.revision || !status.online {
+            if self.peer.online_revision()? != Some(entry.revision) {
                 return Err(Error::State);
             }
             return Ok(entry.message);
@@ -725,16 +735,30 @@ mod tests {
         assert_ne!(first.route, second.route);
         let mut sender = Driver::new(a, b, 1, first, 64);
         let mut receiver = Driver::new(b, a, 1, second, 64);
-        let open = sender.tick(now)?.frames.remove(0);
-        let reply = receiver.input(ChannelFrame::decode(&open)?, 1, now)?;
-        let binding = sender
-            .input(ChannelFrame::decode(&reply.frames[0])?, 1, now)?
-            .frames
-            .remove(0);
+        let (mut open, mut ready, mut messages) = (None, Vec::new(), Vec::new());
+        sender.tick(now, &mut open, &mut ready)?;
+        let open = open.ok_or(Error::State)?;
+        let open = ChannelFrameRef::decode(&open)?;
+        assert!(receiver.input(open, 1, now, &mut ready, &mut messages)?);
+        let mut ack = Vec::new();
+        let session = receiver.session.as_ref().ok_or(Error::State)?;
+        session.build_ack_frame_into(&mut ack)?;
+        ready.clear();
+        sender.input(
+            ChannelFrameRef::decode(&ack)?,
+            1,
+            now,
+            &mut ready,
+            &mut messages,
+        )?;
+        let session = sender.session.as_mut().ok_or(Error::State)?;
+        let binding = session.take_for_transmit(ready[0].0, now);
+        let binding = ChannelFrameRef::decode(binding.ok_or(Error::State)?)?;
         assert!(matches!(
-            receiver.input(ChannelFrame::decode(&binding)?, 1, now),
+            receiver.input(binding, 1, now, &mut ready, &mut messages),
             Err(Error::Denied)
         ));
+        assert!(messages.is_empty());
         assert!(!receiver.ready);
         Ok(())
     }

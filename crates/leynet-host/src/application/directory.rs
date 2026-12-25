@@ -1,9 +1,10 @@
 //! Persist the owner's directory, so a member that restarts while the owner is
 //! away can still reach the other members within the published window.
 use super::{LeyNet, State, blocking};
+use crate::waiting::Mutex;
 use crate::{Error, Result, SavedDirectory};
 use std::{
-    sync::{Mutex, Weak},
+    sync::Weak,
     time::{Duration, SystemTime},
 };
 

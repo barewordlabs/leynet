@@ -26,6 +26,7 @@ pub use discovery::{DiscoveryProvider, Nearby, NearbyDevice};
 pub use payloads::PayloadStore;
 pub use resources::{NetworkConditions, ResourceKind, ResourceUse};
 pub(crate) mod runtime;
+use crate::waiting::Mutex;
 use crate::{
     Error, Host, HostConfig, MessageChannel, Options, Result, Snapshot,
     config::app_domain_from_namespace,
@@ -44,7 +45,7 @@ pub use runtime::{
 use std::sync::atomic::Ordering;
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, MutexGuard},
     time::Duration,
 };
 use storage::Store;
@@ -1198,6 +1199,9 @@ impl Peer {
     pub fn status(&self) -> Result<Status> {
         self.network.lock()?.host.peer_status(self.id)
     }
+    pub(crate) fn online_revision(&self) -> Result<Option<u64>> {
+        self.network.lock()?.host.online_revision(self.id)
+    }
     pub fn channel(&self, name: &str) -> ChannelBuilder {
         ChannelBuilder {
             peer: self.clone(),
@@ -1282,6 +1286,115 @@ mod tests {
             .build()
             .await?;
         ok.shutdown().await?;
+        Ok(())
+    }
+
+    /// No firewall filters what stays inside the computer.
+    struct Loopback;
+    impl crate::LocalIpProvider for Loopback {
+        fn local_ipv4(&self) -> Option<std::net::Ipv4Addr> {
+            Some(std::net::Ipv4Addr::LOCALHOST)
+        }
+    }
+
+    /// Two networks, and how each sees the other.
+    async fn pair() -> Result<((LeyNet, Peer), (LeyNet, Peer))> {
+        leynet_core::simulation::allow_loopback_paths();
+        let device = || async {
+            let builder = LeyNet::builder()
+                .identity(Identity::generate()?)
+                .namespace("com.example.pair")
+                .storage(MemoryStorage::default())
+                .config(HostConfig {
+                    local_ip_provider: Arc::new(Loopback),
+                    ..HostConfig::default()
+                });
+            builder.build().await
+        };
+        let (owner, member) = tokio::try_join!(device(), device())?;
+        let code = owner.invite_with_access(crate::mesh::Access::Full).await?;
+        let code = PairCode::parse(code.expose().to_owned())?;
+        let (to_member, to_owner) = tokio::try_join!(owner.accept(), member.pair(code))?;
+        Ok(((owner, to_member), (member, to_owner)))
+    }
+
+    #[tokio::test]
+    async fn a_waiting_call_hears_that_the_other_device_lost_it() -> Result<()> {
+        let ((owner, to_member), (_member, to_owner)) = pair().await?;
+        let mut service = owner.serve("slow").allow([to_member.id()]);
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(request) = service.accept().await {
+                match request.body.as_slice() {
+                    b"wait" => held.push(request),
+                    _ => request.respond(b"here").await?,
+                }
+            }
+            Ok::<_, Error>(())
+        });
+        let client = to_owner.service_client("slow").await?;
+        let hour = Duration::from_secs(3600);
+        // Silence alone does not end a call.
+        let mut call = client.call(b"wait", hour).await?;
+        let quiet = tokio::time::timeout(Duration::from_secs(5), call.next());
+        assert!(quiet.await.is_err());
+
+        owner.lock()?.host.lose_channels()?;
+        let started = std::time::Instant::now();
+        let lost = tokio::time::timeout(Duration::from_secs(25), call.next()).await;
+        assert!(
+            matches!(lost, Ok(Err(Error::DeliveryUncertain))),
+            "{lost:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // The same client goes on.
+        let mut again = client.call(b"again", hour).await?;
+        assert_eq!(again.next().await?.as_deref(), Some(&b"here"[..]));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_service_for_one_device_also_says_what_it_lost() -> Result<()> {
+        let ((owner, to_member), (_member, to_owner)) = pair().await?;
+        let (listener, client) = tokio::try_join!(
+            to_member.listen_service("slow"),
+            to_owner.service_client("slow")
+        )?;
+        let mut listener = listener;
+        let mut call = client.call(b"wait", Duration::from_secs(3600)).await?;
+        let _held = listener.accept().await?;
+        owner.lock()?.host.lose_channels()?;
+        let lost = tokio::time::timeout(Duration::from_secs(25), call.next()).await;
+        assert!(
+            matches!(lost, Ok(Err(Error::DeliveryUncertain))),
+            "{lost:?}"
+        );
+        let next = tokio::spawn(async move { listener.accept().await?.respond(b"here").await });
+        let mut again = client.call(b"again", Duration::from_secs(20)).await?;
+        assert_eq!(again.next().await?.as_deref(), Some(&b"here"[..]));
+        next.await.map_err(|_| Error::State)?
+    }
+
+    #[tokio::test]
+    async fn the_relay_carries_what_a_broken_direct_path_cannot() -> Result<()> {
+        let ((owner, peer), _member) = pair().await?;
+        let direct = async {
+            while !peer.status().is_ok_and(|s| s.online && !s.relayed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), direct)
+            .await
+            .expect("no direct path");
+
+        let scope = crate::channel::AppScope::from_wire_tag(77)?;
+        let channel = owner.lock()?.host.open_channel(peer.id(), scope)?;
+        channel.send_frame(b"over the direct path")?;
+        owner.lock()?.host.break_direct()?;
+        // LeyNet has not noticed yet, so this first tries the direct path.
+        assert!(!peer.status()?.relayed);
+        channel.send_frame(b"over the relay")?;
         Ok(())
     }
 

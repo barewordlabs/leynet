@@ -6,10 +6,11 @@
 //! root secret directly unless salted. External devices use separate slots
 //! indexed by the same salts instead of deriving software secrets.
 
+use crate::waiting::Mutex;
 use leynet_core::config::MeshConfig;
 use leynet_core::identity::{Identity, KeyHandle, StaticKey};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Who can get at a device's private key, weakest first. LeyNet knows the first
 /// three by how the key is supplied. `Hardware` is the provider's statement.

@@ -576,3 +576,231 @@ async fn a_finished_answer_is_not_reported_as_cancelled() -> Result<()> {
     owner.shutdown().await?;
     member.shutdown().await
 }
+
+/// Flooding a saturated RPC listener must fail overflow calls immediately with
+/// `ServiceUnavailable` instead of silently dropping `FAIL` frames and stalling
+/// callers until their deadlines expire.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_overload_flood_never_drops_fail_replies_or_stalls_callers() -> Result<()> {
+    let owner = LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.adv.rpc.overload")
+        .profile(leynet_host::DeploymentProfile::Constrained)
+        .storage(MemoryStorage::default())
+        .build()
+        .await?;
+    let member = LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.adv.rpc.overload")
+        .profile(leynet_host::DeploymentProfile::Desktop)
+        .storage(MemoryStorage::default())
+        .build()
+        .await?;
+    let (to_member, to_owner) = pair_networks(&owner, &member).await?;
+
+    // Constrained profile has calls_per_service = 2. Hold `listener` without
+    // calling `accept()` while flooding 24 concurrent calls from Desktop peer.
+    let (mut listener, client) = tokio::try_join!(
+        to_member.listen_service("burst"),
+        to_owner.service_client("burst"),
+    )?;
+
+    let mut calls = Vec::with_capacity(24);
+    for i in 0..24u8 {
+        calls.push(client.call(vec![i; 64], Duration::from_secs(10)).await?);
+    }
+
+    // Overflow calls (22 of 24) MUST fail fast with ServiceUnavailable, never hanging 10s!
+    let mut accepted = Vec::new();
+    let mut rejected = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for (idx, mut resp) in calls.into_iter().enumerate() {
+        if idx < 2 {
+            accepted.push(resp);
+            continue;
+        }
+        let res = tokio::time::timeout_at(deadline, resp.next())
+            .await
+            .expect("overflow RPC call must not hang waiting for a dropped FAIL frame");
+        assert!(
+            matches!(res, Err(Error::ServiceUnavailable)),
+            "overflow call {idx} must get immediate ServiceUnavailable, got {res:?}"
+        );
+        rejected += 1;
+    }
+    assert_eq!(rejected, 22);
+
+    // The 2 calls within budget must still be accepted and answered cleanly!
+    for mut resp in accepted {
+        let req = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("within-budget request must arrive")?;
+        req.respond(b"ok").await?;
+        assert_eq!(resp.next().await?, Some(b"ok".to_vec()));
+        assert_eq!(resp.next().await?, None);
+    }
+
+    // Verify CANCEL on an in-flight call still propagates promptly while
+    // concurrent overflow calls flood the service.
+    let active_call = client.call(b"cancel-me", Duration::from_secs(10)).await?;
+    let mut active_req = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("active request must arrive")?;
+    let mut flood = Vec::with_capacity(16);
+    for i in 0..16u8 {
+        flood.push(client.call(vec![i; 32], Duration::from_secs(10)).await?);
+    }
+    drop(active_call);
+    tokio::time::timeout(Duration::from_secs(5), active_req.cancelled())
+        .await
+        .expect("CANCEL was stalled by overload FAIL flood");
+    drop(active_req);
+    drop(flood);
+
+    drop((listener, client));
+    owner.shutdown().await?;
+    member.shutdown().await
+}
+
+/// Repeated consecutive direct-UDP host pairings (over loopback) and managed
+/// `LeyNet` pairings must reliably complete Noise handshakes, exchange LNC1
+/// payloads, and cleanly shut down across consecutive rounds.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_direct_path_reliability_soak() -> Result<()> {
+    use leynet_host::channel::AppScope;
+    use leynet_host::mesh::Contact;
+    use leynet_host::{Host, Options};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    // 1) Six consecutive direct-UDP Host rounds over loopback (127.0.0.1),
+    //    exercising real OS UDP sockets, socket buffer tuning, Worker I/O,
+    //    Noise_KK handshakes, and LNC1 message channels deterministically.
+    let scope = AppScope::try_new(1).ok_or(Error::Configuration)?;
+    for round in 0..6u8 {
+        let id_a = Identity::generate()?;
+        let id_b = Identity::generate()?;
+        let key_a = *id_a.storage_key();
+        let key_b = *id_b.storage_key();
+        let card_a = id_a.contact();
+        let card_b = id_b.contact();
+        let peer_a = id_a.id;
+        let peer_b = id_b.id;
+
+        let mut host_b = Host::new(
+            key_b,
+            vec![Contact {
+                name: "a".into(),
+                card: card_a,
+                access: Access::Full,
+                automatic: false,
+                endpoint: None,
+                via: None,
+                meet: None,
+            }],
+        )?;
+        host_b.start(Options {
+            port: 0,
+            ..Options::default()
+        })?;
+        let port_b = host_b.snapshot()?.options.ok_or(Error::State)?.port;
+
+        let mut host_a = Host::new(
+            key_a,
+            vec![Contact {
+                name: "b".into(),
+                card: card_b,
+                access: Access::Full,
+                automatic: false,
+                endpoint: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_b)),
+                via: None,
+                meet: None,
+            }],
+        )?;
+        host_a.start(Options {
+            port: 0,
+            ..Options::default()
+        })?;
+        host_a.grant_app_scope(peer_b, scope)?;
+        host_b.grant_app_scope(peer_a, scope)?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut online = false;
+        while tokio::time::Instant::now() < deadline {
+            let a_ok = host_a
+                .snapshot()?
+                .peers
+                .iter()
+                .any(|p| p.id == peer_b.text() && p.online && !p.relayed);
+            let b_ok = host_b
+                .snapshot()?
+                .peers
+                .iter()
+                .any(|p| p.id == peer_a.text() && p.online && !p.relayed);
+            if a_ok && b_ok {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            online,
+            "direct UDP loopback round {round} failed to connect"
+        );
+
+        let ch_a = host_a.open_channel(peer_b, scope)?;
+        let ch_b = host_b.open_channel(peer_a, scope)?;
+        let frame = vec![round.wrapping_mul(37).wrapping_add(1); 1024];
+        ch_a.send_frame(&frame)?;
+        let mut got = None;
+        let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < rx_deadline {
+            match ch_b.recv_timeout(Duration::from_millis(50)) {
+                Ok(leynet_host::ChannelInbound::Frame { body, .. }) => {
+                    got = Some(body);
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(Error::State),
+            }
+        }
+        assert_eq!(got.as_deref(), Some(frame.as_slice()));
+        drop((ch_a, ch_b));
+        host_a.stop();
+        host_b.stop();
+    }
+
+    // 2) Four consecutive managed LeyNet pairing + 16 KiB channel rounds.
+    //    Verify both peers come online, exchange payloads reliably, and shut
+    //    down cleanly across consecutive sessions.
+    for round in 0..4u8 {
+        let ns = format!("com.example.adv.direct.soak.{round}");
+        let owner = LeyNet::builder()
+            .identity(Identity::generate()?)
+            .namespace(&ns)
+            .storage(MemoryStorage::default())
+            .build()
+            .await?;
+        let member = LeyNet::builder()
+            .identity(Identity::generate()?)
+            .namespace(&ns)
+            .storage(MemoryStorage::default())
+            .build()
+            .await?;
+        let (to_member, to_owner) = pair_networks(&owner, &member).await?;
+
+        let (tx, rx) = tokio::try_join!(
+            to_member.channel("soak").open(),
+            to_owner.channel("soak").open()
+        )?;
+        let payload = vec![round.wrapping_mul(37).wrapping_add(1); 16_384];
+        tx.send(&payload).await?;
+        let got = rx.receive().await?;
+        assert_eq!(got, payload);
+        tx.close().await;
+        rx.close().await;
+        owner.shutdown().await?;
+        member.shutdown().await?;
+    }
+    Ok(())
+}

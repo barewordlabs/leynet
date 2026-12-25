@@ -1,7 +1,8 @@
 //! Bound an entire transport generation to one lease. A paused process must
 //! recheck at point of use, even before its supervisor runs again.
 
-use std::sync::{Arc, Mutex};
+use crate::waiting::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy)]

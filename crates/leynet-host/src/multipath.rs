@@ -1,4 +1,5 @@
 //! Selection across independent links sharing logical peer addresses.
+use crate::waiting::Mutex;
 use crate::{
     DatagramCarrier, Error, Result,
     identity::Id,
@@ -7,7 +8,7 @@ use crate::{
 use std::collections::BTreeMap;
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 

@@ -289,6 +289,19 @@ pub fn minimize<T: Clone>(trace: &[T], mut fails: impl FnMut(&[T]) -> bool) -> O
     Some(best)
 }
 
+static LOOPBACK_PATHS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on direct paths in this process may lead over the loopback network.
+/// For tests with several nodes on one computer, whose firewall could hold back
+/// packets between them. An application must never call this.
+pub fn allow_loopback_paths() {
+    LOOPBACK_PATHS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn loopback_paths() -> bool {
+    LOOPBACK_PATHS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1220,6 +1220,7 @@ dependencies = [
 name = "leynet-daemon"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "chacha20poly1305 0.10.1",
  "clap",
  "futures-util",
@@ -1265,6 +1266,8 @@ dependencies = [
 name = "leynet-host"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "bytes",
  "chacha20poly1305 0.10.1",
  "futures-util",
  "getrandom 0.4.4",
@@ -1275,6 +1278,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -1295,6 +1299,7 @@ dependencies = [
  "leynet-core",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "zeroize",
 ]
 

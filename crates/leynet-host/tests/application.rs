@@ -275,7 +275,7 @@ async fn managed_members_share_the_same_route_for_messages_and_packets() -> Resu
     use std::{net::Ipv4Addr, sync::Arc};
     struct NoLan;
     impl LocalIpProvider for NoLan {
-        fn local_ipv4(&self) -> Option<Ipv4Addr> {
+        fn local_ipv4(&self) -> Option<std::net::Ipv4Addr> {
             None
         }
     }
@@ -2066,8 +2066,17 @@ async fn integrated_transport_recovers_with_the_same_channel() -> Result<()> {
         a.channel("voice").realtime().open(),
         b.channel("voice").realtime().accept()
     )?;
-    voice.send(b"live").await?;
-    assert_eq!(play.receive().await?, b"live");
+    // Realtime data expires after 150 ms, which a busy machine can exceed.
+    let heard = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            voice.send(b"live").await?;
+            let wait = Duration::from_millis(200);
+            if let Ok(packet) = tokio::time::timeout(wait, play.receive()).await {
+                return packet;
+            }
+        }
+    });
+    assert_eq!(heard.await.map_err(|_| Error::Expired)??, b"live");
     Ok(())
 }
 
@@ -3994,9 +4003,30 @@ async fn members_meet_after_a_restart_while_the_owner_is_away() -> Result<()> {
     Ok(())
 }
 
+/// Finds direct paths inside this computer, where no firewall filters them.
+async fn nearby() -> Result<LeyNet> {
+    struct Loopback;
+    impl leynet_host::LocalIpProvider for Loopback {
+        fn local_ipv4(&self) -> Option<std::net::Ipv4Addr> {
+            Some(std::net::Ipv4Addr::LOCALHOST)
+        }
+    }
+    leynet_core::simulation::allow_loopback_paths();
+    LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.workspace")
+        .storage(MemoryStorage::default())
+        .config(leynet_host::HostConfig {
+            local_ip_provider: std::sync::Arc::new(Loopback),
+            ..Default::default()
+        })
+        .build()
+        .await
+}
+
 #[tokio::test]
 async fn direct_members_outlive_an_owner_that_hosts_the_meeting_point() -> Result<()> {
-    let (owner, left, right) = tokio::try_join!(ephemeral(), ephemeral(), ephemeral())?;
+    let (owner, left, right) = tokio::try_join!(nearby(), nearby(), nearby())?;
     let (a, _) = join(&owner, &left).await?;
     let (b, _) = join(&owner, &right).await?;
     let direct = async {

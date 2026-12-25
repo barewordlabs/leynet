@@ -502,7 +502,7 @@ Every envelope has a 36-byte header followed by one of the bodies below.
 | 4..20 | First 16 bytes of SHA-256 of the complete binding, without zero remapping |
 | 20..28 | Source open identifier, a fresh nonzero random big-endian u64 |
 | 28..36 | Destination open identifier, a big-endian u64 |
-| 36.. | Empty hello, single byte 0x01 confirmation, a complete LNC1 frame, or an LND1 body |
+| 36.. | Empty hello, single byte 0x01 confirmation, single byte 0x02 unknown, a complete LNC1 frame, or an LND1 body |
 
 A zero destination is valid only for an initial empty hello. Reply with
 an empty hello addressed to its source. A matching addressed hello learns
@@ -516,7 +516,10 @@ fresh challenge. Its response must echo that challenge before the old pair
 can be retired. Unconfirmed candidates expire after five seconds. The
 identifiers distinguish opens within the authenticated mesh session.
 Only explicit local registrations create receive queues. An unknown route
-is discarded without reserving a slot. A node that listens on a name may note
+is discarded without reserving a slot. If an LNC1 frame arrives for a route
+without a matching local open, answer with 0x02 and both identifiers swapped,
+but only if this peer may open the route. Never answer any other body this way. A streaming RPC channel ends when it receives
+0x02 with both of its identifiers, and other channels ignore it. A node that listens on a name may note
 the first frame of an authorized peer, one for each peer and name, and use it
 when it opens a channel within 2 s.
 
@@ -570,7 +573,11 @@ Each grants eight additional chunks after eight have been consumed and
 the client seeks more. The sender blocks at zero. Reject grants that
 would exceed 16 available credits. END, FAIL and CANCEL consume no
 credit. Reserve one extra queue slot for a terminal response. Ignore late
-credits and cancellation for retired calls.
+credits and cancellation for retired calls. While its calls hear nothing, a
+client sends CANCEL for the reserved call ID `2^64 - 1` after 2 s, and then
+after twice as long each time, up to 30 s. A device that lost the channel, for
+example by restarting, answers that it is unknown. The client then reports its
+calls as uncertain instead of waiting until they expire.
 
 ##### Optional sequential command service
 
