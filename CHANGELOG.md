@@ -24,6 +24,23 @@ Initial public release of LeyNet v1.
   on UDP 3478 when `stun` is not set. Set it to an empty string to prevent this.
 
 ### Added
+- **SOCKS5 egress isolation (`--proxy-egress lan|internet|any`):** Default `lan`
+  policy blocks loopback, link-local/cloud metadata (`169.254.0.0/16`),
+  IPv4-mapped IPv6 bypasses, NAT64/6to4/Teredo, and (under `internet`) RFC 1918
+  ranges, resolving DNS once and dialing the validated IP to prevent DNS
+  rebinding.
+- **High-scale folder sync (`leynet up --sync`):** Modular delta-sync engine
+  supporting up to `100,000` files per folder (up to `1 TiB` per file, 32 nested
+  directories), summary-based change queries, local content-hash move/copy
+  deduplication, atomic `O_NOFOLLOW` writes, and `.conflict-*` preservation.
+- **Direct-path & hot-path efficiency:** Zero-allocation `leynet-core` hot
+  paths (`Noise_KK` seal/receive, `LNC1` framing/ACK/SACK, `O(1)` unicast
+  routing, `O(active)` peer ticks), best-effort UDP socket buffer tuning
+  (`socket2`), lock-free direct UDP sends, and bounded payload/frame recycling.
+- **C ABI versioning & cross-SDK parity:** `size_t size` struct-size versioning
+  on `LeyNetKeyStore` and `LeyNetExtensions`; native Python `asyncio` SDK
+  (`leynet.aio` / `AsyncNetwork`) and low-level packet `Host` across Python,
+  Kotlin (with Gradle build files), and modularized 6-file Node.js C11 addon.
 - Interactive, zero-dependency, CSP- and CSRF-hardened local mesh dashboard and
   control plane on `leynet up --http` (`http://localhost:<port>/`,
   `/_leynet/api/overview`, `/_leynet/api/{invite,invite/approve,invite/cancel,revoke,rename,transfers/cancel}`)
@@ -62,8 +79,11 @@ Initial public release of LeyNet v1.
   packet `inject`/`read`.
 - High-level application layer in `leynet-wasm` TypeScript/ESM SDK:
   wire-compatible multiplexed streaming RPC (`RpcClient`/`RpcServer` with
-  credit windowing, cancellation, and `FAIL` propagation) and SHA-256 verified,
-  resumable chunked blob/file transfer (`sendBlob`/`receiveBlob`).
+  credit windowing, cancellation, and `FAIL` propagation), canonical native-compatible
+  `LFT1` streaming file transfer (`sendFile`/`receiveFile` over `ReadableStream`
+  / `WritableStream` with verified prefix resume and incremental WASM SHA-256),
+  canonical `LND1` datagrams (`DatagramChannel`), glare-safe `WebRTCSignaling`,
+  and SHA-256 verified resumable `sendBlob`/`receiveBlob`.
 - Owner-authoritative mesh-wide guest grant distribution (`leynet.grants.v1.<owner_id>`
   cached to `owner-grants.json` on members) so `--only` scopes and TTL expiry
   enforce across every member peer-to-peer as well as on the owner.
@@ -91,7 +111,7 @@ Initial public release of LeyNet v1.
   implementing RFC 6887 PCP, RFC 6886 NAT-PMP, and SSRF-hardened UPnP-IGD with
   automatic lease renewal and release on shutdown.
 - `leynet-wasm` browser/WebAssembly crate (`wasm32-unknown-unknown`, importing
-  only `env.leynet_random`, ~318 KiB gzipped) and zero-dependency TypeScript/ESM
+  only `env.leynet_random`, ~241 KiB gzipped) and zero-dependency TypeScript/ESM
   SDK (`crates/leynet-wasm/ts/`) driving SPAKE2 pairing, bilateral `/v1/meet`
   WebSocket relays (interop-tested against both `leynet-meet` and Cloudflare
   Workers `switch.mjs`), reliable ordered `LNC1` channels, and pluggable
@@ -174,6 +194,19 @@ Initial public release of LeyNet v1.
 - `leynetd`, an owner or relay with a local store, PostgreSQL leases or an
   experimental Raft store, and `leynet-meet`, a stateless meeting point. The
   same meeting point runs on Cloudflare Workers.
+- Python `NetworkIo` and the Node.js `networkIo` option supply sockets and DNS
+  for one network interface, as in Swift and Kotlin, and `migrate` replaces them
+  after an interface change.
+- Kotlin `inject` and `readPacket` exchange raw packets, and `version` and
+  `validateContactCard` match the other clients.
+- `leynet-core` can seal and open packets in buffers that the caller keeps
+  (`send_channel_frame_into`, `receive_into`, `receive_frame_step`).
+- `examples/throughput.rs` moves a fixed amount of data to compare two builds.
+- `leynet.aio` is an `asyncio` client for Python, and `leynet.Host` gives access
+  to raw packets and channels.
+- The browser client sends and receives files of any size as a stream, in the
+  same format as the native clients, and exchanges datagrams.
+- `leynet up --proxy-egress lan|internet|any` limits what a shared proxy reaches.
 
 ### Fixed
 - `leynet-ffi` maps `Error::CodeExpired` to `LEYNET_EXPIRED` and
@@ -256,3 +289,36 @@ Initial public release of LeyNet v1.
   end in a backslash.
 - A service that finishes its answer no longer hears that the call was cancelled
   when the caller leaves right after reading it.
+- A service that has no room for more calls tells every caller at once. Under a
+  flood some callers waited until their own time limit.
+- Large networks find the device for a packet at once, whatever their size.
+- Sending and receiving over a direct path need far fewer memory allocations.
+- A direct path is no longer held to 64 MiB/s, or 8 MiB/s on a phone. Channels
+  follow what the path carries, about three times as fast on one computer. The
+  limits in the background, on a low battery and under heat stay as they were.
+  An app with its own `Scheduler` was held to 32 MiB/s without asking for it.
+- File transfers are about twice as fast on fast paths and need half the
+  processor time. Folder sync checks files several times faster on ARM.
+- Folder sync takes files of up to 1 TiB. It skipped every file above 64 MiB.
+  An interrupted file continues where it stopped, also after a restart, and
+  small files no longer wait for large ones.
+- Folder sync takes 100,000 files per folder instead of 1,024, in folders up to
+  32 levels deep. Devices tell each other only what changed, also after a
+  restart, and the list on the disk grows by what changed instead of being
+  written again for every file.
+- Folder sync gets many small files at once, copies a file that is already on
+  the device under another name instead of sending it, and keeps the time of
+  each file. A quiet folder needs less processor time.
+- A file that arrives for an unmounted drive no longer makes folder sync take
+  the drive's other files for deleted. A folder restored from a backup no longer
+  ends up different on two devices without a word.
+- Folder sync says why it leaves out a file, also when the name does not work on
+  every system, and names a file that cannot be read or saved.
+- A call to a service no longer waits until its time limit when the other device
+  lost it, for example by restarting. It reports `DeliveryUncertain` after about
+  two seconds.
+- A shared proxy no longer reaches services that only listen on the sharing
+  device itself, or cloud metadata, unless `--proxy-egress any` allows it.
+- A Node.js app with `keyStore` or `extensions` no longer freezes for good when
+  it calls something like `snapshot()` while LeyNet needs one of its callbacks.
+  `leynet_thread_serve` offers the same to other runtimes with one such thread.

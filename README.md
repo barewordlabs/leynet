@@ -469,6 +469,7 @@ CLI upgrades v1 transfer lists on their next mutation. Review
 |---|---|
 | Devices per network | `65,023` (or ~`1,300` with `leynetd`'s experimental Raft backend) |
 | Single message size | `64 KiB` (use file transfer or streaming RPC for larger payloads) |
+| Folder sync | `100,000` files per folder, each up to `1 TiB`, in up to `32` folders inside each other; `leynet up` says what it leaves out and why |
 | Simultaneous open channels | `8` to `128` by [deployment profile](specs/application-api.md#deployment-profiles) (any number of devices may be authorized) |
 | Symmetric NATs | Pairs behind endpoint-dependent port-mapping routers stay on the relay unless both have direct IPv6 |
 
@@ -482,6 +483,12 @@ before sizing):
 | `2 ms` | `86 MiB/s` | `37 MiB/s` |
 | `20 ms` | `21 MiB/s` | `28 MiB/s` |
 | `100 ms` | `4.6 MiB/s` | `6.4 MiB/s` |
+
+On a direct path without added delay, two devices on one computer exchanged
+140 MiB/s over one channel and 70 MiB/s as a verified file (Linux, ARM64,
+`examples/throughput`, median of repeated runs). Folder sync brought 50,000
+small files to the second device in under 20 s. One new file then follows within a
+second, and a moved folder is moved there too, not sent again.
 
 CI covers Linux, macOS, Windows, iOS Simulator, WebAssembly, Python, Node.js,
 and Android AAR assembly. Android AAR builds have not been verified on physical
