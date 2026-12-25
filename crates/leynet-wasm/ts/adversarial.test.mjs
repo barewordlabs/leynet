@@ -367,6 +367,7 @@ test("3. WebRTCSignaling serializes early ICE + close without waitReady + Datagr
     //    addIceCandidate runs before setRemoteDescription finishes.
     let remoteSetOnBob = false;
     let bobIceAdded = 0;
+    const remoteTypes = [];
     const bobCarrier = new WebRTCDataChannelCarrier();
     const bobListeners = new Map();
     const bobDc = new MockDataChannel();
@@ -381,7 +382,8 @@ test("3. WebRTCSignaling serializes early ICE + close without waitReady + Datagr
           fn({ channel: bobDc });
         }
       },
-      setRemoteDescription: async () => {
+      setRemoteDescription: async (description) => {
+        remoteTypes.push(description.type);
         // Deliberately slow async transition so simultaneous ICE arrives mid-flight.
         await new Promise((r) => setTimeout(r, 40));
         remoteSetOnBob = true;
@@ -407,6 +409,13 @@ test("3. WebRTCSignaling serializes early ICE + close without waitReady + Datagr
       carrier: bobCarrier,
     });
     try {
+      // Descriptions that this protocol never sends must not reach the connection.
+      const types = ["rollback", "pranswer", "bogus", "", 1, null, ["offer"]];
+      const refused = types.map((type) => ({ type, sdp: "v=0" }));
+      for (const description of [...refused, { sdp: "v=0" }, "offer", 7, null, []]) {
+        const signal = JSON.stringify({ type: "sdp", description });
+        alice.sendMessage(bob.id, 30, 503, signal, { streamId: 1 });
+      }
       // Send an early ICE candidate BEFORE the offer, then offer + second ICE in the same tick.
       alice.sendMessage(
         bob.id,
@@ -435,6 +444,7 @@ test("3. WebRTCSignaling serializes early ICE + close without waitReady + Datagr
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(remoteSetOnBob, true);
       assert.equal(bobIceAdded, 2);
+      assert.deepEqual(remoteTypes, ["offer"]);
       assert.equal(unhandled.length, 0);
     } finally {
       bobSig.close();

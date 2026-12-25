@@ -2061,7 +2061,8 @@ export class DatagramChannel {
 
 /** Structural subset of standard `RTCSessionDescriptionInit`. */
 export interface RtcSessionDescriptionLike {
-  readonly type: "offer" | "answer" | string;
+  /** The standard `RTCSdpType`. A browser's `RTCPeerConnection` does not take any other string. */
+  readonly type: "offer" | "answer" | "pranswer" | "rollback";
   readonly sdp?: string;
 }
 
@@ -2109,6 +2110,9 @@ const MAX_SIGNALING_JSON_BYTES = 32_768;
  * to resolve offer glare without external signaling servers, then automatically
  * attaches the resulting `RTCDataChannel` to {@link WebRTCDataChannelCarrier}
  * so encrypted `LNM1` traffic upgrades off `/v1/meet` to direct P2P WebRTC.
+ *
+ * The side that is not {@link polite} opens the channel and makes the offer. On
+ * the other side, create this before the offer can arrive.
  */
 export class WebRTCSignaling {
   readonly polite: boolean;
@@ -2285,8 +2289,9 @@ export class WebRTCSignaling {
     if (this.closed) return;
     try {
       if (signal["type"] === "sdp") {
-        const desc = signal["description"] as RtcSessionDescriptionLike | undefined;
-        if (!desc || typeof desc.type !== "string") return;
+        const desc = signal["description"] as RtcSessionDescriptionLike | null | undefined;
+        // The other side sends only these two.
+        if (desc?.type !== "offer" && desc?.type !== "answer") return;
         const offerCollision =
           desc.type === "offer" &&
           (this.makingOffer ||

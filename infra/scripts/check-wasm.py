@@ -6,14 +6,30 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WASM_CRATE = ROOT / "crates/leynet-wasm"
 EXPECTED_IMPORTS = [{"module": "env", "name": "leynet_random", "kind": "function"}]
 MAX_RAW_WASM_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling
+
+# What the examples of the guide take for granted.
+GUIDE_CONTEXT = """\
+declare const client: import("@barewordlabs/leynet-wasm").LeyNetWebClient;
+declare const peerId: string;
+declare const code: string;
+declare const file: File;
+declare const x: number;
+declare const y: number;
+declare function show(page: Uint8Array): void;
+declare module "node:fs/promises" {
+  export function readFile(path: URL): Promise<Uint8Array<ArrayBuffer>>;
+}
+"""
 
 
 def run(cmd, *, cwd=ROOT, env=None, capture=False):
@@ -36,6 +52,35 @@ def find_tool(name):
         if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
             return fallback
     raise SystemExit(f"FAIL: required tool `{name}` not found on PATH")
+
+
+def check_guide(tsc):
+    """Compile the examples of the guide with the types that apps get and those of the browser."""
+    guide = (WASM_CRATE / "README.md").read_text(encoding="utf-8")
+    examples = list(re.finditer(r"^```ts\n(.*?)^```$", guide, flags=re.M | re.S))
+    if not examples:
+        raise SystemExit("FAIL: found no examples in the guide")
+    options = {
+        "target": "ES2022",
+        "module": "ESNext",
+        "moduleResolution": "Bundler",
+        "lib": ["ES2022", "DOM"],
+        "types": [],
+        "strict": True,
+        "noEmit": True,
+        "paths": {"@barewordlabs/leynet-wasm": [str(WASM_CRATE / "dist/index.d.ts")]},
+    }
+    with tempfile.TemporaryDirectory(prefix="leynet-wasm-guide-") as tmp:
+        folder = Path(tmp)
+        (folder / "tsconfig.json").write_text(json.dumps({"compilerOptions": options}), encoding="utf-8")
+        (folder / "context.d.ts").write_text(GUIDE_CONTEXT, encoding="utf-8")
+        for number, example in enumerate(examples, 1):
+            # The empty lines give an error the line number that it has in the guide.
+            above = "\n" * guide.count("\n", 0, example.start(1))
+            source = f"{above}{example[1]}export {{}};\n"
+            (folder / f"README-example-{number}.ts").write_text(source, encoding="utf-8")
+        run([tsc, "-p", folder / "tsconfig.json"])
+    print(f"Compiled {len(examples)} examples of the guide")
 
 
 def main():
@@ -132,6 +177,7 @@ def main():
 
     print("==> 3. Strict TypeScript check & ESM emit (tsc -p crates/leynet-wasm/tsconfig.json)")
     run([tsc, "-p", WASM_CRATE / "tsconfig.json", "--strict"])
+    check_guide(tsc)
 
     meet_bin = target_dir / "debug/leynet-meet"
     if not args.skip_meet_build and not meet_bin.is_file():

@@ -365,3 +365,6 @@ Initial public release of LeyNet v1.
   another limit.
 - A browser client in a hidden page, where timers run late, stays connected and
   goes on sending.
+- `WebRTCSignaling` accepts a browser's `RTCPeerConnection` in TypeScript too, and
+  its example in the guide opens the channel that it needs. Copied as it was, the
+  example ended in a timeout.

@@ -152,16 +152,22 @@ import { WebRTCDataChannelCarrier, WebRTCSignaling } from "@barewordlabs/leynet-
 const webrtc = new WebRTCDataChannelCarrier();
 client.registerCarrier(webrtc);
 
-// Negotiate an RTCDataChannel over an authenticated LNC1 signaling channel, or
-// attach your own negotiated binary RTCDataChannel directly:
+// Both devices run this, with a scope and a channel ID that they agree on.
+const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.example.org" }] });
+client.grantScope(peerId, 240);
 const signaling = new WebRTCSignaling(client, peerId, 240, 1, {
   peerConnection: pc,
   carrier: webrtc,
 });
+await client.waitForPeerOnline(peerId);
+
+// One of the two opens the channel and makes the offer.
+if (!signaling.polite) client.openChannel(peerId, 240, 1);
 await signaling.start();
 await signaling.waitReady();
-await client.waitForPeerOnline(peerId);
 ```
+
+Create `WebRTCSignaling` before you wait for the other device, as shown, so that it does not miss the offer. If you negotiate the connection yourself, pass your `RTCDataChannel` to `webrtc.attachPeer(peerId, channel)` instead.
 
 ## Files
 
