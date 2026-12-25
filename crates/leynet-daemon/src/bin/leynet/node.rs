@@ -1,6 +1,6 @@
 //! One running network, opened from the private folder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,8 @@ pub struct Node {
     pub grants: crate::grants::GrantStore,
     pub outgoing: tokio::sync::Semaphore,
     pub arrivals: std::sync::Mutex<HashMap<std::path::PathBuf, tokio::task::AbortHandle>>,
+    /// Names of the pipes that wait here or are in use.
+    pub pipes: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// One client per device, because a service has one calling side.
     services: tokio::sync::Mutex<HashMap<Id, Slot>>,
     pub net: LeyNet,
@@ -106,6 +108,7 @@ impl Node {
             transfers,
             grants,
             arrivals: Default::default(),
+            pipes: Default::default(),
             station: tokio::sync::Mutex::new(station),
             creator,
         })

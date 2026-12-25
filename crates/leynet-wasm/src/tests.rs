@@ -711,3 +711,269 @@ fn revoke_scope_and_remove_contact_purge_queued_inbound_messages() {
     assert!(bob.remove_contact(alice.id()).unwrap());
     assert!(bob.recv_message().is_none());
 }
+
+/// Two peers on a link with a delay, in simulated time. Peer 0 sends.
+struct Link {
+    peers: [WasmMesh; 2],
+    scope: AppScope,
+    now: u64,
+    flying: std::collections::VecDeque<(u64, usize, Vec<u8>)>,
+    up: bool,
+    /// How many of the next large enough packets from peer 0 get lost.
+    lose: usize,
+    /// How many of all packets get lost, always the same ones.
+    loss_per_mille: u32,
+    random: u32,
+    /// Whether peer 1 reads what arrived, as the TypeScript client does at once.
+    reading: bool,
+    /// The messages that peer 1 read, by channel.
+    read: std::collections::BTreeMap<u32, Vec<u32>>,
+    sent: std::collections::BTreeMap<u32, u32>,
+}
+
+impl Link {
+    fn new(channels: u32) -> Self {
+        let domain = app_domain_from_namespace("example.org/link/v1");
+        let wide = ChannelProfileConfig {
+            initial_credit: 1024,
+            max_outbound_queue: 4096,
+            ..Default::default()
+        };
+        let ids = [Identity::generate().unwrap(), Identity::generate().unwrap()];
+        let peer = |me: usize| {
+            let contact = WasmContactInput {
+                name: "Other".into(),
+                card: ids[1 - me].contact(),
+                access: Access::Full,
+            };
+            let secret = *ids[me].storage_key();
+            WasmMesh::new(secret, domain, vec![contact], AddressPlan::default(), wide).unwrap()
+        };
+        let mut link = Self {
+            peers: [peer(0), peer(1)],
+            scope: AppScope::try_new(7).unwrap(),
+            now: 1_766_000_000_000,
+            flying: Default::default(),
+            up: true,
+            lose: 0,
+            loss_per_mille: 0,
+            random: 1,
+            reading: true,
+            read: Default::default(),
+            sent: Default::default(),
+        };
+        link.run(500);
+        let [a, b] = &mut link.peers;
+        a.grant_app_scope(b.id(), link.scope).unwrap();
+        b.grant_app_scope(a.id(), link.scope).unwrap();
+        for channel in 1..=channels {
+            a.open_channel(b.id(), link.scope, channel, wide, link.now)
+                .unwrap();
+        }
+        link.run(500);
+        link
+    }
+
+    fn collect(&mut self, from: usize) {
+        for packet in self.peers[from].drain_outbound() {
+            let large = from == 0 && packet.bytes.len() > 90;
+            self.random = self
+                .random
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            if large && self.lose > 0 {
+                self.lose -= 1;
+            } else if self.up && (self.random >> 16) % 1000 >= self.loss_per_mille {
+                self.flying
+                    .push_back((self.now + 30, 1 - from, packet.bytes));
+            }
+        }
+    }
+
+    fn read_all(&mut self) {
+        while let Some(message) = self.peers[1].recv_message() {
+            let number = message.payload[..4].try_into().unwrap();
+            self.read
+                .entry(message.channel_id)
+                .or_default()
+                .push(u32::from_be_bytes(number));
+        }
+    }
+
+    fn run(&mut self, milliseconds: u64) {
+        for _ in 0..milliseconds / 5 {
+            self.now += 5;
+            for me in 0..2 {
+                if self.now.is_multiple_of(25) {
+                    self.peers[me].tick(self.now).unwrap();
+                }
+                self.collect(me);
+            }
+            while self.flying.front().is_some_and(|(at, ..)| *at <= self.now) {
+                let (_, to, bytes) = self.flying.pop_front().unwrap();
+                let from = self.peers[1 - to].id();
+                // The TypeScript client ignores a packet that fails.
+                let _ = self.peers[to].ingest_datagram(Some(from), &bytes, self.now);
+                self.collect(to);
+                if self.reading {
+                    self.read_all();
+                }
+            }
+        }
+    }
+
+    /// Sends numbered messages while there is room. Returns the packets that
+    /// are on their way.
+    fn send(&mut self, channel: u32, count: u32, size: usize) -> usize {
+        let to = self.peers[1].id();
+        let next = self.sent.entry(channel).or_default();
+        let mut inflight = 0;
+        for _ in 0..count {
+            let mut data = next.to_be_bytes().to_vec();
+            data.resize(size, 0);
+            let sent =
+                self.peers[0].send_message(to, self.scope, channel, 1, &data, true, self.now);
+            let Ok(sent) = sent else { break };
+            inflight = sent.inflight;
+            *next += 1;
+        }
+        self.collect(0);
+        inflight
+    }
+
+    /// Everything arrived, once and in order.
+    fn check(&mut self) {
+        self.read_all();
+        for (channel, sent) in &self.sent {
+            let read = self.read.get(channel).cloned().unwrap_or_default();
+            assert_eq!(read.len(), *sent as usize, "messages on channel {channel}");
+            assert!(
+                read.iter().copied().eq(0..*sent),
+                "order on channel {channel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lost_packet_never_costs_the_messages_behind_it() {
+    let mut link = Link::new(1);
+    for round in 0.. {
+        assert!(round < 200, "the window stayed small");
+        let window = link.send(1, 1024, 40);
+        link.run(40);
+        if window > 900 {
+            break;
+        }
+    }
+    link.run(1000);
+    link.check();
+
+    // One lost packet holds up hundreds of small messages, all at once.
+    for _ in 0..2 {
+        link.lose = 1;
+        link.send(1, 1024, 40);
+        link.run(3000);
+        assert_eq!(link.lose, 0);
+        link.check();
+    }
+
+    // The same while nobody reads.
+    link.reading = false;
+    link.send(1, 1024, 40);
+    link.run(1000);
+    link.reading = true;
+    link.read_all();
+    link.run(5000);
+    link.check();
+}
+
+#[test]
+fn a_tick_that_has_more_to_send_than_the_queue_holds_goes_on() {
+    const CHANNELS: u32 = 3;
+    let mut link = Link::new(CHANNELS);
+    for round in 0.. {
+        assert!(round < 200, "the windows stayed small");
+        let waiting: usize = (1..=CHANNELS).map(|c| link.send(c, 400, 1100)).sum();
+        if waiting > crate::mesh::MAX_OUTBOUND_DATAGRAMS {
+            break;
+        }
+        link.run(40);
+    }
+
+    // The device sleeps. Then every packet is due again in the same tick.
+    link.up = false;
+    link.flying.clear();
+    link.run(200);
+    link.now += 2000;
+    link.run(1000);
+    link.up = true;
+    link.run(20_000);
+    link.check();
+}
+
+#[test]
+fn a_message_that_was_refused_never_arrives_later() {
+    let mut link = Link::new(1);
+    link.send(1, 3, 40);
+    link.run(500);
+    // Without the other side, the keys expire after five minutes.
+    link.up = false;
+    link.run(310_000);
+    let to = link.peers[1].id();
+    let sent = link.peers[0].send_message(to, link.scope, 1, 1, &[0; 4], true, link.now);
+    assert!(sent.is_err());
+    link.collect(0);
+    link.up = true;
+    link.run(30_000);
+    assert!(link.peers[0].is_peer_live(to, link.now));
+    // An application sends a message again after an error.
+    link.check();
+}
+
+#[test]
+fn a_slow_reader_makes_the_sender_wait() {
+    const TOTAL: u32 = 60;
+    const LIMIT: usize = 512 * 1024;
+    let mut link = Link::new(1);
+    link.loss_per_mille = 30;
+    link.reading = false;
+    let (from, to, scope) = (link.peers[0].id(), link.peers[1].id(), link.scope);
+    let (mut sent, mut read, mut waiting, mut most) = (0, 0, 0usize, 0);
+    let mut count = |link: &mut Link, messages: usize| {
+        most = most.max(messages);
+        let excess = (messages * 65536).saturating_sub(LIMIT).div_ceil(1200);
+        let now = link.now;
+        link.peers[1].set_channel_unread(from, scope, 1, excess, now)
+    };
+    let mut next = link.now;
+    let data = vec![0u8; 65536];
+    while read < TOTAL {
+        while sent < TOTAL
+            && link.peers[0]
+                .send_message(to, scope, 1, 1, &data, true, link.now)
+                .is_ok()
+        {
+            sent += 1;
+        }
+        link.collect(0);
+        link.run(5);
+        assert!(link.now - next < 60_000, "the sender forgot the reader");
+        while link.peers[1].recv_message().is_some() {
+            waiting += 1;
+            count(&mut link, waiting).unwrap();
+        }
+        // It needs two seconds for each message.
+        if waiting > 0 && link.now >= next + 2000 {
+            next = link.now;
+            (read, waiting) = (read + 1, waiting - 1);
+            count(&mut link, waiting).unwrap();
+        }
+    }
+    // What it may keep waiting, and one window that was on its way.
+    let window = 1024 * 1200;
+    assert!(
+        most <= (LIMIT + window) / 65536 + 2,
+        "{most} messages waited"
+    );
+}

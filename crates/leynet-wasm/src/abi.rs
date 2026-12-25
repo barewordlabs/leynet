@@ -1152,6 +1152,35 @@ pub unsafe extern "C" fn leynet_wasm_mesh_close_channel(
     })
 }
 
+/// Say how many frames of a channel's messages the application has not read yet.
+/// They use up the window, so that the peer waits for a slow reader.
+///
+/// # Safety
+///
+/// `peer_ptr` must be valid for reads of `peer_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_wasm_mesh_set_channel_unread(
+    handle: i32,
+    peer_ptr: *const u8,
+    peer_len: usize,
+    scope: u32,
+    channel_id: u32,
+    frames: u32,
+    now_ms: u64,
+) -> i32 {
+    run_abi(|| {
+        // SAFETY: Validated inside `read_peer_id`.
+        let peer_id = unsafe { read_peer_id(peer_ptr, peer_len)? };
+        let scope = parse_scope(scope)?;
+        MESHES
+            .lock()
+            .map_err(|_| WasmError::internal("mesh table lock poisoned"))?
+            .get_mut(handle)?
+            .set_channel_unread(peer_id, scope, channel_id, frames as usize, now_ms)?;
+        Ok(0)
+    })
+}
+
 /// Reset a peer's transport path and fence active channels; stores reset events JSON.
 ///
 /// # Safety

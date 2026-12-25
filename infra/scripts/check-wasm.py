@@ -119,6 +119,7 @@ def main():
         "leynet_wasm_mesh_open_channel",
         "leynet_wasm_mesh_send_message",
         "leynet_wasm_mesh_recv_message",
+        "leynet_wasm_mesh_set_channel_unread",
         "leynet_wasm_sha256_new",
         "leynet_wasm_sha256_update",
         "leynet_wasm_sha256_finalize",

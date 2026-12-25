@@ -163,7 +163,7 @@ def write_archive(out: Path, name: str, files: dict[str, tuple[bytes, bool]]) ->
     with archive_path.open("xb") as f:
         f.write(archive_bytes)
     digest = hashlib.sha256(archive_bytes).hexdigest()
-    with (out / f"{name}.sha256").open("x", encoding="utf-8") as f:
+    with (out / f"{name}.sha256").open("x", encoding="utf-8", newline="\n") as f:
         f.write(f"{digest}  {name}\n")
     return archive_path
 

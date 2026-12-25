@@ -22,6 +22,7 @@ mod windows;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 use home::Home;
 use jobs::{Console, Job};
@@ -63,13 +64,17 @@ impl From<serde_json::Error> for Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+fn path() -> impl TypedValueParser<Value = PathBuf> {
+    PathBufValueParser::new().try_map(home::from_home)
+}
+
 /// Connect your devices privately. Pair them once, then send files and share
 /// local services between them.
 #[derive(Parser)]
 #[command(name = "leynet", version)]
 struct Cli {
     /// Where this device keeps its key and network. Defaults to ~/.leynet.
-    #[arg(long, global = true, env = "LEYNET_HOME")]
+    #[arg(long, global = true, env = "LEYNET_HOME", value_parser = path())]
     home: Option<PathBuf>,
     /// Use a named profile under the LeyNet folder (e.g. --profile work).
     #[arg(long, global = true, env = "LEYNET_PROFILE", value_name = "NAME")]
@@ -113,6 +118,7 @@ enum Command {
     },
     /// List devices and how each one is connected.
     Status {
+        /// Print JSON, for scripts.
         #[arg(long)]
         json: bool,
         /// Seconds to wait for devices to connect.
@@ -124,13 +130,14 @@ enum Command {
     /// Remove a device and refuse it from now on. Only the owner can.
     Remove {
         peer: String,
+        /// Remove without asking for confirmation.
         #[arg(long)]
         yes: bool,
     },
     /// Send files or folders to a device that is running `leynet up --inbox`.
     Send {
         peer: String,
-        #[arg(required = true)]
+        #[arg(required = true, value_parser = path())]
         files: Vec<PathBuf>,
     },
     /// List files that have not arrived yet.
@@ -185,11 +192,13 @@ enum Command {
     },
     /// List active scoped or time-limited guest grants.
     Grants {
+        /// Print JSON, for scripts.
         #[arg(long)]
         json: bool,
     },
     /// Discover services shared by online devices in this network.
     Services {
+        /// Print JSON, for scripts.
         #[arg(long)]
         json: bool,
         /// Seconds to wait for devices to connect.
@@ -198,6 +207,7 @@ enum Command {
     },
     /// List configured LeyNet profiles.
     Profiles {
+        /// Print JSON, for scripts.
         #[arg(long)]
         json: bool,
     },
@@ -232,6 +242,7 @@ enum KeyAction {
 enum ConfigAction {
     /// Show current settings for this profile.
     Show {
+        /// Print JSON, for scripts.
         #[arg(long)]
         json: bool,
     },
@@ -304,7 +315,7 @@ struct Create {
 #[derive(Args)]
 pub struct UpArgs {
     /// Save incoming files in this folder.
-    #[arg(long)]
+    #[arg(long, value_parser = path())]
     pub inbox: Option<PathBuf>,
     /// Refuse larger incoming files.
     #[arg(long, default_value_t = 10_240, requires = "inbox")]
@@ -511,5 +522,38 @@ fn main() -> ExitCode {
             eprintln!("leynet: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_path_can_start_in_the_home_folder() {
+        let home = std::env::home_dir().expect("home folder");
+        let parse = |args: &[&str]| {
+            let args = ["leynet"].iter().chain(args);
+            Cli::try_parse_from(args).expect("arguments").command
+        };
+        let Command::Up(up) = parse(&[
+            "up",
+            "--inbox=~/In",
+            "--sync=notes=~/Notes",
+            "--sync=all=~",
+            "--sync=odd=./~",
+            "--sync=old=~old/a",
+        ]) else {
+            panic!("up");
+        };
+        assert_eq!(up.inbox, Some(home.join("In")));
+        let folders: Vec<_> = up.sync.iter().map(|spec| spec.dir().to_owned()).collect();
+        let odd = [PathBuf::from("./~"), "~old/a".into()];
+        assert_eq!(folders[..2], [home.join("Notes"), home.clone()]);
+        assert_eq!(folders[2..], odd);
+        let Command::Send { files, .. } = parse(&["send", "laptop", "~/a", "b/~"]) else {
+            panic!("send");
+        };
+        assert_eq!(files, [home.join("a"), "b/~".into()]);
     }
 }

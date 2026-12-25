@@ -44,7 +44,7 @@ def read_sha256(dist_dir: Path, archive_name: str) -> str:
 def render_formula(*, version: str, repo: str, digests: dict[str, str]) -> str:
     base = f"https://github.com/{repo}/releases/download/v{version}"
     return f'''class Leynet < Formula
-  desc "Standalone peer-to-peer mesh, encrypted file transfer, folder sync, and service tunnel CLI"
+  desc "Encrypted peer-to-peer network for files, folder sync, pipes and services"
   homepage "https://github.com/{repo}"
   version "{version}"
   license "MIT"

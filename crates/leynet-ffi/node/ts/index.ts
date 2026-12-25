@@ -546,7 +546,10 @@ function loadAddon(): NativeAddon {
 // Public data types
 // ---------------------------------------------------------------------------
 
-/** Delegated or hardware-backed X25519 static key store (`LeyNetKeyStore`). */
+/**
+ * Delegated or hardware-backed X25519 static key store (`LeyNetKeyStore`).
+ * LeyNet waits for each answer: no promises, and no calls on the same network.
+ */
 export interface KeyStoreOptions {
   /** Return the 32-byte X25519 public key for root (`salt16 === null`) or a 16-byte salt. */
   publicKey: (salt16: Uint8Array | null) => Uint8Array;
@@ -556,7 +559,10 @@ export interface KeyStoreOptions {
   hardware?: boolean;
 }
 
-/** Custom application storage and channel-policy callbacks (`LeyNetExtensions`). */
+/**
+ * Custom application storage and channel-policy callbacks (`LeyNetExtensions`).
+ * LeyNet waits for each answer: no promises, and no calls on the same network.
+ */
 export interface ExtensionsOptions {
   /** Load the stored profile record, or `null` when absent. Must be paired with `commit`. */
   load?: () => Uint8Array | null | undefined;
@@ -570,7 +576,10 @@ export interface ExtensionsOptions {
   commitDirectory?: (data: Uint8Array) => boolean;
 }
 
-/** Interface-scoped socket & DNS provider callbacks (`LeyNetNetworkIo`). */
+/**
+ * Interface-scoped socket & DNS provider callbacks (`LeyNetNetworkIo`).
+ * LeyNet waits for each answer: no promises, and no calls on the same network.
+ */
 export interface NetworkIoOptions {
   /** Return `true` while this network generation remains valid. */
   valid: () => boolean;

@@ -445,10 +445,17 @@ record):
   Retransmitted `Open` with the exact same `channel_nonce` is idempotent; a
   different `channel_nonce` on an already-opened session MUST fail with
   `Error::State`. Effective send cap is `min(local.max_message_bytes, peer_max)`.
-- **`Ack` (8 B):** 64-bit big-endian selective-acknowledgement (SACK) bitmap
-  covering `expected_recv_seq + 1 ..= expected_recv_seq + 64`.
-  Bit zero represents `ack_seq + 2`. Reject acknowledgments beyond
-  the highest transmitted sequence, including set bits beyond that limit.
+- **`Ack` (8 to 128 B):** selective-acknowledgement (SACK) bitmap of 1 to 16
+  big-endian 64-bit words, without the zero words at its end. The lowest bit of
+  the first word represents `ack_seq + 2`, and each following bit and word the
+  next frames. Reject acknowledgments beyond the highest transmitted sequence,
+  including set bits beyond that limit.
+  A sender may transmit frames up to `ack_seq + credit`. The first ACK before
+  any data sets this limit, and later ones only extend it. A receiver may count
+  messages that its application has not read yet against `credit`. When it then
+  offers more again, the peer may have nothing left that would be acknowledged,
+  so it repeats this ACK until data arrives. The browser client sends it up to
+  12 times, again after 250 ms and then with pauses that double up to 5 s.
   With congestion control enabled, a new ACK reporting three or more
   later frames may trigger one immediate repair of the missing
   `ack_seq + 1` frame. It consumes one retry. Suppress RTT sampling

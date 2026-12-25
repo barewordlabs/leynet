@@ -33,7 +33,9 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./leynet_wasm.wasm": "./wasm/leynet_wasm.wasm",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",

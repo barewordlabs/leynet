@@ -447,6 +447,20 @@ fn a_running_client_shares_its_list_and_cancels_on_both_sides() -> Result<()> {
     owner.ok(&["relay", "--none"])?;
     assert!(owner.ok(&["relay"])?.contains("no backup"));
     join(&owner, &laptop, "laptop")?;
+    // A member knows the meeting point only from its network, which a running
+    // client can hold. A wrong relay would keep it from starting again.
+    let relays = |laptop: &Device| -> Result<()> {
+        for change in [
+            &["relay", &lan][..],
+            &["config", "set", "--backup-relay", &lan],
+        ] {
+            laptop.refused(change, "another host name")?;
+        }
+        laptop.ok(&["relay", "backup.invalid"])?;
+        assert!(laptop.ok(&["relay"])?.contains("backup.invalid"));
+        laptop.ok(&["relay", "--none"]).map(drop)
+    };
+    relays(&laptop)?;
     let inbox = path("inbox");
     let _receiver = owner.up(&["--inbox", &inbox.to_string_lossy()])?;
 
@@ -459,6 +473,7 @@ fn a_running_client_shares_its_list_and_cancels_on_both_sides() -> Result<()> {
     }
     let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
     let running = laptop.up(&[])?;
+    relays(&laptop)?;
     laptop.ok(&arguments)?;
     for name in names {
         assert!(std::fs::read(path(name))? == std::fs::read(inbox.join(name))?);

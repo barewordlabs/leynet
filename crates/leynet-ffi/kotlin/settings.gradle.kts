@@ -1,1 +1,1 @@
-rootProject.name = "leynet-kotlin"
+rootProject.name = "leynet"

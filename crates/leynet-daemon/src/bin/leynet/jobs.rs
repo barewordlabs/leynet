@@ -64,6 +64,14 @@ pub enum Job {
     Cancel {
         id: String,
     },
+    /// Without a device it waits for one. See [`crate::pipe`].
+    Pipe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +87,8 @@ pub enum Event {
     },
     /// Needs a yes or no.
     Confirm(String),
+    /// A pipe is connected. Its bytes follow instead of further events.
+    Open,
     Done,
     Failed(String),
 }
@@ -256,6 +266,8 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
             };
             console.emit(Event::Note(note.into())).await
         }
+        // It has a connection of its own.
+        Job::Pipe { .. } => Err(Error::State.into()),
         Job::Cancel { id } => {
             for entry in node.transfers.select(&[id])? {
                 transfers::cancel(node, &entry).await?;
@@ -656,44 +668,37 @@ pub fn file_channel(token: &str) -> String {
     format!("leynet.file.{token}")
 }
 
-/// Show or change the backup relay. It is saved only if this device's network
-/// opens with it.
+/// Show or change the backup relay. It is saved only if the network of this
+/// device can use it.
 pub async fn relay(home: &Home, host: Option<String>, none: bool) -> Result<()> {
-    let before = home.settings()?;
     if host.is_none() && !none {
         println!(
             "{}",
-            match &before.backup_relay {
+            match home.settings()?.backup_relay {
                 Some(host) => format!("The backup relay is {host}."),
                 None => "There is no backup relay.".into(),
             }
         );
         return Ok(());
     }
-    home.save(&Settings {
-        backup_relay: host,
-        ..before.clone()
-    })?;
-    let checked = async {
-        let node = Node::open(home).await?;
-        let meeting = node.snapshot()?.meeting;
-        node.close().await;
-        match meeting.or_else(|| before.meeting.clone()) {
-            Some(primary) => home.settings()?.check_relays(&primary),
-            None => Ok(()),
-        }
-    };
-    if let Err(e) = checked.await {
-        home.save(&before)?;
-        return Err(match e {
-            Failure::Network(Error::Configuration) => {
-                "Use another host name for the backup relay, such as backup.example.com.".into()
-            }
-            e => e,
-        });
-    }
-    println!("Saved. Use the same backup relay on every device in this network.");
+    config_set(home, None, None, false, None, host, none).await?;
+    println!("Use the same backup relay on every device in this network.");
     Ok(())
+}
+
+/// The meeting point of the network here. Only its owner has it in the
+/// settings. The others know it from the network itself.
+async fn meeting_point(home: &Home, settings: &Settings) -> Result<Option<String>> {
+    if settings.meeting.is_some() {
+        return Ok(settings.meeting.clone());
+    }
+    if let Some(status) = crate::serve::status_json(home).await? {
+        return Ok(status["meeting"].as_str().map(str::to_owned));
+    }
+    let node = Node::open(home).await?;
+    let snapshot = node.snapshot();
+    node.close().await;
+    Ok(snapshot?.meeting)
 }
 
 /// Whether something accepts connections at a meeting point.
@@ -804,8 +809,11 @@ pub async fn config_set(
     host_cfg
         .validate()
         .map_err(|_| Failure::from("Invalid STUN or network configuration setting."))?;
-    if let Some(primary) = &next.meeting {
-        next.check_relays(primary)?;
+    if next.backup_relay.is_some()
+        && next.backup_relay != before.backup_relay
+        && let Some(primary) = meeting_point(home, &before).await?
+    {
+        next.check_relays(&primary)?;
     }
 
     home.save(&next)?;

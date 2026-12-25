@@ -3,24 +3,27 @@
 //! An application's callback can run while LeyNet holds a lock. Where only one
 //! thread may run callbacks, as in JavaScript, that thread must not sleep on
 //! the same lock: neither side could go on. Such a thread names what it does
-//! while it waits. Every other thread waits as usual.
+//! while it waits, and when to give up. Every other thread waits as usual.
 
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
-use std::sync::{LockResult, MutexGuard, TryLockError};
+use std::sync::{MutexGuard, TryLockError};
 use std::time::Duration;
 
-type Serve = Rc<dyn Fn()>;
+use crate::{Error, Result};
+
+type Serve = Rc<dyn Fn() -> bool>;
 
 thread_local! {
     static SERVE: RefCell<Option<Serve>> = const { RefCell::new(None) };
 }
 
 /// Call `serve` again and again whenever this thread waits inside LeyNet. It
-/// answers what others ask of this thread and returns within milliseconds.
-/// `None` ends it. Do not wait for LeyNet again inside `serve`.
-pub fn serve_while_waiting(serve: Option<Box<dyn Fn()>>) {
+/// answers what others ask of this thread and returns within milliseconds. If
+/// it returns `false`, LeyNet stops waiting and the call fails. That is the only
+/// way out for an answer that waits for its own question. `None` ends it.
+pub fn serve_while_waiting(serve: Option<Box<dyn Fn() -> bool>>) {
     SERVE.set(serve.map(Serve::from));
 }
 
@@ -28,20 +31,28 @@ fn serve() -> Option<Serve> {
     SERVE.with_borrow(Clone::clone)
 }
 
-/// Runs a future to its end on this thread.
-pub fn block_on<T>(runtime: &tokio::runtime::Runtime, future: impl Future<Output = T>) -> T {
+/// Runs a future to its end on this thread, or until this thread gives up.
+pub fn block_on<T>(
+    runtime: &tokio::runtime::Runtime,
+    future: impl Future<Output = T>,
+) -> Result<T> {
     let Some(serve) = serve() else {
-        return runtime.block_on(future);
+        return Ok(runtime.block_on(future));
     };
     let mut future = std::pin::pin!(future);
     loop {
         let step = Duration::from_millis(1);
         match runtime.block_on(async { tokio::time::timeout(step, &mut future).await }) {
-            Ok(value) => return value,
-            Err(_) => serve(),
+            Ok(value) => return Ok(value),
+            Err(_) if serve() => {}
+            Err(_) => return Err(Error::State),
         }
     }
 }
+
+/// Another holder panicked, or this thread gave up waiting.
+#[derive(Debug)]
+pub(crate) struct Unlockable;
 
 /// A [`std::sync::Mutex`] that respects [`serve_while_waiting`].
 #[derive(Debug, Default)]
@@ -52,26 +63,27 @@ impl<T> Mutex<T> {
         Self(std::sync::Mutex::new(value))
     }
 
-    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+    pub(crate) fn lock(&self) -> std::result::Result<MutexGuard<'_, T>, Unlockable> {
         match self.0.try_lock() {
             Ok(guard) => return Ok(guard),
-            Err(TryLockError::Poisoned(e)) => return Err(e),
+            Err(TryLockError::Poisoned(_)) => return Err(Unlockable),
             Err(TryLockError::WouldBlock) => {}
         }
         let Some(serve) = serve() else {
-            return self.0.lock();
+            return self.0.lock().map_err(|_| Unlockable);
         };
         // Most locks are free again within microseconds.
         let mut turns = 0;
         loop {
             match self.0.try_lock() {
                 Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(e)) => return Err(e),
+                Err(TryLockError::Poisoned(_)) => return Err(Unlockable),
                 Err(TryLockError::WouldBlock) if turns < 64 => {
                     turns += 1;
                     std::thread::yield_now();
                 }
-                Err(TryLockError::WouldBlock) => serve(),
+                Err(TryLockError::WouldBlock) if serve() => {}
+                Err(TryLockError::WouldBlock) => return Err(Unlockable),
             }
         }
     }
@@ -92,6 +104,7 @@ mod tests {
                 if let Ok(answer) = asked.recv_timeout(Duration::from_millis(1)) {
                     let _ = answer.send(7);
                 }
+                true
             })));
             wait(ask);
             serve_while_waiting(None);
@@ -132,8 +145,33 @@ mod tests {
         answers(move |ask| {
             let work = tokio::task::spawn_blocking;
             let answer = block_on(runtime, async { work(move || callback(&ask)).await });
-            assert_eq!(answer.unwrap(), Some(7));
+            assert_eq!(answer.unwrap().unwrap(), Some(7));
         });
+        Ok(())
+    }
+
+    #[test]
+    fn a_thread_that_gives_up_gets_an_error() -> crate::Result<()> {
+        let runtime = crate::meeting::runtime()?;
+        let turns = Rc::new(std::cell::Cell::new(0));
+        let count = turns.clone();
+        serve_while_waiting(Some(Box::new(move || {
+            count.set(count.get() + 1);
+            count.get() % 3 != 0
+        })));
+        // As in a callback that asks for what LeyNet holds during it.
+        let lock = Mutex::new(());
+        let held = lock.lock().unwrap();
+        assert!(lock.lock().is_err());
+        assert_eq!(turns.get(), 3);
+        let never = block_on(runtime, std::future::pending::<()>());
+        assert!(matches!(never, Err(Error::State)));
+        assert_eq!(turns.get(), 6);
+        // Nothing is lost: both work again without the holder.
+        drop(held);
+        assert!(lock.lock().is_ok());
+        assert_eq!(block_on(runtime, async { 7 })?, 7);
+        serve_while_waiting(None);
         Ok(())
     }
 

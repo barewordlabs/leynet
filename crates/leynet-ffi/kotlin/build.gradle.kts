@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     kotlin("jvm") version "2.0.21"
     `java-library`
@@ -17,23 +19,29 @@ dependencies {
     implementation("org.json:json:20250517")
 }
 
+// Any Java from 17 on can build this.
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
 kotlin {
-    jvmToolchain(17)
     compilerOptions {
-        allWarningsAsErrors.set(true)
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
 sourceSets {
     main {
+        // The sources share this folder with the build scripts.
         kotlin.setSrcDirs(listOf("."))
+        kotlin.include("*.kt")
     }
 }
 
 publishing {
     publications {
         create<MavenPublication>("maven") {
-            artifactId = "leynet"
             from(components["java"])
         }
     }

@@ -15,7 +15,19 @@ Build the native `leynet-ffi` library first:
 cargo build --release --locked -p leynet-ffi
 ```
 
-Include this directory as a Gradle composite build (`includeBuild("path/to/crates/leynet-ffi/kotlin")`), or compile and verify directly using the repository runner:
+Then include this directory in your Gradle build. It needs Java 17 or newer.
+
+```kotlin
+// settings.gradle.kts
+includeBuild("path/to/crates/leynet-ffi/kotlin")
+
+// build.gradle.kts
+dependencies {
+    implementation("dev.bareword:leynet:0.1.0")
+}
+```
+
+To compile the client and test it against the library without Gradle, run:
 
 ```bash
 python3 infra/scripts/check-kotlin.py

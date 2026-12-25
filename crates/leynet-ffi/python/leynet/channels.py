@@ -6,7 +6,8 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 import json
-from typing import Any, Iterator
+import os
+from typing import Any, Callable, Iterator
 
 from ._native import (
     NativeHandle,
@@ -272,13 +273,13 @@ class Call:
             status = self._lib.leynet_call_cancel(ptr)
             check_status(self._lib, status)
 
-    def begin(self, directory: str) -> tuple[bytes, bytes] | None:
+    def begin(self, directory: str | os.PathLike[str]) -> tuple[bytes, bytes] | None:
         """Begin a durable reducer call against `directory`.
 
         Returns ``(stored_state, command)``, or ``None`` if this command was
         already applied and answered (`Status.EMPTY`).
         """
-        dir_b = encode_cstr(directory, "directory")
+        dir_b = encode_cstr(os.fspath(directory), "directory")
         with self._handle.borrow() as ptr:
             state_ptr = ctypes.c_void_p()
             state_len = ctypes.c_size_t(0)
@@ -305,6 +306,22 @@ class Call:
         with self._handle.borrow() as ptr:
             status = self._lib.leynet_call_commit(ptr, buf_ptr, length)
             check_status(self._lib, status)
+
+    def apply(
+        self,
+        directory: str | os.PathLike[str],
+        reducer: Callable[[bytes, bytes], bytes | bytearray | memoryview],
+    ) -> bool:
+        """Answer a durable command with :meth:`begin` and :meth:`commit`.
+
+        `reducer` gets the stored state and the command, and returns the next
+        state. Returns ``False`` if this command was applied before.
+        """
+        step = self.begin(directory)
+        if step is None:
+            return False
+        self.commit(reducer(*step))
+        return True
 
     def close(self) -> None:
         """Idempotently close and release this call handle."""

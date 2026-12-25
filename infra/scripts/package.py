@@ -167,7 +167,7 @@ def publish(folder, name, data):
     path = folder / name
     with path.open("xb") as file:
         file.write(data)
-    with (folder / f"{name}.sha256").open("x") as file:
+    with (folder / f"{name}.sha256").open("x", newline="\n") as file:
         file.write(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
     return path
 

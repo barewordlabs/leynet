@@ -3,6 +3,16 @@
 /* Garbage collection is running on this thread. It must not call JavaScript. */
 static LN_THREAD_LOCAL bool t_collecting = false;
 
+/*
+ * How many callbacks are running on this thread, and since when the newest one
+ * waits inside LeyNet. What it waits for can be waiting for this very callback,
+ * so such a wait ends.
+ */
+#define CALLBACK_PATIENCE_MS 5000
+static LN_THREAD_LOCAL int t_callbacks = 0;
+static LN_THREAD_LOCAL uint64_t t_waits_since = 0;
+static LN_THREAD_LOCAL bool t_gave_up = false;
+
 /* ------------------------------------------------------------------------- */
 /* Memory & error helpers                                                    */
 /* ------------------------------------------------------------------------- */
@@ -23,6 +33,10 @@ void capture_last_error(LeyNetStatus status, char detail[LEYNET_DETAIL_CAP]) {
         return;
     }
     const char *raw = leynet_last_error();
+    if (t_gave_up) {
+        t_gave_up = false;
+        raw = "LeyNet waits for this callback. Call it after the callback has returned.";
+    }
     if (raw != NULL && raw[0] != '\0') {
         size_t n = strlen(raw);
         if (n >= LEYNET_DETAIL_CAP) {
@@ -143,7 +157,18 @@ Mailbox *mailbox_of(napi_env env) {
     return m;
 }
 
-/* Answers the oldest request on the JS thread. Without `env` it fails. */
+/* On the JS thread. Without `env` the answer is a failure. */
+static void run_callback(napi_env env, CallbackAsk *ask) {
+    uint64_t before = t_waits_since;
+    t_waits_since = 0;
+    t_callbacks++;
+    ask->call(env, NULL, ask->bridge, ask->request); /* `ask` can be gone now. */
+    t_callbacks--;
+    t_waits_since = before;
+    t_gave_up = false;
+}
+
+/* Answers the oldest request. */
 static bool answer_callback(napi_env env, Mailbox *m) {
     ln_mutex_lock(&m->mu);
     CallbackAsk *ask = m->first;
@@ -157,7 +182,7 @@ static bool answer_callback(napi_env env, Mailbox *m) {
     if (ask == NULL) {
         return false;
     }
-    ask->call(env, NULL, ask->bridge, ask->request); /* `ask` is gone now. */
+    run_callback(env, ask);
     return true;
 }
 
@@ -169,9 +194,18 @@ void deliver_callbacks(napi_env env, napi_value cb, void *context, void *data) {
     }
 }
 
-/* From a synchronous call that waits for a lock. */
-static void serve_callbacks(void *context) {
+/* From a synchronous call that waits for a lock. False gives up. */
+static bool serve_callbacks(void *context) {
     Mailbox *m = (Mailbox *)context;
+    if (t_callbacks > 0) {
+        uint64_t now = ln_clock_ms();
+        if (t_waits_since == 0) {
+            t_waits_since = now;
+        } else if (now - t_waits_since > CALLBACK_PATIENCE_MS) {
+            t_gave_up = true;
+            return false;
+        }
+    }
     ln_mutex_lock(&m->mu);
     if (m->first == NULL || t_collecting) {
         ln_cond_wait_for(&m->asked, &m->mu, 1);
@@ -183,10 +217,28 @@ static void serve_callbacks(void *context) {
         answer_callback(m->env, m);
         napi_close_handle_scope(m->env, scope);
     }
+    return true;
 }
 
-/* True if the JS thread will answer `ask`. */
+/* LeyNet asks during a call from JavaScript. Nobody else could answer that. */
+static bool answer_myself(Mailbox *m, CallbackAsk *ask) {
+    ln_mutex_lock(&m->mu);
+    bool open = !m->closed;
+    ln_mutex_unlock(&m->mu);
+    napi_handle_scope scope = NULL;
+    if (!open || t_collecting || napi_open_handle_scope(m->env, &scope) != napi_ok) {
+        return false;
+    }
+    run_callback(m->env, ask);
+    napi_close_handle_scope(m->env, scope);
+    return true;
+}
+
+/* True if the JS thread will answer `ask`, or has done so. */
 bool ask_javascript(Mailbox *m, napi_threadsafe_function tsfn, CallbackAsk *ask) {
+    if (ln_same_thread(m->thread, ln_this_thread())) {
+        return answer_myself(m, ask);
+    }
     ask->next = NULL;
     ln_mutex_lock(&m->mu);
     if (m->last == NULL) {
@@ -420,6 +472,7 @@ bool open_mailbox(napi_env env) {
     }
     ln_mutex_init(&m->mu);
     ln_cond_init(&m->asked);
+    m->thread = ln_this_thread();
     m->env = env;
     m->refs = 1;
     napi_value name = NULL;
@@ -510,8 +563,59 @@ void free_transport_ptr(void *p) { leynet_transport_free((LeyNetTransport *)p); 
 void free_host_ptr(void *p) { leynet_host_free((LeyNetHost *)p); }
 void free_raw_channel_ptr(void *p) { leynet_channel_free((LeyNetChannel *)p); }
 
+typedef struct {
+    Job job; /* First, so that a Job pointer is a CloseJob pointer. */
+    HandleBox *box;
+} CloseJob;
+
+static void close_job_run(Job *job) {
+    (void)job;
+}
+
+static void close_job_done(napi_env env, Job *job) {
+    HandleBox *box = ((CloseJob *)job)->box;
+    free(job);
+    release_handle_op(env, box);
+}
+
+static void close_job_abort(Job *job) {
+    close_job_done(NULL, job);
+}
+
+/*
+ * A callback can close what the call that asked for it still uses. The event
+ * loop frees it, when that call has returned. At worst the garbage collector
+ * does.
+ */
+static void close_later(napi_env env, HandleBox *box) {
+    CloseJob *c = (CloseJob *)calloc(1, sizeof(CloseJob));
+    ln_mutex_lock(&box->mu);
+    box->closed = true;
+    if (c != NULL) {
+        box->active_ops++;
+    }
+    ln_mutex_unlock(&box->mu);
+    if (c == NULL) {
+        return;
+    }
+    c->job.run = close_job_run;
+    c->job.done = close_job_done;
+    c->job.abort = close_job_abort;
+    c->box = box;
+    if (!submit_job(env, &c->job)) {
+        free(c);
+        ln_mutex_lock(&box->mu);
+        box->active_ops--;
+        ln_mutex_unlock(&box->mu);
+    }
+}
+
 void close_handle_box(napi_env env, HandleBox *box) {
     if (box == NULL) {
+        return;
+    }
+    if (t_callbacks > 0) {
+        close_later(env, box);
         return;
     }
     void *to_free = NULL;
@@ -579,7 +683,6 @@ static void finalize_handle_box(napi_env env, void *data, void *hint) {
     }
     void *to_free = NULL;
     HandleFreeFn free_fn = NULL;
-    bool async_free = false;
     bool destroy_box = false;
     ln_mutex_lock(&box->mu);
     box->closed = true;
@@ -589,20 +692,15 @@ static void finalize_handle_box(napi_env env, void *data, void *hint) {
             to_free = box->ptr;
             box->ptr = NULL;
             free_fn = box->free_fn;
-            async_free = box->async_free;
         }
         destroy_box = true;
     }
     ln_mutex_unlock(&box->mu);
     if (to_free != NULL && free_fn != NULL) {
-        if (async_free) {
-            /* Never touch V8 allocations or block the GC thread while JS callbacks may run. */
-            free_on_worker(NULL, to_free, free_fn);
-        } else {
-            t_collecting = true;
-            free_fn(to_free);
-            t_collecting = false;
-        }
+        /* LeyNet can need a callback for this. Garbage collection must not run one. */
+        t_collecting = true;
+        free_on_worker(NULL, to_free, free_fn);
+        t_collecting = false;
     }
     if (destroy_box) {
         ln_mutex_destroy(&box->mu);

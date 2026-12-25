@@ -408,6 +408,115 @@ test("adversarial: a synchronous call never freezes while LeyNet needs a callbac
   assert.match(child.stdout, /never froze/);
 });
 
+/* Runs in its own process for the same reason. */
+async function useOwnSockets(moduleUrl, socketsPath) {
+  const { randomBytes } = await import("node:crypto");
+  const { createRequire } = await import("node:module");
+  const { Access, LeyNetError, Network } = await import(moduleUrl);
+  const sockets = createRequire(moduleUrl)(socketsPath);
+  // LeyNet can ask `valid` during any call from JavaScript. Then `duringCall`
+  // answers, once.
+  let duringCall = null;
+  let calling = false;
+  let answered = 0;
+  const options = { namespace: "com.example.node.adv.sockets", config: { local_discovery: false } };
+  const owner = new Network({ ...options, secret32: randomBytes(32) });
+  const guest = await Network.open({
+    ...options,
+    secret32: randomBytes(32),
+    networkIo: {
+      valid: () => {
+        if (calling) {
+          answered += 1;
+          const answer = duringCall;
+          duringCall = null;
+          answer?.();
+        }
+        return true;
+      },
+      resolve: (host, port) => [`${host}:${port}`],
+      bindUdp: (address) => sockets.udp(address),
+      connectTcp: (address) => sockets.tcp(address),
+      localIpv4: () => "127.0.0.1",
+    },
+  });
+  const code = await owner.invite(Access.FULL);
+  const [, ownerId] = await Promise.all([owner.accept(), guest.pair(code)]);
+
+  const calls = [
+    () => guest.snapshot(),
+    () => guest.owner(),
+    () => guest.connectivity(ownerId),
+    () => guest.listen("other", [ownerId]).close(),
+  ];
+  const callUntil = async (done) => {
+    const end = Date.now() + 30_000;
+    for (let i = 0; !done(); i += 1) {
+      if (Date.now() > end) throw new Error("LeyNet never asked during a call");
+      await new Promise((r) => setTimeout(r, 7));
+      calling = true;
+      try {
+        calls[i % calls.length]();
+      } finally {
+        calling = false;
+      }
+    }
+  };
+  await callUntil(() => answered >= 8);
+
+  // LeyNet waits for this answer, which waits for LeyNet. That must end.
+  let nested = null;
+  duringCall = () => {
+    try {
+      guest.snapshot();
+    } catch (err) {
+      nested = err;
+    }
+  };
+  await callUntil(() => duringCall === null);
+  if (!(nested instanceof LeyNetError) || !/waits for this callback/.test(nested.detail)) {
+    throw new Error(`a call inside a callback ended with ${nested}`);
+  }
+  await callUntil(() => true);
+  guest.snapshot();
+
+  // The call that is waiting still uses what its callback closes.
+  duringCall = () => {
+    guest.close();
+    guest.close();
+  };
+  try {
+    await callUntil(() => duringCall === null);
+  } catch (err) {
+    if (!(err instanceof LeyNetError)) throw err;
+  }
+  let closed = null;
+  try {
+    guest.snapshot();
+  } catch (err) {
+    closed = err;
+  }
+  if (closed?.statusName !== "state") throw new Error(`not closed: ${closed}`);
+  await new Promise((r) => setTimeout(r, 200));
+  owner.close();
+  console.log("answered every time");
+}
+
+test("adversarial: a live network on the application's sockets never freezes a call", () => {
+  const sockets = process.env.LEYNET_TEST_SOCKETS;
+  assert.ok(sockets, "infra/scripts/check-scripting.py builds what this test needs");
+  const args = [moduleSpecifier, sockets].map((arg) => JSON.stringify(arg)).join(", ");
+  const script = `${useOwnSockets}\nawait useOwnSockets(${args});`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    timeout: 150_000,
+    killSignal: "SIGKILL",
+  });
+  assert.equal(child.signal, null, `the process froze or crashed: ${child.stderr}`);
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /answered every time/);
+});
+
 test("adversarial: Host packet ABI round-trip, bounds, and fail-closed rejection", () => {
   const secret = Buffer.alloc(32, 0x51);
   const host = new Host({ secret32: secret });

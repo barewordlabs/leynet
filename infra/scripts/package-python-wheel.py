@@ -253,7 +253,7 @@ def main() -> None:
     with wheel_path.open("xb") as f:
         f.write(wheel_bytes)
     digest = hashlib.sha256(wheel_bytes).hexdigest()
-    with (args.out / f"{wheel_name}.sha256").open("x", encoding="utf-8") as f:
+    with (args.out / f"{wheel_name}.sha256").open("x", encoding="utf-8", newline="\n") as f:
         f.write(f"{digest}  {wheel_name}\n")
 
     if args.verify:

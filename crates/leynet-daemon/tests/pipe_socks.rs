@@ -4,7 +4,9 @@
 use std::io::{BufRead, BufReader, Error, Read, Result, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -193,8 +195,177 @@ fn socks5_connect_domain(
     Ok((stream, rep))
 }
 
+/// A running `leynet pipe`, whose output is collected.
+struct Pipe {
+    command: Running,
+    output: Option<thread::JoinHandle<Vec<u8>>>,
+    arrived: Arc<AtomicUsize>,
+    notes: mpsc::Receiver<String>,
+}
+
+impl Pipe {
+    fn start(device: &Device, args: &[&str], input: impl Into<Stdio>) -> Result<Self> {
+        let mut child = device
+            .command(&["pipe"])
+            .args(args)
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut out = child.stdout.take().ok_or(Error::other("stdout"))?;
+        let err = child.stderr.take().ok_or(Error::other("stderr"))?;
+        let (tell, notes) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let _ = tell.send(line);
+            }
+        });
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let count = arrived.clone();
+        let output = thread::spawn(move || {
+            let (mut all, mut part) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = out.read(&mut part) {
+                all.extend_from_slice(&part[..n]);
+                count.store(all.len(), Ordering::SeqCst);
+            }
+            all
+        });
+        Ok(Self {
+            command: Running(child),
+            output: Some(output),
+            arrived,
+            notes,
+        })
+    }
+
+    fn listen(device: &Device, args: &[&str], input: impl Into<Stdio>) -> Result<Self> {
+        let pipe = Self::start(device, &[&["--listen"], args].concat(), input)?;
+        let patience = Duration::from_secs(30);
+        let note = pipe.notes.recv_timeout(patience).map_err(Error::other)?;
+        assert!(note.starts_with("Listening for pipe '"), "{note}");
+        Ok(pipe)
+    }
+
+    /// The input, which ends after `data` unless it is kept.
+    fn send(&mut self, data: &[u8]) -> Result<ChildStdin> {
+        let mut input = self.command.0.stdin.take().ok_or(Error::other("stdin"))?;
+        input.write_all(data)?;
+        Ok(input)
+    }
+
+    /// Whether it succeeded, what it received, and what it said.
+    fn end(mut self) -> Result<(bool, Vec<u8>, String)> {
+        let mut status = None;
+        wait("the pipe to end by itself", || {
+            status = self.command.0.try_wait()?;
+            Ok(status.is_some())
+        })?;
+        let output = self.output.take().and_then(|o| o.join().ok());
+        let notes: Vec<_> = self.notes.iter().collect();
+        let success = status.is_some_and(|status| status.success());
+        Ok((success, output.unwrap_or_default(), notes.join("\n")))
+    }
+}
+
+/// Checks that a pipe is exact, and that nobody takes a broken one for complete.
+fn check_pipes(owner: &Device, laptop: &Device) -> Result<()> {
+    // Both directions at once, each larger than every buffer on the way.
+    let (up, down) = (
+        deterministic_bytes(1_300_000, 0x17),
+        deterministic_bytes(512_000, 0xA3),
+    );
+    let mut listener = Pipe::listen(owner, &["--name", "both"], Stdio::piped())?;
+    let mut sender = Pipe::start(laptop, &["owner", "--name", "both"], Stdio::piped())?;
+    thread::scope(|scope| {
+        let one = scope.spawn(|| sender.send(&up).map(drop));
+        let two = scope.spawn(|| listener.send(&down).map(drop));
+        one.join().map_err(|_| Error::other("sender"))??;
+        two.join().map_err(|_| Error::other("listener"))?
+    })?;
+    let (ok, got, notes) = listener.end()?;
+    assert!(ok && got == up, "{} bytes, {notes}", got.len());
+    let (ok, got, notes) = sender.end()?;
+    assert!(ok && got == down, "{} bytes, {notes}", got.len());
+
+    // One way, for one device. Nothing at all also is something to send.
+    for data in [&up[..262_144], &[]] {
+        let args = ["--name", "oneway", "--allow", "laptop"];
+        let listener = Pipe::listen(owner, &args, Stdio::null())?;
+        let mut sender = Pipe::start(laptop, &["owner", "--name", "oneway"], Stdio::piped())?;
+        sender.send(data)?;
+        let (ok, got, notes) = listener.end()?;
+        assert!(ok && got == data, "{} bytes, {notes}", got.len());
+        let (ok, got, notes) = sender.end()?;
+        assert!(ok && got.is_empty(), "{notes}");
+    }
+
+    // Input from a terminal does not end, and must not hold up the others.
+    #[cfg(unix)]
+    {
+        let (_keyboard, input) = terminal()?;
+        let listener = Pipe::listen(owner, &["--name", "backup"], input)?;
+        let mut sender = Pipe::start(laptop, &["owner", "--name", "backup"], Stdio::piped())?;
+        sender.send(&up)?;
+        let (ok, got, notes) = listener.end()?;
+        assert!(ok && got == up, "{} bytes, {notes}", got.len());
+        assert!(sender.end()?.0);
+    }
+
+    // The sender hears if its last bytes could not be written.
+    let mut listener = owner
+        .command(&["pipe", "--listen", "--name", "full"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map(Running)?;
+    drop(listener.0.stdout.take());
+    let mut sender = Pipe::start(laptop, &["owner", "--name", "full"], Stdio::piped())?;
+    sender.send(b"a few bytes")?;
+    let (ok, _, notes) = sender.end()?;
+    assert!(!ok && notes.contains("ended the pipe"), "{notes}");
+    assert!(!listener.0.wait()?.success());
+    Ok(())
+}
+
+/// Interrupts a sender in the middle. The listener must not end well.
+fn check_broken_pipe(
+    owner: &Device,
+    laptop: &Device,
+    stop: impl Fn(&mut Child) -> Result<()>,
+) -> Result<()> {
+    let listener = Pipe::listen(owner, &["--name", "backup"], Stdio::null())?;
+    let mut sender = Pipe::start(laptop, &["owner", "--name", "backup"], Stdio::piped())?;
+    let _more = sender.send(&[7; 5000])?;
+    wait("the first bytes", || {
+        Ok(listener.arrived.load(Ordering::SeqCst) == 5000)
+    })?;
+    stop(&mut sender.command.0)?;
+    let (ok, got, notes) = listener.end()?;
+    assert!(!ok && got == [7; 5000], "{} bytes, {notes}", got.len());
+    assert!(notes.contains("ended the pipe"), "{notes}");
+    assert!(!sender.end()?.0);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn terminal() -> Result<(std::fs::File, Stdio)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut keyboard, mut input) = (0, 0);
+    let none = std::ptr::null_mut();
+    // SAFETY: the first two point to integers, and the others are optional.
+    let opened =
+        unsafe { libc::openpty(&mut keyboard, &mut input, none, none.cast(), none.cast()) };
+    if opened != 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: both were just opened, and nobody else owns them.
+    let (keyboard, input) =
+        unsafe { (OwnedFd::from_raw_fd(keyboard), OwnedFd::from_raw_fd(input)) };
+    Ok((keyboard.into(), input.into()))
+}
+
 #[test]
-fn pipe_streams_bidirectional_and_large_payloads() -> Result<()> {
+fn pipes_work_on_their_own_and_through_a_running_client() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = |name: &str| root.path().join(name);
     let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
@@ -202,217 +373,45 @@ fn pipe_streams_bidirectional_and_large_payloads() -> Result<()> {
     owner.ok(&["create", "--lan", &lan])?;
     join(&owner, &laptop, "laptop")?;
 
-    // 1. Full bidirectional pipe with > 1 MiB sender -> receiver and 512 KiB receiver -> sender.
-    let sender_payload = deterministic_bytes(1_300_000, 0x17);
-    let receiver_payload = deterministic_bytes(512_000, 0xA3);
-
-    let mut listener = Running(
-        owner
-            .command(&["pipe", "--listen", "--name", "backup"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-
-    let mut listener_err = BufReader::new(
-        listener
-            .0
-            .stderr
-            .take()
-            .ok_or(Error::other("listener stderr"))?,
-    );
-    let mut banner = String::new();
-    while !banner.contains("Listening for pipe 'backup' as ") {
-        banner.clear();
-        if listener_err.read_line(&mut banner)? == 0 {
-            return Err(Error::other("leynet pipe --listen ended before banner"));
+    check_pipes(&owner, &laptop)?;
+    #[cfg(unix)]
+    check_broken_pipe(&owner, &laptop, |sender| {
+        // SAFETY: it is our own child, and still running.
+        match unsafe { libc::kill(sender.id() as i32, libc::SIGTERM) } {
+            0 => Ok(()),
+            _ => Err(Error::last_os_error()),
         }
-    }
-    let listener_err_drain = thread::spawn(move || {
-        let mut rest = String::new();
-        let _ = listener_err.read_to_string(&mut rest);
-        rest
-    });
+    })?;
 
-    let mut initiator = Running(
-        laptop
-            .command(&["pipe", "owner", "--name", "backup"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
+    let (mut one, mut two) = (owner.up(&[])?, laptop.up(&[])?);
+    // Nobody waits under this name. Others work in the meantime.
+    let args = ["owner", "--name", "nobody"];
+    let lonely = Pipe::start(&laptop, &args, Stdio::null())?;
+    check_pipes(&owner, &laptop)?;
+    let (ok, _, notes) = lonely.end()?;
+    let expected = "is not listening for pipe 'nobody'";
+    assert!(!ok && notes.contains(expected), "{notes}");
+    // The running client also notices a command that is gone without a word.
+    check_broken_pipe(&owner, &laptop, Child::kill)?;
 
-    let mut listener_in = listener
-        .0
-        .stdin
-        .take()
-        .ok_or(Error::other("listener stdin"))?;
-    let mut listener_out = listener
-        .0
-        .stdout
-        .take()
-        .ok_or(Error::other("listener stdout"))?;
-    let mut initiator_in = initiator
-        .0
-        .stdin
-        .take()
-        .ok_or(Error::other("initiator stdin"))?;
-    let mut initiator_out = initiator
-        .0
-        .stdout
-        .take()
-        .ok_or(Error::other("initiator stdout"))?;
-    let mut initiator_err = initiator
-        .0
-        .stderr
-        .take()
-        .ok_or(Error::other("initiator stderr"))?;
+    // A name belongs to one pipe, and is free again after it.
+    let mut first = Pipe::listen(&owner, &["--name", "backup"], Stdio::null())?;
+    let second = Pipe::start(&owner, &["--listen", "--name", "backup"], Stdio::null())?;
+    let (ok, _, notes) = second.end()?;
+    assert!(!ok && notes.contains("already waiting"), "{notes}");
+    first.command.0.kill()?;
+    first.end()?;
+    wait("the name to be free", || {
+        let again = Pipe::listen(&owner, &["--name", "backup"], Stdio::null());
+        Ok(again.is_ok())
+    })?;
 
-    let send_data = sender_payload.clone();
-    let write_sender = thread::spawn(move || -> Result<()> {
-        initiator_in.write_all(&send_data)?;
-        drop(initiator_in);
-        Ok(())
-    });
-    let recv_data = receiver_payload.clone();
-    let write_receiver = thread::spawn(move || -> Result<()> {
-        listener_in.write_all(&recv_data)?;
-        drop(listener_in);
-        Ok(())
-    });
-    let read_receiver = thread::spawn(move || -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        listener_out.read_to_end(&mut out)?;
-        Ok(out)
-    });
-    let read_sender = thread::spawn(move || -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        initiator_out.read_to_end(&mut out)?;
-        Ok(out)
-    });
-    let initiator_err_drain = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = initiator_err.read_to_string(&mut text);
-        text
-    });
-
-    write_sender
-        .join()
-        .map_err(|_| Error::other("sender tx"))??;
-    write_receiver
-        .join()
-        .map_err(|_| Error::other("receiver tx"))??;
-    let got_at_receiver = read_receiver
-        .join()
-        .map_err(|_| Error::other("receiver rx"))??;
-    let got_at_sender = read_sender
-        .join()
-        .map_err(|_| Error::other("sender rx"))??;
-
-    let listener_status = listener.0.wait()?;
-    let initiator_status = initiator.0.wait()?;
-    let listener_stderr = listener_err_drain.join().unwrap_or_default();
-    let initiator_stderr = initiator_err_drain.join().unwrap_or_default();
-
-    assert!(
-        listener_status.success(),
-        "listener failed: {banner}{listener_stderr}"
-    );
-    assert!(
-        initiator_status.success(),
-        "initiator failed: {initiator_stderr}"
-    );
-    assert_eq!(got_at_receiver.len(), sender_payload.len());
-    assert!(got_at_receiver == sender_payload);
-    assert_eq!(got_at_sender.len(), receiver_payload.len());
-    assert!(got_at_sender == receiver_payload);
-
-    // 2. Half-closed one-way pipe (`--allow laptop` with `/dev/null` stdin on receiver).
-    let oneway_payload = deterministic_bytes(262_144, 0x5C);
-    let mut oneway_listener = Running(
-        owner
-            .command(&["pipe", "--listen", "--name", "oneway", "--allow", "laptop"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let mut ow_err = BufReader::new(
-        oneway_listener
-            .0
-            .stderr
-            .take()
-            .ok_or(Error::other("oneway stderr"))?,
-    );
-    let mut ow_banner = String::new();
-    while !ow_banner.contains("Listening for pipe 'oneway' as ") {
-        ow_banner.clear();
-        if ow_err.read_line(&mut ow_banner)? == 0 {
-            return Err(Error::other("oneway listener ended before banner"));
-        }
-    }
-    let ow_err_drain = thread::spawn(move || {
-        let mut rest = String::new();
-        let _ = ow_err.read_to_string(&mut rest);
-        rest
-    });
-
-    let mut oneway_sender = Running(
-        laptop
-            .command(&["pipe", "owner", "--name", "oneway"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let mut ow_in = oneway_sender
-        .0
-        .stdin
-        .take()
-        .ok_or(Error::other("oneway stdin"))?;
-    let mut ow_out = oneway_listener
-        .0
-        .stdout
-        .take()
-        .ok_or(Error::other("oneway stdout"))?;
-    let mut ow_sender_out = oneway_sender
-        .0
-        .stdout
-        .take()
-        .ok_or(Error::other("oneway sender stdout"))?;
-
-    let ow_copy = oneway_payload.clone();
-    let ow_tx = thread::spawn(move || -> Result<()> {
-        ow_in.write_all(&ow_copy)?;
-        drop(ow_in);
-        Ok(())
-    });
-    let ow_rx = thread::spawn(move || -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        ow_out.read_to_end(&mut buf)?;
-        Ok(buf)
-    });
-    let ow_sender_rx = thread::spawn(move || -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        ow_sender_out.read_to_end(&mut buf)?;
-        Ok(buf)
-    });
-
-    ow_tx.join().map_err(|_| Error::other("oneway tx"))??;
-    let got_oneway = ow_rx.join().map_err(|_| Error::other("oneway rx"))??;
-    let got_empty = ow_sender_rx
-        .join()
-        .map_err(|_| Error::other("oneway sender rx"))??;
-    let ow_l_status = oneway_listener.0.wait()?;
-    let ow_s_status = oneway_sender.0.wait()?;
-    let ow_stderr = ow_err_drain.join().unwrap_or_default();
-    assert!(ow_l_status.success(), "oneway listener failed: {ow_stderr}");
-    assert!(ow_s_status.success(), "oneway sender failed");
-    assert!(got_oneway == oneway_payload);
-    assert!(got_empty.is_empty());
-
+    // Without the running client, its pipes end as well.
+    let orphan = Pipe::listen(&owner, &["--name", "orphan"], Stdio::null())?;
+    one.0.kill()?;
+    let (ok, _, notes) = orphan.end()?;
+    assert!(!ok && notes.contains("leynet up stopped"), "{notes}");
+    assert!(two.0.try_wait()?.is_none());
     Ok(())
 }
 

@@ -445,3 +445,62 @@ test("3. WebRTCSignaling serializes early ICE + close without waitReady + Datagr
     bob.close();
   }
 });
+
+test("4. A slow file sink makes the sender wait instead of filling the memory", async () => {
+  const wasm = await loadLeyNetWasm(wasmBytes);
+  const idA = generateIdentity(wasm);
+  const idB = generateIdentity(wasm);
+  const client = (me, peer) =>
+    LeyNetWebClient.create({
+      wasm,
+      secretHex: me.secret_hex,
+      appNamespace: "example.org/wasm-adv/slow-sink/v1",
+      contacts: [{ name: "Peer", card: peer.card, access: "full" }],
+      tickIntervalMs: 25,
+    });
+  const alice = client(idA, idB);
+  const bob = client(idB, idA);
+  try {
+    connectPair(alice, bob);
+    alice.grantScope(bob.id, 30);
+    bob.grantScope(alice.id, 30);
+    await Promise.all([
+      alice.waitForPeerOnline(bob.id, 5_000),
+      bob.waitForPeerOnline(alice.id, 5_000),
+    ]);
+    alice.openChannel(bob.id, 30, 701);
+
+    const file = makePattern(12 * 1024 * 1024, 5);
+    let arrived = 0;
+    let used = 0;
+    let most = 0;
+    bob.onMessage(
+      (msg) => {
+        arrived += msg.payload.byteLength;
+        most = Math.max(most, arrived - used);
+      },
+      (msg) => msg.channelId === 701,
+    );
+    const hash = crypto.createHash("sha256");
+    const received = bob.receiveFile(alice.id, 30, 701, {
+      maxBytes: file.byteLength,
+      onChunk: async (chunk) => {
+        await new Promise((r) => setTimeout(r, 12));
+        used += chunk.byteLength;
+        hash.update(chunk);
+      },
+    });
+    const [sent, got] = await Promise.all([alice.sendFile(bob.id, 30, 701, file), received]);
+    assert.equal(got.bytes, file.byteLength);
+    assert.equal(hash.digest("hex"), sent.sha256Hex);
+    assert.ok(most < 3.5 * 1024 * 1024, `${most} bytes waited in memory`);
+
+    // The channel works as before for whatever comes next.
+    const next = bob.nextMessage((msg) => msg.channelId === 701, 5_000);
+    alice.sendMessage(bob.id, 30, 701, "done");
+    assert.equal(new TextDecoder().decode((await next).payload), "done");
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});

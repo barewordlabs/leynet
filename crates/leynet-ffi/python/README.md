@@ -103,19 +103,21 @@ import asyncio, os
 from leynet.aio import AsyncNetwork
 
 async def main() -> None:
-    async with AsyncNetwork(os.urandom(32), "com.example.demo") as owner, \
-               AsyncNetwork(os.urandom(32), "com.example.demo") as guest:
+    async with await AsyncNetwork.open(os.urandom(32), "com.example.demo") as owner, \
+               await AsyncNetwork.open(os.urandom(32), "com.example.demo") as guest:
         code = await owner.invite()
-        guest_id, owner_id = await asyncio.gather(owner.accept(), guest.pair(code))
-        async with await owner.listen("chat", [guest_id]) as listener:
+        guest_peer, owner_peer = await asyncio.gather(owner.accept(), guest.pair(code))
+        async with await owner.listen("chat", [guest_peer.id]) as listener:
             server_ch, client_ch = await asyncio.gather(
                 listener.accept(),
-                guest.peer(owner_id).channel("chat"),
+                owner_peer.channel("chat"),
             )
             async with server_ch, client_ch:
                 await client_ch.send(b"hello async")
                 _, msg = await server_ch.receive()
                 assert msg == b"hello async"
+
+asyncio.run(main())
 ```
 
 ## Low-level packet `Host` API

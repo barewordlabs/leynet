@@ -47,22 +47,23 @@ struct Args {
     /// (for deployments behind a trusted TLS-terminating reverse proxy).
     #[arg(long, default_value_t = false)]
     insecure_plaintext: bool,
-    /// Maximum concurrent WebSocket connections.
+    /// Maximum concurrent WebSocket connections, 1024 by default.
     #[arg(long)]
     max_connections: Option<usize>,
-    /// Maximum concurrent in-flight WebSocket handshakes.
+    /// Maximum concurrent in-flight WebSocket handshakes, 128 by default.
     #[arg(long)]
     max_handshakes: Option<usize>,
-    /// Maximum concurrent connections per source IPv4 or IPv6 /64.
+    /// Maximum concurrent connections per source IPv4 or IPv6 /64, 128 by
+    /// default.
     #[arg(long)]
     max_per_source: Option<usize>,
-    /// Maximum simultaneous pending offers per source.
+    /// Maximum simultaneous pending offers per source, 100 by default.
     #[arg(long)]
     max_offers_per_source: Option<usize>,
-    /// Maximum connection attempts per minute per source.
+    /// Maximum connection attempts per minute per source, 480 by default.
     #[arg(long)]
     attempts_per_minute: Option<u32>,
-    /// Per-leg forwarded bytes per second ceiling.
+    /// Per-leg forwarded bytes per second ceiling, 4194304 by default.
     #[arg(long)]
     bytes_per_second: Option<u32>,
 }
@@ -210,6 +211,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut limits = Limits::default();
     if let Some(v) = args.max_connections {
         limits.connections = v;
+        // The other defaults have to fit into fewer connections.
+        limits.handshakes = limits.handshakes.min(v);
+        limits.per_source = limits.per_source.min(v);
     }
     if let Some(v) = args.max_handshakes {
         limits.handshakes = v;
@@ -227,6 +231,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         limits.bytes_per_second = v;
     }
 
+    limits.check().map_err(|_| {
+        format!(
+            "A limit is out of range. Use 8 to 65536 connections, 2 to {} handshakes and \
+             connections per source, 1 to 1024 offers per source, 4 to 60000 attempts per \
+             minute, and 16384 to 268435456 bytes per second.",
+            limits.connections
+        )
+    })?;
     let switch = Switch::new(limits)?;
     let traffic = switch.traffic();
     let fence = Fence::revocable();

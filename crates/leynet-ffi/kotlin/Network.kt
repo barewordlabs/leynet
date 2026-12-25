@@ -586,13 +586,13 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     fun snapshot() = handle.access { n -> string { api.leynet_network_snapshot(n, it) } }
     fun lifecycle(op: Lifecycle) = handle.access { checked(api.leynet_network_lifecycle(it, op.ordinal.toByte())) }
 
-    /** Inject a raw L2 (layer=0) or L3 (layer=1) packet into the mesh. */
+    /** Inject a raw IP (layer=0) or Ethernet (layer=1) packet into the mesh. */
     fun inject(data: ByteArray, layer: Int = 0) {
         require(layer in 0..255)
         handle.access { checked(api.leynet_network_inject(it, layer.toByte(), data, data.size.toLong())) }
     }
 
-    /** Read one queued inbound L2/L3 packet, or return null if empty. */
+    /** Read one queued packet as (layer, bytes), or return null if there is none. */
     fun readPacket(): Pair<Int, ByteArray>? = handle.access { n ->
         val layer = ByteByReference()
         val data = PointerByReference()

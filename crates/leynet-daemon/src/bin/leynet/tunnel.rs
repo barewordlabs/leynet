@@ -269,10 +269,33 @@ where
     R: AsyncRead + Send,
     W: AsyncWrite + Send,
 {
+    let never = std::future::pending();
+    run_until(peer, channel_name, stream, reader, writer, never).await
+}
+
+/// Like [`run_io`]. Once `broken` completes, the stream ends on both devices
+/// and is not taken for complete.
+pub async fn run_until<R, W>(
+    peer: Peer,
+    channel_name: &str,
+    stream: u32,
+    reader: R,
+    writer: W,
+    broken: impl Future<Output = ()> + Send,
+) -> Result<(), Error>
+where
+    R: AsyncRead + Send,
+    W: AsyncWrite + Send,
+{
     let state = Shared::new(State::default());
     tokio::pin!(reader, writer);
     let local = async {
-        if tokio::try_join!(read(&state, reader), write(&state, writer)).is_err() {
+        let work = async { tokio::try_join!(read(&state, reader), write(&state, writer)) };
+        let failed = tokio::select! {
+            result = work => result.is_err(),
+            () = broken => true,
+        };
+        if failed {
             state.send_modify(|s| s.abort = true);
         }
         std::future::pending::<()>().await

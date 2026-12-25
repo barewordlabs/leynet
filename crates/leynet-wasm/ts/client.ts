@@ -942,6 +942,16 @@ export class LeyNetWebClient {
     });
   }
 
+  /**
+   * Say how many bytes of a channel's messages you have received but not used yet.
+   * They count against the channel's window, so that the peer waits for a slow
+   * reader instead of filling the memory here. Set 0 when you have caught up.
+   */
+  setChannelUnread(peerId: string, scope: number, channelId: number, bytes: number): void {
+    this.mesh.setChannelUnread(peerId, scope, channelId, bytes);
+    this.flushOutbound();
+  }
+
   /** Gracefully close an `LNC1` channel and flush its `CLOSE` frame. */
   closeChannel(peerId: string, scope: number, channelId: number): void {
     this.nextStreamByChannel.delete(`${peerId}:${scope}:${channelId}`);
@@ -957,12 +967,12 @@ export class LeyNetWebClient {
     ]);
   }
 
-  /** Create a wire-compatible multiplexed streaming {@link RpcClient} on an open `LNC1` channel. */
+  /** Create a multiplexed streaming {@link RpcClient} on an open `LNC1` channel. */
   createRpcClient(peerId: string, scope: number, channelId: number): RpcClient {
     return new RpcClient(this, peerId, scope, channelId);
   }
 
-  /** Serve a wire-compatible multiplexed streaming {@link RpcServer} on an open `LNC1` channel. */
+  /** Answer the calls of an {@link RpcClient} on an open `LNC1` channel. */
   createRpcServer(
     peerId: string,
     scope: number,
@@ -993,7 +1003,7 @@ export class LeyNetWebClient {
     return receiveBlobTransfer(this, peerId, scope, channelId, options);
   }
 
-  /** Send a file using LeyNet's canonical native-compatible `LFT1` streaming protocol. */
+  /** Send a file of any size to a peer that calls {@link receiveFile}. */
   sendFile(
     peerId: string,
     scope: number,
@@ -1004,7 +1014,7 @@ export class LeyNetWebClient {
     return sendFileTransfer(this, peerId, scope, channelId, source, options);
   }
 
-  /** Receive a file using LeyNet's canonical native-compatible `LFT1` streaming protocol. */
+  /** Receive a file from {@link sendFile}. The sender waits for a slow sink. */
   receiveFile(
     peerId: string,
     scope: number,
@@ -1014,7 +1024,7 @@ export class LeyNetWebClient {
     return receiveFileTransfer(this, peerId, scope, channelId, options);
   }
 
-  /** Create a canonical `LND1` datagram / sequenced / latest-only session on an open channel. */
+  /** Exchange updates that expire or replace each other. See {@link DatagramChannel}. */
   createDatagramChannel(
     peerId: string,
     scope: number,

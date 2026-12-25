@@ -7,6 +7,9 @@
 
 import { LeyNetWasm, LeyNetWasmError, bytesToHex, hexToBytes, toU64Ms } from "./wasm.js";
 
+/** Payload of one full `LNC1` frame, the unit of a channel's window. */
+const LNC1_MAX_FRAME_PAYLOAD = 1_200;
+
 /** Base peer access mode (`Access` in `leynet-core`). */
 export type AccessMode = "full" | "services" | "packets";
 
@@ -845,6 +848,33 @@ export class LeyNetMesh {
       );
     });
     return this.wasm.takeResultJson<{ outbound_count: number }>().outbound_count;
+  }
+
+  /**
+   * Say how many bytes of a channel's messages the application has not read yet.
+   * They use up the window, so that the peer waits for a slow reader.
+   */
+  setChannelUnread(
+    peerId: string,
+    scope: number,
+    channelId: number,
+    bytes: number,
+    nowMs: number | bigint = Date.now(),
+  ): void {
+    this.ensureOpen();
+    this.wasm.withString(peerId, (ptr, len) => {
+      this.wasm.checkStatus(
+        this.wasm.exports.leynet_wasm_mesh_set_channel_unread(
+          this.handle,
+          ptr,
+          len,
+          scope,
+          channelId,
+          Math.min(Math.ceil(bytes / LNC1_MAX_FRAME_PAYLOAD), 0xffff_ffff),
+          toU64Ms(nowMs),
+        ),
+      );
+    });
   }
 
   /** Explicitly reset a peer path and fence active channels. */

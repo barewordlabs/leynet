@@ -105,11 +105,10 @@ def verify_archive(node: str, archive_path: Path, expected_version: str) -> None
         tmp_path = Path(tmp)
         with tarfile.open(archive_path, "r:gz") as tar:
             tar.extractall(tmp_path, filter="data")
-        pkg = tmp_path / "package"
-        wasm_file = pkg / "wasm/leynet_wasm.wasm"
-        entry = pkg / "dist/index.js"
-        assert wasm_file.is_file(), "missing package/wasm/leynet_wasm.wasm"
-        assert entry.is_file(), "missing package/dist/index.js"
+        # Where npm puts it, so that the script below finds it like an app does.
+        pkg = tmp_path / "node_modules/@barewordlabs/leynet-wasm"
+        pkg.parent.mkdir(parents=True)
+        (tmp_path / "package").rename(pkg)
         assert (pkg / "THIRD_PARTY_NOTICES.txt").is_file()
         assert (pkg / "sbom.cdx.json").is_file()
         for path in (pkg / "dist").glob("*.map"):
@@ -119,8 +118,9 @@ def verify_archive(node: str, archive_path: Path, expected_version: str) -> None
         script = f"""
 import assert from "node:assert/strict";
 import {{ readFile }} from "node:fs/promises";
-import {{ loadLeyNetWasm, generateIdentity, LeyNetMesh }} from {json.dumps(entry.as_uri())};
-const wasm = await loadLeyNetWasm(await readFile({json.dumps(str(wasm_file))}));
+import {{ loadLeyNetWasm, generateIdentity, LeyNetMesh }} from "@barewordlabs/leynet-wasm";
+const file = new URL(import.meta.resolve("@barewordlabs/leynet-wasm/leynet_wasm.wasm"));
+const wasm = await loadLeyNetWasm(await readFile(file));
 assert.equal(wasm.version(), {json.dumps(expected_version)});
 const id = generateIdentity(wasm);
 const mesh = LeyNetMesh.create(wasm, {{ secretHex: id.secret_hex, appNamespace: "example.org/pkg-check" }});
@@ -219,7 +219,7 @@ def main() -> None:
     with archive_path.open("xb") as f:
         f.write(archive_bytes)
     digest = hashlib.sha256(archive_bytes).hexdigest()
-    with (args.out / f"{name}.sha256").open("x", encoding="utf-8") as f:
+    with (args.out / f"{name}.sha256").open("x", encoding="utf-8", newline="\n") as f:
         f.write(f"{digest}  {name}\n")
 
     if args.verify:

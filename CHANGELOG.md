@@ -78,12 +78,12 @@ Initial public release of LeyNet v1.
   staging, `TransferControl`, durable reducers (`submit`/`begin`/`commit`),
   custom `Transport` carriers, runtime policy/multipath controls, and raw
   packet `inject`/`read`.
-- High-level application layer in `leynet-wasm` TypeScript/ESM SDK:
-  wire-compatible multiplexed streaming RPC (`RpcClient`/`RpcServer` with
-  credit windowing, cancellation, and `FAIL` propagation), canonical native-compatible
-  `LFT1` streaming file transfer (`sendFile`/`receiveFile` over `ReadableStream`
-  / `WritableStream` with verified prefix resume and incremental WASM SHA-256),
-  canonical `LND1` datagrams (`DatagramChannel`), glare-safe `WebRTCSignaling`,
+- High-level application layer in `leynet-wasm` TypeScript/ESM SDK, for use
+  between its clients: multiplexed streaming RPC (`RpcClient`/`RpcServer` with
+  credit windowing, cancellation, and `FAIL` propagation), streaming file
+  transfer (`sendFile`/`receiveFile` over `ReadableStream` / `WritableStream`
+  with verified prefix resume and incremental WASM SHA-256), updates that expire
+  or replace each other (`DatagramChannel`), glare-safe `WebRTCSignaling`,
   and SHA-256 verified resumable `sendBlob`/`receiveBlob`.
 - Owner-authoritative mesh-wide guest grant distribution (`leynet.grants.v1.<owner_id>`
   cached to `owner-grants.json` on members) so `--only` scopes and TTL expiry
@@ -205,8 +205,8 @@ Initial public release of LeyNet v1.
 - `examples/throughput.rs` moves a fixed amount of data to compare two builds.
 - `leynet.aio` is an `asyncio` client for Python, and `leynet.Host` gives access
   to raw packets and channels.
-- The browser client sends and receives files of any size as a stream, in the
-  same format as the native clients, and exchanges datagrams.
+- The browser client sends and receives files of any size as a stream. A slow
+  receiver makes the sender wait instead of filling its memory.
 - `leynet up --proxy-egress lan|internet|any` limits what a shared proxy reaches.
 
 ### Fixed
@@ -320,6 +320,25 @@ Initial public release of LeyNet v1.
   two seconds.
 - A shared proxy no longer reaches services that only listen on the sharing
   device itself, or cloud metadata, unless `--proxy-egress any` allows it.
-- A Node.js app with `keyStore` or `extensions` no longer freezes for good when
-  it calls something like `snapshot()` while LeyNet needs one of its callbacks.
-  `leynet_thread_serve` offers the same to other runtimes with one such thread.
+- `leynet relay` works while `leynet up` runs. `leynet config set --backup-relay`
+  refuses the network's own meeting point on every device. A member accepted it
+  and then could not start any more.
+- `leynet pipe` also works while `leynet up` runs, on either device. It ends by
+  itself when the receiving command runs in a terminal, where it waited for
+  Ctrl-D. Neither device takes a pipe for complete that broke off, or whose
+  last bytes could not be written.
+- `leynet up --sync notes=~/Notes` means the home folder in every shell. In zsh,
+  fish and on Windows it made a folder with the name `~` and synced that one.
+- A Node.js app with `keyStore`, `extensions` or `networkIo` no longer freezes for
+  good when it calls something like `snapshot()` while LeyNet needs one of its
+  callbacks. `leynet_thread_serve` offers the same to other runtimes with one
+  such thread.
+- The Gradle build in the Kotlin package works, with any Java from 17 on.
+- In `leynet.aio`, groups, topics, subscriptions and durable commands work, under
+  the names and with the arguments of the synchronous client.
+- The npm package for browsers offers its WebAssembly file to applications, as
+  `@barewordlabs/leynet-wasm/leynet_wasm.wasm`.
+- In the browser client, a lost packet no longer costs up to 1,024 later messages
+  that the sender believed delivered. A message that was refused with an error
+  never arrives after all, and a device that wakes up with much left to send
+  goes on instead of failing.

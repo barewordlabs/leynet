@@ -322,9 +322,11 @@ await ch.send(document);
 **WebAssembly / TypeScript (`@barewordlabs/leynet-wasm`, zero npm dependencies)**
 
 ```ts
+import { readFile } from "node:fs/promises";
 import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
 
-const wasm = await loadLeyNetWasm(wasmBytes);
+const file = new URL(import.meta.resolve("@barewordlabs/leynet-wasm/leynet_wasm.wasm"));
+const wasm = await loadLeyNetWasm(await readFile(file)); // in a browser: loadLeyNetWasm(fetch(url))
 const client = LeyNetWebClient.create({ wasm, appNamespace: "example.org/chat/v1", meetingEndpoint: "meet.example.com" });
 const paired = await client.joinPairing(link, { purpose: 1, grantScopes: [7] });
 client.connectPeer(paired.peerId);
@@ -472,6 +474,7 @@ CLI upgrades v1 transfer lists on their next mutation. Review
 | Folder sync | `100,000` files per folder, each up to `1 TiB`, in up to `32` folders inside each other; `leynet up` says what it leaves out and why |
 | Simultaneous open channels | `8` to `128` by [deployment profile](specs/application-api.md#deployment-profiles) (any number of devices may be authorized) |
 | Symmetric NATs | Pairs behind endpoint-dependent port-mapping routers stay on the relay unless both have direct IPv6 |
+| Browser package | Connects to every device, but exchanges messages, files and calls only with [other browser clients or bare `LNC1` sessions](crates/leynet-wasm/README.md#who-it-can-talk-to), not with the CLI or the channels of the native API |
 
 Loopback throughput measured on one busy laptop under simulated RTT with zero
 loss (the 2 ms row is CPU-bound and varied by ~50%; run

@@ -91,6 +91,18 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Replaces a `~` that the shell left alone. Most shells only expand it at the
+/// start of a word, not in `--sync notes=~/Notes`, and some on Windows never do.
+/// Otherwise a folder with the name `~` would appear in the current one.
+pub fn from_home(path: PathBuf) -> std::result::Result<PathBuf, String> {
+    let Ok(rest) = path.strip_prefix("~") else {
+        return Ok(path);
+    };
+    let home = std::env::home_dir().filter(|home| home.is_absolute());
+    let home = home.ok_or("your home folder is not known, so use the full path")?;
+    Ok(home.join(rest))
+}
+
 impl Home {
     pub fn base_dir(path: Option<PathBuf>) -> Result<PathBuf> {
         if let Some(path) = path {

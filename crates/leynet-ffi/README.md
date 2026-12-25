@@ -91,8 +91,9 @@ Complete programs: [Swift](https://github.com/barewordlabs/leynet/blob/main/infr
   `migrate(networkIo)` on interface change.
 - If only one thread of your runtime can run callbacks, name a function with
   `leynet_thread_serve` on that thread. LeyNet calls it whenever the thread waits
-  for a lock, so a callback and a call can never block each other. The Node.js
-  client does this for you.
+  for a lock, so a callback and a call can never block each other. A callback that
+  calls LeyNet can still wait for itself, so that function can also give up. The
+  Node.js client does all this for you.
 - A timeout of zero means no limit unless the header says otherwise.
 - A failed send that had started may still have arrived. Check before you
   repeat something with an effect.

@@ -467,8 +467,8 @@ class AsyncTopic:
     async def evict(self, reader: str) -> None:
         await _run(self._inner.evict, reader)
 
-    async def advance(self, peers: Sequence[str], *, depth: int = 0) -> int:
-        return await _run(self._inner.advance, peers, depth=depth)
+    async def advance(self, peer_ids: Sequence[str], *, depth: int = 0) -> int:
+        return await _run(self._inner.advance, peer_ids, depth=depth)
 
     async def aclose(self) -> None:
         await _run(self._inner.close)
@@ -736,31 +736,32 @@ class AsyncNetwork:
     async def forget(self, peer_id: str) -> None:
         await _run(self._inner.forget, peer_id)
 
-    async def listen(self, name: str, *, allow: Sequence[str] | None = None) -> AsyncListener:
+    async def listen(self, name: str, allow: Sequence[str] | None = None) -> AsyncListener:
         return AsyncListener(await _run(self._inner.listen, name, allow=allow))
 
-    async def serve(self, name: str, *, allow: Sequence[str] | None = None) -> AsyncService:
+    async def serve(self, name: str, allow: Sequence[str] | None = None) -> AsyncService:
         return AsyncService(await _run(self._inner.serve, name, allow=allow))
 
     def events(self) -> AsyncEvents:
         return AsyncEvents(self._inner.events())
 
-    async def open_group(self, peers: Sequence[str], name: str) -> AsyncGroup:
-        return AsyncGroup(await _run(self._inner.open_group, peers, name))
+    async def group(self, name: str, peer_ids: Sequence[str]) -> AsyncGroup:
+        return AsyncGroup(await _run(self._inner.group, name, peer_ids))
 
-    async def broadcast(
+    async def start_topic(
         self,
-        peers: Sequence[str],
         name: str,
+        peer_ids: Sequence[str],
+        *,
         epoch: int,
         directory: str | os.PathLike[str],
     ) -> AsyncTopic:
         return AsyncTopic(
-            await _run(self._inner.broadcast, peers, name, epoch, directory)
+            await _run(self._inner.start_topic, name, peer_ids, epoch=epoch, directory=directory)
         )
 
-    async def subscribe(self, owner: str, name: str, epoch: int) -> AsyncSubscriber:
-        return AsyncSubscriber(await _run(self._inner.subscribe, owner, name, epoch))
+    async def subscribe(self, owner: str, name: str, *, epoch: int) -> AsyncSubscriber:
+        return AsyncSubscriber(await _run(self._inner.subscribe, owner, name, epoch=epoch))
 
     def recovery_watch(self) -> AsyncRecoveryWatch:
         return AsyncRecoveryWatch(self._inner.recovery_watch())

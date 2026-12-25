@@ -184,6 +184,7 @@ pub struct ChannelSession {
     total_assembly_bytes: usize,
     /// Size of the last message that had several fragments.
     last_assembly: usize,
+    unread: usize,
 }
 
 impl ChannelSession {
@@ -224,6 +225,7 @@ impl ChannelSession {
             stream_assemblies: BTreeMap::new(),
             total_assembly_bytes: 0,
             last_assembly: 0,
+            unread: 0,
         })
     }
 
@@ -773,10 +775,17 @@ impl ChannelSession {
         }
     }
 
-    fn advertised_credit(&self) -> u16 {
-        let buffered = self.recv_window.len();
+    /// Count `frames` of received messages that the application has not read yet
+    /// against the window. The peer waits instead of filling the memory here.
+    pub fn set_unread(&mut self, frames: usize) {
+        self.unread = frames;
+    }
+
+    /// How many frames the peer may send past the cumulative acknowledgement.
+    pub fn advertised_credit(&self) -> u16 {
+        let taken = self.recv_window.len().saturating_add(self.unread);
         usize::from(self.profile.initial_credit)
-            .saturating_sub(buffered)
+            .saturating_sub(taken)
             .min(usize::from(u16::MAX)) as u16
     }
 

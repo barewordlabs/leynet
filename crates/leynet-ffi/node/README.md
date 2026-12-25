@@ -82,3 +82,11 @@ await Promise.all([owner.shutdown(), guest.shutdown()]);
 owner.close();
 guest.close();
 ```
+
+## Callbacks
+
+`keyStore`, `extensions` and `networkIo` contain functions that LeyNet calls on the JavaScript thread.
+
+- They answer right away. A promise counts as a failure.
+- LeyNet can hold a lock until it has the answer, so do not use the same network inside them. Start further work with `setImmediate`. A call that waits for its own callback fails with `state` after five seconds. `close()` is allowed, and takes effect when the current call has returned.
+- `networkIo` hands over open sockets, which LeyNet then owns and closes. Node.js has no API for that, so your application needs native code of its own that opens them.

@@ -69,7 +69,7 @@ impl FromStr for SyncSpec {
         }
         Ok(Self {
             name: name.to_owned(),
-            dir: PathBuf::from(dir),
+            dir: crate::home::from_home(dir.into())?,
         })
     }
 }

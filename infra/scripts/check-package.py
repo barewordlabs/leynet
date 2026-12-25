@@ -40,8 +40,9 @@ def check(path):
     kind = "sdk" if name.startswith("leynet-sdk-") else "tools"
     listing, crate, prefix = package.KINDS[kind]
     target = name.removeprefix(f"{prefix}-{package.version()}-")
-    digest, _, named = path.with_name(f"{path.name}.sha256").read_text().strip().partition("  ")
-    if named != path.name or digest != hashlib.sha256(path.read_bytes()).hexdigest():
+    # Byte for byte: some tools do not find a file whose name ends in "\r".
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if path.with_name(f"{path.name}.sha256").read_bytes() != f"{digest}  {path.name}\n".encode():
         raise ValueError("the digest does not match")
     files = read(path)
     expected = listing(target)

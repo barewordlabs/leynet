@@ -917,6 +917,7 @@ for (id, outcome) in receipt.recipients {
         Delivery::Acknowledged => mark_delivered(id),
         Delivery::Pending => schedule_later(id),
         Delivery::Uncertain => request_confirmation(id),
+        Delivery::Revoked => remove_recipient(id),
     }
 }
 ```

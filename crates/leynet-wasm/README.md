@@ -9,8 +9,18 @@ Standalone WebAssembly (`wasm32-unknown-unknown`) crate and zero-dependency Type
 - **One-Time Code SPAKE2 Pairing (`LNJ1` + `LNR1`):** Offerer (`ROLE_RESERVE` / `ROLE_OFFERER`) and Joiner (`ROLE_JOINER`) state machines, plus `lyn1/<endpoint>/<8digits>` and `leynet://pair/<hex>` deep-link formatting and parsing.
 - **Authenticated Noise KK Mesh (`LNM1`) + Bilateral Relay (`LNR1`):** Peer roster management, JSON state export/import, bilateral `/v1/meet` data-channel room registration frames, and a transport-agnostic datagram pump.
 - **Reliable Ordered Channels (`LNC1`):** Explicit `AppScope(1..=255)` authorization, CUBIC congestion control, SACK fast-retransmit and timeout recovery, and monotonic `path_revision` reset fencing.
-- **High-Level Streaming RPC, Canonical File Transfer (`LFT1`), Datagrams (`LND1`), & WebRTC Signaling:** Wire-compatible multiplexed streaming RPC (`RpcClient` / `RpcServer`, matching `leynet-host/src/rpc.rs` opcodes and credit windowing), canonical native-compatible streaming file transfers (`sendFile` / `receiveFile` over `ReadableStream` / `WritableStream` with verified prefix resume and incremental WASM SHA-256), resumable chunked blob transfers (`sendBlob` / `receiveBlob`), canonical `LND1` datagrams (`DatagramChannel` with `datagram`/`sequenced`/`latest` delivery and expiry), and glare-safe `WebRTCSignaling` over any open `LNC1` channel.
+- **Services on top of channels:** streaming RPC with flow control (`RpcClient` / `RpcServer`), verified and resumable files of any size (`sendFile` / `receiveFile`), resumable blobs (`sendBlob` / `receiveBlob`), updates that expire or replace each other (`DatagramChannel`), and `WebRTCSignaling`, which also settles two offers made at the same time.
 - **Pluggable Transports:** Works over `/v1/meet` WebSocket relays (both Rust `leynet-meet` and Cloudflare Workers `switch.mjs`) and direct peer-to-peer WebRTC `RTCDataChannel`s via `WebRTCDataChannelCarrier`.
+
+## Who It Can Talk To
+
+Pairing and connecting work with every LeyNet peer: browser, Node.js or native. What you can exchange after that depends on the other side.
+
+| Other side | What works |
+|---|---|
+| Another `leynet-wasm` client | Everything in this package |
+| Native code that runs its own `LNC1` session on the same `AppScope`, like [this example](https://github.com/barewordlabs/leynet/blob/main/crates/leynet-host/examples/wasm_interop.rs) | Messages, and files or RPC if that code reads and writes those records itself |
+| The native application API (`peer.channel(...)`, `send_file`, services) and the `leynet` CLI | Nothing yet. They wrap their channels in an `LNE1` envelope, which this package does not speak |
 
 ## Building & Verifying
 
@@ -34,13 +44,15 @@ RUSTFLAGS='--cfg getrandom_backend="custom"' \
 ## Quickstart (Node.js / Browser ESM)
 
 ```ts
-// From a published or packaged tarball:
-// import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
-import { LeyNetWebClient, loadLeyNetWasm } from "./dist/index.js";
+import { readFile } from "node:fs/promises";
+import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
 
-// Browser: const wasm = await loadLeyNetWasm(fetch("/leynet_wasm.wasm"));
-// Node.js: const wasm = await loadLeyNetWasm(await readFile("leynet_wasm.wasm"));
-const wasm = await loadLeyNetWasm(wasmBytes);
+// The package contains the WebAssembly file. In Node.js:
+const file = new URL(import.meta.resolve("@barewordlabs/leynet-wasm/leynet_wasm.wasm"));
+const wasm = await loadLeyNetWasm(await readFile(file));
+// In a browser with Vite, or with the address of your own copy of the file:
+//   import url from "@barewordlabs/leynet-wasm/leynet_wasm.wasm?url";
+//   const wasm = await loadLeyNetWasm(fetch(url));
 
 const alice = LeyNetWebClient.create({
   wasm,
@@ -78,7 +90,7 @@ Use `nextMessage()` instead of `onMessage()` to read messages one at a time. It 
 `WebRTCDataChannelCarrier` lets peers deliver encrypted `LNM1` datagrams directly over WebRTC while keeping all authentication, replay protection, and `LNC1` ordering/retransmission inside `leynet-wasm`. Pair it with `WebRTCSignaling` to negotiate SDP offers/answers and ICE candidates over an already-authenticated `LNC1` channel with built-in polite/impolite glare resolution. When attached and open, `LeyNetWebClient` prefers the direct carrier and falls back automatically to `/v1/meet` if the data channel closes.
 
 ```ts
-import { LeyNetWebClient, WebRTCDataChannelCarrier, WebRTCSignaling } from "./dist/index.js";
+import { WebRTCDataChannelCarrier, WebRTCSignaling } from "@barewordlabs/leynet-wasm";
 
 const webrtc = new WebRTCDataChannelCarrier();
 client.registerCarrier(webrtc);
@@ -94,9 +106,13 @@ await signaling.waitReady();
 await client.waitForPeerOnline(peerId);
 ```
 
-## Streaming File Transfers (`LFT1`) & Datagrams (`LND1`)
+## Files and Datagrams
 
-`sendFile` / `receiveFile` speak LeyNet's canonical native `LFT1` wire protocol (interoperable with `leynet-host` and `leynet` CLI) using incremental WASM SHA-256 (`WasmSha256`) so multi-gigabyte streams use constant memory and support verified prefix resume. `DatagramChannel` speaks LeyNet's canonical `LND1` wire format for low-latency unreliable (`datagram`, `sequenced`, `latest`) payloads with optional TTL expiry.
+`sendFile` and `receiveFile` handle files of any size with little memory. The digest is computed while the data passes, the sender reads its source in pieces, and the receiver hands each piece to `onChunk` or `writable`. If those are slow, the sender waits. A new attempt can continue after the part that the receiver kept (`existingPrefix`). The records are the ones of native LeyNet transfers (`LFT1`).
+
+`DatagramChannel` sends `LND1` records of up to 1,200 bytes. `sequenced`, `latest` and a time limit drop what is out of date on arrival. The channel below stays reliable, so a lost packet still delays the ones behind it.
+
+If your own `onMessage()` handler falls behind, call `client.setChannelUnread(peerId, scope, channelId, bytes)` with the amount that is waiting, and with 0 once it has caught up. The other side then slows down instead of filling the memory here.
 
 ## Security Notes
 

@@ -107,6 +107,7 @@ impl From<Role> for Access {
     about = "Run a standalone or redundant LeyNet owner or managed /v1/meet relay switch"
 )]
 struct Options {
+    /// Settings of this device in JSON, such as owner.json or relay.json.
     #[arg(long)]
     config: PathBuf,
     #[command(subcommand)]
@@ -118,15 +119,19 @@ struct Options {
 enum Command {
     /// Create the cluster once. An owner requires --name and --meeting.
     Init {
+        /// Name of the new network.
         #[arg(long)]
         name: Option<String>,
+        /// Host name of the meeting point that its devices use.
         #[arg(long)]
         meeting: Option<String>,
     },
     /// Move one offline owner to a new cluster, retaining all existing member pins.
     MoveOwner {
+        /// Folder with the `identity` and `peers.json` of that owner.
         #[arg(long)]
         directory: PathBuf,
+        /// Name of its network in that folder.
         #[arg(long)]
         profile: String,
     },
@@ -169,8 +174,10 @@ enum Command {
     Cancel,
     /// Update one enrolled member by its exact device ID.
     Member {
+        /// Device ID, as `status` shows it.
         #[arg(long)]
         id: String,
+        /// What to call it from now on.
         #[arg(long)]
         name: String,
         #[arg(long, value_enum)]
@@ -178,6 +185,7 @@ enum Command {
     },
     /// Revoke a member and close its live channel.
     Remove {
+        /// Device ID, as `status` shows it.
         #[arg(long)]
         id: String,
     },

@@ -393,9 +393,11 @@ const char *leynet_version(void);
  * LeyNet may hold a lock during a callback. If that thread then waits for the
  * same lock in another call, neither side could go on. So whenever the calling
  * thread waits inside LeyNet, it calls `serve` again and again. `serve` runs the
- * callbacks that are asked for, returns within a few milliseconds and makes no
- * LeyNet calls. NULL ends it. Not needed where callbacks run on any thread. */
-void leynet_thread_serve(void (*serve)(void *context), void *context);
+ * callbacks that are asked for and returns true within a few milliseconds. If it
+ * returns false, LeyNet stops waiting and the call fails with LEYNET_STATE. Do
+ * that for a call from inside a callback, which may wait for the callback itself.
+ * NULL ends it. Not needed where callbacks run on any thread. */
+void leynet_thread_serve(bool (*serve)(void *context), void *context);
 /* Static ASCII name for a LeyNetStatus code (e.g. "ok", "configuration"), or
  * "unknown" for an unrecognized value. Never freed. */
 const char *leynet_status_name(LeyNetStatus status);

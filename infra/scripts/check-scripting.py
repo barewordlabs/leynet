@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FFI_DIR = ROOT / "crates" / "leynet-ffi"
 PY_DIR = FFI_DIR / "python"
 NODE_DIR = FFI_DIR / "node"
+SOCKETS = ROOT / "infra" / "scripts" / "fixtures" / "sockets.c"
 
 NODE_INTEROP_SCRIPT = r"""
 import assert from "node:assert/strict";
@@ -183,6 +184,16 @@ def shared_lib_name() -> str:
     if sys.platform == "win32":
         return "leynet_ffi.dll"
     return "libleynet_ffi.so"
+
+
+def build_sockets(node_bin: str, out: Path) -> None:
+    """The native code that an application needs for `networkIo` in Node.js."""
+    sys.path.insert(0, str(NODE_DIR))
+    import build  # noqa: PLC0415
+
+    kind = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
+    include = build.find_node_include_dir(Path(node_bin).resolve())
+    run([build.find_cc(None), "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{include}", *kind, SOCKETS, "-o", out])
 
 
 def run_live_py_node_interop(
@@ -499,6 +510,8 @@ def main() -> None:
         node_env = os.environ.copy()
         node_env["LEYNET_NODE_ADDON"] = str(addon_path)
         node_env["LEYNET_NODE_MODULE"] = str(dist_entry)
+        node_env["LEYNET_TEST_SOCKETS"] = str(tmp_dir / "sockets.node")
+        build_sockets(node_bin, tmp_dir / "sockets.node")
         run(
             [node_bin, "--test", NODE_DIR / "test.mjs", NODE_DIR / "adversarial.test.mjs"],
             env=node_env,

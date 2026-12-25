@@ -1,11 +1,15 @@
 /**
  * High-level application protocols over `leynet-wasm` reliable `LNC1` channels:
  *
- * 1. Wire-compatible multiplexed streaming RPC (`RpcClient` / `RpcServer`)
- *    matching `crates/leynet-host/src/rpc.rs` framing (`REQUEST`, `CHUNK`,
- *    `END`, `FAIL`, `CANCEL`, `CREDIT` with per-call windowing).
+ * 1. Multiplexed streaming RPC (`RpcClient` / `RpcServer`) with the records of
+ *    `crates/leynet-host/src/rpc.rs` (`REQUEST`, `CHUNK`, `END`, `FAIL`,
+ *    `CANCEL`, `CREDIT` with per-call windowing).
  * 2. SHA-256 verified, resumable chunked blob/file transfer (`sendBlob` /
  *    `receiveBlob`) using standard WebCrypto `crypto.subtle` (browser + Node).
+ *
+ * The channels of the native application API add an `LNE1` envelope and a name.
+ * This client does not speak those yet, so both ends of these protocols have to
+ * be such clients, or native code on a bare `LNC1` session.
  */
 
 import type { LeyNetWebClient, RtcDataChannelLike, WebRTCDataChannelCarrier } from "./client.js";
@@ -329,7 +333,6 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
 
 /**
  * Multiplexed streaming RPC client over an open `LNC1` channel on {@link LeyNetWebClient}.
- * Wire-identical to `crates/leynet-host/src/rpc.rs`.
  */
 export class RpcClient {
   private nextCallId = 1n;
@@ -520,7 +523,6 @@ export type RpcRequestHandler = (call: RpcIncomingCall) => void | Promise<void>;
 
 /**
  * Multiplexed streaming RPC server bound to an open `LNC1` channel on {@link LeyNetWebClient}.
- * Wire-identical to `crates/leynet-host/src/rpc.rs`.
  */
 export class RpcServer {
   private readonly active = new Map<bigint, RpcIncomingCall>();
@@ -754,11 +756,16 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** What a slow file sink may keep waiting before the peer has to wait as well. */
+const FILE_READ_AHEAD_BYTES = 2 * 1024 * 1024;
+
+/** With `readAhead`, the peer waits while more bytes than that are unread. */
 function subscribeChannelQueue(
   client: LeyNetWebClient,
   peerId: string,
   scope: number,
   channelId: number,
+  readAhead = Number.POSITIVE_INFINITY,
 ): {
   next: (timeoutMs: number) => Promise<InboundChannelMessage>;
   tryShift: () => InboundChannelMessage | null;
@@ -782,6 +789,20 @@ function subscribeChannelQueue(
     }
   };
 
+  let unread = 0;
+  let reported = 0;
+  const count = (bytes: number) => {
+    unread += bytes;
+    const excess = Math.max(0, unread - readAhead);
+    if (excess === reported) return;
+    reported = excess;
+    try {
+      client.setChannelUnread(peerId, scope, channelId, excess);
+    } catch {
+      // The channel is gone, and nothing more arrives.
+    }
+  };
+
   const push = (msg: InboundChannelMessage) => {
     const waiter = waiters.shift();
     if (waiter) {
@@ -789,14 +810,20 @@ function subscribeChannelQueue(
       waiter.resolve(msg);
     } else {
       buffered.push(msg);
+      count(msg.payload.byteLength);
     }
+  };
+  const take = (): InboundChannelMessage | undefined => {
+    const msg = buffered.shift();
+    if (msg) count(-msg.payload.byteLength);
+    return msg;
   };
 
   const unsub = client.onMessage(push, onChannel(peerId, scope, channelId));
   const unsubEvents = client.onEvent((event: MeshEvent) => {
     const reason = channelTeardownReason(event, peerId, scope, channelId);
     if (!reason || terminalErr) return;
-    terminalErr = new Error(`blob transfer channel terminated: ${reason}`);
+    terminalErr = new Error(`transfer channel terminated: ${reason}`);
     failWaiters(terminalErr);
   });
   // Dispatch any messages already buffered inside WASM through the client so
@@ -805,7 +832,7 @@ function subscribeChannelQueue(
 
   return {
     next(timeoutMs: number): Promise<InboundChannelMessage> {
-      const ready = buffered.shift();
+      const ready = take();
       if (ready) {
         return Promise.resolve(ready);
       }
@@ -825,7 +852,7 @@ function subscribeChannelQueue(
       });
     },
     tryShift(): InboundChannelMessage | null {
-      return buffered.shift() ?? null;
+      return take() ?? null;
     },
     terminalError(): Error | null {
       return terminalErr;
@@ -835,7 +862,8 @@ function subscribeChannelQueue(
       closed = true;
       unsub();
       unsubEvents();
-      failWaiters(new Error("blob transfer closed"));
+      count(-unread);
+      failWaiters(new Error("transfer closed"));
     },
   };
 }
@@ -1111,7 +1139,7 @@ export async function receiveBlob(
 }
 
 // ---------------------------------------------------------------------------
-// Canonical native-compatible LFT1 streaming file transfer (`specs/leynet-v1.md`)
+// Streaming file transfer (`specs/leynet-v1.md` §"File transfer records")
 // ---------------------------------------------------------------------------
 
 const LFT_MAGIC_OFFER = new Uint8Array([0x4c, 0x46, 0x54, 0x31]); // LFT1
@@ -1337,9 +1365,7 @@ async function sendPacedMessage(
 }
 
 /**
- * Send a file using LeyNet's canonical native-compatible `LFT1` wire protocol
- * (`specs/leynet-v1.md` §"File transfer records", wire-identical to
- * `crates/leynet-host/src/transfer.rs`).
+ * Send a file to a peer that calls {@link receiveFile}.
  *
  * Accepts either an in-memory `Uint8Array` or a streaming {@link FileStreamSource}
  * (`ReadableStream` / `AsyncIterable`) for O(1)-RAM transfers of arbitrary size.
@@ -1520,9 +1546,7 @@ export async function sendFile(
 }
 
 /**
- * Receive a file using LeyNet's canonical native-compatible `LFT1` wire protocol
- * (`specs/leynet-v1.md` §"File transfer records", wire-identical to
- * `crates/leynet-host/src/transfer.rs`).
+ * Receive a file from {@link sendFile}.
  *
  * Supply `onChunk` or `writable` for O(1)-RAM streaming without buffering the
  * file in memory; omit both to receive the verified bytes in `result.data`.
@@ -1541,7 +1565,13 @@ export async function receiveFile(
     throw new Error("specify at most one of onChunk or writable");
   }
   let deadline = Date.now() + (options.timeoutMs ?? transferTimeMs(0));
-  const queue = subscribeChannelQueue(client, peerId, scope, channelId);
+  const queue = subscribeChannelQueue(
+    client,
+    peerId,
+    scope,
+    channelId,
+    FILE_READ_AHEAD_BYTES,
+  );
   const fullHasher = new WasmSha256(client.wasm);
   let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   let writerClosed = false;
@@ -1706,7 +1736,7 @@ export async function receiveFile(
 }
 
 // ---------------------------------------------------------------------------
-// Canonical LND1 datagram framing (`specs/leynet-v1.md` §"Datagrams")
+// Datagram records (`specs/leynet-v1.md` §"Datagrams"), here on a reliable channel
 // ---------------------------------------------------------------------------
 
 const LND1_MAGIC = new Uint8Array([0x4c, 0x4e, 0x44, 0x31]); // LND1
@@ -1719,7 +1749,7 @@ export interface DecodedDatagram {
   readonly payload: Uint8Array;
 }
 
-/** Encode one canonical `LND1` datagram record (`specs/leynet-v1.md`). */
+/** Encode one `LND1` datagram record (`specs/leynet-v1.md`). */
 export function encodeDatagram(
   seq: bigint,
   payload: Uint8Array,
@@ -1746,7 +1776,7 @@ export function encodeDatagram(
   return out;
 }
 
-/** Decode and strictly validate one canonical `LND1` datagram record. */
+/** Decode and strictly validate one `LND1` datagram record. */
 export function decodeDatagram(bytes: Uint8Array): DecodedDatagram {
   if (bytes.byteLength < LND1_HEADER_LEN || bytes.byteLength > LND1_HEADER_LEN + LND1_MAX_PAYLOAD) {
     throw new Error(`LND1 datagram length ${bytes.byteLength} out of bounds`);
@@ -1785,7 +1815,8 @@ export interface DatagramChannelOptions {
 /**
  * `LND1` datagram / sequenced / latest-only session layered over a LeyNet channel.
  * Enforces `<= 1,200` byte payloads, UTC expiration discard, monotonic sequence
- * filtering (`sequenced`/`latest`), and latest-only coalescing (`latest`).
+ * filtering (`sequenced`/`latest`), and latest-only coalescing (`latest`). The
+ * channel below is reliable, so a lost packet still delays those behind it.
  */
 export class DatagramChannel {
   private readonly mode: DatagramMode;

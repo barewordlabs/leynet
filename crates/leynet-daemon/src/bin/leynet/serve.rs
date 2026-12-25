@@ -869,7 +869,7 @@ impl Server {
         expected_token: Option<Arc<Zeroizing<String>>>,
     ) -> Result<()>
     where
-        R: AsyncRead + Unpin,
+        R: AsyncRead + Send + Unpin,
         W: AsyncWrite + Send + Unpin + 'static,
     {
         let mut lines = BufReader::new(read.take(1 << 20)).lines();
@@ -895,6 +895,12 @@ impl Server {
         let inviting = matches!(job, Job::Invite { .. });
         let (tx, answers) = tokio::sync::mpsc::channel(1);
         let mut console = Console::Remote(Box::pin(write), answers);
+        if let Job::Pipe { peer, name, allow } = job {
+            let mut read = lines.into_inner();
+            read.get_mut().set_limit(u64::MAX);
+            let wish = crate::pipe::Wish { peer, name, allow };
+            return crate::pipe::host(&self.node, &wish, read, console).await;
+        }
         let gone = async {
             while let Ok(Some(line)) = lines.next_line().await {
                 let _ = tx.send(line == "yes").await;
@@ -917,39 +923,44 @@ impl Server {
     }
 }
 
-async fn send_request<R, W>(
-    read: R,
-    mut write: W,
-    request_line: &[u8],
-    interactive: bool,
-) -> Result<Option<String>>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    write.write_all(request_line).await?;
-    let mut lines = BufReader::new(read).lines();
-    let mut captured = None;
-    while let Some(line) = lines.next_line().await? {
-        match serde_json::from_str(&line)? {
-            Event::Done => return Ok(captured),
-            Event::Failed(reason) => return Err(Failure::Message(reason)),
-            Event::Output(text) if !interactive => {
-                captured = Some(text);
-            }
-            event => {
-                if interactive {
-                    show(&event);
-                    if matches!(event, Event::Confirm(_)) {
-                        let text: &[u8] = if answer().await { b"yes\n" } else { b"no\n" };
-                        write.write_all(text).await?;
-                    }
-                }
-            }
-        }
+/// A connection to `leynet up`, which has just got a job.
+pub type Connection = (
+    BufReader<Box<dyn AsyncRead + Send + Unpin>>,
+    Box<dyn AsyncWrite + Send + Unpin>,
+);
+
+/// Give a job to a running `leynet up`. None when none is running.
+pub async fn hand_over(home: &Home, job: &Job) -> Result<Option<Connection>> {
+    if !home.exists() {
+        return Ok(None);
     }
-    Err("leynet up stopped before it finished.".into())
+    home.check()?;
+    #[cfg(unix)]
+    let (stream, mut line) = {
+        let Ok(stream) = UnixStream::connect(home.socket()).await else {
+            return Ok(None);
+        };
+        (stream, Zeroizing::new(serde_json::to_vec(job)?))
+    };
+    #[cfg(not(unix))]
+    let (stream, mut line) = {
+        let Some(endpoint) = read_control(home)? else {
+            return Ok(None);
+        };
+        let Ok(stream) = TcpStream::connect(endpoint.addr).await else {
+            return Ok(None);
+        };
+        let request = serde_json::json!({ "token": endpoint.token, "job": job });
+        (stream, Zeroizing::new(serde_json::to_vec(&request)?))
+    };
+    line.push(b'\n');
+    let (read, mut write) = stream.into_split();
+    write.write_all(&line).await?;
+    Ok(Some((BufReader::new(Box::new(read)), Box::new(write))))
 }
+
+/// What a command says if its `leynet up` ends first.
+pub const LEFT: &str = "leynet up stopped before it finished.";
 
 /// Whether `leynet up` is currently answering local commands for this home.
 pub async fn is_running(home: &Home) -> bool {
@@ -987,38 +998,28 @@ pub async fn delegate(home: &Home, job: &Job) -> Result<bool> {
 }
 
 async fn dispatch(home: &Home, job: &Job, interactive: bool) -> Result<Option<String>> {
-    if !home.exists() {
+    let Some((read, mut write)) = hand_over(home, job).await? else {
         return Ok(None);
+    };
+    let mut lines = read.lines();
+    let mut captured = String::new();
+    while let Some(line) = lines.next_line().await? {
+        match serde_json::from_str(&line)? {
+            Event::Done => return Ok(Some(captured)),
+            Event::Failed(reason) => return Err(Failure::Message(reason)),
+            Event::Output(text) if !interactive => captured = text,
+            event => {
+                if interactive {
+                    show(&event);
+                    if matches!(event, Event::Confirm(_)) {
+                        let text: &[u8] = if answer().await { b"yes\n" } else { b"no\n" };
+                        write.write_all(text).await?;
+                    }
+                }
+            }
+        }
     }
-    home.check()?;
-    #[cfg(unix)]
-    {
-        let Ok(stream) = UnixStream::connect(home.socket()).await else {
-            return Ok(None);
-        };
-        let (read, write) = stream.into_split();
-        let mut line = serde_json::to_vec(job)?;
-        line.push(b'\n');
-        let captured = send_request(read, write, &line, interactive).await?;
-        Ok(Some(captured.unwrap_or_default()))
-    }
-    #[cfg(not(unix))]
-    {
-        let Some(endpoint) = read_control(home)? else {
-            return Ok(None);
-        };
-        let Ok(stream) = TcpStream::connect(endpoint.addr).await else {
-            return Ok(None);
-        };
-        let (read, write) = stream.into_split();
-        let mut line = Zeroizing::new(serde_json::to_vec(&serde_json::json!({
-            "token": endpoint.token,
-            "job": job,
-        }))?);
-        line.push(b'\n');
-        let captured = send_request(read, write, &line, interactive).await?;
-        Ok(Some(captured.unwrap_or_default()))
-    }
+    Err(LEFT.into())
 }
 
 #[cfg(test)]

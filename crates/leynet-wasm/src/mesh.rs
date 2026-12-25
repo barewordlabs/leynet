@@ -31,7 +31,7 @@ pub const MAX_WASM_CHANNELS: usize = 128;
 /// Maximum queued outbound encrypted `LNM1` datagrams before backpressure rejects.
 pub const MAX_OUTBOUND_DATAGRAMS: usize = 2048;
 /// Maximum queued completed inbound `LNC1` messages before backpressure rejects.
-pub const MAX_INBOUND_MESSAGES: usize = 512;
+pub const MAX_INBOUND_MESSAGES: usize = MAX_WINDOW as usize;
 /// Maximum permitted single `LNC1` channel message size in `WasmMesh` (1 MiB).
 pub const MAX_CHANNEL_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Default `LNC1` maximum message size (256 KiB).
@@ -376,6 +376,22 @@ struct ManagedChannel {
     max_retransmits: u8,
     /// Cached initiator `OPEN` frame bytes until peer acknowledges or sends data.
     pending_open: Option<PendingOpen>,
+    grant: Option<Grant>,
+}
+
+/// New credit for a peer that may have used up all it had. Such a peer sends
+/// nothing that would be acknowledged, so this is repeated until data arrives.
+struct Grant {
+    due: Instant,
+    wait: Duration,
+    left: u8,
+}
+
+impl Grant {
+    const FIRST: Duration = Duration::from_millis(250);
+    const LONGEST: Duration = Duration::from_secs(5);
+    /// Only a live path counts, so that many never get lost in a row.
+    const REPEATS: u8 = 12;
 }
 
 struct PendingOpen {
@@ -748,11 +764,11 @@ impl WasmMesh {
 
             match action {
                 ReceivedAction::Send(datagram) => {
-                    self.push_outbound_datagram(datagram.1)?;
+                    queue_packet(&mut self.pending_outbound, datagram.1);
                 }
                 ReceivedAction::Introduce(first, second) => {
-                    self.push_outbound_datagram(first.1)?;
-                    self.push_outbound_datagram(second.1)?;
+                    queue_packet(&mut self.pending_outbound, first.1);
+                    queue_packet(&mut self.pending_outbound, second.1);
                 }
                 ReceivedAction::Channel {
                     from,
@@ -779,7 +795,7 @@ impl WasmMesh {
             // the next periodic tick timer.
             if is_handshake_response {
                 for datagram in self.mesh.tick(now) {
-                    self.push_outbound_datagram(datagram.1)?;
+                    queue_packet(&mut self.pending_outbound, datagram.1);
                 }
             }
 
@@ -804,7 +820,7 @@ impl WasmMesh {
         let mut events = Vec::new();
 
         for datagram in self.mesh.tick(now) {
-            self.push_outbound_datagram(datagram.1)?;
+            queue_packet(&mut self.pending_outbound, datagram.1);
         }
 
         let keys: Vec<ChannelKey> = self.channels.keys().copied().collect();
@@ -830,7 +846,8 @@ impl WasmMesh {
                 remove_keys.push(key);
                 continue;
             }
-            if !peer_live {
+            // What does not fit now is still due in the next tick.
+            if !peer_live || self.pending_outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
                 continue;
             }
 
@@ -848,15 +865,14 @@ impl WasmMesh {
                 }
                 open.retransmits = open.retransmits.saturating_add(1);
                 open.last_sent = now;
-                let _ = try_seal_into_outbound(
+                queue_frame(
                     &mut self.mesh,
                     &mut self.wire_buf,
                     &mut self.pending_outbound,
-                    peer_id,
-                    scope,
+                    (peer_id, scope),
                     &open.frame,
                     now,
-                )?;
+                );
             }
 
             self.ready_seqs.clear();
@@ -864,15 +880,14 @@ impl WasmMesh {
                 Ok(_) => {
                     for &(seq, _) in &self.ready_seqs {
                         if let Some(frame) = ch.session.take_for_transmit(seq, now) {
-                            let _ = try_seal_into_outbound(
+                            queue_frame(
                                 &mut self.mesh,
                                 &mut self.wire_buf,
                                 &mut self.pending_outbound,
-                                peer_id,
-                                scope,
+                                (peer_id, scope),
                                 frame,
                                 now,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -886,6 +901,7 @@ impl WasmMesh {
                 }
                 Err(_) => {}
             }
+            self.repeat_grant(key, now)?;
         }
 
         for key in remove_keys {
@@ -912,9 +928,8 @@ impl WasmMesh {
         if channel_id == 0 {
             return Err(WasmError::invalid_arg("channel_id must be non-zero"));
         }
-        if !self.mesh.has_app_scope(peer_id, scope) {
-            return Err(WasmError::from(leynet_core::Error::Denied));
-        }
+        let now = instant_from_ms(now_ms);
+        self.check_send(peer_id, scope, now)?;
         let key = (peer_id, scope, channel_id);
         if self.channels.contains_key(&key) {
             return Err(WasmError::from(leynet_core::Error::State));
@@ -923,7 +938,6 @@ impl WasmMesh {
             return Err(WasmError::capacity("channel limit exceeded"));
         }
         let profile = profile_cfg.to_profile()?;
-        let now = instant_from_ms(now_ms);
         let path_revision = self
             .effective_path_revision(peer_id)
             .ok_or_else(|| WasmError::from(leynet_core::Error::NoRoute))?;
@@ -931,15 +945,14 @@ impl WasmMesh {
         let mut session = ChannelSession::new(peer_id, scope, path_revision, channel_id, profile)?
             .with_congestion_control();
         let open_frame = session.open_frame()?;
-        seal_into_outbound(
+        queue_frame(
             &mut self.mesh,
             &mut self.wire_buf,
             &mut self.pending_outbound,
-            peer_id,
-            scope,
+            (peer_id, scope),
             &open_frame,
             now,
-        )?;
+        );
 
         self.channels.insert(
             key,
@@ -952,6 +965,7 @@ impl WasmMesh {
                     last_sent: now,
                     retransmits: 0,
                 }),
+                grant: None,
             },
         );
 
@@ -987,12 +1001,17 @@ impl WasmMesh {
 
         let ch = self
             .channels
-            .get_mut(&key)
+            .get(&key)
             .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
         if ch.session.path_revision() != current_rev {
             // The next tick reports the reset to everyone who waits.
             return Err(WasmError::from(leynet_core::Error::State));
         }
+        self.check_send(peer_id, scope, now)?;
+        let ch = self
+            .channels
+            .get_mut(&key)
+            .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
         self.ready_seqs.clear();
         ch.session.enqueue_message_seqs(
             stream_id,
@@ -1006,15 +1025,14 @@ impl WasmMesh {
 
         for &(seq, _) in &self.ready_seqs {
             if let Some(frame) = ch.session.take_for_transmit(seq, now) {
-                seal_into_outbound(
+                queue_frame(
                     &mut self.mesh,
                     &mut self.wire_buf,
                     &mut self.pending_outbound,
-                    peer_id,
-                    scope,
+                    (peer_id, scope),
                     frame,
                     now,
-                )?;
+                );
             }
         }
 
@@ -1028,6 +1046,59 @@ impl WasmMesh {
     /// Pop the next complete ordered inbound `LNC1` message, if any.
     pub fn recv_message(&mut self) -> Option<InboundChannelMessage> {
         self.inbound_messages.pop_front()
+    }
+
+    /// Say how many frames of a channel's messages the application has not read
+    /// yet. They use up the window, so that the peer waits for a slow reader.
+    pub fn set_channel_unread(
+        &mut self,
+        peer_id: Id,
+        scope: AppScope,
+        channel_id: u32,
+        frames: usize,
+        now_ms: u64,
+    ) -> WasmResult<()> {
+        let ch = self
+            .channels
+            .get_mut(&(peer_id, scope, channel_id))
+            .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
+        let before = ch.session.advertised_credit();
+        ch.session.set_unread(frames);
+        if ch.session.advertised_credit() > before {
+            let now = instant_from_ms(now_ms);
+            ch.grant = Some(Grant {
+                due: now,
+                wait: Grant::FIRST,
+                left: Grant::REPEATS,
+            });
+            self.repeat_grant((peer_id, scope, channel_id), now)?;
+        }
+        Ok(())
+    }
+
+    fn repeat_grant(&mut self, key: ChannelKey, now: Instant) -> WasmResult<()> {
+        let Some(ch) = self.channels.get_mut(&key) else {
+            return Ok(());
+        };
+        let Some(grant) = ch.grant.as_mut().filter(|grant| now >= grant.due) else {
+            return Ok(());
+        };
+        ch.session.build_ack_frame_into(&mut self.ack_buf)?;
+        queue_frame(
+            &mut self.mesh,
+            &mut self.wire_buf,
+            &mut self.pending_outbound,
+            (key.0, key.1),
+            &self.ack_buf,
+            now,
+        );
+        grant.due = now + grant.wait;
+        grant.wait = (grant.wait * 2).min(Grant::LONGEST);
+        grant.left -= 1;
+        if grant.left == 0 {
+            ch.grant = None;
+        }
+        Ok(())
     }
 
     /// Gracefully close an `LNC1` channel and queue its `CLOSE` frame.
@@ -1044,15 +1115,14 @@ impl WasmMesh {
         };
         let now = instant_from_ms(now_ms);
         if let Ok(close_frame) = ch.session.close_frame() {
-            let _ = try_seal_into_outbound(
+            queue_frame(
                 &mut self.mesh,
                 &mut self.wire_buf,
                 &mut self.pending_outbound,
-                peer_id,
-                scope,
+                (peer_id, scope),
                 &close_frame,
                 now,
-            )?;
+            );
         }
         Ok(self.pending_outbound.len())
     }
@@ -1084,7 +1154,7 @@ impl WasmMesh {
     pub fn farewell(&mut self, now_ms: u64) -> WasmResult<usize> {
         let now = instant_from_ms(now_ms);
         for datagram in self.mesh.farewell(now) {
-            self.push_outbound_datagram(datagram.1)?;
+            queue_packet(&mut self.pending_outbound, datagram.1);
         }
         self.channels.clear();
         Ok(self.pending_outbound.len())
@@ -1100,13 +1170,13 @@ impl WasmMesh {
         self.pending_outbound.len()
     }
 
-    fn push_outbound_datagram(&mut self, bytes: Vec<u8>) -> WasmResult<()> {
+    /// Why nothing can be sent now. A session repeats what it accepted until it
+    /// arrives, so an error after that would make the caller send it twice.
+    fn check_send(&self, peer_id: Id, scope: AppScope, now: Instant) -> WasmResult<()> {
+        self.mesh.check_channel(peer_id, scope, now)?;
         if self.pending_outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
             return Err(WasmError::capacity("outbound datagram queue is full"));
         }
-        let peer_id = packet_destination(&bytes)?;
-        self.pending_outbound
-            .push_back(OutboundDatagram { peer_id, bytes });
         Ok(())
     }
 
@@ -1141,6 +1211,7 @@ impl WasmMesh {
                     retransmit_interval: self.default_profile.retransmit_interval,
                     max_retransmits: self.default_profile.max_retransmits,
                     pending_open: None,
+                    grant: None,
                 },
             );
         }
@@ -1154,6 +1225,12 @@ impl WasmMesh {
         if is_ack_or_data {
             ch.pending_open = None;
         }
+        // The session confirms what it accepts, so refuse first what there is no
+        // room for. The peer sends it again.
+        let room = MAX_INBOUND_MESSAGES.saturating_sub(self.inbound_messages.len());
+        if kind == FrameKind::Data && !ch.session.can_receive(&frame, room) {
+            return Err(WasmError::capacity("inbound channel message queue is full"));
+        }
         let step =
             ch.session
                 .receive_frame_step(frame, path_revision, now, &mut self.ready_seqs)?;
@@ -1161,15 +1238,14 @@ impl WasmMesh {
         match step {
             ChannelStepEvent::Opened => {
                 ch.session.build_ack_frame_into(&mut self.ack_buf)?;
-                seal_into_outbound(
+                queue_frame(
                     &mut self.mesh,
                     &mut self.wire_buf,
                     &mut self.pending_outbound,
-                    from,
-                    scope,
+                    (from, scope),
                     &self.ack_buf,
                     now,
-                )?;
+                );
                 events.push(MeshEvent::ChannelOpened {
                     peer_id: from.text(),
                     scope: scope.wire_tag(),
@@ -1178,10 +1254,8 @@ impl WasmMesh {
                 });
             }
             ChannelStepEvent::Data { messages } => {
-                if self.inbound_messages.len().saturating_add(messages.len()) > MAX_INBOUND_MESSAGES
-                {
-                    return Err(WasmError::capacity("inbound channel message queue is full"));
-                }
+                // The acknowledgement below also carries the credit.
+                ch.grant = None;
                 for msg in messages {
                     self.inbound_messages.push_back(InboundChannelMessage {
                         peer_id: from,
@@ -1193,28 +1267,26 @@ impl WasmMesh {
                     });
                 }
                 ch.session.build_ack_frame_into(&mut self.ack_buf)?;
-                seal_into_outbound(
+                queue_frame(
                     &mut self.mesh,
                     &mut self.wire_buf,
                     &mut self.pending_outbound,
-                    from,
-                    scope,
+                    (from, scope),
                     &self.ack_buf,
                     now,
-                )?;
+                );
             }
             ChannelStepEvent::Acked => {
                 for &(seq, _) in &self.ready_seqs {
                     if let Some(out_frame) = ch.session.take_for_transmit(seq, now) {
-                        seal_into_outbound(
+                        queue_frame(
                             &mut self.mesh,
                             &mut self.wire_buf,
                             &mut self.pending_outbound,
-                            from,
-                            scope,
+                            (from, scope),
                             out_frame,
                             now,
-                        )?;
+                        );
                     }
                 }
             }
@@ -1253,50 +1325,29 @@ impl WasmMesh {
     }
 }
 
-fn seal_into_outbound(
-    mesh: &mut Mesh,
-    wire_buf: &mut [u8; DATAGRAM],
-    pending: &mut VecDeque<OutboundDatagram>,
-    peer_id: Id,
-    scope: AppScope,
-    frame: &[u8],
-    now: Instant,
-) -> WasmResult<()> {
-    if pending.len() >= MAX_OUTBOUND_DATAGRAMS {
-        return Err(WasmError::capacity("outbound datagram queue is full"));
+/// A full queue loses a packet, as a network does. Whatever matters is repeated.
+fn queue_packet(pending: &mut VecDeque<OutboundDatagram>, bytes: Vec<u8>) {
+    if pending.len() < MAX_OUTBOUND_DATAGRAMS
+        && let Ok(peer_id) = packet_destination(&bytes)
+    {
+        pending.push_back(OutboundDatagram { peer_id, bytes });
     }
-    let (_, _, len) = mesh.send_channel_frame_into(peer_id, scope, frame, now, wire_buf)?;
-    let bytes = wire_buf[..len].to_vec();
-    let dest = packet_destination(&bytes)?;
-    pending.push_back(OutboundDatagram {
-        peer_id: dest,
-        bytes,
-    });
-    Ok(())
 }
 
-fn try_seal_into_outbound(
+/// Like [`queue_packet`], for a frame that a session repeats until it arrives.
+fn queue_frame(
     mesh: &mut Mesh,
     wire_buf: &mut [u8; DATAGRAM],
     pending: &mut VecDeque<OutboundDatagram>,
-    peer_id: Id,
-    scope: AppScope,
+    (peer_id, scope): (Id, AppScope),
     frame: &[u8],
     now: Instant,
-) -> WasmResult<bool> {
-    if pending.len() >= MAX_OUTBOUND_DATAGRAMS {
-        return Err(WasmError::capacity("outbound datagram queue is full"));
+) {
+    if pending.len() < MAX_OUTBOUND_DATAGRAMS
+        && let Ok((_, _, len)) = mesh.send_channel_frame_into(peer_id, scope, frame, now, wire_buf)
+    {
+        queue_packet(pending, wire_buf[..len].to_vec());
     }
-    let Ok((_, _, len)) = mesh.send_channel_frame_into(peer_id, scope, frame, now, wire_buf) else {
-        return Ok(false);
-    };
-    let bytes = wire_buf[..len].to_vec();
-    let dest = packet_destination(&bytes)?;
-    pending.push_back(OutboundDatagram {
-        peer_id: dest,
-        bytes,
-    });
-    Ok(true)
 }
 
 fn normalize_contact_input(input: WasmContactInput) -> WasmResult<WasmContactInput> {

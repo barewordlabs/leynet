@@ -1100,6 +1100,25 @@ impl Mesh {
         self.channel_route(to, scope, frame_bytes, now, ChannelRoute::Automatic)
     }
 
+    /// Whether a channel frame for `to` could be sent now, or else why not. Ask
+    /// before a session accepts a message, which it then repeats until it arrives.
+    #[cfg(feature = "channel")]
+    pub fn check_channel(
+        &self,
+        to: Id,
+        scope: crate::channel::AppScope,
+        now: Instant,
+    ) -> Result<()> {
+        if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
+            return Err(Error::Denied);
+        }
+        let peer = self.peers.get(&to).ok_or(Error::Denied)?;
+        if !peer.selected(now).permits(CHANNEL, now) {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
     /// Like [`Self::send_channel_frame`], but writes the datagram to `out` and
     /// returns its destination, the path revision and its length.
     #[cfg(feature = "channel")]

@@ -102,6 +102,17 @@ jobs:
         if: "!cancelled()"
         run: python3 infra/scripts/check-kotlin.py
 
+      - uses: gradle/actions/setup-gradle@v6
+        if: "!cancelled()"
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build the Kotlin package like an application would
+        if: "!cancelled()"
+        run: |
+          cp -R crates/leynet-ffi/kotlin "$RUNNER_TEMP/leynet-kotlin"
+          gradle -p "$RUNNER_TEMP/leynet-kotlin" build
+
       - name: Restart a relay cluster one node at a time
         if: "!cancelled()"
         run: python3 infra/scripts/check-rollout.py
@@ -121,6 +132,7 @@ jobs:
           python3 infra/scripts/package-python-wheel.py --profile debug --verify --out "$RUNNER_TEMP/dist-py"
           python3 infra/scripts/package-node.py --profile debug --verify --out "$RUNNER_TEMP/dist-node"
           python3 infra/scripts/test-package-node.py
+          python3 infra/scripts/test-release.py
 
       - name: Run the loopback examples
         if: "!cancelled()"

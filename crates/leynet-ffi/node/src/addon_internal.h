@@ -35,6 +35,9 @@
 #include <windows.h>
 typedef CRITICAL_SECTION LnMutex;
 typedef CONDITION_VARIABLE LnCond;
+typedef DWORD LnThread;
+static inline LnThread ln_this_thread(void) { return GetCurrentThreadId(); }
+static inline bool ln_same_thread(LnThread a, LnThread b) { return a == b; }
 static inline void ln_mutex_init(LnMutex *m) { InitializeCriticalSection(m); }
 static inline void ln_mutex_destroy(LnMutex *m) { DeleteCriticalSection(m); }
 static inline void ln_mutex_lock(LnMutex *m) { EnterCriticalSection(m); }
@@ -46,12 +49,16 @@ static inline void ln_cond_signal(LnCond *c) { WakeConditionVariable(c); }
 static inline void ln_cond_wait_for(LnCond *c, LnMutex *m, unsigned ms) {
     SleepConditionVariableCS(c, m, ms);
 }
+static inline uint64_t ln_clock_ms(void) { return GetTickCount64(); }
 #else
 #include <dlfcn.h>
 #include <pthread.h>
 #include <time.h>
 typedef pthread_mutex_t LnMutex;
 typedef pthread_cond_t LnCond;
+typedef pthread_t LnThread;
+static inline LnThread ln_this_thread(void) { return pthread_self(); }
+static inline bool ln_same_thread(LnThread a, LnThread b) { return pthread_equal(a, b) != 0; }
 static inline void ln_mutex_init(LnMutex *m) { pthread_mutex_init(m, NULL); }
 static inline void ln_mutex_destroy(LnMutex *m) { pthread_mutex_destroy(m); }
 static inline void ln_mutex_lock(LnMutex *m) { pthread_mutex_lock(m); }
@@ -70,6 +77,11 @@ static inline void ln_cond_wait_for(LnCond *c, LnMutex *m, unsigned ms) {
         until.tv_nsec -= 1000000000L;
     }
     pthread_cond_timedwait(c, m, &until);
+}
+static inline uint64_t ln_clock_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
 }
 #endif
 
@@ -99,6 +111,7 @@ typedef struct {
     LnCond asked;
     CallbackAsk *first;
     CallbackAsk *last;
+    LnThread thread; /* The only one that may use `env`. */
     napi_env env;
     napi_threadsafe_function tsfn;
     int pending; /* Accessed strictly on the JS thread. */

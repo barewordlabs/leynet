@@ -111,6 +111,15 @@ export interface LeyNetWasmExports extends WebAssembly.Exports {
     channelId: number,
     nowMs: bigint,
   ): number;
+  leynet_wasm_mesh_set_channel_unread(
+    handle: number,
+    peerPtr: number,
+    peerLen: number,
+    scope: number,
+    channelId: number,
+    frames: number,
+    nowMs: bigint,
+  ): number;
   leynet_wasm_mesh_reset_peer_path(
     handle: number,
     peerPtr: number,
