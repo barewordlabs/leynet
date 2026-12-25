@@ -26,6 +26,7 @@ use crate::identity::{
 use crate::mesh::{
     MAX_CHANNEL_MESSAGE_BYTES, MeshCreateConfig, OpenChannelConfig, WasmContactInput, WasmMesh,
 };
+use crate::named::NamedChannelConfig;
 use crate::pairing::{
     JoinerConfig, MAX_PAIR_INPUT_LEN, OffererConfig, WasmJoiner, WasmOfferer, format_pair_code,
     parse_pair_code,
@@ -205,6 +206,12 @@ unsafe fn read_peer_id(ptr: *const u8, len: usize) -> WasmResult<Id> {
 fn parse_scope(raw: u32) -> WasmResult<AppScope> {
     let byte = u8::try_from(raw).map_err(|_| WasmError::invalid_arg("scope must be in 1..=255"))?;
     AppScope::try_new(byte).ok_or_else(|| WasmError::invalid_arg("scope must be in 1..=255"))
+}
+
+/// A raw channel has a scope. Zero stands for a named channel, and the channel ID
+/// is then its number.
+fn parse_channel_scope(raw: u32) -> WasmResult<Option<AppScope>> {
+    (raw != 0).then(|| parse_scope(raw)).transpose()
 }
 
 /// Allocate `len` bytes in linear memory for host-to-WASM input transfer.
@@ -1040,7 +1047,36 @@ pub unsafe extern "C" fn leynet_wasm_mesh_open_channel(
     })
 }
 
-/// Send a reliable ordered binary message on an open `LNC1` channel.
+/// Open a named channel from [`NamedChannelConfig`] JSON at `now_ms`; stores
+/// [`crate::mesh::OpenChannelSummary`] JSON with scope 0. Pass that scope and the
+/// channel ID to the calls below.
+///
+/// # Safety
+///
+/// `json_ptr` must be valid for reads of `json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_wasm_mesh_open_named_channel(
+    handle: i32,
+    json_ptr: *const u8,
+    json_len: usize,
+    now_ms: u64,
+) -> i32 {
+    run_abi(|| {
+        // SAFETY: Validated inside `read_utf8`.
+        let json = unsafe { read_utf8(json_ptr, json_len, MAX_JSON_INPUT_LEN)? };
+        let config: NamedChannelConfig = serde_json::from_str(json)
+            .map_err(|_| WasmError::invalid_arg("invalid named channel JSON"))?;
+        let summary = {
+            let mut table = MESHES
+                .lock()
+                .map_err(|_| WasmError::internal("mesh table lock poisoned"))?;
+            table.get_mut(handle)?.open_named_channel(&config, now_ms)?
+        };
+        store_result_json(&summary)
+    })
+}
+
+/// Send a binary message on an open raw or named channel.
 ///
 /// # Safety
 ///
@@ -1062,7 +1098,7 @@ pub unsafe extern "C" fn leynet_wasm_mesh_send_message(
     run_abi(|| {
         // SAFETY: Validated inside `read_peer_id`.
         let peer_id = unsafe { read_peer_id(peer_ptr, peer_len)? };
-        let scope = parse_scope(scope)?;
+        let scope = parse_channel_scope(scope)?;
         // SAFETY: Validated inside `read_input_slice`.
         let payload =
             unsafe { read_input_slice(payload_ptr, payload_len, MAX_CHANNEL_MESSAGE_BYTES)? };
@@ -1070,26 +1106,30 @@ pub unsafe extern "C" fn leynet_wasm_mesh_send_message(
             let mut table = MESHES
                 .lock()
                 .map_err(|_| WasmError::internal("mesh table lock poisoned"))?;
-            table.get_mut(handle)?.send_message(
-                peer_id,
-                scope,
-                channel_id,
-                stream_id,
-                payload,
-                is_mutation != 0,
-                now_ms,
-            )?
+            let mesh = table.get_mut(handle)?;
+            match scope {
+                Some(scope) => mesh.send_message(
+                    peer_id,
+                    scope,
+                    channel_id,
+                    stream_id,
+                    payload,
+                    is_mutation != 0,
+                    now_ms,
+                )?,
+                None => mesh.send_named(peer_id, channel_id, stream_id, payload, now_ms)?,
+            }
         };
         store_result_json(&summary)
     })
 }
 
-/// Pop the next complete ordered inbound `LNC1` message.
+/// Pop the next complete inbound message.
 ///
 /// Returns `0` when no message is queued, or `> 0` (the byte length written to
 /// the result buffer) with binary layout:
 ///
-/// `peer_id[8] || scope[1] || is_mutation[1] || channel_id (u32 BE) || stream_id (u32 BE) || payload_len (u32 BE) || payload[payload_len]`
+/// `peer_id[8] || scope[1] || is_mutation[1] || channel_id (u32 BE) || stream_id (u32 BE) || payload_len (u32 BE) || payload[payload_len] || expires_ms (u64 BE)`
 #[unsafe(no_mangle)]
 pub extern "C" fn leynet_wasm_mesh_recv_message(handle: i32) -> i32 {
     run_abi(|| {
@@ -1105,14 +1145,15 @@ pub extern "C" fn leynet_wasm_mesh_recv_message(handle: i32) -> i32 {
         };
         let payload_len = u32::try_from(msg.payload.len())
             .map_err(|_| WasmError::capacity("message payload length overflow"))?;
-        let mut out = Vec::with_capacity(22usize.saturating_add(msg.payload.len()));
+        let mut out = Vec::with_capacity(30usize.saturating_add(msg.payload.len()));
         out.extend_from_slice(msg.peer_id.as_bytes());
-        out.push(msg.scope.wire_tag());
+        out.push(msg.scope.map_or(0, AppScope::wire_tag));
         out.push(u8::from(msg.is_mutation));
         out.extend_from_slice(&msg.channel_id.to_be_bytes());
         out.extend_from_slice(&msg.stream_id.to_be_bytes());
         out.extend_from_slice(&payload_len.to_be_bytes());
         out.extend_from_slice(&msg.payload);
+        out.extend_from_slice(&msg.expires_ms.to_be_bytes());
         store_result_bytes(out)
     })
 }
@@ -1122,7 +1163,7 @@ struct OutboundCountJson {
     outbound_count: usize,
 }
 
-/// Gracefully close an `LNC1` channel on a mesh handle.
+/// Gracefully close a raw or named channel on a mesh handle.
 ///
 /// # Safety
 ///
@@ -1139,14 +1180,16 @@ pub unsafe extern "C" fn leynet_wasm_mesh_close_channel(
     run_abi(|| {
         // SAFETY: Validated inside `read_peer_id`.
         let peer_id = unsafe { read_peer_id(peer_ptr, peer_len)? };
-        let scope = parse_scope(scope)?;
+        let scope = parse_channel_scope(scope)?;
         let outbound_count = {
             let mut table = MESHES
                 .lock()
                 .map_err(|_| WasmError::internal("mesh table lock poisoned"))?;
-            table
-                .get_mut(handle)?
-                .close_channel(peer_id, scope, channel_id, now_ms)?
+            let mesh = table.get_mut(handle)?;
+            match scope {
+                Some(scope) => mesh.close_channel(peer_id, scope, channel_id, now_ms)?,
+                None => mesh.close_named(peer_id, channel_id, now_ms),
+            }
         };
         store_result_json(&OutboundCountJson { outbound_count })
     })
@@ -1171,12 +1214,15 @@ pub unsafe extern "C" fn leynet_wasm_mesh_set_channel_unread(
     run_abi(|| {
         // SAFETY: Validated inside `read_peer_id`.
         let peer_id = unsafe { read_peer_id(peer_ptr, peer_len)? };
-        let scope = parse_scope(scope)?;
-        MESHES
+        let scope = parse_channel_scope(scope)?;
+        let mut table = MESHES
             .lock()
-            .map_err(|_| WasmError::internal("mesh table lock poisoned"))?
-            .get_mut(handle)?
-            .set_channel_unread(peer_id, scope, channel_id, frames as usize, now_ms)?;
+            .map_err(|_| WasmError::internal("mesh table lock poisoned"))?;
+        let (mesh, frames) = (table.get_mut(handle)?, frames as usize);
+        match scope {
+            Some(scope) => mesh.set_channel_unread(peer_id, scope, channel_id, frames, now_ms)?,
+            None => mesh.set_named_unread(peer_id, channel_id, frames, now_ms)?,
+        }
         Ok(0)
     })
 }

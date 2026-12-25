@@ -1,4 +1,5 @@
 use super::*;
+use crate::channel::named::Binding;
 use crate::host::{Allowed, Doorbell};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::BTreeSet;
@@ -140,7 +141,7 @@ impl Door {
         (self.allowed, self.overflow, self.bell) = (Allowed::Members, false, None);
     }
     pub(crate) fn validate(&self) -> Result<()> {
-        crate::messages::Binding::new(self.kind as u8, &self.name, None)?;
+        Binding::new(self.kind, &self.name, None)?;
         if self.overflow {
             return Err(Error::Capacity);
         }
@@ -200,11 +201,11 @@ impl Door {
     /// others ring again while they are trying.
     fn answer(&mut self) -> Result<()> {
         if self.bell.is_none() {
-            let binding = crate::messages::Binding::new(self.kind as u8, &self.name, None)?;
+            let binding = Binding::new(self.kind, &self.name, None)?;
             let state = self.network.lock()?;
             // While the host is stopped the caller waits for it to start.
             if state.host.is_running() {
-                let (scope, route) = (binding.scope, binding.route);
+                let (scope, route) = (binding.scope(), binding.route());
                 let bell = state.host.listen(scope, route, self.allowed.clone())?;
                 self.bell = Some(bell);
             }

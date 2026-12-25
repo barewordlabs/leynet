@@ -53,7 +53,7 @@ impl<'a> Packet<'a> {
         self.destination == 0
     }
     pub fn datagram(&self) -> bool {
-        self.body.starts_with(DATAGRAM)
+        is_datagram(self.body)
     }
     /// What to answer when nobody here has the channel of this frame. Only a
     /// frame that wants a receipt gets it, so no answer leads to another one.
@@ -92,7 +92,10 @@ impl<'a> Packet<'a> {
 }
 
 const DATAGRAM: &[u8; 4] = b"LND1";
+/// Fixed `LND1` header length.
+pub const DATAGRAM_HEADER_LEN: usize = 20;
 /// Best effort payload within an established, authenticated route.
+#[derive(Debug)]
 pub struct Datagram<'a> {
     pub sequence: u64,
     pub expires_ms: u64,
@@ -100,8 +103,9 @@ pub struct Datagram<'a> {
 }
 impl<'a> Datagram<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self> {
-        if !(20..=20 + super::MAX_FRAME_PAYLOAD).contains(&bytes.len())
-            || !bytes.starts_with(DATAGRAM)
+        if !(DATAGRAM_HEADER_LEN..=DATAGRAM_HEADER_LEN + super::MAX_FRAME_PAYLOAD)
+            .contains(&bytes.len())
+            || !is_datagram(bytes)
         {
             return Err(Error::Packet);
         }
@@ -112,14 +116,14 @@ impl<'a> Datagram<'a> {
         Ok(Self {
             sequence,
             expires_ms: u64::from_be_bytes(bytes[12..20].try_into().map_err(|_| Error::Packet)?),
-            payload: &bytes[20..],
+            payload: &bytes[DATAGRAM_HEADER_LEN..],
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.sequence == 0 || self.payload.len() > super::MAX_FRAME_PAYLOAD {
             return Err(Error::Packet);
         }
-        let mut out = Vec::with_capacity(20 + self.payload.len());
+        let mut out = Vec::with_capacity(DATAGRAM_HEADER_LEN + self.payload.len());
         out.extend_from_slice(DATAGRAM);
         out.extend_from_slice(&self.sequence.to_be_bytes());
         out.extend_from_slice(&self.expires_ms.to_be_bytes());
@@ -129,7 +133,7 @@ impl<'a> Datagram<'a> {
 
     /// Encode this datagram into a caller-provided slice without allocating.
     pub fn encode_to_slice(&self, out: &mut [u8]) -> Result<usize> {
-        let total = 20 + self.payload.len();
+        let total = DATAGRAM_HEADER_LEN + self.payload.len();
         if self.sequence == 0 || self.payload.len() > super::MAX_FRAME_PAYLOAD || out.len() < total
         {
             return Err(Error::Packet);
@@ -137,12 +141,16 @@ impl<'a> Datagram<'a> {
         out[..4].copy_from_slice(DATAGRAM);
         out[4..12].copy_from_slice(&self.sequence.to_be_bytes());
         out[12..20].copy_from_slice(&self.expires_ms.to_be_bytes());
-        out[20..total].copy_from_slice(self.payload);
+        out[DATAGRAM_HEADER_LEN..total].copy_from_slice(self.payload);
         Ok(total)
     }
 }
+/// Whether the body of a packet is an `LND1` record.
+pub fn is_datagram(body: &[u8]) -> bool {
+    body.starts_with(DATAGRAM)
+}
 fn validate_body(body: &[u8]) -> Result<()> {
-    if body.starts_with(DATAGRAM) {
+    if is_datagram(body) {
         Datagram::decode(body)?;
     } else {
         ChannelFrame::validate_header(body)?;
@@ -169,13 +177,15 @@ pub enum Event<'a> {
     Unknown,
 }
 
-/// Never replace an established pair based on an unsolicited hello alone.
+/// Never replace a settled pair based on an unsolicited hello alone.
 /// A changed peer has to echo a fresh challenge. Delayed old frames cannot
 /// select a session, even when a name is immediately reused.
 pub struct Exchange {
     route: Route,
     local: u64,
     remote: u64,
+    /// The peer has shown that it holds this pair as well.
+    settled: bool,
     candidate: Option<Challenge>,
     last: Option<Instant>,
 }
@@ -186,12 +196,18 @@ impl Exchange {
             route,
             local: fresh()?,
             remote: 0,
+            settled: false,
             candidate: None,
             last: None,
         })
     }
     pub fn established(&self) -> bool {
         self.remote != 0
+    }
+    /// Whether the pair is final. Before that no frame has come from it, and
+    /// [`Event::Established`] can name a newer open of the peer.
+    pub fn settled(&self) -> bool {
+        self.settled
     }
     fn hello(&self, source: u64, destination: u64) -> Vec<u8> {
         Packet {
@@ -276,12 +292,14 @@ impl Exchange {
             return Err(Error::Denied);
         }
         self.expire(now);
+        let ours = p.destination == self.local && p.source == self.remote;
         if p.body == UNKNOWN {
-            let ours = self.established() && p.destination == self.local && p.source == self.remote;
             return Ok(if ours { Event::Unknown } else { Event::Ignore });
         }
         if p.destination == 0 {
-            if !self.established() || p.source == self.remote {
+            // Only a settled pair needs protection. If two ends without one gave
+            // out challenges, each would follow those of the other forever.
+            if !self.settled || p.source == self.remote {
                 return Ok(Event::Reply(self.hello(self.local, p.source)));
             }
             if self.candidate.as_ref().is_none_or(|c| c.remote != p.source) {
@@ -294,8 +312,11 @@ impl Exchange {
             let challenge = self.candidate.as_ref().ok_or(Error::State)?;
             return Ok(Event::Reply(self.hello(challenge.local, p.source)));
         }
+        // An answer that was late can name an open that the peer has given up by
+        // now. So the next answer replaces it, until the pair is settled.
+        let answers = !self.settled && !ours && p.destination == self.local;
         if (p.body.is_empty() || p.body == CONFIRM)
-            && ((!self.established() && p.destination == self.local)
+            && (answers
                 || self
                     .candidate
                     .as_ref()
@@ -303,10 +324,12 @@ impl Exchange {
         {
             self.remote = p.source;
             self.local = p.destination;
+            self.settled = p.body == CONFIRM;
             self.candidate = None;
             return Ok(Event::Established(self.confirm()));
         }
-        if p.destination != self.local || p.source != self.remote || p.body == CONFIRM {
+        if !ours || p.body == CONFIRM {
+            self.settled |= ours;
             // A frame for this open can overtake the confirmation. Any other
             // one is for an open that this device lost.
             let lost = !self.established() && p.destination != self.local;
@@ -316,6 +339,7 @@ impl Exchange {
         if p.body.is_empty() {
             return Ok(Event::Reply(self.confirm()));
         }
+        self.settled = true;
         Ok(Event::Frame(p.body))
     }
 }
@@ -363,6 +387,99 @@ mod tests {
             b.receive(&next.frame(body)?, now)?,
             Event::Frame(_)
         ));
+        Ok(())
+    }
+    #[test]
+    fn an_answer_that_came_too_late_does_not_lock_the_exchange() -> Result<()> {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(6);
+        let mut a = Exchange::new([1; 16])?;
+        let mut b = Exchange::new([1; 16])?;
+        let Event::Reply(challenge) = b.receive(&a.poll(start).ok_or(Error::State)?, start)? else {
+            panic!()
+        };
+        let Event::Established(answer) = a.receive(&challenge, start)? else {
+            panic!()
+        };
+        assert!(matches!(b.receive(&answer, start)?, Event::Established(_)));
+
+        // The first device starts again. The answer to its hello needs so long
+        // that the other one has given up this challenge.
+        let mut next = Exchange::new([1; 16])?;
+        let hello = next.poll(start).ok_or(Error::State)?;
+        let Event::Reply(late) = b.receive(&hello, start)? else {
+            panic!()
+        };
+        let Event::Established(answer) = next.receive(&late, later)? else {
+            panic!()
+        };
+        assert!(matches!(b.receive(&answer, later)?, Event::Ignore));
+
+        // It asks again, and the new answer counts.
+        let hello = next.poll_binding(later, false).ok_or(Error::State)?;
+        let Event::Reply(challenge) = b.receive(&hello, later)? else {
+            panic!()
+        };
+        let Event::Established(answer) = next.receive(&challenge, later)? else {
+            panic!()
+        };
+        let Event::Established(confirm) = b.receive(&answer, later)? else {
+            panic!()
+        };
+        // A copy of the late one undoes that, but not what the peer confirms.
+        assert!(matches!(next.receive(&late, later)?, Event::Established(_)));
+        assert!(matches!(
+            next.receive(&confirm, later)?,
+            Event::Established(_)
+        ));
+        // From now on the pair is settled.
+        assert!(matches!(next.receive(&late, later)?, Event::Ignore));
+        assert!(matches!(next.receive(&confirm, later)?, Event::Ignore));
+        let body = b"LNC1\x01\x05\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let frames = [next.frame(body)?, b.frame(body)?];
+        assert!(matches!(b.receive(&frames[0], later)?, Event::Frame(_)));
+        assert!(matches!(next.receive(&frames[1], later)?, Event::Frame(_)));
+        Ok(())
+    }
+    #[test]
+    fn two_ends_that_followed_a_lost_open_find_each_other() -> Result<()> {
+        let mut now = Instant::now();
+        let lost = || {
+            let mut end = Exchange::new([1; 16])?;
+            let hello = end.poll(now).ok_or(Error::State)?;
+            let Event::Reply(answer) = Exchange::new([1; 16])?.receive(&hello, now)? else {
+                panic!()
+            };
+            assert!(matches!(end.receive(&answer, now)?, Event::Established(_)));
+            Ok::<_, Error>(end)
+        };
+        let mut ends = [lost()?, lost()?];
+        // Both ask at the same moments, and their packets cross each time.
+        for _ in 0..2 {
+            now += Duration::from_millis(300);
+            let mut flying = ends.each_mut().map(|end| end.poll_binding(now, false));
+            while flying.iter().any(Option::is_some) {
+                let [from_first, from_second] = flying;
+                let [first, second] = &mut ends;
+                let answer = |end: &mut Exchange, packet: Option<Vec<u8>>| {
+                    let Some(packet) = packet else {
+                        return Ok(None);
+                    };
+                    Ok::<_, Error>(match end.receive(&packet, now)? {
+                        Event::Reply(reply) | Event::Established(reply) => Some(reply),
+                        _ => None,
+                    })
+                };
+                flying = [answer(first, from_second)?, answer(second, from_first)?];
+            }
+        }
+        let [first, second] = ends;
+        assert!(first.settled() && second.settled());
+        assert_eq!(
+            (first.local, first.remote),
+            (second.remote, second.local),
+            "they chase each other"
+        );
         Ok(())
     }
     #[test]

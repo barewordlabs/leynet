@@ -41,6 +41,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "named"
+path = "fuzz_targets/named.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "saved"
 path = "fuzz_targets/saved.rs"
 test = false

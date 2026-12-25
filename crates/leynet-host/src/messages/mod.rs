@@ -1,5 +1,6 @@
-//! Negotiated named channels. Session transitions take explicit time and are shared
-//! by the live host and the deterministic simulator. Each channel owns one inbox.
+//! Negotiated named channels. What both ends must do alike is in the core. This
+//! adds queues, pacing and receipts, for the live host and the deterministic
+//! simulator. Each channel owns one inbox.
 use crate::waiting::Mutex as StdMutex;
 use crate::{
     ChannelHandle, ChannelInbound, ChannelKind, Error, NetworkEvent, Peer, Result,
@@ -7,18 +8,14 @@ use crate::{
         Settings,
         runtime::{Flow, Permit},
     },
-    channel::routed::Datagram,
     channel::{
-        AppScope, ChannelFrameRef, ChannelProfile, ChannelSession, ChannelStepEvent, FrameKind,
-        random_channel_id,
-        routed::{Event, Exchange, Route},
+        ChannelSession, FrameKind,
+        named::{Binding, Channel, Output, Step},
     },
     compat::Protocol,
-    identity::Id,
     mesh::PeerState,
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
@@ -30,20 +27,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 mod pump;
 use pump::Pump;
 
-pub const MAX_MESSAGE: usize = 65536;
-const BIND: u32 = u32::MAX;
+pub use crate::channel::named::{MAX_MESSAGE, Message};
 /// Largest burst of paced frames before the pump looks at its other work.
 const BURST: usize = 32;
-// Every message admitted to one channel, split into frames.
-const MAX_QUEUED_FRAMES: usize = 32 * MAX_MESSAGE.div_ceil(crate::channel::MAX_FRAME_PAYLOAD);
-const RETRY: Duration = Duration::from_millis(250);
 const OPEN_LIMIT: Duration = Duration::from_secs(30);
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Message {
-    pub stream_id: u32,
-    pub payload: Vec<u8>,
-}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,194 +74,6 @@ pub struct ChannelStats {
     pub ready: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct Binding {
-    name: String,
-    pub(crate) scope: AppScope,
-    pub(crate) route: Route,
-    bytes: Vec<u8>,
-}
-impl Binding {
-    pub(crate) fn new(kind: u8, name: &str, stream: Option<u32>) -> Result<Self> {
-        if !(1..=128).contains(&name.len()) || !name.bytes().all(|c| c.is_ascii_graphic()) {
-            return Err(Error::Configuration);
-        }
-        let mut bytes = b"LNB1".to_vec();
-        bytes.push(kind);
-        if let Some(id) = stream {
-            bytes.extend(id.to_be_bytes())
-        }
-        bytes.extend_from_slice(name.as_bytes());
-        // Only a routing hint. Verify every byte on both peers before delivering data.
-        let hash = Sha256::digest(&bytes);
-        let tag = hash[0].max(1);
-        let mut route = [0; 16];
-        route.copy_from_slice(&hash[..16]);
-        Ok(Self {
-            name: name.into(),
-            scope: AppScope::from_wire_tag(tag)?,
-            route,
-            bytes,
-        })
-    }
-}
-
-struct Driver {
-    local: Id,
-    peer: Id,
-    revision: u64,
-    binding: Binding,
-    session: Option<ChannelSession>,
-    last_open: Option<Instant>,
-    sent_binding: bool,
-    remote_bound: bool,
-    ready: bool,
-    window: u16,
-    retries: u64,
-}
-
-impl Driver {
-    fn new(local: Id, peer: Id, revision: u64, binding: Binding, window: u16) -> Self {
-        Self {
-            local,
-            peer,
-            revision,
-            binding,
-            session: None,
-            last_open: None,
-            sent_binding: false,
-            remote_bound: false,
-            ready: false,
-            window,
-            retries: 0,
-        }
-    }
-    fn session(&self, id: u32) -> Result<ChannelSession> {
-        ChannelSession::new(
-            self.peer,
-            self.binding.scope,
-            self.revision,
-            id,
-            ChannelProfile {
-                max_message_bytes: MAX_MESSAGE,
-                initial_credit: self.window,
-                max_outbound_queue: usize::from(self.window) + MAX_QUEUED_FRAMES,
-                retransmit_interval: RETRY,
-                max_retransmits: 40,
-            },
-        )
-        .map(ChannelSession::with_congestion_control)
-    }
-    fn pending(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.inflight_count() != 0 || s.queued_count() != 0)
-    }
-    fn tick(
-        &mut self,
-        now: Instant,
-        open_frame: &mut Option<Vec<u8>>,
-        seqs: &mut Vec<(u32, usize)>,
-    ) -> Result<()> {
-        if self.local < self.peer
-            && !self.sent_binding
-            && self
-                .last_open
-                .is_none_or(|t| now.saturating_duration_since(t) >= RETRY)
-        {
-            if self.session.is_none() {
-                self.session = Some(self.session(random_channel_id()?)?);
-            } else {
-                self.retries += 1;
-            }
-            self.last_open = Some(now);
-            *open_frame = Some(self.session.as_mut().ok_or(Error::State)?.open_frame()?);
-        }
-        if let Some(session) = &mut self.session {
-            let added = session.poll_retransmit_seqs(now, seqs)?;
-            self.retries += added as u64;
-        }
-        Ok(())
-    }
-    fn input(
-        &mut self,
-        frame: ChannelFrameRef<'_>,
-        revision: u64,
-        now: Instant,
-        seqs: &mut Vec<(u32, usize)>,
-        messages_out: &mut Vec<Message>,
-    ) -> Result<bool> {
-        if revision != self.revision {
-            return Err(Error::State);
-        }
-        if self.session.is_none() {
-            if self.local < self.peer || frame.kind != FrameKind::Open {
-                return Ok(false);
-            }
-            self.session = Some(self.session(frame.channel_id)?);
-        }
-        let session = self.session.as_mut().ok_or(Error::State)?;
-        if frame.channel_id != session.channel_id() {
-            return Ok(false);
-        }
-        if frame.kind == FrameKind::Open && self.local < self.peer {
-            return Err(Error::State);
-        }
-        let mut needs_ack = false;
-        match session.receive_frame_step(frame, revision, now, seqs)? {
-            ChannelStepEvent::Opened => needs_ack = true,
-            ChannelStepEvent::Acked => {}
-            ChannelStepEvent::Data { messages } => {
-                for m in messages {
-                    if !self.remote_bound {
-                        if m.stream_id != BIND || m.payload != self.binding.bytes {
-                            return Err(Error::Denied);
-                        }
-                        self.remote_bound = true;
-                    } else {
-                        if !(1..=crate::channel::MAX_CONCURRENT_STREAMS as u32)
-                            .contains(&m.stream_id)
-                        {
-                            return Err(Error::Packet);
-                        }
-                        messages_out.push(Message {
-                            stream_id: m.stream_id,
-                            payload: m.payload,
-                        });
-                    }
-                }
-                needs_ack = true;
-            }
-            ChannelStepEvent::Closed | ChannelStepEvent::RemoteError { .. } => {
-                return Err(Error::Unavailable);
-            }
-            ChannelStepEvent::ChannelReset(_) | ChannelStepEvent::StreamCancelled { .. } => {
-                return Err(Error::State);
-            }
-        }
-        if !self.sent_binding {
-            session.enqueue_message_seqs(BIND, &self.binding.bytes, false, now, seqs)?;
-            self.sent_binding = true;
-        }
-        self.ready |= self.remote_bound && !self.pending();
-        Ok(needs_ack)
-    }
-    fn send(
-        &mut self,
-        message: &Message,
-        now: Instant,
-        seqs: &mut Vec<(u32, usize)>,
-    ) -> Result<()> {
-        if !self.ready {
-            return Err(Error::State);
-        }
-        self.session
-            .as_mut()
-            .ok_or(Error::State)?
-            .enqueue_message_seqs(message.stream_id, &message.payload, true, now, seqs)
-    }
-}
-
 const WAITING: u8 = 0;
 const SUBMITTED: u8 = 1;
 const CANCELLED: u8 = 2;
@@ -286,10 +85,9 @@ struct Delivery {
     message: Message,
 }
 
+/// A message that the channel has not reported as delivered yet.
 struct Pending {
-    last: u32,
     len: u64,
-    deadline: Instant,
     done: oneshot::Sender<Result<()>>,
     _permit: Permit,
 }
@@ -388,7 +186,7 @@ impl MessageChannel {
         stream: Option<u32>,
         settings: Settings,
     ) -> Result<Self> {
-        let binding = Binding::new(kind as u8, name, stream)?;
+        let binding = Binding::new(kind, name, stream)?;
         if settings
             .expiry
             .is_some_and(|d| d.as_millis() == 0 || d > Duration::from_secs(86400))
@@ -719,47 +517,5 @@ impl Drop for MessageChannel {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn binding_rejects_equal_scope_with_a_different_name() -> Result<()> {
-        let (a, b) = (Id::from_bytes([1; 8]), Id::from_bytes([2; 8]));
-        let now = Instant::now();
-        let first = Binding::new(0, "0", None)?;
-        let second = Binding::new(0, "20", None)?;
-        assert_eq!(first.scope, second.scope);
-        assert_ne!(first.route, second.route);
-        let mut sender = Driver::new(a, b, 1, first, 64);
-        let mut receiver = Driver::new(b, a, 1, second, 64);
-        let (mut open, mut ready, mut messages) = (None, Vec::new(), Vec::new());
-        sender.tick(now, &mut open, &mut ready)?;
-        let open = open.ok_or(Error::State)?;
-        let open = ChannelFrameRef::decode(&open)?;
-        assert!(receiver.input(open, 1, now, &mut ready, &mut messages)?);
-        let mut ack = Vec::new();
-        let session = receiver.session.as_ref().ok_or(Error::State)?;
-        session.build_ack_frame_into(&mut ack)?;
-        ready.clear();
-        sender.input(
-            ChannelFrameRef::decode(&ack)?,
-            1,
-            now,
-            &mut ready,
-            &mut messages,
-        )?;
-        let session = sender.session.as_mut().ok_or(Error::State)?;
-        let binding = session.take_for_transmit(ready[0].0, now);
-        let binding = ChannelFrameRef::decode(binding.ok_or(Error::State)?)?;
-        assert!(matches!(
-            receiver.input(binding, 1, now, &mut ready, &mut messages),
-            Err(Error::Denied)
-        ));
-        assert!(messages.is_empty());
-        assert!(!receiver.ready);
-        Ok(())
     }
 }

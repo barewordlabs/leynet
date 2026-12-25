@@ -64,6 +64,10 @@ enter either dependency graph unnoticed.
   - `channel` provides reliable ordered `LNC1` channels through
     `channel::{AppScope, ChannelProfile, ChannelSession}` and
     `mesh::Mesh::{grant_app_scope, revoke_app_scope, send_channel_frame}`.
+    `channel::named` is the whole state machine of the named channels in the
+    application API: the binding, the `LNE1` exchange, reliable messages and
+    updates. `leynet-host` and `leynet-wasm` both run it, and add packet I/O,
+    queues for the application and policy.
   - `psk-rpc` provides single-shot ephemeral `Noise_NNpsk0` `LNS1` RPC through
     `psk_rpc::{Key, Responder, exchange}`.
   - `serde` enables serialization of types including `Contact`, `Access`,
@@ -148,7 +152,10 @@ client and Raft. No storage backend changes the public mesh wire formats.
 - **Artifacts:** Compact `wasm32-unknown-unknown` binary importing only
   `env.leynet_random` (`crypto.getRandomValues`) and a zero-dependency strict
   TypeScript/ESM SDK (`ts/`) supporting `/v1/meet` WebSockets and pluggable
-  `WebRTC` `RTCDataChannel` carriers. Verified by `infra/scripts/check-wasm.py`.
+  `WebRTC` `RTCDataChannel` carriers. Verified by `infra/scripts/check-wasm.py`,
+  also against a native application that uses only `leynet_host::LeyNet`.
+- Named channels hold their scope only while they are open. A scope that the
+  application did not grant itself admits no raw `LNC1` channel.
 
 ---
 

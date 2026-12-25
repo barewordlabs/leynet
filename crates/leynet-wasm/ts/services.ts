@@ -1,15 +1,21 @@
 /**
- * High-level application protocols over `leynet-wasm` reliable `LNC1` channels:
+ * High-level application protocols over `leynet-wasm` channels:
  *
  * 1. Multiplexed streaming RPC (`RpcClient` / `RpcServer`) with the records of
  *    `crates/leynet-host/src/rpc.rs` (`REQUEST`, `CHUNK`, `END`, `FAIL`,
  *    `CANCEL`, `CREDIT` with per-call windowing).
- * 2. SHA-256 verified, resumable chunked blob/file transfer (`sendBlob` /
- *    `receiveBlob`) using standard WebCrypto `crypto.subtle` (browser + Node).
+ * 2. SHA-256 verified, resumable file transfer (`sendFile` / `receiveFile`) with
+ *    the records of `crates/leynet-host/src/transfer.rs`.
+ * 3. Protocols that only these clients speak: `sendBlob` / `receiveBlob`,
+ *    `DatagramChannel` and `WebRTCSignaling`.
  *
- * The channels of the native application API add an `LNE1` envelope and a name.
- * This client does not speak those yet, so both ends of these protocols have to
- * be such clients, or native code on a bare `LNC1` session.
+ * With native applications, and more simply with other clients, use 1 and 2
+ * through `client.peer(id)` (`named.ts`). It opens the named channels that the
+ * native application API uses, which have scope 0 here.
+ *
+ * The functions of this file also run on a raw `LNC1` channel with a scope and an
+ * ID. Then the other end has to be such a client as well, or native code that runs
+ * its own `LNC1` session.
  */
 
 import type { LeyNetWebClient, RtcDataChannelLike, WebRTCDataChannelCarrier } from "./client.js";
@@ -44,6 +50,10 @@ const RPC_MAX_ACTIVE_CALLS = 32;
 
 /** How often to look for room while a channel's send queue is full. */
 const PACING_STEP_MS = 8;
+/** The same for a named channel, which also says so as soon as messages arrive. */
+const NAMED_STEP_MS = 100;
+/** The longest time that a timer can wait. */
+export const MAX_TIMER_MS = 0x7fff_ffff;
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -95,8 +105,15 @@ export function decodeRpcFrame(bytes: Uint8Array): DecodedRpcFrame {
   };
 }
 
-function isFull(err: unknown): boolean {
-  return err instanceof LeyNetWasmError && err.machineCode === "capacity";
+/**
+ * How long a message has to wait before the next attempt. The channel can be full,
+ * or a named one is not ready, for example because the peer is away. Zero if this
+ * error does not pass.
+ */
+function waitingTimeMs(err: unknown, scope: number): number {
+  if (!(err instanceof LeyNetWasmError)) return 0;
+  if (err.machineCode === "capacity") return scope === 0 ? NAMED_STEP_MS : PACING_STEP_MS;
+  return scope === 0 && err.machineCode === "unavailable" ? NAMED_STEP_MS : 0;
 }
 
 function onChannel(peerId: string, scope: number, channelId: number) {
@@ -105,75 +122,102 @@ function onChannel(peerId: string, scope: number, channelId: number) {
 }
 
 /**
- * Sends RPC frames in order and waits while the channel has no room. A full queue
- * is normal for large messages, so it delays a call instead of failing it.
+ * Take the messages of one channel. A named channel exists for one purpose, so
+ * this also takes what arrived on it before.
  */
-class FrameSender {
+function subscribe(
+  client: LeyNetWebClient,
+  peerId: string,
+  scope: number,
+  channelId: number,
+  handler: (msg: InboundChannelMessage) => void,
+): () => void {
+  const filter = onChannel(peerId, scope, channelId);
+  const unsubscribe = client.onMessage(handler, filter);
+  if (scope === 0) client.takeUnread(filter).forEach(handler);
+  return unsubscribe;
+}
+
+/**
+ * Sends messages in order and waits while the channel has no room. A full queue
+ * is normal for large messages, so it delays a call instead of failing it. With
+ * `keep`, only so many wait. The oldest then get lost, as updates may.
+ *
+ * @internal
+ */
+export class FrameSender {
   private readonly waiting: Array<{
     readonly frame: Uint8Array;
-    readonly sent: () => void;
+    readonly streamId: number;
+    readonly sent: (number: number) => void;
     readonly failed: (err: Error) => void;
   }> = [];
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private pauseMs = PACING_STEP_MS;
+  private draining = false;
 
   constructor(
     private readonly client: LeyNetWebClient,
     private readonly peerId: string,
     private readonly scope: number,
     private readonly channelId: number,
+    private readonly keep = Number.POSITIVE_INFINITY,
   ) {}
 
-  /** Returns null when sent at once. Throws if the channel cannot carry it at all. */
-  send(frame: Uint8Array): Promise<void> | null {
-    if (this.waiting.length === 0 && this.trySend(frame)) return null;
-    return new Promise<void>((sent, failed) => {
-      this.waiting.push({ frame, sent, failed });
-      this.schedule();
+  /**
+   * Returns null when sent at once. Throws if the channel cannot carry it at all.
+   * Otherwise resolves when it is sent, with {@link LeyNetWebClient.messagesSent}.
+   */
+  send(frame: Uint8Array, streamId = RPC_STREAM_ID): Promise<number> | null {
+    if (this.waiting.length === 0 && this.trySend(frame, streamId)) return null;
+    return new Promise<number>((sent, failed) => {
+      this.waiting.push({ frame, streamId, sent, failed });
+      if (this.waiting.length > this.keep) this.waiting.shift()!.sent(0);
+      if (!this.draining) void this.drain();
     });
   }
 
-  /** Send a frame whose failure nobody waits for. */
+  /** Send a control frame. If the channel ended, the peer heard that instead. */
   post(frame: Uint8Array): void {
     try {
       this.send(frame)?.catch(() => {});
     } catch {
-      // The channel is gone, and so is whoever would read this.
+      // Nobody is left to tell.
     }
   }
 
-  /** Give up on everything that is still waiting. */
+  /** The channel or this protocol ended, so the waiting frames never go out. */
   abandon(err: Error): void {
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
-    for (const entry of this.waiting.splice(0)) {
-      entry.failed(err);
-    }
+    for (const entry of this.waiting.splice(0)) entry.failed(err);
   }
 
-  private trySend(frame: Uint8Array): boolean {
+  private trySend(frame: Uint8Array, streamId: number): boolean {
     try {
-      this.client.sendMessage(this.peerId, this.scope, this.channelId, frame, {
-        streamId: RPC_STREAM_ID,
-      });
+      this.client.sendMessage(this.peerId, this.scope, this.channelId, frame, { streamId });
       return true;
     } catch (err) {
-      if (isFull(err)) return false;
+      this.pauseMs = waitingTimeMs(err, this.scope);
+      if (this.pauseMs > 0) return false;
       throw err;
     }
   }
 
-  private schedule(): void {
-    this.timer ??= setTimeout(() => {
-      this.timer = null;
-      try {
-        while (this.waiting.length > 0 && this.trySend(this.waiting[0]!.frame)) {
-          this.waiting.shift()!.sent();
+  private async drain(): Promise<void> {
+    this.draining = true;
+    while (this.waiting.length > 0) {
+      await this.client.pause(this.scope, this.channelId, this.pauseMs);
+      for (let next = this.waiting.shift(); next; next = this.waiting.shift()) {
+        try {
+          if (!this.trySend(next.frame, next.streamId)) {
+            this.waiting.unshift(next);
+            break;
+          }
+          next.sent(this.client.messagesSent(this.channelId));
+        } catch (err) {
+          next.failed(err instanceof Error ? err : new Error(String(err)));
         }
-      } catch (err) {
-        this.abandon(err instanceof Error ? err : new Error(String(err)));
       }
-      if (this.waiting.length > 0) this.schedule();
-    }, PACING_STEP_MS);
+    }
+    this.draining = false;
   }
 }
 
@@ -282,7 +326,7 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
         if (idx >= 0) this.waiters.splice(idx, 1);
         this.cancel();
         reject(new Error("RPC call timed out"));
-      }, remaining);
+      }, Math.min(remaining, MAX_TIMER_MS));
       this.waiters.push({ resolve, reject, timer });
     });
     if (chunk !== null) {
@@ -332,10 +376,21 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
 }
 
 /**
+ * How long calls on a named channel may hear nothing before a sign of life asks
+ * whether the peer still knows them. Twice as long each time.
+ */
+const SILENCE_MS = 2_000;
+const LONGEST_SILENCE_MS = 30_000;
+/** No call has this ID, and a server ignores that it is cancelled. */
+const NO_CALL = 0xffff_ffff_ffff_ffffn;
+
+/**
  * Multiplexed streaming RPC client over an open `LNC1` channel on {@link LeyNetWebClient}.
  */
 export class RpcClient {
   private nextCallId = 1n;
+  private silence = SILENCE_MS;
+  private silenceTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly active = new Map<bigint, RpcResponseStream>();
   private readonly sender: FrameSender;
   private readonly unsub: () => void;
@@ -349,7 +404,9 @@ export class RpcClient {
     readonly channelId: number,
   ) {
     this.sender = new FrameSender(client, peerId, scope, channelId);
-    this.unsub = client.onMessage((msg: InboundChannelMessage) => {
+    this.unsub = subscribe(client, peerId, scope, channelId, (msg: InboundChannelMessage) => {
+      this.silence = SILENCE_MS;
+      this.watchSilence();
       let frame: DecodedRpcFrame;
       try {
         frame = decodeRpcFrame(msg.payload);
@@ -371,12 +428,27 @@ export class RpcClient {
         default:
           break;
       }
-    }, onChannel(peerId, scope, channelId));
+    });
     this.unsubEvents = client.onEvent((event: MeshEvent) => {
       const reason = channelTeardownReason(event, this.peerId, this.scope, this.channelId);
       if (!reason) return;
       this.failActive(new Error(`RPC channel terminated: ${reason}`));
     });
+  }
+
+  /**
+   * A native device can lose calls without a goodbye, for example when it starts
+   * again. When it hears from a call that it does not know, it says so.
+   */
+  private watchSilence(): void {
+    if (this.silenceTimer !== null) clearTimeout(this.silenceTimer);
+    this.silenceTimer = null;
+    if (this.scope !== 0 || this.active.size === 0) return;
+    this.silenceTimer = setTimeout(() => {
+      this.silence = Math.min(this.silence * 2, LONGEST_SILENCE_MS);
+      this.sender.post(encodeRpcFrame(RpcOpcode.CANCEL, NO_CALL));
+      this.watchSilence();
+    }, this.silence);
   }
 
   private failActive(err: Error): void {
@@ -405,15 +477,19 @@ export class RpcClient {
       },
       (id) => {
         this.active.delete(id);
+        if (this.active.size === 0) this.watchSilence();
       },
     );
     const frame = encodeRpcFrame(RpcOpcode.REQUEST, callId, payload);
+    if (this.active.size === 0) this.silence = SILENCE_MS;
     // The reply can arrive before `send` returns.
     this.active.set(callId, stream);
+    this.watchSilence();
     try {
       this.sender.send(frame)?.catch((err: Error) => stream.pushFailure(err));
     } catch (err) {
       this.active.delete(callId);
+      this.watchSilence();
       throw err;
     }
     return stream;
@@ -539,7 +615,7 @@ export class RpcServer {
     private readonly handler: RpcRequestHandler,
   ) {
     this.sender = new FrameSender(client, peerId, scope, channelId);
-    this.unsub = client.onMessage((msg: InboundChannelMessage) => {
+    this.unsub = subscribe(client, peerId, scope, channelId, (msg: InboundChannelMessage) => {
       let frame: DecodedRpcFrame;
       try {
         frame = decodeRpcFrame(msg.payload);
@@ -588,7 +664,7 @@ export class RpcServer {
         default:
           break;
       }
-    }, onChannel(peerId, scope, channelId));
+    });
     this.unsubEvents = client.onEvent((event: MeshEvent) => {
       if (channelTeardownReason(event, this.peerId, this.scope, this.channelId)) {
         this.cancelActive();
@@ -613,7 +689,8 @@ export class RpcServer {
   }
 }
 
-function channelTeardownReason(
+/** @internal Why this event ends a channel, or null if it does not. */
+export function channelTeardownReason(
   event: MeshEvent,
   peerId: string,
   scope: number,
@@ -635,6 +712,8 @@ function channelTeardownReason(
       return event.detail || `remote_error(${event.code})`;
     case "channel_stalled":
       return "stalled";
+    case "channel_failed":
+      return event.error;
     default:
       return null;
   }
@@ -756,16 +835,24 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** What a slow file sink may keep waiting before the peer has to wait as well. */
-const FILE_READ_AHEAD_BYTES = 2 * 1024 * 1024;
+/** @internal What a slow reader may keep waiting before the peer has to wait as well. */
+export const READ_AHEAD_BYTES = 2 * 1024 * 1024;
+/** The smallest message takes as much of the window as one that fills a frame. */
+const FRAME_BYTES = 1_200;
 
-/** With `readAhead`, the peer waits while more bytes than that are unread. */
-function subscribeChannelQueue(
+/**
+ * With `readAhead`, the peer waits while more bytes than that are unread. With
+ * `keep`, only so many messages wait, and the oldest get lost. What arrived can be
+ * read after the end.
+ *
+ * @internal
+ */
+export function subscribeChannelQueue(
   client: LeyNetWebClient,
   peerId: string,
   scope: number,
   channelId: number,
-  readAhead = Number.POSITIVE_INFINITY,
+  { readAhead = Number.POSITIVE_INFINITY, keep = Number.POSITIVE_INFINITY } = {},
 ): {
   next: (timeoutMs: number) => Promise<InboundChannelMessage>;
   tryShift: () => InboundChannelMessage | null;
@@ -776,7 +863,7 @@ function subscribeChannelQueue(
   const waiters: Array<{
     resolve: (msg: InboundChannelMessage) => void;
     reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
+    timer?: ReturnType<typeof setTimeout>;
   }> = [];
   let closed = false;
   let terminalErr: Error | null = null;
@@ -803,6 +890,7 @@ function subscribeChannelQueue(
     }
   };
 
+  const cost = (msg: InboundChannelMessage) => Math.max(msg.payload.byteLength, FRAME_BYTES);
   const push = (msg: InboundChannelMessage) => {
     const waiter = waiters.shift();
     if (waiter) {
@@ -810,16 +898,17 @@ function subscribeChannelQueue(
       waiter.resolve(msg);
     } else {
       buffered.push(msg);
-      count(msg.payload.byteLength);
+      count(cost(msg));
+      if (buffered.length > keep) take();
     }
   };
   const take = (): InboundChannelMessage | undefined => {
     const msg = buffered.shift();
-    if (msg) count(-msg.payload.byteLength);
+    if (msg) count(-cost(msg));
     return msg;
   };
 
-  const unsub = client.onMessage(push, onChannel(peerId, scope, channelId));
+  const unsub = subscribe(client, peerId, scope, channelId, push);
   const unsubEvents = client.onEvent((event: MeshEvent) => {
     const reason = channelTeardownReason(event, peerId, scope, channelId);
     if (!reason || terminalErr) return;
@@ -840,15 +929,17 @@ function subscribeChannelQueue(
         return Promise.reject(terminalErr);
       }
       if (closed) {
-        return Promise.reject(new Error("blob transfer channel queue closed"));
+        return Promise.reject(new Error("channel is closed"));
       }
       return new Promise<InboundChannelMessage>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const idx = waiters.findIndex((w) => w.timer === timer);
+        const waiter: (typeof waiters)[number] = { resolve, reject };
+        waiters.push(waiter);
+        if (timeoutMs === Number.POSITIVE_INFINITY) return;
+        waiter.timer = setTimeout(() => {
+          const idx = waiters.indexOf(waiter);
           if (idx >= 0) waiters.splice(idx, 1);
-          reject(new Error("blob transfer timed out"));
-        }, Math.max(1, timeoutMs));
-        waiters.push({ resolve, reject, timer });
+          reject(new Error("timed out waiting for the peer"));
+        }, Math.min(Math.max(1, timeoutMs), MAX_TIMER_MS));
       });
     },
     tryShift(): InboundChannelMessage | null {
@@ -965,12 +1056,10 @@ export async function sendBlob(
           framesQueued = summary.frames_queued;
           break;
         } catch (err) {
-          if (isFull(err)) {
-            client.pumpTick();
-            await sleepMs(Math.min(PACING_STEP_MS, remaining));
-            continue;
-          }
-          throw err;
+          const pauseMs = waitingTimeMs(err, scope);
+          if (pauseMs === 0) throw err;
+          client.pumpTick();
+          await client.pause(scope, channelId, Math.min(pauseMs, remaining));
         }
       }
       offset = end;
@@ -978,7 +1067,7 @@ export async function sendBlob(
       if (framesQueued >= BLOB_QUEUED_FRAME_WATERMARK && offset < data.byteLength) {
         const remaining = deadline - Date.now();
         if (remaining > 0) {
-          await sleepMs(Math.min(PACING_STEP_MS, remaining));
+          await client.pause(scope, channelId, Math.min(PACING_STEP_MS, remaining));
         }
       }
     }
@@ -1165,6 +1254,11 @@ export type FileSendSource = Uint8Array | FileStreamSource;
 /** Time that a file may take by default: 30 s, and more for 8 KiB per second. */
 function transferTimeMs(bytes: number): number {
   return 30_000 + Math.ceil((bytes * 1000) / 8192);
+}
+
+/** Time for a sender that first reads a file of up to this size, as native ones do. */
+function readingTimeMs(bytes: number): number {
+  return 120_000 + Math.min(Math.ceil(bytes / 16_777), 86_400_000);
 }
 
 export interface FileTransferProgress {
@@ -1354,12 +1448,10 @@ async function sendPacedMessage(
       });
       return summary.frames_queued;
     } catch (err) {
-      if (isFull(err)) {
-        client.pumpTick();
-        await sleepMs(Math.min(PACING_STEP_MS, remaining));
-        continue;
-      }
-      throw err;
+      const pauseMs = waitingTimeMs(err, scope);
+      if (pauseMs === 0) throw err;
+      client.pumpTick();
+      await client.pause(scope, channelId, Math.min(pauseMs, remaining));
     }
   }
 }
@@ -1461,7 +1553,9 @@ export async function sendFile(
         options.onProgress?.({ bytes: offset, total: totalSize, resumedFrom });
         if (queued >= BLOB_QUEUED_FRAME_WATERMARK && offset < totalSize) {
           const remaining = deadline - Date.now();
-          if (remaining > 0) await sleepMs(Math.min(PACING_STEP_MS, remaining));
+          if (remaining > 0) {
+            await client.pause(scope, channelId, Math.min(PACING_STEP_MS, remaining));
+          }
         }
       }
     } else if (offset < totalSize) {
@@ -1496,7 +1590,9 @@ export async function sendFile(
             options.onProgress?.({ bytes: offset, total: totalSize, resumedFrom });
             if (queued >= BLOB_QUEUED_FRAME_WATERMARK && remainingToSend > 0) {
               const remMs = deadline - Date.now();
-              if (remMs > 0) await sleepMs(Math.min(PACING_STEP_MS, remMs));
+              if (remMs > 0) {
+                await client.pause(scope, channelId, Math.min(PACING_STEP_MS, remMs));
+              }
             }
           }
         }
@@ -1564,14 +1660,10 @@ export async function receiveFile(
   if (options.onChunk && options.writable) {
     throw new Error("specify at most one of onChunk or writable");
   }
-  let deadline = Date.now() + (options.timeoutMs ?? transferTimeMs(0));
-  const queue = subscribeChannelQueue(
-    client,
-    peerId,
-    scope,
-    channelId,
-    FILE_READ_AHEAD_BYTES,
-  );
+  let deadline = Date.now() + (options.timeoutMs ?? readingTimeMs(options.maxBytes));
+  const queue = subscribeChannelQueue(client, peerId, scope, channelId, {
+    readAhead: READ_AHEAD_BYTES,
+  });
   const fullHasher = new WasmSha256(client.wasm);
   let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   let writerClosed = false;

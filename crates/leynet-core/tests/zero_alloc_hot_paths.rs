@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use leynet_core::channel::named::{Binding, Channel, ChannelKind, MAX_MESSAGE, Output, Step};
 use leynet_core::channel::routed::{Datagram as RoutedDatagram, Exchange, MAX_ENCODED_PACKET};
 use leynet_core::channel::{
     AppScope, ChannelEvent, ChannelFrame, ChannelFrameRef, ChannelProfile, ChannelSession,
@@ -790,4 +791,198 @@ fn a_steady_stream_allocates_only_the_delivered_messages() {
         reallocs == 0 && allocs <= 50 * 3 && bytes < 50 * (65536 + 1024),
         "{allocs} allocations, {reallocs} reallocations, {bytes} bytes for 50 messages"
     );
+}
+
+/// Two ends of a named channel, and the packets that one step leaves behind.
+struct NamedPair {
+    ends: [Channel; 2],
+    out: Output,
+    packet: [u8; MAX_ENCODED_PACKET],
+    now: Instant,
+}
+
+impl NamedPair {
+    fn ready(kind: ChannelKind) -> Self {
+        let ids = [deterministic_identity(51).id, deterministic_identity(52).id];
+        let binding = Binding::new(kind, "documents", None).unwrap();
+        let end = |at: usize| {
+            Channel::new(ids[at], ids[1 - at], 1, binding.clone(), 1024, false).unwrap()
+        };
+        let mut pair = Self {
+            ends: [end(0), end(1)],
+            out: Output::default(),
+            packet: [0; MAX_ENCODED_PACKET],
+            now: Instant::now(),
+        };
+        for _ in 0..4 {
+            for from in 0..2 {
+                if let Some(hello) = pair.ends[from].probe(pair.now) {
+                    pair.settle(1 - from, hello);
+                }
+                if let Some(open) = pair.ends[from].tick(pair.now, &mut pair.out).unwrap() {
+                    pair.settle(1 - from, open);
+                }
+            }
+            pair.now += Duration::from_millis(300);
+        }
+        assert!(pair.ends.iter().all(Channel::ready));
+        pair
+    }
+
+    /// Passes a packet on, with every answer to it.
+    fn settle(&mut self, to: usize, packet: Vec<u8>) {
+        let mut flying = std::collections::VecDeque::from([(to, packet)]);
+        while let Some((to, packet)) = flying.pop_front() {
+            let end = &mut self.ends[to];
+            let step = end.receive(&packet, 1, self.now, || Ok(0), 1024, &mut self.out);
+            match step.unwrap() {
+                Step::Reply(reply) | Step::Paired(reply) => flying.push_back((1 - to, reply)),
+                Step::Frame { acknowledge, .. } => {
+                    if acknowledge {
+                        let length = end.acknowledge_into(&mut self.packet).unwrap();
+                        flying.push_back((1 - to, self.packet[..length].to_vec()));
+                    }
+                    for (sequence, _) in self.out.frames.drain(..) {
+                        let length = end.transmit_into(sequence, self.now, &mut self.packet);
+                        let length = length.unwrap().unwrap();
+                        flying.push_back((1 - to, self.packet[..length].to_vec()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn a_named_channel_allocates_only_the_delivered_messages() {
+    let _guard = ALLOC_TEST_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pair = NamedPair::ready(ChannelKind::Messages);
+    let message = vec![0x5A; MAX_MESSAGE];
+    let mut ready = Vec::with_capacity(2048);
+    let mut deliver = |count: usize| {
+        let now = pair.now;
+        let [sender, receiver] = &mut pair.ends;
+        let (out, packet) = (&mut pair.out, &mut pair.packet);
+        let mut delivered = 0;
+        for _ in 0..count {
+            sender.send(1, &message, now, out).unwrap();
+            ready.append(&mut out.frames);
+            while let Some((sequence, _)) = ready.pop() {
+                let length = sender.transmit_into(sequence, now, packet).unwrap();
+                let step = receiver.receive(
+                    &packet[..length.unwrap()],
+                    1,
+                    now,
+                    || Ok(0),
+                    usize::MAX,
+                    out,
+                );
+                assert!(matches!(
+                    step,
+                    Ok(Step::Frame {
+                        acknowledge: true,
+                        ..
+                    })
+                ));
+                for done in out.messages.drain(..) {
+                    assert_eq!(done.payload, message);
+                }
+                let length = receiver.acknowledge_into(packet).unwrap();
+                let step = sender.receive(&packet[..length], 1, now, || Ok(0), usize::MAX, out);
+                let Ok(Step::Frame {
+                    delivered: done, ..
+                }) = step
+                else {
+                    panic!("expected an acknowledgement");
+                };
+                delivered += done;
+                ready.append(&mut out.frames);
+                // In order, so that nothing waits for a gap.
+                ready.sort_unstable_by(|a, b| b.cmp(a));
+            }
+        }
+        assert_eq!((delivered, sender.uncertain()), (count, 0));
+    };
+    deliver(8);
+    let (allocs, reallocs, bytes) = measure_allocs(|| deliver(50));
+    // The message itself, the list it arrives in and its open assembly.
+    assert!(
+        reallocs == 0 && allocs <= 50 * 3 && bytes < 50 * (65536 + 1024),
+        "{allocs} allocations, {reallocs} reallocations, {bytes} bytes for 50 messages"
+    );
+}
+
+#[test]
+fn refused_envelopes_allocate_nothing() {
+    let _guard = ALLOC_TEST_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pair = NamedPair::ready(ChannelKind::Messages);
+    pair.ends[0]
+        .send(1, b"a real message", pair.now, &mut pair.out)
+        .unwrap();
+    let (sequence, _) = pair.out.frames[0];
+    let length = pair.ends[0]
+        .transmit_into(sequence, pair.now, &mut pair.packet)
+        .unwrap()
+        .unwrap();
+    let valid = pair.packet[..length].to_vec();
+    let change = |at: usize, with: &[u8]| {
+        let mut packet = valid.clone();
+        packet[at..at + with.len()].copy_from_slice(with);
+        packet
+    };
+    let longer = |by: usize| [valid.as_slice(), &vec![0; by]].concat();
+    let mut hostile: Vec<Vec<u8>> = (0..36 + HEADER_LEN)
+        .filter(|&length| length != 36 && length != 37)
+        .map(|length| valid[..length].to_vec())
+        .collect();
+    hostile.extend([
+        change(0, b"LNE2"),
+        change(20, &[0; 8]),                 // no source
+        change(28, &[0; 8]),                 // an opening with a body
+        change(36, b"LNC2"),                 // an unknown body
+        change(36, b"LND1\0\0\0\0\0\0\0\0"), // an update without a number
+        change(40, &[2]),                    // another version
+        change(41, &[7]),                    // an unknown kind
+        change(42, &[0x80]),                 // a reserved flag
+        longer(MAX_ENCODED_PACKET - length + 1),
+        longer(65536),
+        longer(1 << 20),
+    ]);
+    let (other_name, other_open) = (change(4, &[7; 16]), change(28, &[7; 8]));
+    let (receiver, out, now) = (&mut pair.ends[1], &mut pair.out, pair.now);
+    let (allocs, reallocs, bytes) = measure_allocs(|| {
+        for packet in &hostile {
+            let step = receiver.receive(packet, 1, now, || Ok(0), 1024, out);
+            assert!(step.is_err());
+        }
+        // Another name, another path, and a frame of an open that is over.
+        assert!(
+            receiver
+                .receive(&other_name, 1, now, || Ok(0), 1024, out)
+                .is_err()
+        );
+        assert!(
+            receiver
+                .receive(&valid, 2, now, || Ok(0), 1024, out)
+                .is_err()
+        );
+        let step = receiver.receive(&other_open, 1, now, || Ok(0), 1024, out);
+        assert!(matches!(step, Ok(Step::Ignored)));
+    });
+    assert_eq!((allocs, reallocs, bytes), (0, 0, 0));
+    // None of it did any harm.
+    let step = receiver.receive(&valid, 1, now, || Ok(0), 1024, out);
+    assert!(matches!(
+        step,
+        Ok(Step::Frame {
+            acknowledge: true,
+            ..
+        })
+    ));
+    assert_eq!(out.messages[0].payload, b"a real message");
 }

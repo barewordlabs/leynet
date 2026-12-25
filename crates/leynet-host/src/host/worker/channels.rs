@@ -348,6 +348,12 @@ impl ChannelHandle {
         Err(last)
     }
 
+    /// The next packet from before the path changed, which [`Self::recv_timeout`]
+    /// does not give out any more. No answer to it would arrive.
+    pub(crate) fn arrived_before(&self) -> Option<ChannelInbound> {
+        self.rx.try_recv().ok()
+    }
+
     pub fn recv_timeout(
         &self,
         timeout: Duration,

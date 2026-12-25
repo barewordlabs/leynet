@@ -15,12 +15,16 @@
 //! - **Reliable Ordered Channels (`LNC1`):** Open `AppScope` authorization,
 //!   CUBIC congestion control, SACK retransmissions, and `path_revision` reset
 //!   fencing.
+//! - **Named Channels (`LNE1`):** Messages, streams, files, services and updates
+//!   (`LND1`) with every native LeyNet application, on the state machine that
+//!   those use as well.
 
 pub mod abi;
 pub mod clock;
 pub mod error;
 pub mod identity;
 pub mod mesh;
+pub mod named;
 pub mod pairing;
 
 pub(crate) mod serde_zeroizing {

@@ -16,10 +16,10 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
 
 | Component | Path | Files | Approx. LOC | `unsafe` Surface |
 |---|---|---:|---:|---|
-| Sans-I/O protocol core | `crates/leynet-core/src` | 24 | 12,125 | None (`0`) |
-| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 46 | 24,262 | None (`0`) |
-| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 8 | 4,823 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
-| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 5 | 5,162 | N/A (strict TypeScript, zero npm deps; `LFT1`, `LND1`, WebRTC signaling) |
+| Sans-I/O protocol core | `crates/leynet-core/src` | 27 | 13,775 | None (`0`) |
+| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 46 | 23,936 | None (`0`) |
+| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,508 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
+| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 6 | 5,999 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
 | C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,808 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
 | Node.js C11 Node-API addon | `crates/leynet-ffi/node/src` | 6 | 6,676 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), dedicated worker pool handle refcounting, TSFN `KeyStore`/`Extensions`/`NetworkIo` bridges |
 | Python `ctypes` & `asyncio` bindings | `crates/leynet-ffi/python/leynet` | 9 | 4,956 | `ctypes` struct layouts & global refcounted callback registry |
@@ -118,7 +118,7 @@ Auditors can reproduce every automated invariant locally:
 ./infra/scripts/check-boundaries.sh        # Crate boundaries, clippy, rustdoc, unit/integration, PostgreSQL, differential switch
 cargo audit --deny warnings
 cargo audit --deny warnings --file fuzz/Cargo.lock
-python3 infra/scripts/check-wasm.py        # Wasm import audit + live leynet-meet, Cloudflare switch, and Rust Host interop
+python3 infra/scripts/check-wasm.py        # Wasm import audit + live leynet-meet, Cloudflare switch, Rust Host, and native application interop
 python3 infra/scripts/check-scripting.py   # Python + Node.js C-API suites + live Python <-> Node interop
 python3 infra/scripts/check-consumers.py   # C and Swift (macOS) consumers; add --pkcs11 for a software hardware key
 python3 infra/scripts/check-kotlin.py      # Kotlin JVM consumer, after `cargo build --locked -p leynet-ffi`
@@ -129,5 +129,6 @@ Continuous nightly libFuzzer targets live in `fuzz/fuzz_targets/` (`.github/work
 - `decoders` — all untrusted wire decoders (`LNC1`, `LNR1`, `LNS1`, STUN, stream framing, contact cards, portmap parsers)
 - `mesh` — adversarial multi-peer `LNM1` mesh protocol state machine
 - `channel` — adversarial `LNC1` fragmentation, reordering, credit, and path-reset sequences
+- `named` — two named-channel ends (`LNE1`) under loss, reordering, restarts, and hostile packets
 - `saved` — untrusted persisted profile and directory deserializers
 - `portmap` — untrusted PCP, NAT-PMP, SSDP, UPnP HTTP/XML-SOAP, and route-table parsers

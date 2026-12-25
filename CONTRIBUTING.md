@@ -156,7 +156,7 @@ kind of network. A failing Raft schedule prints its seed. Replay it with
 cargo +nightly-2026-09-21 fuzz run --fuzz-dir fuzz decoders -- -max_total_time=300
 ```
 
-The targets are `decoders`, `mesh`, `channel`, `saved` and `portmap`. Run `mesh` with
+The targets are `decoders`, `mesh`, `channel`, `named`, `saved` and `portmap`. Run `mesh` with
 `-s none`, because the crates it covers contain no unsafe code and the
 sanitizer slows its handshakes a lot. A crash is saved under `fuzz/artifacts`.
 Turn it into an ordinary test with the fix.

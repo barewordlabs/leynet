@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The browser package talks to native applications:** `client.peer(id)` in
+  `@barewordlabs/leynet-wasm` exchanges messages, files, streaming calls and
+  updates with the application API of `leynet-host` and its C, Swift, Kotlin,
+  Python and Node.js clients, in both directions. Interrupted files continue
+  where they stopped. The native application has to issue the pairing code. The
+  [guide](crates/leynet-wasm/README.md#who-it-can-talk-to) lists what works with
+  whom.
+- `leynet_core::channel::named` contains the state machine of named channels,
+  and `leynet_core::channel::SendWindow` the limit for unconfirmed data. Native
+  and browser applications now run the same code. The wire format is unchanged.
+
+### Fixed
+- A named channel could stay closed when a device started again while the
+  connection stood still for about five seconds. Both ends then ignored each
+  other's answers, until opening the channel timed out. This concerned native
+  applications too.
+- A native application kept waiting on a channel when the other device said
+  goodbye and left at once. Now the goodbye counts, and so do receipts that
+  arrive together with it, which were reported as `delivery_uncertain`.
+- The browser package sends less than a meeting point accepts from one
+  connection. Before, a file of more than 4 MiB on a fast connection made the
+  meeting point end the connection. Set `relayBytesPerSecond` if yours has
+  another limit.
+- A browser client in a hidden page, where timers run late, stays connected and
+  goes on sending.
+
 ## [0.1.0] - 2026-12-24
 
 Initial public release of LeyNet v1.

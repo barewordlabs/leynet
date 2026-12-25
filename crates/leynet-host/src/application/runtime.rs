@@ -1,6 +1,7 @@
 //! Connection-wide write admission. Never block a channel's receive/ACK loop on another writer.
 use super::*;
 use crate::ChannelState;
+use crate::channel::SendWindow;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -102,23 +103,7 @@ pub trait Policy: Send + Sync {
 struct DefaultPolicy;
 impl Policy for DefaultPolicy {}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[repr(u8)]
-pub enum ChannelKind {
-    Messages = 0,
-    Service = 1,
-    Stream = 2,
-    File = 3,
-    Datagram = 4,
-    Sequenced = 5,
-    Latest = 6,
-    Rpc = 7,
-}
-impl ChannelKind {
-    pub(crate) fn unreliable(self) -> bool {
-        matches!(self, Self::Datagram | Self::Sequenced | Self::Latest)
-    }
-}
+pub use crate::channel::named::ChannelKind;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -353,7 +338,7 @@ impl Runtime {
             add(
                 ResourceKind::InFlightBytes,
                 state.active,
-                state.limit,
+                state.window.limit(),
                 "Wait for acknowledgements. The window adapts to measured delay and loss.",
             );
         }
@@ -415,13 +400,13 @@ impl Runtime {
             state: Mutex::new(Budget {
                 cap,
                 pacing: cap,
-                minimum: None,
                 active: 0,
-                limit: START.min(self.budget.bytes_per_peer),
+                window: SendWindow::new(
+                    self.budget.bytes_per_peer,
+                    rate,
+                    Instant::now().into_std(),
+                ),
                 paced: Pace::default(),
-                sampled: Instant::now(),
-                delivered: 0,
-                bandwidth: 0,
                 next: Instant::now(),
                 expedited_until: Instant::now(),
                 serial: 0,
@@ -533,19 +518,12 @@ impl Pace {
     }
 }
 
-// Peer window before the first delivery sample.
-const START: usize = 256 * 1024;
-
 struct Budget {
     cap: u32,
     pacing: u32,
-    minimum: Option<Duration>,
     active: usize,
-    sampled: Instant,
-    delivered: u64,
-    bandwidth: u64,
+    window: SendWindow,
     paced: Pace,
-    limit: usize,
     next: Instant,
     serial: u64,
     waiting: BTreeMap<u64, (Instant, u8, usize, Priority)>,
@@ -589,11 +567,7 @@ impl Flow {
         let old = s.cap;
         s.cap = cap.min(self.rate);
         if changed {
-            s.minimum = None;
-            s.bandwidth = 0;
-            s.delivered = 0;
-            s.sampled = Instant::now();
-            s.limit = START.min(self.maximum);
+            s.window.restart(Instant::now().into_std());
             s.pacing = s.cap;
         } else if s.pacing == old {
             s.pacing = s.cap;
@@ -630,48 +604,12 @@ impl Flow {
     }
     pub(crate) fn metrics(&self) -> Result<(usize, u64, u32)> {
         let s = self.state.lock().map_err(|_| Error::State)?;
-        Ok((s.limit, s.bandwidth, s.pacing))
+        Ok((s.window.limit(), s.window.bytes_per_second(), s.pacing))
     }
     pub(crate) fn feedback(&self, sample: Option<(u64, Option<Duration>)>) {
         if let Ok(mut s) = self.state.lock() {
             if let Some((bytes, rtt)) = sample {
-                s.delivered = s.delivered.saturating_add(bytes);
-                let elapsed = s.sampled.elapsed();
-                if let Some(observed) = rtt {
-                    s.minimum = Some(s.minimum.map_or(observed, |base| base.min(observed)));
-                }
-                let rtt = rtt.unwrap_or(Duration::from_millis(50));
-                if elapsed >= rtt.max(Duration::from_millis(20)) {
-                    let rate = (s.delivered as f64 / elapsed.as_secs_f64())
-                        .min(f64::from(self.rate)) as u64;
-                    // Follow a faster path at once and a slower one gradually.
-                    s.bandwidth = if rate >= s.bandwidth {
-                        rate
-                    } else {
-                        (3 * s.bandwidth + rate) / 4
-                    };
-                    s.sampled = Instant::now();
-                    s.delivered = 0;
-                }
-                if s.bandwidth == 0 {
-                    // Before the first bandwidth window closes, hold the initial
-                    // START window without collapsing to 2 messages or inflating
-                    // blindly to `self.maximum`.
-                    s.limit = START.min(self.maximum);
-                } else {
-                    // Two delay products plus room for one whole application
-                    // message. Discount queueing so bulk data cannot build a
-                    // deep buffer and bloat RSS or tail latency.
-                    let trip = s.minimum.map_or(rtt, |base| rtt.min(2 * base.max(TIMER)));
-                    let target = (crate::MAX_MESSAGE
-                        + (2.0 * s.bandwidth as f64 * trip.as_secs_f64()) as usize)
-                        .clamp(
-                            2 * crate::MAX_MESSAGE,
-                            self.maximum.max(2 * crate::MAX_MESSAGE),
-                        )
-                        .min(self.maximum);
-                    s.limit = (s.limit + bytes as usize).min(target);
-                }
+                s.window.delivered(bytes, rtt, Instant::now().into_std());
             }
             // Each channel's congestion window answers loss. This limit only
             // shares the peer between channels.
@@ -680,17 +618,19 @@ impl Flow {
                     peer: self.peer,
                     lost: sample.is_none(),
                     rtt: sample.and_then(|(_, r)| r),
-                    minimum_rtt: s.minimum,
-                    delivered_bytes_per_second: s.bandwidth,
+                    minimum_rtt: s.window.minimum_rtt(),
+                    delivered_bytes_per_second: s.window.bytes_per_second(),
                 },
                 FlowLimits {
-                    window_bytes: s.limit,
+                    window_bytes: s.window.limit(),
                     bytes_per_second: s.cap,
                 },
             );
-            s.limit = limits
-                .window_bytes
-                .clamp(crate::MAX_MESSAGE.min(self.maximum), self.maximum);
+            s.window.set_limit(
+                limits
+                    .window_bytes
+                    .max(crate::MAX_MESSAGE.min(self.maximum)),
+            );
             s.pacing = limits.bytes_per_second.clamp(1, s.cap);
         }
         self.notify.notify_waiters();
@@ -731,6 +671,7 @@ impl Flow {
             let delay = {
                 let mut s = self.state.lock().map_err(|_| Error::State)?;
                 let now = Instant::now();
+                let window = s.window.limit();
                 let winner = s
                     .waiting
                     .iter()
@@ -738,11 +679,10 @@ impl Flow {
                         // Keep a bounded window for interactive messages. One
                         // full legal message must always fit on an idle flow.
                         let limit = match class {
-                            Priority::Interactive => s.limit + 4800,
-                            Priority::Normal => s.limit,
-                            Priority::Background => s
-                                .limit
-                                .saturating_sub((s.limit / 8).min(16384))
+                            Priority::Interactive => window + 4800,
+                            Priority::Normal => window,
+                            Priority::Background => window
+                                .saturating_sub((window / 8).min(16384))
                                 .max(crate::MAX_MESSAGE),
                         };
                         s.active + cost <= limit

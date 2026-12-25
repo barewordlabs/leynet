@@ -31,7 +31,7 @@ cargo add leynet-core
 
 - `channel` — Reliable ordered `LNC1` application channels (`AppScope`,
   `ChannelSession`), optional congestion control with adaptive timers and fast selective repair,
-  and `channel::routed::Exchange` for routed `LNE1` channels.
+  and `channel::named::Channel`, the named channels (`LNE1`) of native and browser applications.
 - `psk-rpc` — Single-shot ephemeral `Noise_NNpsk0` RPC (`LNS1`).
 - `serde` — `Serialize` / `Deserialize` derives for configuration and contact types.
 - `simulation` adds a seeded virtual-time transport for tests. It supports

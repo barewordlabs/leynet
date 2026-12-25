@@ -117,6 +117,7 @@ def main():
         "leynet_wasm_mesh_ingest_datagram",
         "leynet_wasm_mesh_tick",
         "leynet_wasm_mesh_open_channel",
+        "leynet_wasm_mesh_open_named_channel",
         "leynet_wasm_mesh_send_message",
         "leynet_wasm_mesh_recv_message",
         "leynet_wasm_mesh_set_channel_unread",
@@ -138,22 +139,23 @@ def main():
         run(["cargo", "build", "--locked", "-p", "leynet-daemon", "--bin", "leynet-meet"])
 
     rust_interop_bin = target_dir / "debug/examples/wasm_interop"
+    native_app_bin = target_dir / "debug/examples/wasm_application"
     if not args.skip_meet_build:
-        print("==> 4b. Build native Rust leynet-host wasm_interop example for cross-stack E2E test")
-        run(["cargo", "build", "--locked", "-p", "leynet-host", "--example", "wasm_interop"])
+        print("==> 4b. Build the native programs that the live tests talk to")
+        examples = ["--example", "wasm_interop", "--example", "wasm_application"]
+        run(["cargo", "build", "--locked", "-p", "leynet-host", *examples])
 
-    print("==> 5. Run live Node.js end-to-end WebAssembly, /v1/meet, native Rust interop, and WebRTC tests")
+    print("==> 5. Run live Node.js end-to-end WebAssembly, /v1/meet, native application, and WebRTC tests")
     test_env = os.environ.copy()
     test_env["LEYNET_WASM_PATH"] = str(wasm_path)
     if meet_bin.is_file():
         test_env["LEYNET_MEET_BIN"] = str(meet_bin)
     if rust_interop_bin.is_file():
         test_env["LEYNET_RUST_INTEROP_BIN"] = str(rust_interop_bin)
-    run(
-        [node, "--test", WASM_CRATE / "ts/test.mjs", WASM_CRATE / "ts/adversarial.test.mjs"],
-        cwd=WASM_CRATE,
-        env=test_env,
-    )
+    if native_app_bin.is_file():
+        test_env["LEYNET_NATIVE_APP_BIN"] = str(native_app_bin)
+    tests = ("test.mjs", "adversarial.test.mjs", "named.test.mjs", "native.test.mjs")
+    run([node, "--test", *(WASM_CRATE / "ts" / name for name in tests)], cwd=WASM_CRATE, env=test_env)
 
     print("OK: leynet-wasm build, import audit, TypeScript check, and live E2E tests passed.")
 

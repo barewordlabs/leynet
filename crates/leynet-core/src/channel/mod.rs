@@ -13,9 +13,11 @@
 
 mod congestion;
 mod frame;
+pub mod named;
 pub mod routed;
 #[cfg(test)]
 mod tests;
+mod window;
 
 use crate::Instant;
 use std::borrow::Cow;
@@ -30,6 +32,7 @@ pub use frame::{
     HEADER_LEN, MAGIC, MAX_CONCURRENT_STREAMS, MAX_ENCODED_FRAME, MAX_FRAME_PAYLOAD, MAX_WINDOW,
     VERSION,
 };
+pub use window::SendWindow;
 
 /// Caller-defined resource and flow-control profile for one `LNC1` channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

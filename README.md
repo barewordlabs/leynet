@@ -327,10 +327,11 @@ import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
 
 const file = new URL(import.meta.resolve("@barewordlabs/leynet-wasm/leynet_wasm.wasm"));
 const wasm = await loadLeyNetWasm(await readFile(file)); // in a browser: loadLeyNetWasm(fetch(url))
-const client = LeyNetWebClient.create({ wasm, appNamespace: "example.org/chat/v1", meetingEndpoint: "meet.example.com" });
-const paired = await client.joinPairing(link, { purpose: 1, grantScopes: [7] });
-client.connectPeer(paired.peerId);
-await client.waitForPeerOnline(paired.peerId);
+const client = LeyNetWebClient.create({ wasm, appNamespace: "com.example.workspace", meetingEndpoint: "meet.example.com" });
+const { peerId } = await client.joinPairing(code, { purpose: 2 }); // a code from a native application
+client.connectPeer(peerId);
+const channel = await client.peer(peerId).channel("documents");
+await channel.send(document);
 ```
 
 </details>
@@ -458,7 +459,7 @@ Run the full verification gate before opening a pull request:
 | Dependency advisories (workspace + fuzz lockfiles) | `cargo audit --deny warnings && cargo audit --deny warnings --file fuzz/Cargo.lock` |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, simulated networks,
-fuzzing (`decoders`, `mesh`, `channel`, `saved`, `portmap`), and release
+fuzzing (`decoders`, `mesh`, `channel`, `named`, `saved`, `portmap`), and release
 procedures.
 
 ## Status and limits
@@ -474,7 +475,7 @@ CLI upgrades v1 transfer lists on their next mutation. Review
 | Folder sync | `100,000` files per folder, each up to `1 TiB`, in up to `32` folders inside each other; `leynet up` says what it leaves out and why |
 | Simultaneous open channels | `8` to `128` by [deployment profile](specs/application-api.md#deployment-profiles) (any number of devices may be authorized) |
 | Symmetric NATs | Pairs behind endpoint-dependent port-mapping routers stay on the relay unless both have direct IPv6 |
-| Browser package | Connects to every device, but exchanges messages, files and calls only with [other browser clients or bare `LNC1` sessions](crates/leynet-wasm/README.md#who-it-can-talk-to), not with the CLI or the channels of the native API |
+| Browser package | Exchanges messages, files, calls and updates with [native applications and other browser clients](crates/leynet-wasm/README.md#who-it-can-talk-to), but not with the commands of the CLI. It reaches only the native device whose code it used, always through the meeting point, and a web page needs a proxy in front of that |
 
 Loopback throughput measured on one busy laptop under simulated RTT with zero
 loss (the 2 ms row is CPU-bound and varied by ~50%; run

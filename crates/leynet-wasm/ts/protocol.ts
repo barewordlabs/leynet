@@ -152,9 +152,30 @@ export interface ResetStreamInfo {
   readonly is_mutation: boolean;
 }
 
-/** Structured protocol events emitted by {@link LeyNetMesh.ingestDatagram} and {@link LeyNetMesh.tick}. */
+/**
+ * What a named channel is for. Both ends have to choose the same. The order is
+ * that of the purposes in `specs/leynet-v1.md`.
+ */
+const NAMED_CHANNEL_KINDS = [
+  "messages",
+  "service",
+  "stream",
+  "file",
+  "datagram",
+  "sequenced",
+  "latest",
+  "rpc",
+] as const;
+export type NamedChannelKind = (typeof NAMED_CHANNEL_KINDS)[number];
+
+/**
+ * Structured protocol events emitted by {@link LeyNetMesh.ingestDatagram} and
+ * {@link LeyNetMesh.tick}. Scope 0 stands for a named channel, with its number
+ * as the channel ID.
+ */
 export type MeshEvent =
   | {
+      /** For a named channel: it is ready, for the first time or again. */
       readonly type: "channel_opened";
       readonly peer_id: string;
       readonly scope: number;
@@ -196,6 +217,22 @@ export type MeshEvent =
       readonly peer_id: string;
       readonly scope: number;
       readonly channel_id: number;
+    }
+  | {
+      /** A named channel ended. `error` is a code like `delivery_uncertain`. */
+      readonly type: "channel_failed";
+      readonly peer_id: string;
+      readonly scope: number;
+      readonly channel_id: number;
+      readonly error: string;
+    }
+  | {
+      /** So many more messages of a named channel have arrived, oldest first. */
+      readonly type: "messages_delivered";
+      readonly peer_id: string;
+      readonly scope: number;
+      readonly channel_id: number;
+      readonly count: number;
     };
 
 /** Result of {@link LeyNetMesh.ingestDatagram} or {@link LeyNetMesh.tick}. */
@@ -212,7 +249,22 @@ export interface OpenChannelOptions extends ChannelProfileOptions {
   channelId: number;
 }
 
-/** Result of {@link LeyNetMesh.openChannel}. */
+/** Options for {@link LeyNetMesh.openNamedChannel}. */
+export interface OpenNamedChannelOptions {
+  peerId: string;
+  /** 1 to 128 printable ASCII characters without spaces, the same on both sides. */
+  name: string;
+  /** What the channel is for (default `"messages"`). */
+  kind?: NamedChannelKind;
+  /** Number of an independent stream, for kind `"stream"` only. */
+  stream?: number;
+  /** Wait until the peer opens the name, instead of looking for it. */
+  passive?: boolean;
+  /** Lifetime of the updates that this side sends, up to one day (default: no limit). */
+  ttlMs?: number;
+}
+
+/** Result of {@link LeyNetMesh.openChannel} and {@link LeyNetMesh.openNamedChannel}. */
 export interface OpenChannelSummary {
   readonly peer_id: string;
   readonly scope: number;
@@ -234,14 +286,17 @@ export interface OutboundDatagram {
   readonly bytes: Uint8Array;
 }
 
-/** One complete ordered inbound `LNC1` message. */
+/** One complete inbound message. */
 export interface InboundChannelMessage {
   readonly peerId: string;
+  /** 0 for a named channel. */
   readonly scope: number;
   readonly channelId: number;
   readonly streamId: number;
   readonly isMutation: boolean;
   readonly payload: Uint8Array;
+  /** When an update expires, in Unix milliseconds. 0 for never. */
+  readonly expiresAtMs: number;
 }
 
 /** Generate a fresh X25519 identity inside WebAssembly. */
@@ -756,7 +811,35 @@ export class LeyNetMesh {
     return this.wasm.takeResultJson<OpenChannelSummary>();
   }
 
-  /** Send a reliable ordered binary message on an open `LNC1` channel. */
+  /**
+   * Open a channel of the native application API. An event says when it is ready.
+   * Until then sending fails with `unavailable`. Address it with scope 0 and the
+   * returned channel ID.
+   */
+  openNamedChannel(options: OpenNamedChannelOptions, nowMs = Date.now()): OpenChannelSummary {
+    this.ensureOpen();
+    const payload = {
+      peer_id: options.peerId,
+      kind: NAMED_CHANNEL_KINDS.indexOf(options.kind ?? "messages"),
+      name: options.name,
+      stream: options.stream,
+      passive: options.passive,
+      ttl_ms: options.ttlMs,
+    };
+    this.wasm.withJson(payload, (ptr, len) => {
+      this.wasm.checkStatus(
+        this.wasm.exports.leynet_wasm_mesh_open_named_channel(
+          this.handle,
+          ptr,
+          len,
+          BigInt(nowMs),
+        ),
+      );
+    });
+    return this.wasm.takeResultJson<OpenChannelSummary>();
+  }
+
+  /** Send a binary message on an open channel, reliable unless its kind is not. */
   sendMessage(
     peerId: string,
     scope: number,
@@ -790,7 +873,7 @@ export class LeyNetMesh {
     return this.wasm.takeResultJson<SendMessageSummary>();
   }
 
-  /** Pop the next complete ordered inbound `LNC1` message, or `null` if empty. */
+  /** Pop the next complete inbound message, or `null` if empty. */
   recvMessage(): InboundChannelMessage | null {
     this.ensureOpen();
     const len = this.wasm.checkStatus(this.wasm.exports.leynet_wasm_mesh_recv_message(this.handle));
@@ -799,7 +882,7 @@ export class LeyNetMesh {
       return null;
     }
     const buf = this.wasm.takeResultBytes();
-    if (buf.byteLength < 22) {
+    if (buf.byteLength < 30) {
       throw new LeyNetWasmError(-4, "packet: truncated inbound channel message");
     }
     const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -809,14 +892,15 @@ export class LeyNetMesh {
     const channelId = view.getUint32(10, false);
     const streamId = view.getUint32(14, false);
     const payloadLen = view.getUint32(18, false);
-    if (22 + payloadLen > buf.byteLength) {
+    if (30 + payloadLen > buf.byteLength) {
       throw new LeyNetWasmError(-4, "packet: truncated inbound message payload");
     }
     const payload = buf.slice(22, 22 + payloadLen);
-    return { peerId, scope, channelId, streamId, isMutation, payload };
+    const expiresAtMs = Number(view.getBigUint64(22 + payloadLen, false));
+    return { peerId, scope, channelId, streamId, isMutation, payload, expiresAtMs };
   }
 
-  /** Drain all currently queued complete ordered inbound `LNC1` messages. */
+  /** Drain all currently queued complete inbound messages. */
   recvAllMessages(): InboundChannelMessage[] {
     const out: InboundChannelMessage[] = [];
     for (;;) {
@@ -827,7 +911,7 @@ export class LeyNetMesh {
     return out;
   }
 
-  /** Gracefully close an `LNC1` channel and queue its `CLOSE` frame. */
+  /** Gracefully close a channel and queue its `CLOSE` frame. */
   closeChannel(
     peerId: string,
     scope: number,

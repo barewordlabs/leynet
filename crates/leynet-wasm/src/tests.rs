@@ -300,7 +300,7 @@ fn full_noise_kk_mesh_bilateral_lnr1_and_lnc1_large_messages_with_loss_and_reset
         .recv_message()
         .expect("bob should receive 40 KiB message");
     assert_eq!(received.peer_id, alice.id());
-    assert_eq!(received.scope, scope);
+    assert_eq!(received.scope, Some(scope));
     assert_eq!(received.channel_id, 42);
     assert_eq!(received.stream_id, 1);
     assert!(received.is_mutation);
@@ -699,7 +699,7 @@ fn revoke_scope_and_remove_contact_purge_queued_inbound_messages() {
     // Revoking scope_a must purge only scope_a's queued message.
     bob.revoke_app_scope(alice.id(), scope_a);
     let kept = bob.recv_message().expect("scope_b message should remain");
-    assert_eq!(kept.scope, scope_b);
+    assert_eq!(kept.scope, Some(scope_b));
     assert_eq!(kept.payload, b"kept-scope");
     assert!(bob.recv_message().is_none());
 

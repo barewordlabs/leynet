@@ -90,6 +90,12 @@ export interface LeyNetWasmExports extends WebAssembly.Exports {
     jsonLen: number,
     nowMs: bigint,
   ): number;
+  leynet_wasm_mesh_open_named_channel(
+    handle: number,
+    jsonPtr: number,
+    jsonLen: number,
+    nowMs: bigint,
+  ): number;
   leynet_wasm_mesh_send_message(
     handle: number,
     peerPtr: number,

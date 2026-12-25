@@ -38,9 +38,11 @@ export type {
   MeshEvent,
   MeshOptions,
   MeshStatus,
+  NamedChannelKind,
   OffererOptions,
   OpenChannelOptions,
   OpenChannelSummary,
+  OpenNamedChannelOptions,
   OutboundDatagram,
   PairingResult,
   PairingStep,
@@ -68,6 +70,9 @@ export type {
   WebSocketFactory,
   WebSocketLike,
 } from "./client.js";
+
+export { NamedChannel, Peer, ServiceClient, ServiceServer } from "./named.js";
+export type { NamedChannelOptions } from "./named.js";
 
 export {
   DatagramChannel,

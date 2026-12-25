@@ -1,6 +1,7 @@
 //! Authenticated Noise KK mesh (`LNM1`), bilateral `/v1/meet` data-channel
 //! registration (`LNR1`), and reliable ordered `LNC1` channel session driver
 //! for WebAssembly hosts (browsers, Node.js, Deno, Bun, Cloudflare Workers).
+//! The channels of the native application API are in [`crate::named`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use leynet_core::Instant;
 use leynet_core::channel::{
     AppScope, ChannelFrameRef, ChannelProfile, ChannelResetInfo, ChannelSession, ChannelStepEvent,
-    FrameKind, MAX_WINDOW,
+    FrameKind, MAX_WINDOW, routed,
 };
 use leynet_core::config::{AddressPlan, MeshConfig, PortPlan, app_domain_from_namespace};
 use leynet_core::identity::{Id, Identity, parse_contact_card};
@@ -23,10 +24,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::clock::instant_from_ms;
 use crate::error::{AbiErrorCode, WasmError, WasmResult};
 use crate::identity::{decode_app_domain_hex, decode_secret_hex};
+use crate::named::NamedChannels;
 
 /// Maximum contacts held by a single `WasmMesh` instance.
 pub const MAX_WASM_CONTACTS: usize = 1024;
-/// Maximum simultaneous `LNC1` channels held by a single `WasmMesh` instance.
+/// Maximum simultaneous channels held by a single `WasmMesh` instance.
 pub const MAX_WASM_CHANNELS: usize = 128;
 /// Maximum queued outbound encrypted `LNM1` datagrams before backpressure rejects.
 pub const MAX_OUTBOUND_DATAGRAMS: usize = 2048;
@@ -243,14 +245,14 @@ pub struct OutboundDatagram {
     pub bytes: Vec<u8>,
 }
 
-/// One complete ordered inbound `LNC1` application message.
+/// One complete inbound application message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundChannelMessage {
     /// Authenticated sender peer ID.
     pub peer_id: Id,
-    /// Authorized `AppScope`.
-    pub scope: AppScope,
-    /// Logical `LNC1` channel ID.
+    /// Authorized `AppScope`. None for a named channel.
+    pub scope: Option<AppScope>,
+    /// Logical `LNC1` channel ID, or the number of a named channel.
     pub channel_id: u32,
     /// Logical message stream ID.
     pub stream_id: u32,
@@ -258,6 +260,8 @@ pub struct InboundChannelMessage {
     pub is_mutation: bool,
     /// Reassembled message payload bytes.
     pub payload: Vec<u8>,
+    /// Unix time in milliseconds at which an update expires, or zero.
+    pub expires_ms: u64,
 }
 
 /// In-flight stream summary included in [`MeshEvent::ChannelReset`].
@@ -270,10 +274,13 @@ pub struct ResetStreamInfo {
 }
 
 /// Structured protocol events produced by [`WasmMesh::ingest_datagram`] and [`WasmMesh::tick`].
+///
+/// Scope 0 stands for a named channel, with its number as the channel ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MeshEvent {
-    /// Remote peer opened an `LNC1` channel.
+    /// Remote peer opened an `LNC1` channel, or a named channel is ready. That
+    /// happens again after the path or the peer's end changed.
     ChannelOpened {
         peer_id: String,
         scope: u8,
@@ -315,6 +322,21 @@ pub enum MeshEvent {
         peer_id: String,
         scope: u8,
         channel_id: u32,
+    },
+    /// A named channel ended for this reason, a machine-readable error code.
+    /// `delivery_uncertain` means that sent messages may not have arrived.
+    ChannelFailed {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+        error: &'static str,
+    },
+    /// How many more messages of a named channel have arrived, oldest first.
+    MessagesDelivered {
+        peer_id: String,
+        scope: u8,
+        channel_id: u32,
+        count: usize,
     },
 }
 
@@ -358,9 +380,9 @@ pub struct SendMessageSummary {
 pub struct OpenChannelSummary {
     /// Target peer 16-char hex ID.
     pub peer_id: String,
-    /// Non-zero `AppScope` wire tag.
+    /// `AppScope` wire tag, or zero for a named channel.
     pub scope: u8,
-    /// Logical `LNC1` channel ID.
+    /// Logical `LNC1` channel ID, or the number of a named channel.
     pub channel_id: u32,
     /// Bound monotonic `path_revision`.
     pub path_revision: u64,
@@ -381,7 +403,7 @@ struct ManagedChannel {
 
 /// New credit for a peer that may have used up all it had. Such a peer sends
 /// nothing that would be acknowledged, so this is repeated until data arrives.
-struct Grant {
+pub(crate) struct Grant {
     due: Instant,
     wait: Duration,
     left: u8,
@@ -392,6 +414,28 @@ impl Grant {
     const LONGEST: Duration = Duration::from_secs(5);
     /// Only a live path counts, so that many never get lost in a row.
     const REPEATS: u8 = 12;
+
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            due: now,
+            wait: Self::FIRST,
+            left: Self::REPEATS,
+        }
+    }
+
+    /// Whether to send the credit now. The last time ends the grant.
+    pub(crate) fn take_due(grant: &mut Option<Self>, now: Instant) -> bool {
+        let Some(current) = grant.as_mut().filter(|grant| now >= grant.due) else {
+            return false;
+        };
+        current.due = now + current.wait;
+        current.wait = (current.wait * 2).min(Self::LONGEST);
+        current.left -= 1;
+        if current.left == 0 {
+            *grant = None;
+        }
+        true
+    }
 }
 
 struct PendingOpen {
@@ -404,19 +448,22 @@ struct PendingOpen {
 pub struct WasmMesh {
     secret: Zeroizing<[u8; 32]>,
     identity_card: String,
-    identity_id: Id,
+    pub(crate) identity_id: Id,
     config: MeshConfig,
     default_profile_cfg: ChannelProfileConfig,
     default_profile: ChannelProfile,
     contacts: BTreeMap<Id, WasmContactInput>,
+    /// What the application granted. The mesh also holds the scopes of the
+    /// named channels that are open.
     app_scopes: BTreeMap<Id, BTreeSet<AppScope>>,
-    mesh: Mesh,
+    pub(crate) mesh: Mesh,
     channels: BTreeMap<ChannelKey, ManagedChannel>,
-    pending_outbound: VecDeque<OutboundDatagram>,
-    inbound_messages: VecDeque<InboundChannelMessage>,
+    pub(crate) named: NamedChannels,
+    pub(crate) pending_outbound: VecDeque<OutboundDatagram>,
+    pub(crate) inbound_messages: VecDeque<InboundChannelMessage>,
     rx_body: Vec<u8>,
     ack_buf: Vec<u8>,
-    wire_buf: Box<[u8; DATAGRAM]>,
+    pub(crate) wire_buf: Box<[u8; DATAGRAM]>,
     ready_seqs: Vec<(u32, usize)>,
 }
 
@@ -510,6 +557,7 @@ impl WasmMesh {
             app_scopes: BTreeMap::new(),
             mesh,
             channels: BTreeMap::new(),
+            named: NamedChannels::default(),
             pending_outbound: VecDeque::new(),
             inbound_messages: VecDeque::new(),
             rx_body: Vec::with_capacity(DATAGRAM),
@@ -649,6 +697,7 @@ impl WasmMesh {
         self.contacts.remove(&peer_id);
         self.app_scopes.remove(&peer_id);
         self.channels.retain(|&(id, _, _), _| id != peer_id);
+        self.forget_named(peer_id);
         self.pending_outbound.retain(|d| d.peer_id != peer_id);
         self.inbound_messages.retain(|m| m.peer_id != peer_id);
         Ok(true)
@@ -697,9 +746,34 @@ impl WasmMesh {
         Ok(())
     }
 
-    /// Revoke an [`AppScope`] for `peer_id`.
+    /// Whether the application granted `scope` to `peer_id`. A scope that only a
+    /// named channel holds is not open to raw channels.
+    pub(crate) fn granted(&self, peer_id: Id, scope: AppScope) -> bool {
+        self.app_scopes
+            .get(&peer_id)
+            .is_some_and(|scopes| scopes.contains(&scope))
+    }
+
+    /// Whether raw channels to `peer_id` use `scope`.
+    pub(crate) fn has_raw_channel(&self, peer_id: Id, scope: AppScope) -> bool {
+        self.channels
+            .range((peer_id, scope, 0)..=(peer_id, scope, u32::MAX))
+            .next()
+            .is_some()
+    }
+
+    pub(crate) fn check_channel_limit(&self) -> WasmResult<()> {
+        if self.channels.len() + self.named.len() >= MAX_WASM_CHANNELS {
+            return Err(WasmError::capacity("channel limit exceeded"));
+        }
+        Ok(())
+    }
+
+    /// Revoke an [`AppScope`] for `peer_id`. Named channels keep theirs.
     pub fn revoke_app_scope(&mut self, peer_id: Id, scope: AppScope) {
-        self.mesh.revoke_app_scope(peer_id, scope);
+        if !self.named.uses(peer_id, scope) {
+            self.mesh.revoke_app_scope(peer_id, scope);
+        }
         if let Some(scopes) = self.app_scopes.get_mut(&peer_id) {
             scopes.remove(&scope);
             if scopes.is_empty() {
@@ -709,7 +783,7 @@ impl WasmMesh {
         self.channels
             .retain(|&(id, sc, _), _| !(id == peer_id && sc == scope));
         self.inbound_messages
-            .retain(|m| !(m.peer_id == peer_id && m.scope == scope));
+            .retain(|m| !(m.peer_id == peer_id && m.scope == Some(scope)));
     }
 
     /// Return current peer statuses at `now_ms`.
@@ -775,14 +849,24 @@ impl WasmMesh {
                     scope,
                     path_revision,
                 } => {
-                    self.handle_inbound_channel_frame(
-                        from,
-                        scope,
-                        path_revision,
-                        &rx_body,
-                        now,
-                        &mut events,
-                    )?;
+                    if rx_body.starts_with(routed::PREFIX) {
+                        self.receive_named(
+                            (from, scope),
+                            path_revision,
+                            &rx_body,
+                            now_ms,
+                            &mut events,
+                        )?;
+                    } else {
+                        self.handle_inbound_channel_frame(
+                            from,
+                            scope,
+                            path_revision,
+                            &rx_body,
+                            now,
+                            &mut events,
+                        )?;
+                    }
                 }
                 ReceivedAction::None
                 | ReceivedAction::PathSample { .. }
@@ -907,6 +991,7 @@ impl WasmMesh {
         for key in remove_keys {
             self.channels.remove(&key);
         }
+        self.tick_named(now, &mut events);
 
         Ok(StepSummary {
             outbound_count: self.pending_outbound.len(),
@@ -931,12 +1016,10 @@ impl WasmMesh {
         let now = instant_from_ms(now_ms);
         self.check_send(peer_id, scope, now)?;
         let key = (peer_id, scope, channel_id);
-        if self.channels.contains_key(&key) {
+        if self.channels.contains_key(&key) || self.named.uses(peer_id, scope) {
             return Err(WasmError::from(leynet_core::Error::State));
         }
-        if self.channels.len() >= MAX_WASM_CHANNELS {
-            return Err(WasmError::capacity("channel limit exceeded"));
-        }
+        self.check_channel_limit()?;
         let profile = profile_cfg.to_profile()?;
         let path_revision = self
             .effective_path_revision(peer_id)
@@ -1066,11 +1149,7 @@ impl WasmMesh {
         ch.session.set_unread(frames);
         if ch.session.advertised_credit() > before {
             let now = instant_from_ms(now_ms);
-            ch.grant = Some(Grant {
-                due: now,
-                wait: Grant::FIRST,
-                left: Grant::REPEATS,
-            });
+            ch.grant = Some(Grant::new(now));
             self.repeat_grant((peer_id, scope, channel_id), now)?;
         }
         Ok(())
@@ -1080,9 +1159,9 @@ impl WasmMesh {
         let Some(ch) = self.channels.get_mut(&key) else {
             return Ok(());
         };
-        let Some(grant) = ch.grant.as_mut().filter(|grant| now >= grant.due) else {
+        if !Grant::take_due(&mut ch.grant, now) {
             return Ok(());
-        };
+        }
         ch.session.build_ack_frame_into(&mut self.ack_buf)?;
         queue_frame(
             &mut self.mesh,
@@ -1092,12 +1171,6 @@ impl WasmMesh {
             &self.ack_buf,
             now,
         );
-        grant.due = now + grant.wait;
-        grant.wait = (grant.wait * 2).min(Grant::LONGEST);
-        grant.left -= 1;
-        if grant.left == 0 {
-            ch.grant = None;
-        }
         Ok(())
     }
 
@@ -1147,12 +1220,14 @@ impl WasmMesh {
                 events.push(reset_to_event(key.0, key.1, key.2, reset));
             }
         }
+        self.tick_named(now, &mut events);
         events
     }
 
     /// Emit `BYE` frames for all connected peers and reset sessions cleanly.
     pub fn farewell(&mut self, now_ms: u64) -> WasmResult<usize> {
         let now = instant_from_ms(now_ms);
+        self.close_all_named(now_ms);
         for datagram in self.mesh.farewell(now) {
             queue_packet(&mut self.pending_outbound, datagram.1);
         }
@@ -1172,7 +1247,7 @@ impl WasmMesh {
 
     /// Why nothing can be sent now. A session repeats what it accepted until it
     /// arrives, so an error after that would make the caller send it twice.
-    fn check_send(&self, peer_id: Id, scope: AppScope, now: Instant) -> WasmResult<()> {
+    pub(crate) fn check_send(&self, peer_id: Id, scope: AppScope, now: Instant) -> WasmResult<()> {
         self.mesh.check_channel(peer_id, scope, now)?;
         if self.pending_outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
             return Err(WasmError::capacity("outbound datagram queue is full"));
@@ -1198,9 +1273,10 @@ impl WasmMesh {
             if kind != FrameKind::Open {
                 return Err(WasmError::from(leynet_core::Error::State));
             }
-            if self.channels.len() >= MAX_WASM_CHANNELS {
-                return Err(WasmError::capacity("channel limit exceeded"));
+            if !self.granted(from, scope) || self.named.uses(from, scope) {
+                return Err(WasmError::from(leynet_core::Error::Denied));
             }
+            self.check_channel_limit()?;
             let session =
                 ChannelSession::new(from, scope, path_revision, channel_id, self.default_profile)?
                     .with_congestion_control();
@@ -1259,11 +1335,12 @@ impl WasmMesh {
                 for msg in messages {
                     self.inbound_messages.push_back(InboundChannelMessage {
                         peer_id: from,
-                        scope,
+                        scope: Some(scope),
                         channel_id,
                         stream_id: msg.stream_id,
                         is_mutation: msg.is_mutation,
                         payload: msg.payload,
+                        expires_ms: 0,
                     });
                 }
                 ch.session.build_ack_frame_into(&mut self.ack_buf)?;
@@ -1335,7 +1412,7 @@ fn queue_packet(pending: &mut VecDeque<OutboundDatagram>, bytes: Vec<u8>) {
 }
 
 /// Like [`queue_packet`], for a frame that a session repeats until it arrives.
-fn queue_frame(
+pub(crate) fn queue_frame(
     mesh: &mut Mesh,
     wire_buf: &mut [u8; DATAGRAM],
     pending: &mut VecDeque<OutboundDatagram>,

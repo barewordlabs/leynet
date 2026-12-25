@@ -517,8 +517,11 @@ the source and sends a confirmation. A matching confirmation can finish
 the exchange. A duplicate confirmation needs no reply. Retry unanswered
 hellos every 250 ms. Continue probing until the inner binding completes
 in case the responder released its previous registration during the exchange.
+A pair is settled when a confirmation or an inner frame from it arrives. Before
+that, a hello or confirmation that is addressed to this open and comes from
+another source replaces the pair, since the earlier answer may have been late.
 Only deliver inner frames matching both identifiers
-and the route. A new unaddressed source on an established route gets a
+and the route. A new unaddressed source on a route with a settled pair gets a
 fresh challenge. Its response must echo that challenge before the old pair
 can be retired. Unconfirmed candidates expire after five seconds. The
 identifiers distinguish opens within the authenticated mesh session.

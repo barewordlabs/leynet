@@ -1297,20 +1297,21 @@ mod tests {
         }
     }
 
+    async fn device() -> Result<LeyNet> {
+        leynet_core::simulation::allow_loopback_paths();
+        let builder = LeyNet::builder()
+            .identity(Identity::generate()?)
+            .namespace("com.example.pair")
+            .storage(MemoryStorage::default())
+            .config(HostConfig {
+                local_ip_provider: Arc::new(Loopback),
+                ..HostConfig::default()
+            });
+        builder.build().await
+    }
+
     /// Two networks, and how each sees the other.
     async fn pair() -> Result<((LeyNet, Peer), (LeyNet, Peer))> {
-        leynet_core::simulation::allow_loopback_paths();
-        let device = || async {
-            let builder = LeyNet::builder()
-                .identity(Identity::generate()?)
-                .namespace("com.example.pair")
-                .storage(MemoryStorage::default())
-                .config(HostConfig {
-                    local_ip_provider: Arc::new(Loopback),
-                    ..HostConfig::default()
-                });
-            builder.build().await
-        };
         let (owner, member) = tokio::try_join!(device(), device())?;
         let code = owner.invite_with_access(crate::mesh::Access::Full).await?;
         let code = PairCode::parse(code.expose().to_owned())?;
@@ -1374,6 +1375,44 @@ mod tests {
         let mut again = client.call(b"again", Duration::from_secs(20)).await?;
         assert_eq!(again.next().await?.as_deref(), Some(&b"here"[..]));
         next.await.map_err(|_| Error::State)?
+    }
+
+    #[tokio::test]
+    async fn a_goodbye_counts_although_the_device_leaves_right_after_it() -> Result<()> {
+        let owner = device().await?;
+        let code = owner.invite_with_access(crate::mesh::Access::Full).await?;
+        let code = PairCode::parse(code.expose().to_owned())?;
+        let (opened, is_open) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel();
+        let member = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let member = device().await?;
+                let channel = member.pair(code).await?.channel("notes").open().await?;
+                opened.send(()).map_err(|_| Error::State)?;
+                // Nothing here looks at the packets before all of them are there.
+                may_go_on.recv().map_err(|_| Error::State)?;
+                // Without the goodbye it would wait until the device comes back.
+                tokio::time::timeout(Duration::from_secs(20), channel.receive())
+                    .await
+                    .map_err(|_| Error::Expired)?
+            })
+        });
+        let channel = owner.accept().await?.channel("notes").open().await?;
+        let is_open = tokio::task::spawn_blocking(move || is_open.recv()).await;
+        is_open
+            .map_err(|_| Error::State)?
+            .map_err(|_| Error::State)?;
+        channel.close().await;
+        owner.shutdown().await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        go_on.send(()).map_err(|_| Error::State)?;
+        let end = tokio::task::spawn_blocking(move || member.join()).await;
+        let end = end.map_err(|_| Error::State)?.map_err(|_| Error::State)?;
+        assert!(matches!(end, Err(Error::Unavailable)), "{end:?}");
+        Ok(())
     }
 
     #[tokio::test]
