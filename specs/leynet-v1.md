@@ -445,6 +445,7 @@ record):
   Retransmitted `Open` with the exact same `channel_nonce` is idempotent; a
   different `channel_nonce` on an already-opened session MUST fail with
   `Error::State`. Effective send cap is `min(local.max_message_bytes, peer_max)`.
+  `initial_credit` is the credit that is free at that moment.
 - **`Ack` (8 to 128 B):** selective-acknowledgement (SACK) bitmap of 1 to 16
   big-endian 64-bit words, without the zero words at its end. The lowest bit of
   the first word represents `ack_seq + 2`, and each following bit and word the
@@ -541,6 +542,9 @@ releasing the channel to the application. Subsequent reliable messages use strea
 1 through 16, carry the mutation flag and share an ordered sequence.
 The receiver advertises a window of 64, 256 or 1,024 frames, depending on its
 deployment profile. The sender paces with CUBIC inside that window.
+Messages that the application has not read yet still count against the window
+after a new pair or on a new path. Until the peer's binding has arrived, offer at
+least the one frame that it needs.
 The maximum reliable message is 65,536 bytes. A write completes only when the cumulative ACK covers its final fragment. Selective ACKs
 suppress retransmissions. Receivers must reserve delivery space before
 selectively acknowledging a final fragment beyond a gap. A receiver
@@ -624,6 +628,10 @@ declared length greater than their local limit before staging.
 | Sender to receiver | Remaining bytes in messages of exactly min(65,536, remaining) bytes |
 | Sender to receiver | `LFE1`, complete digest |
 | Receiver to sender | `LFR1`, verified digest after publication |
+
+Answer an offer with `LFO1` before reading the retained prefix. Native senders
+wait 120 s for it. For `LFA1` they wait one more second for each 16 MiB of that
+prefix.
 
 The receiver verifies the accumulated digest including the retained
 prefix. No path, platform metadata or remote overwrite instruction is
@@ -728,6 +736,9 @@ First binary WebSocket message after upgrade:
 - Once matched, only valid `LNM1`-framed binary messages (`53..=1,690` B,
   `magic == b"LNM1"`, `from_id != to_id`, `kind <= 2`) are forwarded verbatim.
   Any invalid frame closes the pair.
+- **Echo:** Once matched, a binary message of exactly 8 bytes goes back to its
+  sender unchanged, in order with everything that the switch reads from that leg.
+  The other leg does not get it. It does not extend the idle deadline.
 
 #### Mode 1: Short-Code Rendezvous (`kind = 1`)
 
@@ -772,6 +783,15 @@ First binary WebSocket message after upgrade:
   waits, and the switch closes the older leg. Only the pair can derive the
   label, and a device that changed networks cannot close its old leg itself.
   A same-side registration for an occupied `Rendezvous` room is refused.
+- The switch counts every message of a leg when it reads it, with its length but at
+  least 256 bytes. WebSocket pings and pongs can count as well. It closes the pair
+  when a leg goes over its bytes per second within a window of one second.
+- A steady pace does not ensure that a client stays below. What it sends while the
+  network stands still can arrive at once. So a client SHOULD also limit the sum of
+  what the switch may not have read yet and what it has read within the last second.
+  The answer to a WebSocket ping proves that the switch has read everything before
+  the ping. Browsers cannot send pings and use an echo. A switch may be older than
+  the echo and close the pair, so a client MUST then be able to go on without it.
 - Switch application logs MUST omit room labels, app domains, peer IDs, source
   addresses, join codes and payloads. No historical room or address database is kept.
 - Source buckets (IPv4 /32 or IPv6 /64) are needed for admission. An inactive

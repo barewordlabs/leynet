@@ -180,7 +180,7 @@ def main():
     check_guide(tsc)
 
     meet_bin = target_dir / "debug/leynet-meet"
-    if not args.skip_meet_build and not meet_bin.is_file():
+    if not args.skip_meet_build:
         print("==> 4. Build leynet-meet binary for live /v1/meet WebSocket interop test")
         run(["cargo", "build", "--locked", "-p", "leynet-daemon", "--bin", "leynet-meet"])
 
@@ -200,7 +200,13 @@ def main():
         test_env["LEYNET_RUST_INTEROP_BIN"] = str(rust_interop_bin)
     if native_app_bin.is_file():
         test_env["LEYNET_NATIVE_APP_BIN"] = str(native_app_bin)
-    tests = ("test.mjs", "adversarial.test.mjs", "named.test.mjs", "native.test.mjs")
+    tests = (
+        "test.mjs",
+        "pacer.test.mjs",
+        "adversarial.test.mjs",
+        "named.test.mjs",
+        "native.test.mjs",
+    )
     run([node, "--test", *(WASM_CRATE / "ts" / name for name in tests)], cwd=WASM_CRATE, env=test_env)
 
     print("OK: leynet-wasm build, import audit, TypeScript check, and live E2E tests passed.")

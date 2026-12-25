@@ -293,6 +293,72 @@ fn differential_multi_app_data_matching_forwarding_and_same_side_replacement() -
 }
 
 #[test]
+fn differential_echo_returns_to_its_sender_on_matched_data_legs_only() -> Result<()> {
+    let app = app_domain_from_namespace("diff-echo.example/v1");
+    let reg = |role, room: [u8; 32], kind| {
+        let registration = Registration {
+            kind,
+            role,
+            purpose: 0,
+            app_domain: app,
+            room,
+        };
+        registration.encode().unwrap().to_vec()
+    };
+    let send = |client, bytes: Vec<u8>| Op::Send { client, bytes };
+    let drain = |client| Op::Drain { client };
+    let before = lnm1_dummy(0x11, 0x22, 2, 128);
+    let after = lnm1_dummy(0x11, 0x22, 2, 53);
+    let mut ops = vec![];
+
+    // Echoes keep the order with frames, and the other side sees only those.
+    for (host, guest, wrong) in [("a", "b", 7), ("c", "d", 9), ("e", "f", 0)] {
+        let room = [wrong as u8 + 1; 32];
+        ops.extend([host, guest].map(|client| Op::Connect { client }));
+        ops.extend([
+            send(host, reg(ROLE_OFFERER, room, KIND_DATA)),
+            send(guest, reg(ROLE_JOINER, room, KIND_DATA)),
+            drain(host),
+            drain(guest),
+            send(host, before.clone()),
+            send(host, b"LNM1echo".to_vec()),
+            send(host, after.clone()),
+            send(guest, vec![0; 8]),
+            send(host, vec![255; 8]),
+            drain(host),
+            drain(guest),
+            // Any other length is no echo.
+            send(guest, vec![1; wrong]),
+            drain(host),
+            drain(guest),
+        ]);
+    }
+
+    // Nobody gets one before there is a pair, or while it exchanges a code.
+    let alone = "alone";
+    ops.extend([
+        Op::Connect { client: alone },
+        send(alone, reg(ROLE_OFFERER, [77; 32], KIND_DATA)),
+        send(alone, vec![1; 8]),
+        drain(alone),
+        Op::Connect { client: "offers" },
+        Op::Connect { client: "joins" },
+        send(
+            "offers",
+            reg(ROLE_OFFERER, join_room(b"42000000")?, KIND_RENDEZVOUS),
+        ),
+        send(
+            "joins",
+            reg(ROLE_JOINER, join_room(b"42000000")?, KIND_RENDEZVOUS),
+        ),
+        send("joins", vec![1; 8]),
+        drain("offers"),
+        drain("joins"),
+    ]);
+    assert_parity("echo", Limits::default(), &ops)
+}
+
+#[test]
 fn differential_reserve_wraparound_exhaustion_and_four_step_lnj1_exchange() -> Result<()> {
     let app_a = app_domain_from_namespace("diff-join-a.example/v1");
     let app_b = app_domain_from_namespace("diff-join-b.example/v1");

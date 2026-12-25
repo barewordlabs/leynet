@@ -5,6 +5,7 @@
 
 mod channels;
 mod directory;
+mod pacer;
 mod paths;
 pub mod portmap;
 mod worker;

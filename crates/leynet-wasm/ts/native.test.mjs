@@ -13,16 +13,22 @@ test("A browser client and a native application exchange everything", async (t) 
   const namespace = "org.example.browser-and-native";
   const app = new NativeApplication(t, endpoint, namespace);
   const sockets = [];
+  let echoes = 0;
   const client = LeyNetWebClient.create({
     wasm: await loadWasm(),
     appNamespace: namespace,
     webSocketFactory: (url) => {
       const socket = new WebSocket(url);
       sockets.push(socket);
+      socket.addEventListener("message", ({ data }) => {
+        if (data.byteLength === 8) echoes += 1;
+      });
       return socket;
     },
   });
   t.after(() => client.close());
+  const overheard = [];
+  client.onMessage((message) => overheard.push(message));
 
   const { peerId } = await client.joinPairing(await app.run("invite"), { purpose: 2 });
   client.connectPeer(peerId);
@@ -117,14 +123,17 @@ test("A browser client and a native application exchange everything", async (t) 
     assert.equal(received, `${size} ${kept}`);
     assert.deepEqual([progress[0], progress.at(-1)], [kept, size]);
     assert.equal(sockets.length, connections, "the relay ended the connection");
+    assert.ok(echoes >= 20, `the meeting point sent only ${echoes} echoes`);
   });
 
   await t.test("a file from the native side, which continues where it stopped", async () => {
     const size = 5 * 1024 * 1024 + 11;
     const data = content(size, 9);
     const kept = 2_000_000;
+    const part = new Blob([data.subarray(0, kept)]);
+    const existingPrefix = { length: kept, openStream: () => part.stream() };
     const [file, sent] = await Promise.all([
-      peer.receiveFile("photo", { maxBytes: size, existingPrefix: data.subarray(0, kept) }),
+      peer.receiveFile("photo", { maxBytes: size, existingPrefix }),
       app.run("send-file", "photo", size, 9),
     ]);
     same(file.data, data);
@@ -224,4 +233,5 @@ test("A browser client and a native application exchange everything", async (t) 
     await assert.rejects(waiting);
     await assert.rejects(channel.send("late"), /closed/);
   });
+  assert.deepEqual(overheard, []);
 });

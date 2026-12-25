@@ -314,6 +314,37 @@ test("DATA match forwards duplex 1690-byte LNM1 frames across hibernation and is
   assert.equal(b2.ws.closed, null);
 });
 
+test("an echo goes back to its sender, counts like any message, and keeps nothing open", async () => {
+  const h = createHarness({ bytesPerSecond: 4 * 256 });
+  const room = new Uint8Array(32).fill(0xcd);
+  const [one, two] = [await h.connect("198.51.100.1"), await h.connect("198.51.100.2")];
+  await h.core.handleMessage(one.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+  await h.core.handleMessage(two.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  h.advance(1000);
+  h.hibernateAndWake();
+
+  const echo = Uint8Array.of(8, 7, 6, 5, 4, 3, 2, 1);
+  for (let n = 0; n < 4; n++) await h.core.handleMessage(one.ws, echo);
+  assert.deepEqual(one.ws.sent.slice(2), [echo, echo, echo, echo]);
+  assert.equal(two.ws.sent.length, 2);
+
+  h.advance(FORWARD_IDLE_TIMEOUT_MS - 2000);
+  await h.core.handleMessage(one.ws, echo);
+  await h.core.handleAlarm();
+  assert.equal(one.ws.closed, null);
+  h.advance(2000);
+  await h.core.handleAlarm();
+  assert.ok(one.ws.closed && two.ws.closed, "a pair that only asks for echoes is idle");
+
+  const [three, four] = [await h.connect("198.51.100.3"), await h.connect("198.51.100.4")];
+  await h.core.handleMessage(three.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+  await h.core.handleMessage(four.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  h.advance(1000);
+  for (let n = 0; n < 5; n++) await h.core.handleMessage(three.ws, echo);
+  assert.equal(three.ws.closed?.code, 1008);
+  assert.ok(four.ws.closed);
+});
+
 test("same-polarity DATA registration replaces the waiter that its device lost", async () => {
   const h = createHarness();
   const room = new Uint8Array(32).fill(0xcd);

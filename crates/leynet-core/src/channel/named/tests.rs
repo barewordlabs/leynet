@@ -435,6 +435,36 @@ fn a_reader_without_room_gets_the_message_later() {
 }
 
 #[test]
+fn a_slow_reader_still_holds_back_a_peer_that_opened_the_channel_again() {
+    let name = binding(ChannelKind::Messages, "documents");
+    // The end with the lower ID opens the session. Each of them can be slow.
+    for slow in 0..2 {
+        let mut link = Link::ready(ChannelKind::Messages);
+        link.ends[slow].channel.set_unread(1000);
+        link.flying.clear();
+        link.ends[1 - slow] = End::new(open(1 - slow, &name, false));
+        link.run(1000);
+        assert_eq!(link.ends[slow].channel.unread(), 1000);
+        // The names were compared, so the slow end can still send.
+        link.send(slow, 1, b"from the slow end").unwrap();
+        for n in 0..80 {
+            link.send(1 - slow, 1, &[n]).unwrap();
+        }
+        link.run(3000);
+        assert_eq!(link.ends[1 - slow].received.len(), 1);
+        assert!(link.ends[slow].received.is_empty(), "{slow}");
+
+        // Once it has read everything, the rest arrives.
+        link.ends[slow].channel.set_unread(0);
+        let mut buffer = [0; MAX_ENCODED_PACKET];
+        let length = link.ends[slow].channel.acknowledge_into(&mut buffer);
+        link.fly(slow, [buffer[..length.unwrap()].to_vec()]);
+        link.run(3000);
+        assert_eq!(link.ends[slow].received.len(), 80);
+    }
+}
+
+#[test]
 fn a_message_that_nobody_confirms_is_overdue() {
     let mut link = Link::ready(ChannelKind::Messages);
     link.lost_per_mille = 1000;

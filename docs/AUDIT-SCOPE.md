@@ -16,15 +16,15 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
 
 | Component | Path | Files | Approx. LOC | `unsafe` Surface |
 |---|---|---:|---:|---|
-| Sans-I/O protocol core | `crates/leynet-core/src` | 27 | 13,775 | None (`0`) |
-| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 46 | 23,936 | None (`0`) |
-| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,508 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
-| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 6 | 6,004 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
+| Sans-I/O protocol core | `crates/leynet-core/src` | 27 | 13,826 | None (`0`) |
+| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 47 | 24,434 | None (`0`) |
+| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,547 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
+| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 7 | 6,211 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
 | C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,808 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
 | Node.js C11 Node-API addon | `crates/leynet-ffi/node/src` | 6 | 6,676 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), dedicated worker pool handle refcounting, TSFN `KeyStore`/`Extensions`/`NetworkIo` bridges |
 | Python `ctypes` & `asyncio` bindings | `crates/leynet-ffi/python/leynet` | 9 | 4,956 | `ctypes` struct layouts & global refcounted callback registry |
 | CLI & production daemons | `crates/leynet-daemon/src` | 46 | 26,404 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags, Apple `fsync`/`fcntl`) |
-| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,114 | N/A (JavaScript, differential-tested against Rust `Switch`) |
+| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,121 | N/A (JavaScript, differential-tested against Rust `Switch`) |
 
 ## 2. Cryptographic Primitives & Key Management
 

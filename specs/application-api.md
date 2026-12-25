@@ -389,6 +389,10 @@ The relay connection paces the combined encrypted traffic of all channels.
 It charges the greater of 256 bytes and the wire length for each message,
 limits accumulated burst credit to four milliseconds, and reserves one
 eighth of the switch allowance for timing variation and control traffic.
+After a moment in which the network stood still, the switch reads at once what
+was sent meanwhile. The connection therefore pings the switch now and then, and
+waits when the bytes without an answer and those of the last second would go
+over the allowance together.
 For a dedicated switch set `HostConfig::relay_bytes_per_second` to the
 configured switch allowance. The default is 4 MiB/s. Direct UDP does
 not use this relay allowance. On reliable delivery the pump reserves reader

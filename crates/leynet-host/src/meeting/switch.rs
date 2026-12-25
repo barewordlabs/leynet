@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use leynet_core::mesh;
 use leynet_core::rendezvous::{
-    JOIN_MAGIC, KIND_DATA, KIND_RENDEZVOUS, REGISTRATION_LEN, ROLE_JOINER, ROLE_RESERVE,
+    ECHO_LEN, JOIN_MAGIC, KIND_DATA, KIND_RENDEZVOUS, REGISTRATION_LEN, ROLE_JOINER, ROLE_RESERVE,
     Registration,
 };
 use leynet_core::{Error, Result};
@@ -83,10 +83,7 @@ impl Leg {
             .checked_sub(m.len().max(256) as u32)
             .ok_or(Error::Capacity)?;
         match m {
-            Message::Binary(bytes) => {
-                self.last = Instant::now();
-                Ok(Some(bytes))
-            }
+            Message::Binary(bytes) => Ok(Some(bytes)),
             Message::Ping(_) | Message::Pong(_) => Ok(None),
             Message::Close(_) => Err(Error::Unavailable),
             _ => Err(Error::Packet),
@@ -452,9 +449,9 @@ async fn forward(mut a: Leg, mut b: Leg, stats: &Traffic) -> Result<()> {
     a.last = seen[0];
     b.last = seen[1];
     loop {
-        let (msg, target) = tokio::select! {
-            result = a.receive() => { seen[0] = Instant::now(); (result?, &mut b) }
-            result = b.receive() => { seen[1] = Instant::now(); (result?, &mut a) }
+        let (msg, source, target) = tokio::select! {
+            result = a.receive() => { seen[0] = Instant::now(); (result?, &mut a, &mut b) }
+            result = b.receive() => { seen[1] = Instant::now(); (result?, &mut b, &mut a) }
             _ = pulse.tick() => {
                 if seen.iter().any(|s| s.elapsed() >= Duration::from_secs(15))
                     || a.last.elapsed().max(b.last.elapsed()) > Duration::from_secs(60)
@@ -467,9 +464,15 @@ async fn forward(mut a: Leg, mut b: Leg, stats: &Traffic) -> Result<()> {
             }
         };
         let Some(msg) = msg else { continue };
+        if msg.len() == ECHO_LEN {
+            // Browsers cannot send pings. Like one, this does not count as use.
+            source.send(Message::Binary(msg)).await?;
+            continue;
+        }
         if !mesh::framed(msg.as_ref()) {
             return Err(Error::Packet);
         }
+        source.last = Instant::now();
         let size = msg.len();
         target.send(Message::Binary(msg)).await?;
         stats.frames_total.fetch_add(1, Ordering::Relaxed);

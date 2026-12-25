@@ -26,6 +26,7 @@ import {
 } from "./protocol.js";
 import { LeyNetWasm, LeyNetWasmError } from "./wasm.js";
 import { Peer } from "./named.js";
+import { ECHO_BYTES, RelayPacer } from "./pacer.js";
 import {
   BlobReceiveOptions,
   BlobSendOptions,
@@ -357,6 +358,8 @@ const MAX_PRE_FORWARD_QUEUE = 16;
 /** Bounds on messages kept for {@link LeyNetWebClient.nextMessage}. The oldest go first. */
 const MAX_UNREAD_MESSAGES = 1024;
 const MAX_UNREAD_BYTES = 16 * 1024 * 1024;
+/** How many channels that have ended {@link LeyNetWebClient.delivered} still knows. */
+const MAX_ENDED_CHANNELS = 1024;
 
 const WS_OPEN = 1;
 
@@ -379,70 +382,21 @@ function reportHandlerError(err: unknown): void {
 
 type MessageFilter = (msg: InboundChannelMessage) => boolean;
 
-const RELAY_BYTES_PER_SECOND = 4 * 1024 * 1024;
-/** What a relay counts for a datagram at least. */
-const RELAY_LEAST_BYTES = 256;
-/** How late a timer may be without making the connection slower. */
-const RELAY_BURST_MS = 80;
-/** Datagrams that wait for their turn. More get lost, and channels repeat them. */
-const MAX_RELAY_QUEUE = 2048;
-
-/**
- * Keeps one relay connection below the relay's limit. A relay ends a connection
- * that sends more than that within a second.
- *
- * Datagrams that were held up on their way arrive together. So this uses three
- * quarters of the limit, and what a channel has under way still fits in the rest.
- */
-class RelayPacer {
-  private readonly waiting: Uint8Array[] = [];
-  private readonly bytesPerMs: number;
-  /** When the next datagram may go. Not by the clock on the wall, which can jump. */
-  private due = 0;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-
-  constructor(
-    bytesPerSecond: number,
-    private readonly transmit: (datagram: Uint8Array) => void,
-  ) {
-    this.bytesPerMs = (bytesPerSecond * 0.75) / 1000;
-  }
-
-  send(datagram: Uint8Array): void {
-    if (this.waiting.length < MAX_RELAY_QUEUE) this.waiting.push(datagram);
-    this.flush();
-  }
-
-  /** Send what may go now. Timers of a hidden page are late, so call this on any news. */
-  flush(): void {
-    const now = performance.now();
-    while (this.waiting.length > 0 && this.due <= now) {
-      const datagram = this.waiting.shift()!;
-      const cost = Math.max(datagram.byteLength, RELAY_LEAST_BYTES);
-      this.due = Math.max(this.due, now - RELAY_BURST_MS) + cost / this.bytesPerMs;
-      this.transmit(datagram);
-    }
-    if (this.waiting.length === 0) return;
-    this.timer ??= setTimeout(() => {
-      this.timer = null;
-      this.flush();
-    }, this.due - now);
-  }
-
-  /** Forget what waits. What comes next goes at once. */
-  clear(): void {
-    this.waiting.length = 0;
-    this.due = 0;
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
-  }
+/** Nobody gets the messages of a named channel, which has scope 0, without asking. */
+function wants(filter: MessageFilter | undefined, msg: InboundChannelMessage): boolean {
+  return filter ? filter(msg) : msg.scope !== 0;
 }
+
+const RELAY_BYTES_PER_SECOND = 4 * 1024 * 1024;
+/** What a meeting point accepts as its limit. */
+const RELAY_BYTES_RANGE = [16_384, 268_435_456] as const;
 
 /** Which messages of a reliable named channel have arrived. They do so in order. */
 class Receipts {
   /** How many messages were sent. */
   sent = 0;
   private arrived = 0;
+  private ended = false;
   private readonly waiting: Array<{
     readonly number: number;
     readonly resolve: () => void;
@@ -462,12 +416,14 @@ class Receipts {
   /** Resolves once this many messages have arrived. */
   settled(number: number): Promise<void> {
     if (this.arrived >= number) return Promise.resolve();
+    if (this.ended) return Promise.reject(uncertain());
     return new Promise((resolve, reject) => {
       this.waiting.push({ number, resolve, reject });
     });
   }
 
   end(): void {
+    this.ended = true;
     for (const entry of this.waiting.splice(0)) entry.reject(uncertain());
     this.wake();
   }
@@ -527,8 +483,11 @@ export class LeyNetWebClient {
   >();
   private readonly eventListeners = new Set<(event: MeshEvent) => void>();
   private readonly nextStreamByChannel = new Map<string, number>();
-  /** By the number of a named channel. */
+  /** By the number of a named channel. Those that ended are in another list. */
   private readonly receipts = new Map<number, Receipts>();
+  private readonly endedReceipts = new Map<number, Receipts>();
+  /** Who uses a named channel, by its number. Nobody else gets its messages then. */
+  private readonly readers = new Map<number, Set<(msg: InboundChannelMessage) => void>>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
@@ -546,8 +505,9 @@ export class LeyNetWebClient {
     this.reconnectBaseMs = options.reconnectBaseMs ?? 250;
     this.reconnectMaxMs = options.reconnectMaxMs ?? 5_000;
     this.relayBytesPerSecond = options.relayBytesPerSecond ?? RELAY_BYTES_PER_SECOND;
-    if (!(this.relayBytesPerSecond > 0)) {
-      throw new Error("relayBytesPerSecond must be a positive number");
+    const [least, most] = RELAY_BYTES_RANGE;
+    if (!(this.relayBytesPerSecond >= least && this.relayBytesPerSecond <= most)) {
+      throw new Error(`relayBytesPerSecond must be from ${least} to ${most}`);
     }
 
     this.tickMs = options.tickIntervalMs ?? 100;
@@ -685,6 +645,10 @@ export class LeyNetWebClient {
    * Subscribe to complete ordered inbound `LNC1` messages. With a `filter`, only
    * to those that match. A message that no subscriber takes stays available to
    * {@link nextMessage}.
+   *
+   * This is for raw channels. What arrives on a named channel goes only to the
+   * {@link NamedChannel}, service or transfer that uses it. If you use one from
+   * {@link openNamedChannel} yourself, pass a `filter` for its number and scope 0.
    */
   onMessage(handler: (msg: InboundChannelMessage) => void, filter?: MessageFilter): () => void {
     this.messageListeners.set(handler, filter);
@@ -912,14 +876,18 @@ export class LeyNetWebClient {
       peerId,
       endpoint,
       ws: null,
-      pacer: new RelayPacer(this.relayBytesPerSecond, (datagram) => {
-        if (leg.phase !== "forwarding" || leg.ws?.readyState !== WS_OPEN) return;
-        try {
-          leg.ws.send(datagram);
-        } catch {
-          // Relay disconnect handler will trigger reconnect.
-        }
-      }),
+      pacer: new RelayPacer(
+        this.relayBytesPerSecond,
+        (datagram) => {
+          if (leg.phase !== "forwarding" || leg.ws?.readyState !== WS_OPEN) return;
+          try {
+            leg.ws.send(datagram);
+          } catch {
+            // Relay disconnect handler will trigger reconnect.
+          }
+        },
+        () => leg.ws?.close(),
+      ),
       phase: "connecting",
       preForwardQueue: [],
       reconnectAttempts: 0,
@@ -1005,18 +973,23 @@ export class LeyNetWebClient {
     return channelId;
   }
 
-  /** How many messages were sent on an open named channel. */
+  /** How many messages were sent on a named channel. */
   messagesSent(channelId: number): number {
-    return this.receipts.get(channelId)?.sent ?? 0;
+    return this.receiptsOf(channelId)?.sent ?? 0;
   }
 
   /**
    * Resolves once so many messages of a named channel have arrived, or all that
    * were sent so far. Rejects with `delivery_uncertain` if the channel ends before
-   * that. Nobody confirms the updates of an unreliable kind.
+   * that. You can still ask after the end, for the last 1024 channels. Nobody
+   * confirms the updates of an unreliable kind.
    */
   delivered(channelId: number, messages = this.messagesSent(channelId)): Promise<void> {
-    return this.receipts.get(channelId)?.settled(messages) ?? Promise.reject(uncertain());
+    return this.receiptsOf(channelId)?.settled(messages) ?? Promise.reject(uncertain());
+  }
+
+  private receiptsOf(channelId: number): Receipts | undefined {
+    return this.receipts.get(channelId) ?? this.endedReceipts.get(channelId);
   }
 
   /**
@@ -1084,11 +1057,23 @@ export class LeyNetWebClient {
     return this.sendMessageWithSummary(peerId, scope, channelId, payload, options).streamId;
   }
 
-  /** @internal Take the messages that arrived before anybody listened for them. */
-  takeUnread(filter: MessageFilter): InboundChannelMessage[] {
-    const taken = this.unread.filter(filter);
-    if (taken.length > 0) this.purgeUnread(filter);
-    return taken;
+  /**
+   * @internal Use a named channel, beginning with the messages that it has got so
+   * far. Until all who do so have stopped, nobody else gets its messages.
+   */
+  readNamedChannel(channelId: number, reader: (msg: InboundChannelMessage) => void): () => void {
+    const readers = this.readers.get(channelId) ?? new Set();
+    this.readers.set(channelId, readers.add(reader));
+    const own = (msg: InboundChannelMessage) => msg.scope === 0 && msg.channelId === channelId;
+    const early = this.unread.filter(own);
+    if (early.length > 0) this.purgeUnread(own);
+    early.forEach(reader);
+    return () => {
+      readers.delete(reader);
+      if (readers.size === 0 && this.readers.get(channelId) === readers) {
+        this.readers.delete(channelId);
+      }
+    };
   }
 
   /** Drain all buffered inbound `LNC1` messages and dispatch them to registered listeners. */
@@ -1101,10 +1086,10 @@ export class LeyNetWebClient {
    * Await the next complete ordered inbound `LNC1` message matching an optional
    * filter. Messages that arrived between two calls are returned in order, up to
    * a limit of 1024 messages or 16 MiB, unless an {@link onMessage} subscriber
-   * already took them.
+   * already took them. Those of named channels are left out as described there.
    */
   nextMessage(filter?: MessageFilter, timeoutMs = 15_000): Promise<InboundChannelMessage> {
-    const index = this.unread.findIndex((msg) => !filter || filter(msg));
+    const index = this.unread.findIndex((msg) => wants(filter, msg));
     if (index >= 0) {
       const msg = this.unread.splice(index, 1)[0]!;
       this.unreadBytes -= msg.payload.byteLength;
@@ -1285,6 +1270,7 @@ export class LeyNetWebClient {
     this.unreadBytes = 0;
     this.messageListeners.clear();
     this.eventListeners.clear();
+    this.readers.clear();
     this.mesh.destroy();
   }
 
@@ -1334,7 +1320,8 @@ export class LeyNetWebClient {
           return;
         }
         if (leg.phase === "forwarding") {
-          this.handleInboundDatagram(leg.peerId, bytes);
+          if (bytes.byteLength === ECHO_BYTES) leg.pacer.echoed(bytes);
+          else this.handleInboundDatagram(leg.peerId, bytes);
         }
       });
     };
@@ -1440,19 +1427,28 @@ export class LeyNetWebClient {
   }
 
   private dispatchMessage(msg: InboundChannelMessage): void {
+    const readers = msg.scope === 0 ? this.readers.get(msg.channelId) : undefined;
+    if (readers) {
+      for (const reader of [...readers]) {
+        try {
+          reader(msg);
+        } catch (err) {
+          reportHandlerError(err);
+        }
+      }
+      return;
+    }
     let taken = false;
     for (const [listener, filter] of this.messageListeners) {
       try {
-        if (filter && !filter(msg)) continue;
+        if (!wants(filter, msg)) continue;
         taken = true;
         listener(msg);
       } catch (err) {
         reportHandlerError(err);
       }
     }
-    const waiterIdx = this.nextMessageWaiters.findIndex(
-      (waiter) => !waiter.filter || waiter.filter(msg),
-    );
+    const waiterIdx = this.nextMessageWaiters.findIndex((waiter) => wants(waiter.filter, msg));
     if (waiterIdx >= 0) {
       const waiter = this.nextMessageWaiters.splice(waiterIdx, 1)[0]!;
       taken = true;
@@ -1484,6 +1480,18 @@ export class LeyNetWebClient {
     );
   }
 
+  /** What has arrived until now is still known afterwards. */
+  private endReceipts(channelId: number): void {
+    const receipts = this.receipts.get(channelId);
+    if (!receipts) return;
+    this.receipts.delete(channelId);
+    this.endedReceipts.set(channelId, receipts);
+    if (this.endedReceipts.size > MAX_ENDED_CHANNELS) {
+      this.endedReceipts.delete(this.endedReceipts.keys().next().value!);
+    }
+    receipts.end();
+  }
+
   private emitEvents(events: MeshEvent[]): void {
     for (const event of events) {
       const key = `${event.peer_id}:${event.scope}:${event.channel_id}`;
@@ -1499,10 +1507,7 @@ export class LeyNetWebClient {
       } else if (event.type !== "stream_cancelled") {
         this.openChannels.delete(key);
         this.nextStreamByChannel.delete(key);
-        if (event.scope === 0) {
-          this.receipts.get(event.channel_id)?.end();
-          this.receipts.delete(event.channel_id);
-        }
+        if (event.scope === 0) this.endReceipts(event.channel_id);
       }
       for (const listener of this.eventListeners) {
         try {

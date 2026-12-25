@@ -56,20 +56,27 @@ const { setTimeout: later, setImmediate: soon, performance } = globalThis;
 export const pause = (ms) => new Promise((resolve) => later(resolve, ms));
 
 /**
- * A relay for two clients. It ends a connection that sends more than 4 MiB within
- * a second, like the real ones.
+ * A relay for two clients. It ends a connection that sends too much within a second,
+ * like the real ones, which take 4 MiB.
  */
 export class Relay {
   /** Packets for which this returns true get lost. */
   loses = () => false;
   /** While this is a list, packets wait in it. */
   held = null;
+  /** While this is a list, what the clients send does not get here and waits in it. */
+  stalled = null;
   overloads = 0;
+  /** How many there were so far. */
+  connections = 0;
+  /** What it does with a request for an echo: "send", "ignore", or "close" like old ones. */
+  echoes = "send";
   #sockets = new Set();
   #waiting = null;
 
-  constructor({ delayMs = 0 } = {}) {
+  constructor({ delayMs = 0, bytesPerSecond = 4 * 1024 * 1024 } = {}) {
     this.delayMs = delayMs;
+    this.bytesPerSecond = bytesPerSecond;
   }
 
   /** For the option `webSocketFactory`. */
@@ -90,17 +97,8 @@ export class Relay {
       send(data) {
         assert.equal(socket.readyState, 1);
         const bytes = data.slice();
-        const now = performance.now();
-        if (now - since >= 1000) [since, left] = [now, 4 * 1024 * 1024];
-        left -= Math.max(bytes.byteLength, 256);
-        if (left < 0) {
-          relay.overloads += 1;
-          socket.close();
-        } else if (socket.other) {
-          if (!relay.loses(bytes)) relay.#pass(socket.other, bytes);
-        } else {
-          relay.#register(socket);
-        }
+        if (relay.stalled) relay.stalled.push(() => arrive(bytes));
+        else arrive(bytes);
       },
       close() {
         if (socket.readyState === 3) return;
@@ -111,7 +109,26 @@ export class Relay {
         socket.other?.close();
       },
     };
+    // Like the real ones, it counts a packet when it reads it.
+    const arrive = (bytes) => {
+      if (socket.readyState !== 1) return;
+      const now = performance.now();
+      if (now - since >= 1000) [since, left] = [now, relay.bytesPerSecond];
+      left -= Math.max(bytes.byteLength, 256);
+      if (left < 0) {
+        relay.overloads += 1;
+        socket.close();
+      } else if (socket.other && bytes.byteLength === 8) {
+        if (relay.echoes === "send") relay.#pass(socket, bytes);
+        if (relay.echoes === "close") socket.close();
+      } else if (socket.other) {
+        if (!relay.loses(bytes)) relay.#pass(socket.other, bytes);
+      } else {
+        relay.#register(socket);
+      }
+    };
     this.#sockets.add(socket);
+    this.connections += 1;
     soon(() => {
       if (socket.readyState !== 0) return;
       socket.readyState = 1;
@@ -147,6 +164,15 @@ export class Relay {
     held.forEach((deliver) => deliver());
   }
 
+  /** The network stands still for a moment. After that, everything arrives at once. */
+  async stall(ms) {
+    this.stalled = [];
+    await pause(ms);
+    const { stalled } = this;
+    this.stalled = null;
+    stalled.forEach((arrive) => arrive());
+  }
+
   /** Every connection breaks. The clients come back by themselves. */
   cut() {
     for (const socket of [...this.#sockets]) socket.close();
@@ -161,6 +187,7 @@ export async function client(t, relay, peer, options = {}) {
     appNamespace: "org.example.named",
     meetingEndpoint: "relay.test",
     webSocketFactory: relay.connect,
+    relayBytesPerSecond: relay.bytesPerSecond,
     contacts: [{ name: "Peer", card: peer.card, access: "full" }],
     tickIntervalMs: 20,
     reconnectBaseMs: 10,

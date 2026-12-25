@@ -116,14 +116,9 @@ function waitingTimeMs(err: unknown, scope: number): number {
   return scope === 0 && err.machineCode === "unavailable" ? NAMED_STEP_MS : 0;
 }
 
-function onChannel(peerId: string, scope: number, channelId: number) {
-  return (msg: InboundChannelMessage) =>
-    msg.peerId === peerId && msg.scope === scope && msg.channelId === channelId;
-}
-
 /**
  * Take the messages of one channel. A named channel exists for one purpose, so
- * this also takes what arrived on it before.
+ * nobody else gets them, and this also takes what arrived on it before.
  */
 function subscribe(
   client: LeyNetWebClient,
@@ -132,10 +127,11 @@ function subscribe(
   channelId: number,
   handler: (msg: InboundChannelMessage) => void,
 ): () => void {
-  const filter = onChannel(peerId, scope, channelId);
-  const unsubscribe = client.onMessage(handler, filter);
-  if (scope === 0) client.takeUnread(filter).forEach(handler);
-  return unsubscribe;
+  if (scope === 0) return client.readNamedChannel(channelId, handler);
+  return client.onMessage(
+    handler,
+    (msg) => msg.peerId === peerId && msg.scope === scope && msg.channelId === channelId,
+  );
 }
 
 /**
@@ -149,6 +145,7 @@ export class FrameSender {
   private readonly waiting: Array<{
     readonly frame: Uint8Array;
     readonly streamId: number;
+    readonly deadlineMs: number;
     readonly sent: (number: number) => void;
     readonly failed: (err: Error) => void;
   }> = [];
@@ -166,14 +163,27 @@ export class FrameSender {
   /**
    * Returns null when sent at once. Throws if the channel cannot carry it at all.
    * Otherwise resolves when it is sent, with {@link LeyNetWebClient.messagesSent}.
+   * Rejects if it could not leave before `deadlineMs`, and then it never does.
    */
-  send(frame: Uint8Array, streamId = RPC_STREAM_ID): Promise<number> | null {
+  send(
+    frame: Uint8Array,
+    streamId = RPC_STREAM_ID,
+    deadlineMs = Number.POSITIVE_INFINITY,
+  ): Promise<number> | null {
     if (this.waiting.length === 0 && this.trySend(frame, streamId)) return null;
     return new Promise<number>((sent, failed) => {
-      this.waiting.push({ frame, streamId, sent, failed });
+      this.waiting.push({ frame, streamId, deadlineMs, sent, failed });
       if (this.waiting.length > this.keep) this.waiting.shift()!.sent(0);
       if (!this.draining) void this.drain();
     });
+  }
+
+  /** Take back a frame that still waits. Returns false if it has left. */
+  withdraw(frame: Uint8Array): boolean {
+    const index = this.waiting.findIndex((entry) => entry.frame === frame);
+    if (index < 0) return false;
+    this.waiting.splice(index, 1)[0]!.sent(0);
+    return true;
   }
 
   /** Send a control frame. If the channel ended, the peer heard that instead. */
@@ -207,6 +217,7 @@ export class FrameSender {
       await this.client.pause(this.scope, this.channelId, this.pauseMs);
       for (let next = this.waiting.shift(); next; next = this.waiting.shift()) {
         try {
+          if (Date.now() >= next.deadlineMs) throw new Error("timed out before it was sent");
           if (!this.trySend(next.frame, next.streamId)) {
             this.waiting.unshift(next);
             break;
@@ -469,24 +480,29 @@ export class RpcClient {
     }
     const payload = typeof request === "string" ? TEXT_ENCODER.encode(request) : request;
     const callId = this.nextCallId++;
+    const frame = encodeRpcFrame(RpcOpcode.REQUEST, callId, payload);
+    const deadlineMs = Date.now() + timeoutMs;
     const stream = new RpcResponseStream(
       callId,
       timeoutMs,
       (op, id) => {
-        if (!this.closed) this.sender.post(encodeRpcFrame(op, id));
+        if (this.closed) return;
+        // The peer never hears of a call that is over before it was sent.
+        if (op === RpcOpcode.CANCEL && this.sender.withdraw(frame)) return;
+        this.sender.post(encodeRpcFrame(op, id));
       },
       (id) => {
         this.active.delete(id);
         if (this.active.size === 0) this.watchSilence();
       },
     );
-    const frame = encodeRpcFrame(RpcOpcode.REQUEST, callId, payload);
     if (this.active.size === 0) this.silence = SILENCE_MS;
     // The reply can arrive before `send` returns.
     this.active.set(callId, stream);
     this.watchSilence();
     try {
-      this.sender.send(frame)?.catch((err: Error) => stream.pushFailure(err));
+      const waiting = this.sender.send(frame, RPC_STREAM_ID, deadlineMs);
+      waiting?.catch((err: Error) => stream.pushFailure(err));
     } catch (err) {
       this.active.delete(callId);
       this.watchSilence();
@@ -840,6 +856,14 @@ export const READ_AHEAD_BYTES = 2 * 1024 * 1024;
 /** The smallest message takes as much of the window as one that fills a frame. */
 const FRAME_BYTES = 1_200;
 
+/** @internal What arrives on one channel, in order. */
+export interface ChannelQueue {
+  next(timeoutMs: number): Promise<InboundChannelMessage>;
+  tryShift(): InboundChannelMessage | null;
+  terminalError(): Error | null;
+  close(): void;
+}
+
 /**
  * With `readAhead`, the peer waits while more bytes than that are unread. With
  * `keep`, only so many messages wait, and the oldest get lost. What arrived can be
@@ -853,12 +877,7 @@ export function subscribeChannelQueue(
   scope: number,
   channelId: number,
   { readAhead = Number.POSITIVE_INFINITY, keep = Number.POSITIVE_INFINITY } = {},
-): {
-  next: (timeoutMs: number) => Promise<InboundChannelMessage>;
-  tryShift: () => InboundChannelMessage | null;
-  terminalError: () => Error | null;
-  close: () => void;
-} {
+): ChannelQueue {
   const buffered: InboundChannelMessage[] = [];
   const waiters: Array<{
     resolve: (msg: InboundChannelMessage) => void;
@@ -1404,7 +1423,7 @@ async function hashStreamPrefix(
   client: LeyNetWebClient,
   stream: AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
   exactBytes: number,
-  extraHasher?: WasmSha256,
+  onPiece?: (piece: Uint8Array, offset: number) => void,
 ): Promise<Uint8Array> {
   const hasher = new WasmSha256(client.wasm);
   let seen = 0;
@@ -1414,7 +1433,7 @@ async function hashStreamPrefix(
       const take = Math.min(chunk.byteLength, exactBytes - seen);
       const slice = take === chunk.byteLength ? chunk : chunk.subarray(0, take);
       hasher.update(slice);
-      extraHasher?.update(slice);
+      onPiece?.(slice, seen);
       seen += take;
       if (seen >= exactBytes) break;
     }
@@ -1469,6 +1488,8 @@ export async function sendFile(
   channelId: number,
   source: FileSendSource,
   options: FileSendOptions = {},
+  /** @internal */
+  records?: ChannelQueue,
 ): Promise<FileTransferReceipt> {
   const closeGraceMs = options.closeGraceMs ?? 500;
 
@@ -1487,7 +1508,7 @@ export async function sendFile(
     sha256 = await hashStreamPrefix(client, source.openStream(0), totalSize);
   }
 
-  const queue = subscribeChannelQueue(client, peerId, scope, channelId);
+  const queue = records ?? subscribeChannelQueue(client, peerId, scope, channelId);
   const checkAbort = () => {
     const term = queue.terminalError();
     if (term) throw term;
@@ -1653,6 +1674,8 @@ export async function receiveFile(
   scope: number,
   channelId: number,
   options: FileReceiveOptions,
+  /** @internal */
+  records?: ChannelQueue,
 ): Promise<ReceivedFile> {
   if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 0) {
     throw new Error("maxBytes must be a non-negative safe integer");
@@ -1661,9 +1684,9 @@ export async function receiveFile(
     throw new Error("specify at most one of onChunk or writable");
   }
   let deadline = Date.now() + (options.timeoutMs ?? readingTimeMs(options.maxBytes));
-  const queue = subscribeChannelQueue(client, peerId, scope, channelId, {
-    readAhead: READ_AHEAD_BYTES,
-  });
+  const queue =
+    records ??
+    subscribeChannelQueue(client, peerId, scope, channelId, { readAhead: READ_AHEAD_BYTES });
   const fullHasher = new WasmSha256(client.wasm);
   let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   let writerClosed = false;
@@ -1686,43 +1709,19 @@ export async function receiveFile(
       deadline = Date.now() + transferTimeMs(totalSize);
     }
 
-    // 2) Inspect & hash any locally staged prefix, then advertise LFO1(resumedFrom).
-    let resumedFrom = 0;
-    let localPrefixSha: Uint8Array;
+    // 2) Say how much is here already: LFO1 || resumedFrom (u64 BE). Reading that
+    // can take minutes, and the sender does not wait so long for this answer.
+    const { existingPrefix } = options;
+    const kept = existingPrefix instanceof Uint8Array ? existingPrefix.byteLength : existingPrefix?.length;
+    const resumedFrom = kept ?? 0;
+    if (!Number.isSafeInteger(resumedFrom) || resumedFrom < 0) {
+      throw new Error("existingPrefix length must be a non-negative safe integer");
+    }
+    if (resumedFrom > totalSize) {
+      throw new Error("existingPrefix exceeds offered file size");
+    }
     const streamingSink = Boolean(options.onChunk || options.writable);
     const output = streamingSink ? null : new Uint8Array(totalSize);
-
-    if (options.existingPrefix instanceof Uint8Array) {
-      if (options.existingPrefix.byteLength > totalSize) {
-        throw new Error("existingPrefix exceeds offered file size");
-      }
-      resumedFrom = options.existingPrefix.byteLength;
-      localPrefixSha = wasmSha256Bytes(client.wasm, options.existingPrefix);
-      fullHasher.update(options.existingPrefix);
-      if (output && resumedFrom > 0) {
-        output.set(options.existingPrefix, 0);
-      }
-    } else if (options.existingPrefix) {
-      if (!Number.isSafeInteger(options.existingPrefix.length) || options.existingPrefix.length < 0) {
-        throw new Error("existingPrefix length must be a non-negative safe integer");
-      }
-      if (options.existingPrefix.length > totalSize) {
-        throw new Error("existingPrefix exceeds offered file size");
-      }
-      resumedFrom = options.existingPrefix.length;
-      localPrefixSha =
-        resumedFrom === 0
-          ? wasmSha256Bytes(client.wasm, new Uint8Array(0))
-          : await hashStreamPrefix(
-              client,
-              options.existingPrefix.openStream(),
-              resumedFrom,
-              fullHasher,
-            );
-    } else {
-      localPrefixSha = wasmSha256Bytes(client.wasm, new Uint8Array(0));
-    }
-
     await sendPacedMessage(
       client,
       peerId,
@@ -1732,6 +1731,20 @@ export async function receiveFile(
       deadline,
       checkAbort,
     );
+
+    let localPrefixSha: Uint8Array;
+    if (existingPrefix && !(existingPrefix instanceof Uint8Array) && resumedFrom > 0) {
+      const stream = existingPrefix.openStream();
+      localPrefixSha = await hashStreamPrefix(client, stream, resumedFrom, (piece, offset) => {
+        fullHasher.update(piece);
+        output?.set(piece, offset);
+      });
+    } else {
+      const prefix = existingPrefix instanceof Uint8Array ? existingPrefix : new Uint8Array(0);
+      localPrefixSha = wasmSha256Bytes(client.wasm, prefix);
+      fullHasher.update(prefix);
+      output?.set(prefix, 0);
+    }
 
     // 3) Verify sender's prefix digest (LFP1) before agreeing (LFA1).
     const prefixMsg = await queue.next(Math.max(1, deadline - Date.now()));
@@ -1941,7 +1954,7 @@ export class DatagramChannel {
     this.maxQueue = Math.max(1, options.maxQueue ?? 64);
     this.nowMs = options.nowMs ?? (() => Date.now());
 
-    this.unsubMsg = client.onMessage((msg) => {
+    this.unsubMsg = subscribe(client, peerId, scope, channelId, (msg) => {
       let decoded: DecodedDatagram;
       try {
         decoded = decodeDatagram(msg.payload);
@@ -1976,7 +1989,7 @@ export class DatagramChannel {
           this.queue.shift();
         }
       }
-    }, onChannel(peerId, scope, channelId));
+    });
 
     this.unsubEvents = client.onEvent((event) => {
       const reason = channelTeardownReason(event, this.peerId, this.scope, this.channelId);
@@ -2178,7 +2191,7 @@ export class WebRTCSignaling {
     this.pc.addEventListener("icecandidate", this.onIceCandidateBound);
     this.pc.addEventListener("datachannel", this.onDataChannelBound);
 
-    this.unsubMsg = client.onMessage((msg) => {
+    this.unsubMsg = subscribe(client, peerId, scope, channelId, (msg) => {
       if (this.closed || msg.payload.byteLength > MAX_SIGNALING_JSON_BYTES) return;
       let signal: Record<string, unknown>;
       try {
@@ -2191,7 +2204,7 @@ export class WebRTCSignaling {
       // Serialize SDP/ICE transitions so ICE candidates arriving in the same
       // batch never race ahead of `setRemoteDescription`.
       this.signalChain = this.signalChain.then(() => this.handleSignal(signal));
-    }, onChannel(peerId, scope, channelId));
+    });
 
     this.unsubEvents = client.onEvent((event) => {
       const reason = channelTeardownReason(event, this.peerId, this.scope, this.channelId);

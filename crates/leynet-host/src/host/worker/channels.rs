@@ -1,5 +1,7 @@
 //! `LNC1` channel handle, inbox, and listener doorbell state.
 
+use std::cell::Cell;
+
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -17,6 +19,8 @@ pub struct ChannelHandle {
     pub(super) route: Option<Route>,
     pub(super) path_revision: u64,
     pub(super) rx: mpsc::Receiver<ChannelInbound>,
+    // Taken from the inbox when the path had just changed.
+    pub(super) refused: Cell<Option<ChannelInbound>>,
     pub(crate) signal: Arc<tokio::sync::Notify>,
     pub(super) moved: Arc<AtomicBool>,
     pub(super) spent: mpsc::SyncSender<Vec<u8>>,
@@ -351,7 +355,7 @@ impl ChannelHandle {
     /// The next packet from before the path changed, which [`Self::recv_timeout`]
     /// does not give out any more. No answer to it would arrive.
     pub(crate) fn arrived_before(&self) -> Option<ChannelInbound> {
-        self.rx.try_recv().ok()
+        self.refused.take().or_else(|| self.rx.try_recv().ok())
     }
 
     pub fn recv_timeout(
@@ -359,22 +363,26 @@ impl ChannelHandle {
         timeout: Duration,
     ) -> std::result::Result<ChannelInbound, mpsc::RecvTimeoutError> {
         let event = self.rx.recv_timeout(timeout)?;
-        let handle = self
-            .core
-            .upgrade()
-            .ok_or(mpsc::RecvTimeoutError::Disconnected)?;
-        let core = handle
-            .lock()
-            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
-        if !self.owns(&core)
-            || !core.authorized()
-            || !core.node.has_app_scope(self.peer, self.scope)
-            || (matches!(event, ChannelInbound::Frame { .. })
-                && core.node.peer_path_revision(self.peer) != Some(self.path_revision))
-        {
-            return Err(mpsc::RecvTimeoutError::Disconnected);
+        if self.admits(&event) {
+            return Ok(event);
         }
-        Ok(event)
+        self.refused.set(Some(event));
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    }
+
+    /// Whether this handle and the path of a frame are still valid.
+    fn admits(&self, event: &ChannelInbound) -> bool {
+        let Some(handle) = self.core.upgrade() else {
+            return false;
+        };
+        let Ok(core) = handle.lock() else {
+            return false;
+        };
+        self.owns(&core)
+            && core.authorized()
+            && core.node.has_app_scope(self.peer, self.scope)
+            && (matches!(event, ChannelInbound::PathReset { .. })
+                || core.node.peer_path_revision(self.peer) == Some(self.path_revision))
     }
 }
 

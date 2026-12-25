@@ -107,6 +107,12 @@ impl Pump {
     fn broken(&self, uncertain: usize) -> bool {
         uncertain > 0 || self.kind == ChannelKind::Rpc && self.ready.is_none()
     }
+    /// Whether the path or the network of this channel is another one now.
+    fn path_ended(&self, handle: &ChannelHandle) -> Result<bool> {
+        // In this order. A network that restarts says so before its paths end.
+        let current = handle.current();
+        Ok(self.epoch != self.peer.network.runtime.generation() || !current?)
+    }
     pub(super) async fn run(&mut self) -> Result<()> {
         self.event(ChannelState::Opening);
         let mut changes = self.peer.network.runtime.changes.subscribe();
@@ -156,8 +162,7 @@ impl Pump {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             'path: loop {
-                let current = handle.current();
-                if epoch != self.peer.network.runtime.generation() || !current? {
+                if self.path_ended(&handle)? {
                     if self.last_words(&mut handle, &mut channel, &mut out)? {
                         return Err(Error::Unavailable);
                     }
@@ -697,6 +702,8 @@ impl Pump {
             Err(Error::Capacity | Error::Unavailable | Error::NoRoute) => {
                 self.stats.lock().map_err(|_| Error::State)?.backpressure += 1;
             }
+            // The pump notices that next, and first takes what arrived before.
+            Err(Error::State) if self.path_ended(handle)? => {}
             Err(e) => return Err(e),
         }
         Ok(())

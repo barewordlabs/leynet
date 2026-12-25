@@ -350,20 +350,21 @@ impl ChannelSession {
         self.queued.len()
     }
 
-    /// Builds an `OPEN` control frame binding `channel_nonce`, `scope`, and initial credit,
-    /// marking the local initiator side opened.
+    /// Builds an `OPEN` control frame binding `channel_nonce`, `scope`, and the credit
+    /// that is free now, marking the local initiator side opened.
     pub fn open_frame(&mut self) -> Result<Vec<u8>> {
         if !self.is_active() {
             return Err(Error::State);
         }
         self.opened = true;
+        let credit = self.advertised_credit();
         let max_msg =
             u32::try_from(self.profile.max_message_bytes).map_err(|_| Error::Configuration)?;
         let mut payload = [0u8; 23];
         payload[..16].copy_from_slice(&self.channel_nonce);
         payload[16] = self.scope.wire_tag();
         payload[17..21].copy_from_slice(&max_msg.to_be_bytes());
-        payload[21..23].copy_from_slice(&self.profile.initial_credit.to_be_bytes());
+        payload[21..23].copy_from_slice(&credit.to_be_bytes());
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
         ChannelFrameRef {
             version: VERSION,
@@ -373,7 +374,7 @@ impl ChannelSession {
             stream_id: 0,
             seq: 0,
             ack_seq: 0,
-            credit: self.profile.initial_credit,
+            credit,
             payload: &payload,
         }
         .encode_into(&mut out)?;

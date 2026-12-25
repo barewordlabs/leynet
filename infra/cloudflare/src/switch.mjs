@@ -21,6 +21,8 @@ export const DATAGRAM_MAX = 1690;
 export const LNM1_HEADER_LEN = 37;
 export const LNM1_MIN_LEN = LNM1_HEADER_LEN + 16; // 53 bytes
 export const REGISTRATION_LEN = 48;
+/** On a matched data leg, a message of this length goes straight back. */
+export const ECHO_LEN = 8;
 export const LNR1_VERSION = 1;
 
 export const KIND_DATA = 0;
@@ -878,6 +880,11 @@ export class MeetingSwitchCore {
   }
 
   handleForwarding(ws, att, bytes, now) {
+    if (bytes.byteLength === ECHO_LEN) {
+      // Browsers cannot send pings. Like one, this does not count as use.
+      if (!this.safeSend(ws, bytes)) this.teardown(ws, 1011, "send failed");
+      return;
+    }
     if (!isValidLnm1Frame(bytes)) {
       this.adapter.log("switch.rejected", { reason: "invalid_lnm1" });
       this.teardown(ws, 1002, "invalid frame");

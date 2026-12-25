@@ -32,6 +32,10 @@ pub const ROLE_RESERVE: u8 = 2;
 /// Fixed byte length of an `LNR1` registration message (`4+1+1+1+1+8+32`).
 pub const REGISTRATION_LEN: usize = 48;
 
+/// On a matched data leg, the switch sends a message of this length straight back.
+/// Every `LNM1` frame is longer.
+pub const ECHO_LEN: usize = 8;
+
 /// Optional parity constraint on the second ASCII selector digit during
 /// `ROLE_RESERVE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

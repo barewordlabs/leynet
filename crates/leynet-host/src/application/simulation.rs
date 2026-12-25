@@ -465,3 +465,120 @@ impl<S: Storage> Storage for Injected<S> {
         self.write(|s| s.append_record(data))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MAX_MESSAGE;
+
+    /// Ends the first device's path while its channel handles the next receipt.
+    #[derive(Default)]
+    struct Interrupt(Mutex<Option<(LeyNet, Id)>>);
+    impl Scheduler for Interrupt {
+        fn adjust(&self, sample: FlowSample, recommended: FlowLimits) -> FlowLimits {
+            if !sample.lost
+                && let Some((node, peer)) = self.0.lock().unwrap().take()
+            {
+                node.lock().unwrap().host.simulated_reset(peer).unwrap();
+            }
+            recommended
+        }
+    }
+
+    struct Ends {
+        lab: Lab,
+        interrupt: Arc<Interrupt>,
+        near: MessageChannel,
+        far: MessageChannel,
+    }
+    impl Ends {
+        async fn new() -> Result<Self> {
+            let keys = [61, 62].map(|seed| Identity::from_secret([seed; 32]));
+            let mut lab = Lab::new(keys.into_iter().collect::<Result<_>>()?, 7)?;
+            let interrupt = Arc::new(Interrupt::default());
+            let scheduler = Some(interrupt.clone() as Arc<dyn Scheduler>);
+            lab.nodes[0].runtime = Runtime::new(None, scheduler, DeploymentProfile::default());
+            let (a, b) = (lab.peer(0, 1)?, lab.peer(1, 0)?);
+            let open =
+                async { tokio::try_join!(a.channel("notes").open(), b.channel("notes").open()) };
+            let (near, far) = lab.run_until(Duration::from_secs(5), open).await?;
+            Ok(Self {
+                lab,
+                interrupt,
+                near,
+                far,
+            })
+        }
+        fn arm(&self) -> Result<()> {
+            let peer = self.lab.peer(0, 1)?.id();
+            *self.interrupt.0.lock().unwrap() = Some((self.lab.host(0)?, peer));
+            Ok(())
+        }
+        fn went_off(&self) -> bool {
+            self.interrupt.0.lock().unwrap().is_none()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receipts_count_although_the_path_ends_between_them() -> Result<()> {
+        let mut ends = Ends::new().await?;
+        // Both receipts are there when the first one is handled.
+        let (one, two) = (ends.near.queue(b"1").await?, ends.near.queue(b"2").await?);
+        ends.arm()?;
+        let delivered = async { tokio::try_join!(one.delivered(), two.delivered()) };
+        let limit = Duration::from_secs(5);
+        ends.lab.run_until(limit, delivered).await?;
+        assert!(ends.went_off());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_goodbye_counts_although_the_path_ends_before_it_is_read() -> Result<()> {
+        let mut ends = Ends::new().await?;
+        ends.arm()?;
+        let (near, far) = (&ends.near, ends.far);
+        let leaving = async {
+            let last = near.queue(b"last").await?;
+            far.receive().await?;
+            far.close().await;
+            last.delivered().await?;
+            // Without the goodbye it would wait until the device comes back.
+            Ok(near.receive().await)
+        };
+        let end = ends.lab.run_until(Duration::from_secs(20), leaving).await?;
+        assert!(matches!(end, Err(Error::Unavailable)), "{end:?}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_channel_goes_on_although_its_path_ends_before_an_acknowledgement() -> Result<()>
+    {
+        let mut ends = Ends::new().await?;
+        // Slow enough that parts of a message and the receipt for another one
+        // arrive together.
+        ends.lab.bandwidth(1, 0, 325_000, 65536)?;
+        let _large = ends.far.queue(vec![7; MAX_MESSAGE]).await?;
+        let small = ends.near.queue(b"small").await?;
+        ends.arm()?;
+        let limit = Duration::from_secs(5);
+        ends.lab.run_until(limit, small.delivered()).await?;
+        assert!(ends.went_off());
+
+        // The other end does not know what became of its large message.
+        let peer = ends.lab.peer(1, 0)?;
+        let near = &ends.near;
+        let again = async {
+            let far = loop {
+                match peer.channel("notes").open().await {
+                    Err(Error::State) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    opened => break opened?,
+                }
+            };
+            far.send(b"back").await?;
+            near.receive().await
+        };
+        let heard = ends.lab.run_until(Duration::from_secs(30), again).await?;
+        assert_eq!(heard, b"back");
+        Ok(())
+    }
+}

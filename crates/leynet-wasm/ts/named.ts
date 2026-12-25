@@ -14,8 +14,9 @@
  */
 
 import type { LeyNetWebClient } from "./client.js";
-import type { InboundChannelMessage, NamedChannelKind, OpenNamedChannelOptions } from "./protocol.js";
+import type { InboundChannelMessage, NamedChannelKind } from "./protocol.js";
 import {
+  ChannelQueue,
   FileReceiveOptions,
   FileSendOptions,
   FileSendSource,
@@ -124,7 +125,7 @@ async function whenReady(
 export class NamedChannel implements AsyncIterable<InboundChannelMessage> {
   /** With {@link channelId} the address of this channel in the client's own calls. */
   readonly scope = NAMED;
-  private readonly inbox: ReturnType<typeof subscribeChannelQueue>;
+  private readonly inbox: ChannelQueue;
   private readonly sender: FrameSender;
   private ended: Error | null = null;
   /** The end was a goodbye, from here or from the peer. */
@@ -251,21 +252,33 @@ export class ServiceClient {
   /** @internal */
   async connect(timeoutMs: number): Promise<RpcClient> {
     if (this.closed) throw new Error("ServiceClient is closed");
-    this.session ??= this.open().catch((err: unknown) => {
-      this.session = null;
-      throw err;
-    });
+    this.session ??= this.begin();
     const rpc = await atMost(timeoutMs, this.session);
     if (!rpc) throw unavailable("the peer did not open this service in time");
     return rpc;
+  }
+
+  private begin(): Promise<RpcClient> {
+    const session = this.open().catch((err: unknown) => {
+      // The next attempt can have begun before this one hears that it failed.
+      if (this.session === session) this.session = null;
+      throw err;
+    });
+    return session;
   }
 
   private async open(): Promise<RpcClient> {
     const { client, peerId, name } = this;
     const channelId = client.openNamedChannel({ peerId, name, kind: "rpc" });
     this.channelId = channelId;
-    await whenReady(client, peerId, channelId, OPEN_TIMEOUT_MS);
-    return new RpcClient(client, peerId, NAMED, channelId);
+    const rpc = new RpcClient(client, peerId, NAMED, channelId);
+    try {
+      await whenReady(client, peerId, channelId, OPEN_TIMEOUT_MS);
+      return rpc;
+    } catch (err) {
+      rpc.close();
+      throw err;
+    }
   }
 
   private forget(): void {
@@ -385,11 +398,10 @@ export class Peer {
     source: FileSendSource,
     options: FileSendOptions = {},
   ): Promise<FileTransferReceipt> {
-    return this.transfer(name, (channelId) =>
-      sendFile(this.client, this.id, NAMED, channelId, source, {
-        closeGraceMs: FAREWELL_MS,
-        ...options,
-      }),
+    const { client, id: peerId } = this;
+    const settings = { closeGraceMs: FAREWELL_MS, ...options };
+    return this.transfer(name, (channelId, records) =>
+      sendFile(client, peerId, NAMED, channelId, source, settings, records),
     );
   }
 
@@ -398,22 +410,30 @@ export class Peer {
    * after an interruption, pass what you kept as `existingPrefix`.
    */
   receiveFile(name: string, options: FileReceiveOptions): Promise<ReceivedFile> {
-    return this.transfer(name, async (channelId) => {
-      const file = await receiveFile(this.client, this.id, NAMED, channelId, options);
+    const { client, id: peerId } = this;
+    return this.transfer(name, async (channelId, records) => {
+      const file = await receiveFile(client, peerId, NAMED, channelId, options, records);
       // The sender waits for our receipt. The file is complete even without it.
-      await atMost(FAREWELL_MS, this.client.delivered(channelId)).catch(() => {});
+      await atMost(FAREWELL_MS, client.delivered(channelId)).catch(() => {});
       return file;
     });
   }
 
-  private async transfer<T>(name: string, run: (channelId: number) => Promise<T>): Promise<T> {
+  private async transfer<T>(
+    name: string,
+    run: (channelId: number, records: ChannelQueue) => Promise<T>,
+  ): Promise<T> {
     const { client, id: peerId } = this;
-    const options: OpenNamedChannelOptions = { peerId, name, kind: "file" };
-    const channelId = client.openNamedChannel(options);
-    await whenReady(client, peerId, channelId, OPEN_TIMEOUT_MS);
+    const channelId = client.openNamedChannel({ peerId, name, kind: "file" });
+    // Listens from the start, because the peer can begin before we know that it is ready.
+    const records = subscribeChannelQueue(client, peerId, NAMED, channelId, {
+      readAhead: READ_AHEAD_BYTES,
+    });
     try {
-      return await run(channelId);
+      await whenReady(client, peerId, channelId, OPEN_TIMEOUT_MS);
+      return await run(channelId, records);
     } finally {
+      records.close();
       client.closeChannel(peerId, NAMED, channelId);
     }
   }

@@ -5,6 +5,7 @@
 //! retried on disconnect. Reconnects fence stale operations on affected
 //! routes while leaving authenticated independent direct sessions intact.
 
+use super::pacer::RelayPacer;
 use super::{HostConfig, HostPolicy};
 use crate::network::Network;
 use futures_util::{SinkExt, StreamExt};
@@ -127,35 +128,6 @@ struct Leg {
     relay_budget: u32,
 }
 
-// The switch charges a minimum of 256 bytes per message in a fixed
-// one-second window. Pace all traffic together, including ACKs and repair.
-// Leave headroom for jitter, WebSocket pongs and fixed-window alignment.
-struct RelayPacer {
-    due: tokio::time::Instant,
-    rate: u32,
-}
-
-impl RelayPacer {
-    fn new(budget: u32) -> Self {
-        Self {
-            due: tokio::time::Instant::now(),
-            rate: (budget - budget / 8).max(256),
-        }
-    }
-    fn charge(&mut self, now: tokio::time::Instant, bytes: usize) {
-        // Accumulate at most 4 ms of burst credit. Never bank idle time.
-        let earliest = now.checked_sub(Duration::from_millis(4)).unwrap_or(now);
-        self.due = self.due.max(earliest)
-            + Duration::from_secs_f64(bytes.max(256) as f64 / f64::from(self.rate));
-    }
-    async fn ready(&self) {
-        let now = tokio::time::Instant::now();
-        if self.due > now {
-            tokio::time::sleep_until(self.due).await;
-        }
-    }
-}
-
 /// How long a leg waits on the primary relay before it also tries the backup.
 const PRIMARY_ONLY: Duration = Duration::from_secs(6);
 
@@ -189,12 +161,17 @@ impl Leg {
         self.online.store(true, Ordering::Release);
         self.reset().await?;
         let mut last = Instant::now();
-        let mut pacer = RelayPacer::new(self.relay_budget);
+        let mut pacer = RelayPacer::new(self.relay_budget, tokio::time::Instant::now());
+        let mut silent = 0;
         let mut timer = tokio::time::interval(Duration::from_millis(500));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while self.valid() && last.elapsed() < Duration::from_secs(48) {
             tokio::select! {
-                _=timer.tick()=>{},
+                _=timer.tick()=>{
+                    // Without an answer for 15 s, the switch gives up a leg, too.
+                    silent=if pacer.next().is_none(){silent+1}else{0};
+                    if silent>30{return Err(Error::Unavailable);}
+                }
                 packet=async {pacer.ready().await;self.receive.recv().await}=>{
                     let (packet,traffic)=match packet {
                         Some(Outgoing::Data(bytes,traffic))=>(bytes,traffic),
@@ -205,8 +182,12 @@ impl Leg {
                     if !traffic.permitted(self.policy,&self.scope_closed){continue;}
                     let bytes=packet.len();
                     data::send(&mut wire,Message::Binary(packet.into())).await?;
-                    pacer.charge(tokio::time::Instant::now(),bytes);
+                    let now=tokio::time::Instant::now();
+                    pacer.charge(now,bytes);
                     if let Traffic::Ip(bytes)=traffic {self.relay_tx.fetch_add(bytes,Ordering::Relaxed);}
+                    if let Some(ping)=pacer.ping(now){
+                        data::send(&mut wire,Message::Ping(bytes::Bytes::copy_from_slice(&ping))).await?;
+                    }
                 }
                 msg=wire.next()=>{
                     if !self.valid(){break;}
@@ -216,8 +197,11 @@ impl Leg {
                             last=Instant::now();
                             let _=self.to_host.try_send(Event::Packet(bytes));
                         }
-                        Some(Ok(Message::Ping(_)))=>tokio::time::timeout(Duration::from_secs(4),wire.flush()).await.map_err(|_|Error::Unavailable)?.map_err(|_|Error::Meeting)?,
-                        Some(Ok(Message::Pong(_)))=>{},
+                        Some(Ok(Message::Ping(_)))=>{
+                            tokio::time::timeout(Duration::from_secs(4),wire.flush()).await.map_err(|_|Error::Unavailable)?.map_err(|_|Error::Meeting)?;
+                            pacer.charge(tokio::time::Instant::now(),0);
+                        }
+                        Some(Ok(Message::Pong(content)))=>pacer.pong(tokio::time::Instant::now(),&content),
                         _=>return Err(Error::Unavailable),
                     }
                 }
@@ -553,21 +537,68 @@ mod tests {
         assert!(!Traffic::Protocol.permitted(HostPolicy::Standard, &AtomicBool::new(true)));
         Ok(())
     }
-    #[test]
-    fn aggregate_wire_pacing_fits_the_switch_window_even_after_idle() {
-        for budget in [16384, crate::meeting::Limits::default().bytes_per_second] {
-            let mut pacer = RelayPacer::new(budget);
-            let start = pacer.due + Duration::from_secs(30);
-            let mut cost = 0;
-            for size in [65, 1400, 1400, 60, 1690].into_iter().cycle() {
-                let now = pacer.due.max(start);
-                if now >= start + Duration::from_secs(1) {
-                    break;
-                }
-                pacer.charge(now, size);
-                cost += size.max(256);
-            }
-            assert!(cost <= budget as usize && cost > budget as usize * 3 / 4);
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_outlasts_a_switch_that_stands_still_but_not_one_that_is_gone() -> Result<()> {
+        use tokio::time::Instant;
+        use tokio_tungstenite::WebSocketStream;
+        use tungstenite::protocol::Role;
+        const BUDGET: u32 = 256 * 1024;
+
+        // The network takes more than the leg may send before it needs an answer.
+        let (here, there) = tokio::io::duplex(1 << 20);
+        let here: Box<dyn data::Stream> = Box::new(here);
+        let wire = WebSocketStream::from_raw_socket(here, Role::Client, None).await;
+        let mut switch = WebSocketStream::from_raw_socket(there, Role::Server, None).await;
+        let (send, receive) = queue::channel(LEG);
+        let (to_host, _events) = queue::channel(8);
+        let mut leg = Leg {
+            local: Id::from_bytes([1; 8]),
+            peer: Id::from_bytes([2; 8]),
+            fenced: true,
+            online: Default::default(),
+            fence: Fence::default(),
+            network: Network(None),
+            policy: HostPolicy::Standard,
+            scope_closed: Default::default(),
+            relay_tx: Default::default(),
+            to_host,
+            receive,
+            relay_budget: BUDGET,
+        };
+        let online = leg.online.clone();
+        let pump = tokio::spawn(async move { leg.pump(wire).await });
+        while !online.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
         }
+        tokio::spawn(async move {
+            let packet = || Outgoing::Data(vec![7; 1400], Traffic::Protocol);
+            while send.send(packet()).await.is_ok() {}
+        });
+
+        let start = Instant::now();
+        for (seconds, silence) in [(3, 1), (3, 13), (3, 0)] {
+            // This also answers the pings, and counts like `switch::Leg::receive`.
+            let (mut since, mut left, mut read) = (Instant::now(), BUDGET, 0);
+            let end = since + Duration::from_secs(seconds);
+            while let Ok(message) = tokio::time::timeout_at(end, switch.next()).await {
+                let message = message.unwrap().unwrap();
+                if since.elapsed() >= Duration::from_secs(1) {
+                    (since, left) = (Instant::now(), BUDGET);
+                }
+                let rest = left.checked_sub(message.len().max(256) as u32);
+                left = rest.expect("the leg stays within the budget");
+                read += message.len();
+            }
+            assert!(read as f64 > 1.6 * f64::from(BUDGET), "{read}");
+            tokio::time::sleep(Duration::from_secs(silence)).await;
+        }
+        assert!(!pump.is_finished());
+        let end = pump.await.unwrap();
+        assert!(matches!(end, Err(Error::Unavailable)));
+        let silence = start.elapsed() - Duration::from_secs(3 + 1 + 3 + 13 + 3);
+        assert!((14..18).contains(&silence.as_secs()), "{silence:?}");
+        Ok(())
     }
 }

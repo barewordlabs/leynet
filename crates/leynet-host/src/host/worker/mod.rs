@@ -846,6 +846,7 @@ impl Worker {
             signal,
             moved,
             rx,
+            refused: Default::default(),
             spent,
             core: Arc::downgrade(&self.core),
         })

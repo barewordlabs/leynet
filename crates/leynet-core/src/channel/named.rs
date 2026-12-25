@@ -177,8 +177,17 @@ impl Driver {
             },
         )?
         .with_congestion_control();
-        session.set_unread(self.unread);
+        session.set_unread(self.held());
         Ok(session)
+    }
+    /// The unread frames that count against the window. The peer's binding always
+    /// fits, or else a slow reader would keep the two ends from meeting.
+    fn held(&self) -> usize {
+        if self.remote_bound {
+            self.unread
+        } else {
+            self.unread.min(usize::from(self.window).saturating_sub(1))
+        }
     }
     fn idle(&self) -> bool {
         self.session
@@ -240,6 +249,7 @@ impl Driver {
                             return Err(Error::Denied);
                         }
                         self.remote_bound = true;
+                        session.set_unread(self.unread);
                     } else {
                         if !(1..=MAX_CONCURRENT_STREAMS as u32).contains(&m.stream_id) {
                             return Err(Error::Packet);
@@ -392,9 +402,15 @@ impl Channel {
     /// See [`ChannelSession::set_unread`].
     pub fn set_unread(&mut self, frames: usize) {
         self.driver.unread = frames;
+        let held = self.driver.held();
         if let Some(session) = &mut self.driver.session {
-            session.set_unread(frames);
+            session.set_unread(held);
         }
+    }
+
+    /// The frames from the last [`Self::set_unread`].
+    pub fn unread(&self) -> usize {
+        self.driver.unread
     }
 
     /// Take a packet from the peer. `slots` is how many complete messages the

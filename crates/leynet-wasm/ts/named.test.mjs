@@ -2,8 +2,18 @@
 import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 
-import { LeyNetWasmError } from "../dist/index.js";
-import { Relay, both, client, connectedPair, content, pause, same, text } from "./harness.mjs";
+import { LeyNetWasmError, ServiceClient, generateIdentity } from "../dist/index.js";
+import {
+  Relay,
+  both,
+  client,
+  connectedPair,
+  content,
+  loadWasm,
+  pause,
+  same,
+  text,
+} from "./harness.mjs";
 
 const code = (expected) => (err) => {
   assert.ok(err instanceof LeyNetWasmError, String(err));
@@ -283,6 +293,18 @@ test("A file arrives whole, continues where it stopped, and can fail", async (t)
   ]);
   same(file.data, data);
   assert.deepEqual([receipt.resumedFrom, file.resumedFrom], [prefix.byteLength, prefix.byteLength]);
+  // The same with a part that is read in pieces.
+  const pieces = {
+    length: prefix.byteLength,
+    async *openStream() {
+      for (let at = 0; at < prefix.byteLength; at += 10_000) yield prefix.subarray(at, at + 10_000);
+    },
+  };
+  const [, again] = await Promise.all([
+    toBob.sendFile("report", data),
+    toAlice.receiveFile("report", { maxBytes: data.byteLength, existingPrefix: pieces }),
+  ]);
+  same(again.data, data);
 
   // One that is too large for the receiver.
   const results = await Promise.allSettled([
@@ -421,6 +443,312 @@ test("A page whose timers stand still stays connected and goes on with a large f
   assert.equal(receipt.bytes, data.byteLength);
   same(file.data, data);
   assert.equal(relay.overloads, 0);
+});
+
+/** What this resolves to. Fails if that takes too long, for example because it hangs. */
+const within = (ms, work, what) =>
+  Promise.race([
+    work,
+    pause(ms).then(() => {
+      throw new Error(`${what} takes too long`);
+    }),
+  ]);
+
+test("Nobody overhears a named channel, or takes a message away from it", async (t) => {
+  const { alice, bob, toBob, toAlice } = await connectedPair(t);
+  const overheard = [];
+  bob.onMessage((msg) => overheard.push(text(msg)));
+  const stop = bob.onMessage(
+    (msg) => overheard.push(text(msg)),
+    (msg) => msg.peerId === alice.id,
+  );
+  const waiting = [bob.nextMessage(), bob.nextMessage((msg) => msg.peerId === alice.id)];
+
+  const [a, b] = await both(toBob, toAlice, "documents");
+  await a.send("for the channel");
+  assert.equal(text(await b.receive()), "for the channel");
+  toAlice.serve("clock", (call) => call.respond("noon"));
+  const clock = await toBob.serviceClient("clock");
+  assert.deepEqual((await (await clock.call("now")).collect()).map(text), ["noon"]);
+  assert.deepEqual(overheard, []);
+
+  // The ones who wait get the next message of a raw channel.
+  alice.grantScope(bob.id, 7);
+  bob.grantScope(alice.id, 7);
+  alice.openChannel(bob.id, 7, 1);
+  for (const word of ["one", "two"]) alice.sendMessage(bob.id, 7, 1, word);
+  assert.deepEqual((await Promise.all(waiting)).map(text), ["one", "two"]);
+  assert.deepEqual(overheard, ["one", "one", "two", "two"]);
+
+  // Without a reader of its own, a named channel is for those who ask for it.
+  stop();
+  const opened = new Promise((resolve) => alice.onEvent(({ type }) => type === "channel_opened" && resolve()));
+  const mine = alice.openNamedChannel({ peerId: bob.id, name: "low-level" });
+  const theirs = bob.openNamedChannel({ peerId: alice.id, name: "low-level" });
+  await opened;
+  const onIt = (msg) => msg.scope === 0 && msg.channelId === theirs;
+  for (const word of ["three", "four"]) alice.sendMessage(bob.id, 0, mine, word);
+  await alice.delivered(mine);
+  await assert.rejects(bob.nextMessage(undefined, 50), /timed out/);
+  for (const word of ["three", "four"]) assert.equal(text(await bob.nextMessage(onIt)), word);
+  assert.equal(overheard.length, 4);
+});
+
+test("A file that begins at once arrives although the application reads everything", async (t) => {
+  const { alice, bob, toBob, toAlice, relay } = await connectedPair(t);
+  // The end with the higher ID is ready first, so it sends the file.
+  const [from, to, receiver] =
+    alice.id > bob.id ? [alice, toBob, [bob, toAlice]] : [bob, toAlice, [alice, toBob]];
+  const [reader, source] = receiver;
+  reader.onMessage(() => {}, (msg) => msg.peerId === from.id);
+  reader.onMessage(() => {});
+  // The last packet of the opening and the first one of the file arrive together.
+  const stop = from.onEvent((event) => {
+    if (event.type !== "channel_opened") return;
+    stop();
+    relay.held = [];
+    setTimeout(() => relay.release(), 30);
+  });
+  const data = content(100_000, 4);
+  const [receipt, file] = await within(
+    10_000,
+    Promise.all([
+      to.sendFile("photo", data),
+      source.receiveFile("photo", { maxBytes: data.byteLength }),
+    ]),
+    "the file",
+  );
+  assert.equal(receipt.bytes, data.byteLength);
+  same(file.data, data);
+});
+
+test("What the peer confirmed stays confirmed after the channel has ended", async (t) => {
+  const { alice, toBob, toAlice, relay } = await connectedPair(t);
+  const [a, b] = await both(toBob, toAlice, "documents");
+  const id = a.channelId;
+  for (const message of ["one", "two"]) alice.sendMessage(a.peerId, 0, id, message);
+  await alice.delivered(id);
+  relay.loses = () => true;
+  alice.sendMessage(a.peerId, 0, id, "lost");
+  await assert.rejects(within(50, alice.delivered(id), "it"), /too long/);
+  a.close();
+  relay.loses = () => false;
+
+  assert.equal(alice.messagesSent(id), 3);
+  for (const count of [0, 1, 2]) await alice.delivered(id, count);
+  await assert.rejects(alice.delivered(id, 3), code("delivery_uncertain"));
+  await assert.rejects(alice.delivered(id), code("delivery_uncertain"));
+  await assert.rejects(alice.delivered(id + 1000), code("delivery_uncertain"));
+  b.close();
+
+  // The same if the peer ends it right after its receipt.
+  const [c, d] = await both(toBob, toAlice, "documents");
+  const sent = c.send("kept");
+  await d.receive();
+  d.close();
+  await sent;
+  await assert.rejects(c.receive(), code("state"));
+  await alice.delivered(c.channelId, 1);
+});
+
+test("A call that ended before it was sent never reaches the service", async (t) => {
+  const { toBob, toAlice, relay } = await connectedPair(t);
+  const heard = [];
+  toAlice.serve("payments", async (call) => {
+    if (call.body.byteLength < 100) heard.push(text(call.body));
+    await call.respond("done");
+  });
+  const payments = await toBob.serviceClient("payments");
+  const pay = async (what, timeoutMs) => (await payments.call(what, timeoutMs)).collect();
+  await pay("first");
+
+  // Nothing is confirmed meanwhile. These need more room than a channel ever has then.
+  relay.held = [];
+  const large = Array.from({ length: 8 }, () => pay(new Uint8Array(65_000)));
+  await assert.rejects(pay("timed out", 50), /timed out/);
+  const cancelled = await payments.call("cancelled");
+  const unread = await payments.call("nobody waits for its reply", 50);
+  cancelled.cancel();
+  await pause(100);
+  const kept = pay("kept");
+  relay.release();
+  for (const reply of [...large, kept]) assert.deepEqual((await reply).map(text), ["done"]);
+  await pay("last");
+  // Calls arrive in order, so nothing else can follow.
+  assert.deepEqual(heard, ["first", "kept", "last"]);
+  await assert.rejects(unread.next(), /timed out/);
+});
+
+test("A receiver says how much it has before it reads that", async (t) => {
+  const { toBob, toAlice } = await connectedPair(t);
+  const data = content(200_000, 6);
+  const digest = (await import("node:crypto")).createHash("sha256").update(data).digest("hex");
+  const kept = 150_000;
+  let answered;
+  const answer = new Promise((resolve) => (answered = resolve));
+  const source = {
+    size: data.byteLength,
+    sha256: digest,
+    async *openStream(offset) {
+      // The first time it reads what the receiver says that it has.
+      answered();
+      yield data.subarray(offset);
+    },
+  };
+  const existingPrefix = {
+    length: kept,
+    async *openStream() {
+      // A large part takes minutes. The sender does not wait that long.
+      await answer;
+      yield data.subarray(0, kept);
+    },
+  };
+  const received = [];
+  const onChunk = (chunk) => void received.push(chunk.slice());
+  const [receipt, file] = await within(
+    10_000,
+    Promise.all([
+      toBob.sendFile("video", source),
+      toAlice.receiveFile("video", { maxBytes: data.byteLength, existingPrefix, onChunk }),
+    ]),
+    "the file",
+  );
+  assert.deepEqual([receipt.resumedFrom, file.resumedFrom, file.sha256Hex], [kept, kept, digest]);
+  same(new Uint8Array(Buffer.concat(received)), data.subarray(kept));
+
+  // A part that is not from this file is still refused.
+  const wrong = { length: kept, openStream: async function* () { yield content(kept, 7); } };
+  const results = await Promise.allSettled([
+    toBob.sendFile("video", source),
+    toAlice.receiveFile("video", { maxBytes: data.byteLength, existingPrefix: wrong, onChunk }),
+  ]);
+  assert.deepEqual(results.map(({ status }) => status), ["rejected", "rejected"]);
+  assert.match(String(results[1].reason), /prefix SHA-256 mismatch/);
+});
+
+test("A service client goes on after an attempt that failed late", async (t) => {
+  const { alice, bob, toAlice } = await connectedPair(t);
+  const service = new ServiceClient(alice, bob.id, "late");
+  const first = service.call("one");
+  // Another part of the application calls as soon as it hears of the end.
+  let second;
+  alice.onEvent((event) => {
+    if (event.type === "channel_closed") second ??= service.call("two");
+  });
+  alice.closeChannel(bob.id, 0, service.channelId);
+  await assert.rejects(first, code("unavailable"));
+  toAlice.serve("late", (call) => call.respond(call.body));
+  assert.deepEqual((await (await second).collect()).map(text), ["two"]);
+  assert.deepEqual((await (await service.call("three")).collect()).map(text), ["three"]);
+});
+
+const MIB = 1024 * 1024;
+
+/** Both clients send more updates than may go at any time, until the test ends. */
+async function flood(t, relay) {
+  // This runs before the clients close, since it is the first one.
+  let stop;
+  t.after(() => stop?.());
+  const { toBob, toAlice } = await connectedPair(t, relay);
+  const ends = await both(toBob, toAlice, "frames", { kind: "datagram" });
+  const seen = [0, 0];
+  const update = new Uint8Array(1200);
+  let sending = true;
+  const readers = ends.map(async (end, side) => {
+    for await (const { payload } of end) seen[side] += payload.byteLength;
+  });
+  const writers = ends.map(async (end) => {
+    for (; sending; await pause(10)) for (let n = 0; n < 40; n++) await end.send(update);
+  });
+  stop = async () => {
+    sending = false;
+    await Promise.all(writers);
+    ends.forEach((end) => end.close());
+    await Promise.all(readers);
+  };
+  return {
+    seen,
+    /** Waits until so much more has arrived on both sides. */
+    async more(bytes, what) {
+      const goals = seen.map((so_far) => so_far + bytes);
+      const arriving = (async () => {
+        while (seen.some((so_far, side) => so_far < goals[side])) await pause(10);
+      })();
+      await within(15_000, arriving, what);
+    },
+  };
+}
+
+test("What piles up while the network stands still does not overload the relay", async (t) => {
+  const relay = new Relay({ delayMs: 5, bytesPerSecond: MIB });
+  const { more } = await flood(t, relay);
+  await more(MIB / 2, "what comes first");
+  for (const ms of [1200, 2500]) {
+    await relay.stall(ms);
+    // Neither side waits for the other one.
+    await more(1.5 * MIB, `what comes after ${ms} ms`);
+  }
+  assert.equal(relay.overloads, 0, "the relay ended the connection");
+});
+
+test("Parallel uploads survive a network that stands still for a moment", async (t) => {
+  const relay = new Relay({ delayMs: 20, bytesPerSecond: MIB });
+  const { toBob, toAlice } = await connectedPair(t, relay);
+  const data = content(MIB / 4, 8);
+  let arrived = 0;
+  const transfers = Array.from({ length: 8 }, (_, n) =>
+    Promise.all([
+      toBob.sendFile(`file-${n}`, data),
+      toAlice.receiveFile(`file-${n}`, {
+        maxBytes: data.byteLength,
+        onChunk: (chunk) => void (arrived += chunk.byteLength),
+      }),
+    ]),
+  );
+  const all = Promise.all(transfers);
+  all.catch(() => {});
+  while (arrived < MIB / 2) await pause(5);
+  await relay.stall(1000);
+  for (const [receipt] of await all) assert.equal(receipt.bytes, data.byteLength);
+  assert.equal(relay.overloads, 0, "the relay ended the connection");
+});
+
+test("A client gives up a relay that falls silent", async (t) => {
+  const relay = new Relay({ bytesPerSecond: MIB });
+  const { seen, more } = await flood(t, relay);
+  await more(MIB / 4, "what comes first");
+  assert.equal(relay.connections, 2);
+  // Sending stops before the relay might have to read too much at once.
+  relay.echoes = "ignore";
+  for (let before = [-1]; `${before}` !== `${seen}`; await pause(400)) before = [...seen];
+  assert.equal(relay.connections, 2);
+  const { now } = performance;
+  t.mock.method(performance, "now", () => now.call(performance) + 16_000);
+  relay.echoes = "send";
+  await more(MIB / 4, "what comes over a new connection");
+  assert.ok(relay.connections >= 4);
+  assert.equal(relay.overloads, 0);
+});
+
+test("A relay that does not know echoes still works", async (t) => {
+  const over = async (echoes, bytes) => {
+    const relay = new Relay({ bytesPerSecond: MIB });
+    relay.echoes = echoes;
+    const { more } = await flood(t, relay);
+    // There is only the pace, which keeps some distance to the limit.
+    await more(bytes, `what comes over a relay that would ${echoes} them`);
+    assert.ok(relay.connections <= 10, `${relay.connections} connections`);
+    assert.equal(relay.overloads, 0);
+  };
+  await Promise.all([over("ignore", 1.5 * MIB), over("close", MIB / 4)]);
+});
+
+test("A limit that no meeting point can have is refused", async (t) => {
+  const stranger = generateIdentity(await loadWasm());
+  for (const bytesPerSecond of [0, 16_383, 268_435_457, Number.POSITIVE_INFINITY, Number.NaN]) {
+    const relay = new Relay({ bytesPerSecond });
+    await assert.rejects(client(t, relay, stranger), /must be from 16384 to 268435456/);
+  }
 });
 
 test("Nobody can use a name without being a contact", async (t) => {

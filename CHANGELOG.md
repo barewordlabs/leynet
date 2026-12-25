@@ -22,6 +22,10 @@ Initial public release of LeyNet v1.
   clients follow.
 - Managed networks ask their meeting point's host name for their public address
   on UDP 3478 when `stun` is not set. Set it to an empty string to prevent this.
+- Update your meeting points, `leynet-meet` or the Cloudflare Worker, before you
+  use the browser package. They now send messages of 8 bytes straight back, which
+  tells browsers what has arrived. With an older one, browsers need a few seconds
+  longer to connect, and large uploads can still break off as described below.
 
 ### Added
 - **SOCKS5 egress isolation (`--proxy-egress lan|internet|any`):** Default `lan`
@@ -359,10 +363,19 @@ Initial public release of LeyNet v1.
   the channel and reported delivered messages as `DeliveryUncertain`.
 - An idle channel no longer ends when its path changes at an unlucky moment. It
   opens again, as after any other change.
+- Large transfers over a meeting point no longer break off when the network stands
+  still for a moment. What had piled up then arrived all at once, and the meeting
+  point ended the connection because of its limit. Native applications and
+  browsers now keep track of what it has read.
 - The browser package sends less than a meeting point accepts from one
   connection. Before, a file of more than 4 MiB on a fast connection made the
-  meeting point end the connection. Set `relayBytesPerSecond` if yours has
-  another limit.
+  meeting point end the connection. Set `relayBytesPerSecond` if yours has another
+  limit.
+- In the browser client, a call that timed out or was cancelled before it could be
+  sent never reaches the service. It could still run there after an outage.
+- A browser that goes on with a very large download answers the sender at once. It
+  read what it already had first, and a native sender gave up after two minutes.
+  If that part came as a stream, the finished file began with zeros.
 - A browser client in a hidden page, where timers run late, stays connected and
   goes on sending.
 - `WebRTCSignaling` accepts a browser's `RTCPeerConnection` in TypeScript too, and

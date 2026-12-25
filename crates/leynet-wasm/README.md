@@ -140,7 +140,7 @@ What to expect when something goes wrong:
 
 A `LeyNetWasmError` says in its `machineCode` what happened: `unavailable`, `delivery_uncertain`, or `state` if the channel has ended.
 
-The client sends at most three quarters of what a meeting point accepts from one connection, which is 4 MiB per second by default. If yours has another limit (`leynet-meet --bytes-per-second`), pass it as `relayBytesPerSecond`.
+The client sends at most three quarters of what a meeting point accepts from one connection, which is 4 MiB per second by default. It also keeps track of what has arrived there, so that nothing piles up beyond the limit when the network stands still for a moment. If yours has another limit (`leynet-meet --bytes-per-second`), pass it as `relayBytesPerSecond`.
 
 ## Direct WebRTC `RTCDataChannel` Carrier & Signaling
 
@@ -185,7 +185,7 @@ client.onMessage((msg) => console.log(msg.channelId, new TextDecoder().decode(ms
 client.sendMessage(peerId, 7, 1, "hello over Noise KK + LNC1");
 ```
 
-- Use `nextMessage()` instead of `onMessage()` to read messages one at a time. It returns them in order, including those that arrived since the last call, unless an `onMessage()` subscriber already took them.
+- Use `nextMessage()` instead of `onMessage()` to read messages one at a time. It returns them in order, including those that arrived since the last call, unless an `onMessage()` subscriber already took them. Neither of them gets the messages of your named channels, services and transfers.
 - `RpcClient`, `RpcServer`, `client.sendFile` and `client.receiveFile` take the scope and the ID of the channel.
 - `DatagramChannel` sends `LND1` records of up to 1,200 bytes. `sequenced`, `latest` and a time limit drop what is out of date on arrival. The channel below stays reliable, so a lost packet still delays the ones behind it. The updates of a named channel do not have that problem.
 - If your own `onMessage()` handler falls behind, call `client.setChannelUnread(peerId, scope, channelId, bytes)` with the amount that is waiting, and with 0 once it has caught up. The other side then slows down instead of filling the memory here.

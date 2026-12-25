@@ -459,6 +459,8 @@ impl WasmMesh {
             return Ok(());
         }
         named.start_over(named.channel.uncertain(), now)?;
+        // The application still has to read what it has.
+        let unread = named.channel.unread();
         named.channel = Channel::new(
             self.identity_id,
             named.peer,
@@ -467,6 +469,7 @@ impl WasmMesh {
             MAX_WINDOW,
             named.passive && !named.opened,
         )?;
+        named.channel.set_unread(unread);
         Ok(())
     }
 

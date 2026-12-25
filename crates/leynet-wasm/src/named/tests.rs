@@ -487,6 +487,42 @@ fn a_slow_reader_makes_the_peer_wait() {
 }
 
 #[test]
+fn a_slow_reader_still_makes_the_peer_wait_after_the_path_changed() {
+    // Either side can be slow, open the session, and notice the change first.
+    for (opens, notices) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+        let (mut pair, numbers) = Pair::open(MESSAGES, "documents");
+        let slow = usize::from((pair.id(0) < pair.id(1)) != opens);
+        let peer = pair.id(1 - slow);
+        let window = usize::from(MAX_WINDOW);
+        pair.peers[slow]
+            .set_named_unread(peer, numbers[slow], window, pair.now)
+            .unwrap();
+        for _ in 0..3 {
+            pair.events = Default::default();
+            let other = pair.id(1 - notices);
+            pair.peers[notices].reset_peer_path(other, pair.now);
+            pair.run(8000);
+            assert!(pair.both_opened(numbers), "{:?}", pair.events);
+            // The slow side can still send.
+            pair.send(slow, numbers[slow], b"hello").unwrap();
+            pair.run(500);
+            assert_eq!(pair.received(1 - slow), [b"hello"]);
+        }
+
+        let message = vec![1; MAX_MESSAGE];
+        pair.send(1 - slow, numbers[1 - slow], &message).unwrap();
+        pair.run(5000);
+        assert!(pair.received(slow).is_empty(), "{opens} {notices}");
+        pair.peers[slow]
+            .set_named_unread(peer, numbers[slow], 0, pair.now)
+            .unwrap();
+        pair.run(5000);
+        assert_eq!(pair.received(slow), [message]);
+        assert_eq!((pair.failure(0), pair.failure(1)), (None, None));
+    }
+}
+
+#[test]
 fn a_slow_link_delays_messages_and_never_ends_the_channel() {
     // An uplink that queues whatever it gets, in KiB per second, and how much of
     // it messages should use. The slowest one repeats frames before their time.

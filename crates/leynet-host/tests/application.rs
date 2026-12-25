@@ -1980,6 +1980,157 @@ async fn final_receipt(explicit: bool) -> Result<()> {
     Ok(())
 }
 
+/// Forwards connections to a meeting point with a delay. While `stalled`, nothing
+/// that the devices send gets there, and then all of it at once. Returns the
+/// address and the number of connections so far.
+async fn slow_network(
+    to: std::net::SocketAddr,
+    stalled: tokio::sync::watch::Receiver<bool>,
+) -> Result<(String, std::sync::Arc<std::sync::atomic::AtomicUsize>)> {
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::{io::AsyncReadExt, io::AsyncWriteExt, time::Instant};
+
+    fn carry(
+        mut from: OwnedReadHalf,
+        mut to: OwnedWriteHalf,
+        mut stalled: Option<tokio::sync::watch::Receiver<bool>>,
+    ) {
+        // The network holds up to 1 MiB.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut buffer = vec![0; 16384];
+            while let Ok(n @ 1..) = from.read(&mut buffer).await {
+                let due = Instant::now() + Duration::from_millis(20);
+                if tx.send((due, buffer[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((due, data)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                if let Some(stalled) = &mut stalled {
+                    let _ = stalled.wait_for(|stalled| !*stalled).await;
+                }
+                if to.write_all(&data).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = front.local_addr()?.to_string();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((device, _)) = front.accept().await {
+            let Ok(meeting) = tokio::net::TcpStream::connect(to).await else {
+                break;
+            };
+            count.fetch_add(1, Relaxed);
+            let ((from_device, to_device), (from_meeting, to_meeting)) =
+                (device.into_split(), meeting.into_split());
+            carry(from_device, to_meeting, Some(stalled.clone()));
+            carry(from_meeting, to_device, None);
+        }
+    });
+    Ok((address, connections))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_piles_up_while_the_network_stands_still_does_not_overload_the_relay() -> Result<()> {
+    use leynet_host::meeting::{Limits, Switch};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct NoLan;
+    impl leynet_host::LocalIpProvider for NoLan {
+        fn local_ipv4(&self) -> Option<std::net::Ipv4Addr> {
+            None
+        }
+    }
+    // So little that this test fills it on any computer.
+    let limit = 256 * 1024;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let meeting = listener.local_addr()?;
+    let switch = Switch::new(Limits {
+        bytes_per_second: limit,
+        ..Limits::default()
+    })?;
+    tokio::spawn(async move { switch.serve(listener, None, Default::default()).await });
+    let (stall, stalled) = tokio::sync::watch::channel(false);
+    let (endpoint, connections) = slow_network(meeting, stalled).await?;
+    let device = || {
+        let identity = Identity::generate()?;
+        Ok::<_, Error>(
+            LeyNet::builder()
+                .identity(identity)
+                .namespace("com.example.workspace")
+                .storage(MemoryStorage::default())
+                .config(leynet_host::HostConfig {
+                    stun: Some(String::new()),
+                    local_ip_provider: std::sync::Arc::new(NoLan),
+                    relay_bytes_per_second: limit,
+                    ..Default::default()
+                })
+                .meeting(&endpoint)
+                .build(),
+        )
+    };
+    let (owner, member) = tokio::try_join!(device()?, device()?)?;
+    let (a, b) = join(&owner, &member).await?;
+    let open = |peer: &Peer| peer.channel("frames").unreliable().open();
+    let (tx, rx) = tokio::try_join!(open(&a), open(&b))?;
+    assert!(a.status()?.relayed && b.status()?.relayed);
+    let connected = connections.load(Relaxed);
+
+    // More updates than may go at any time. Those without room get lost.
+    let flood = tokio::spawn(async move {
+        loop {
+            for _ in 0..8 {
+                let _ = tx.send([7; 1200]).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let received = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = received.clone();
+    let reading = tokio::spawn(async move {
+        loop {
+            match rx.receive().await {
+                Ok(update) => seen.fetch_add(update.len(), Relaxed),
+                // Late ones, from before the path changed.
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+            };
+        }
+    });
+    let more = async |bytes: usize| {
+        let goal = received.load(Relaxed) + bytes;
+        let arriving = async {
+            while received.load(Relaxed) < goal {
+                let new = connections.load(Relaxed) - connected;
+                assert_eq!(new, 0, "the meeting point ended the connection");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let arrived = tokio::time::timeout(Duration::from_secs(30), arriving).await;
+        arrived.map_err(|_| Error::Expired)
+    };
+    more(256 * 1024).await?;
+    for milliseconds in [300, 1200] {
+        stall.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+        stall.send_replace(false);
+        more(384 * 1024).await?;
+    }
+    flood.abort();
+    reading.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn integrated_transport_recovers_with_the_same_channel() -> Result<()> {
     use leynet_host::{DatagramCarrier, Multipath, PathPolicy, PathQuality};
