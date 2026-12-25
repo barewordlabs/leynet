@@ -16,15 +16,15 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
 
 | Component | Path | Files | Approx. LOC | `unsafe` Surface |
 |---|---|---:|---:|---|
-| Sans-I/O protocol core | `crates/leynet-core/src` | 24 | 10,413 | None (`0`) |
-| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 45 | 22,497 | None (`0`) |
-| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 8 | 4,036 | Linear-memory alloc/dealloc & pointer reads |
-| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 5 | 3,445 | N/A (strict TypeScript, zero npm deps) |
-| C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,677 | C ABI pointer validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
-| Node.js C11 Node-API addon | `crates/leynet-ffi/node/src/addon.c` | 1 | 4,935 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), libuv worker pool handle refcounting, TSFN `KeyStore`/`Extensions` bridges |
-| Python `ctypes` bindings | `crates/leynet-ffi/python/leynet` | 7 | 3,512 | `ctypes` struct layouts & global refcounted callback registry |
-| CLI & production daemons | `crates/leynet-daemon/src` | 36 | 21,587 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags) |
-| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,100 | N/A (JavaScript, differential-tested against Rust `Switch`) |
+| Sans-I/O protocol core | `crates/leynet-core/src` | 24 | 12,097 | None (`0`) |
+| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 46 | 24,224 | None (`0`) |
+| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 8 | 4,477 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
+| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 5 | 5,056 | N/A (strict TypeScript, zero npm deps; `LFT1`, `LND1`, WebRTC signaling) |
+| C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,807 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
+| Node.js C11 Node-API addon | `crates/leynet-ffi/node/src` | 6 | 6,565 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), dedicated worker pool handle refcounting, TSFN `KeyStore`/`Extensions`/`NetworkIo` bridges |
+| Python `ctypes` & `asyncio` bindings | `crates/leynet-ffi/python/leynet` | 9 | 4,938 | `ctypes` struct layouts & global refcounted callback registry |
+| CLI & production daemons | `crates/leynet-daemon/src` | 46 | 25,874 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags, Apple `fsync`/`fcntl`) |
+| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,114 | N/A (JavaScript, differential-tested against Rust `Switch`) |
 
 ## 2. Cryptographic Primitives & Key Management
 
@@ -86,13 +86,14 @@ an advisory scan does not show. `Cargo.lock` pins their versions and checksums.
 3. **Compromised or Scoped Mesh Peer (Guest Grants, Discovery, Sync, Pipes, SOCKS5):**
    - Authenticated members can be limited by `--only` scopes and `--ttl` expiry enforced both on the owner and across other members via owner-authenticated policy sync (`leynet.grants.v1.<owner_id>`).
    - Malicious peers must not escape `--inbox` or `--sync` directories via `..`, symlinks (`O_NOFOLLOW`), Windows device names, or case-collision tricks on case-insensitive filesystems (APFS/NTFS).
-   - Review targets: `crates/leynet-daemon/src/bin/leynet/{grants.rs,sync.rs,transfers.rs,socks.rs,pipe.rs,discovery.rs}`.
+   - `--share-proxy` enforces `--proxy-egress lan|internet|any` (default `lan`, fail-closed IPv6 allowlist + single-resolution IP dialing) to prevent loopback, cloud-metadata, IPv4-mapped/compatible, and DNS-rebinding SSRF.
+   - Review targets: `crates/leynet-daemon/src/bin/leynet/{grants.rs,sync/,transfers.rs,socks.rs,pipe.rs,discovery.rs}`.
 4. **Localhost Browser / Cross-Origin Attackers (`leynet up --http`):**
    - The local HTTP host proxy routes `http://<service>.<device>.localhost:<port>/` and serves the local mesh dashboard & control plane at `/`, `/services.json`, `/_leynet/api/overview`, and `POST /_leynet/api/{invite,invite/approve,invite/cancel,revoke,rename,transfers/cancel}`.
    - Must fail closed on duplicate/conflicting `Host` headers, headers > 64 KiB, control bodies > 4 KiB, non-loopback `Host`/`Origin` or cross-site `Sec-Fetch-Site`, missing/invalid constant-time `X-LeyNet-Token`, non-JSON `Content-Type`, XSS in device/service names, and must never expose private keys, active invite codes in `/overview`, full transfer tokens, or raw host paths.
    - Review target: `crates/leynet-daemon/src/bin/leynet/discovery.rs`.
 5. **FFI & Wasm Memory/Lifetime Boundaries:**
-   - Rust `leynet-ffi` C ABI (`crates/leynet-ffi/src/`), `leynet_node.node` (`crates/leynet-ffi/node/src/addon.c`), Python `ctypes` callback registry (`crates/leynet-ffi/python/leynet/callbacks.py`), and `leynet-wasm` linear-memory ABI (`crates/leynet-wasm/src/abi.rs`).
+   - Rust `leynet-ffi` C ABI (`crates/leynet-ffi/src/`), `leynet_node.node` (`crates/leynet-ffi/node/src/`), Python `ctypes` callback registry (`crates/leynet-ffi/python/leynet/callbacks.py`), and `leynet-wasm` linear-memory ABI (`crates/leynet-wasm/src/abi.rs`).
    - Focus: use-after-free across async worker threads, callback `retain`/`release` balance, integer overflows in buffer lengths, and exception/panic containment across FFI.
 6. **Production Control Plane (`leynetd`):**
    - SAC writer exclusion, PostgreSQL lease fencing, Raft quorum & epoch fencing, and TLS termination.
@@ -106,8 +107,8 @@ an advisory scan does not show. `Cargo.lock` pins their versions and checksums.
 - [ ] **Reliable Channel Framing (`LNC1`)** (`crates/leynet-core/src/channel/`): fragmentation reassembly bounds, credit accounting, `path_revision` reset fencing, duplicate delivery prevention.
 - [ ] **Stream Record Framing (`LNF1`)** (`crates/leynet-core/src/stream_carrier.rs`): length checks before allocation, split and coalesced reads.
 - [ ] **Gateway Port-Mapping Parsers** (`crates/leynet-host/src/host/portmap.rs`): SSRF bypasses, chunked transfer smuggling, XML scanner edge cases, PCP nonce spoofing.
-- [ ] **FFI & Scripting Lifetime Safety** (`crates/leynet-ffi/src/`, `crates/leynet-ffi/node/src/addon.c`, `crates/leynet-ffi/python/leynet/callbacks.py`): concurrent close/shutdown races, callback `retain`/`release` leaks or double-frees.
-- [ ] **CLI Host-Side Surfaces** (`crates/leynet-daemon/src/bin/leynet/`): `keyfile.rs` AEAD/PBKDF2 handling, `sync.rs` symlink/path-traversal/APFS case-collision safety, `discovery.rs` HTTP header smuggling & CSP/XSS safety, `grants.rs` owner-policy authenticity.
+- [ ] **FFI & Scripting Lifetime Safety** (`crates/leynet-ffi/src/`, `crates/leynet-ffi/node/src/`, `crates/leynet-ffi/python/leynet/callbacks.py`): concurrent close/shutdown races, callback `retain`/`release` leaks or double-frees.
+- [ ] **CLI Host-Side Surfaces** (`crates/leynet-daemon/src/bin/leynet/`): `keyfile.rs` AEAD/PBKDF2 handling, `sync/` symlink/path-traversal/APFS case-collision safety, `socks.rs` egress/DNS-rebinding SSRF enforcement, `discovery.rs` HTTP header smuggling & CSP/XSS safety, `grants.rs` owner-policy authenticity.
 
 ## 6. Existing Automated Verification & Fuzzing Corpus
 

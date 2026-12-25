@@ -89,6 +89,7 @@ impl ProxyEgress {
                     || v4.is_documentation()
                     || (a == 198 && (b == 18 || b == 19))
                     || [a, b, c] == [192, 0, 0]
+                    || [a, b, c] == [192, 88, 99]
                 {
                     return false;
                 }
@@ -100,30 +101,30 @@ impl ProxyEgress {
                 true
             }
             IpAddr::V6(v6) => {
+                // Fail-closed IPv6 allowlist: permit only IANA Global Unicast
+                // (2000::/3) minus special-purpose sub-blocks, plus Unique
+                // Local (fc00::/7) under `Lan`. Automatically blocks loopback,
+                // unspecified, link/site-local, multicast, NAT64 (64:ff9b::/96
+                // and 64:ff9b:1::/48), deprecated IPv4-compatible (::/96),
+                // IPv4-translated SIIT (::ffff:0:0:0/96), discard (100::/64),
+                // and all unallocated reserved prefixes.
                 let segs = v6.segments();
-                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-                let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
                 let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-                let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
-                let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
-                let is_6to4 = segs[0] == 0x2002;
+                if is_ula {
+                    return self == Self::Lan;
+                }
+                let is_global_unicast = (segs[0] & 0xe000) == 0x2000;
+                if !is_global_unicast {
+                    return false;
+                }
                 let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
-                if v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || is_link_local
-                    || is_site_local
-                    || is_doc
-                    || is_nat64
-                    || is_6to4
-                    || is_teredo
-                {
-                    return false;
-                }
-                if self == Self::Internet && is_ula {
-                    return false;
-                }
-                true
+                let is_benchmark = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+                let is_orchid = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010;
+                let is_orchid_v2 = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020;
+                let is_doc = (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                    || (segs[0] == 0x3fff && segs[1] <= 0x0fff);
+                let is_6to4 = segs[0] == 0x2002;
+                !(is_teredo || is_benchmark || is_orchid || is_orchid_v2 || is_doc || is_6to4)
             }
         }
     }
@@ -1102,16 +1103,26 @@ mod tests {
             "255.255.255.255",
             "240.0.0.1",
             "192.0.2.1",
+            "192.88.99.1",
             "198.18.0.1",
             "::1",
             "::",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "100::1",
             "fe80::1",
             "fec0::1",
             "ff02::1",
             "2001:db8::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "64:ff9b::7f00:1",
+            "64:ff9b:1::7f00:1",
             "2002:7f00:1::1",
             "2001::1",
         ] {

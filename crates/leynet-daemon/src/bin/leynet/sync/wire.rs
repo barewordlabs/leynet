@@ -486,6 +486,7 @@ pub async fn download(
         };
         received = received.saturating_add(chunk.len() as u64);
         if received > size {
+            drop(out);
             part_file.discard();
             return Err(Error::Packet.into());
         }
@@ -493,12 +494,14 @@ pub async fn download(
             sum.update(&chunk);
         }
         if let Err(e) = out.write_all(&chunk).await {
-            // Do not leave a full disk full.
+            // Close the handle before removing so Windows can delete the file.
+            drop(out);
             part_file.discard();
             return Err(e.into());
         }
     };
     if let Err(e) = out.flush().await {
+        drop(out);
         part_file.discard();
         return Err(e.into());
     }

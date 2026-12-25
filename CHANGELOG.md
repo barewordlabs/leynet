@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-23
+## [0.1.0] - 2026-12-24
 
 Initial public release of LeyNet v1.
 
@@ -26,7 +26,8 @@ Initial public release of LeyNet v1.
 ### Added
 - **SOCKS5 egress isolation (`--proxy-egress lan|internet|any`):** Default `lan`
   policy blocks loopback, link-local/cloud metadata (`169.254.0.0/16`),
-  IPv4-mapped IPv6 bypasses, NAT64/6to4/Teredo, and (under `internet`) RFC 1918
+  IPv4-mapped/IPv4-compatible/SIIT IPv6 bypasses, NAT64/6to4/Teredo (via a
+  fail-closed IPv6 allowlist), and (under `internet`) RFC 1918 / CGNAT / ULA
   ranges, resolving DNS once and dialing the validated IP to prevent DNS
   rebinding.
 - **High-scale folder sync (`leynet up --sync`):** Modular delta-sync engine

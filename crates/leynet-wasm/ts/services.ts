@@ -446,7 +446,7 @@ export class RpcIncomingCall {
 
   /** @internal */
   grantCredit(): void {
-    this.credit += RPC_REFILL;
+    this.credit = Math.min(this.credit + RPC_REFILL, RPC_WINDOW);
     while (this.credit > 0 && this.creditWaiters.length > 0) {
       const wake = this.creditWaiters.shift()!;
       wake();
@@ -1868,6 +1868,9 @@ export class DatagramChannel {
     if (this.closed) {
       throw new Error("DatagramChannel is closed");
     }
+    if (!Number.isFinite(ttlMs) || ttlMs < 0) {
+      throw new Error("LND1 ttlMs must be a finite non-negative number");
+    }
     const bytes = typeof payload === "string" ? TEXT_ENCODER.encode(payload) : payload;
     const seq = this.nextSeq++;
     const expiresAtMs = ttlMs > 0 ? BigInt(Math.trunc(this.nowMs() + ttlMs)) : 0n;
@@ -1995,6 +1998,9 @@ export class WebRTCSignaling {
   private readonly unsubEvents: () => void;
   private makingOffer = false;
   private ignoreOffer = false;
+  private hasRemoteDescription = false;
+  private readonly pendingIce: RtcIceCandidateLike[] = [];
+  private signalChain: Promise<void> = Promise.resolve();
   private readyChannel: RtcDataChannelLike | null = null;
   private readyResolve: ((ch: RtcDataChannelLike) => void) | null = null;
   private readyReject: ((err: Error) => void) | null = null;
@@ -2022,6 +2028,8 @@ export class WebRTCSignaling {
       this.readyResolve = resolve;
       this.readyReject = reject;
     });
+    // Prevent Node unhandledRejection crashes if closed before waitReady() is awaited.
+    this.readyPromise.catch(() => {});
 
     this.onIceCandidateBound = (ev: unknown) => {
       if (this.closed) return;
@@ -2053,7 +2061,9 @@ export class WebRTCSignaling {
       } catch {
         return;
       }
-      void this.handleSignal(signal);
+      // Serialize SDP/ICE transitions so ICE candidates arriving in the same
+      // batch never race ahead of `setRemoteDescription`.
+      this.signalChain = this.signalChain.then(() => this.handleSignal(signal));
     }, onChannel(peerId, scope, channelId));
 
     this.unsubEvents = client.onEvent((event) => {
@@ -2149,6 +2159,7 @@ export class WebRTCSignaling {
   }
 
   private async handleSignal(signal: Record<string, unknown>): Promise<void> {
+    if (this.closed) return;
     try {
       if (signal["type"] === "sdp") {
         const desc = signal["description"] as RtcSessionDescriptionLike | undefined;
@@ -2161,14 +2172,29 @@ export class WebRTCSignaling {
         if (this.ignoreOffer) return;
 
         await this.pc.setRemoteDescription(desc);
+        this.hasRemoteDescription = true;
         if (desc.type === "offer") {
           const answer = await this.pc.createAnswer();
           await this.pc.setLocalDescription(answer);
           this.sendSignal({ type: "sdp", description: answer });
         }
+        while (this.pendingIce.length > 0 && !this.closed) {
+          const queued = this.pendingIce.shift()!;
+          try {
+            await this.pc.addIceCandidate(queued);
+          } catch {
+            if (!this.ignoreOffer) throw new Error("failed to add remote ICE candidate");
+          }
+        }
       } else if (signal["type"] === "ice") {
         const cand = signal["candidate"] as RtcIceCandidateLike | undefined;
         if (!cand) return;
+        if (!this.hasRemoteDescription) {
+          if (this.pendingIce.length < 64) {
+            this.pendingIce.push(cand);
+          }
+          return;
+        }
         try {
           await this.pc.addIceCandidate(cand);
         } catch {

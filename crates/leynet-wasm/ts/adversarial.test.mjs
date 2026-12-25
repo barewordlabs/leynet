@@ -6,8 +6,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DatagramChannel,
   LeyNetWebClient,
   WebRTCDataChannelCarrier,
+  WebRTCSignaling,
   generateIdentity,
   loadLeyNetWasm,
 } from "../dist/index.js";
@@ -287,6 +289,158 @@ test("2. Concurrent multi-channel RPC multiplexing + channel/contact/client tear
     assert.equal(sBA.sha256Hex, shaBA);
     assert.equal(rBA.sha256Hex, shaBA);
   } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("3. WebRTCSignaling serializes early ICE + close without waitReady + DatagramChannel ttlMs", async () => {
+  const wasm = await loadLeyNetWasm(wasmBytes);
+  const ns = "example.org/wasm-adv/webrtc-dgram/v1";
+  const idA = generateIdentity(wasm);
+  const idB = generateIdentity(wasm);
+  // Ensure `polite` is strictly `bob` (id > peerId) so `alice` is the offerer.
+  const [offerId, answerId] = idA.id < idB.id ? [idA, idB] : [idB, idA];
+
+  const alice = LeyNetWebClient.create({
+    wasm,
+    secretHex: offerId.secret_hex,
+    appNamespace: ns,
+    contacts: [{ name: "Bob", card: answerId.card, access: "full" }],
+    tickIntervalMs: 25,
+  });
+  const bob = LeyNetWebClient.create({
+    wasm,
+    secretHex: answerId.secret_hex,
+    appNamespace: ns,
+    contacts: [{ name: "Alice", card: offerId.card, access: "full" }],
+    tickIntervalMs: 25,
+  });
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    connectPair(alice, bob);
+    alice.grantScope(bob.id, 30);
+    bob.grantScope(alice.id, 30);
+    await Promise.all([
+      alice.waitForPeerOnline(bob.id, 5_000),
+      bob.waitForPeerOnline(alice.id, 5_000),
+    ]);
+
+    // 1) DatagramChannel rejects non-finite or negative ttlMs cleanly.
+    alice.openChannel(bob.id, 30, 501);
+    const dgram = new DatagramChannel(alice, bob.id, 30, 501);
+    try {
+      for (const badTtl of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1]) {
+        assert.throws(() => dgram.send("hello", badTtl), /finite non-negative/);
+      }
+    } finally {
+      dgram.close();
+    }
+
+    // 2) WebRTCSignaling.close() before waitReady() must NOT emit unhandledRejection.
+    alice.openChannel(bob.id, 30, 502);
+    const noopPc = {
+      signalingState: "stable",
+      createDataChannel: () => new MockDataChannel(),
+      createOffer: async () => ({ type: "offer", sdp: "v=0" }),
+      createAnswer: async () => ({ type: "answer", sdp: "v=0" }),
+      setLocalDescription: async () => {},
+      setRemoteDescription: async () => {},
+      addIceCandidate: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      close: () => {},
+    };
+    const closedEarly = new WebRTCSignaling(alice, bob.id, 30, 502, {
+      peerConnection: noopPc,
+      carrier: new WebRTCDataChannelCarrier(),
+    });
+    closedEarly.close();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${unhandled[0]}`);
+
+    // 3) Strict browser-like RTCPeerConnection that throws InvalidStateError if
+    //    addIceCandidate runs before setRemoteDescription finishes.
+    let remoteSetOnBob = false;
+    let bobIceAdded = 0;
+    const bobCarrier = new WebRTCDataChannelCarrier();
+    const bobListeners = new Map();
+    const bobDc = new MockDataChannel();
+    const strictBobPc = {
+      signalingState: "stable",
+      createDataChannel: () => bobDc,
+      createOffer: async () => ({ type: "offer", sdp: "v=0-bob" }),
+      createAnswer: async () => ({ type: "answer", sdp: "v=0-answer" }),
+      setLocalDescription: async () => {
+        // Emit datachannel once answer is set locally.
+        for (const fn of bobListeners.get("datachannel") ?? []) {
+          fn({ channel: bobDc });
+        }
+      },
+      setRemoteDescription: async () => {
+        // Deliberately slow async transition so simultaneous ICE arrives mid-flight.
+        await new Promise((r) => setTimeout(r, 40));
+        remoteSetOnBob = true;
+      },
+      addIceCandidate: async () => {
+        if (!remoteSetOnBob) {
+          throw new Error("InvalidStateError: remote description not set");
+        }
+        bobIceAdded += 1;
+      },
+      addEventListener: (type, fn) => {
+        const set = bobListeners.get(type) ?? new Set();
+        set.add(fn);
+        bobListeners.set(type, set);
+      },
+      removeEventListener: (type, fn) => bobListeners.get(type)?.delete(fn),
+      close: () => {},
+    };
+
+    alice.openChannel(bob.id, 30, 503);
+    const bobSig = new WebRTCSignaling(bob, alice.id, 30, 503, {
+      peerConnection: strictBobPc,
+      carrier: bobCarrier,
+    });
+    try {
+      // Send an early ICE candidate BEFORE the offer, then offer + second ICE in the same tick.
+      alice.sendMessage(
+        bob.id,
+        30,
+        503,
+        JSON.stringify({ type: "ice", candidate: { candidate: "cand-early" } }),
+        { streamId: 1 },
+      );
+      alice.sendMessage(
+        bob.id,
+        30,
+        503,
+        JSON.stringify({ type: "sdp", description: { type: "offer", sdp: "v=0-offer" } }),
+        { streamId: 1 },
+      );
+      alice.sendMessage(
+        bob.id,
+        30,
+        503,
+        JSON.stringify({ type: "ice", candidate: { candidate: "cand-burst" } }),
+        { streamId: 1 },
+      );
+      const ready = await bobSig.waitReady(5_000);
+      assert.equal(ready, bobDc);
+      // Give the queued ICE drain microtask a turn to finish.
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(remoteSetOnBob, true);
+      assert.equal(bobIceAdded, 2);
+      assert.equal(unhandled.length, 0);
+    } finally {
+      bobSig.close();
+    }
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     alice.close();
     bob.close();
   }

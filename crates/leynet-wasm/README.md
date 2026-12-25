@@ -83,10 +83,14 @@ import { LeyNetWebClient, WebRTCDataChannelCarrier, WebRTCSignaling } from "./di
 const webrtc = new WebRTCDataChannelCarrier();
 client.registerCarrier(webrtc);
 
-// Negotiate an RTCDataChannel over an authenticated LNC1 signaling scope, or
+// Negotiate an RTCDataChannel over an authenticated LNC1 signaling channel, or
 // attach your own negotiated binary RTCDataChannel directly:
-const signaling = new WebRTCSignaling(client, webrtc, { scope: 240 });
-webrtc.attachPeer(peerId, dataChannel);
+const signaling = new WebRTCSignaling(client, peerId, 240, 1, {
+  peerConnection: pc,
+  carrier: webrtc,
+});
+await signaling.start();
+await signaling.waitReady();
 await client.waitForPeerOnline(peerId);
 ```
 
