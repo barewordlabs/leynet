@@ -162,8 +162,8 @@ pub fn settle_all<'a>(temps: impl Iterator<Item = &'a mut Temp>) -> std::io::Res
     let mut last = None;
     for temp in temps {
         let Some(path) = temp.path.as_deref().filter(|_| !temp.flushed) else {
-            // The others only need the order.
-            if last.is_none() {
+            // The others only need the order (macOS barrier fsync).
+            if cfg!(target_vendor = "apple") && last.is_none() {
                 last = temp
                     .path
                     .as_deref()
@@ -171,7 +171,7 @@ pub fn settle_all<'a>(temps: impl Iterator<Item = &'a mut Temp>) -> std::io::Res
             }
             continue;
         };
-        let file = match open_nofollow_read(path) {
+        let file = match open_nofollow_flush(path) {
             Ok(file) => file,
             // Somebody removed it. Only this file fails, when it gets its name.
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -179,7 +179,9 @@ pub fn settle_all<'a>(temps: impl Iterator<Item = &'a mut Temp>) -> std::io::Res
         };
         flush(&file)?;
         temp.flushed = true;
-        last = Some(file);
+        if cfg!(target_vendor = "apple") {
+            last = Some(file);
+        }
     }
     match last {
         Some(file) if cfg!(target_vendor = "apple") => settle(&file, Safe::InOrder),
@@ -209,6 +211,19 @@ pub fn nofollow(options: &mut OpenOptions) {
 pub fn open_nofollow_read(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
+    nofollow(&mut options);
+    options.open(path)
+}
+
+/// Opens an existing file for `flush` (`fsync` on Unix, `FlushFileBuffers` on
+/// Windows, which requires `GENERIC_WRITE` access).
+fn open_nofollow_flush(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    if cfg!(windows) {
+        options.write(true);
+    } else {
+        options.read(true);
+    }
     nofollow(&mut options);
     options.open(path)
 }
@@ -271,6 +286,7 @@ impl Part {
             }
         };
         if found != *expected {
+            drop(file);
             return Ok(None);
         }
         set_time(&file, mtime_ms);

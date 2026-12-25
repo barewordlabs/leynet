@@ -308,6 +308,13 @@ async fn probe(mut stream: TcpStream, status: &Monitor) -> Result<()> {
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
     stream.shutdown().await?;
+    // Drain bounded unread request bytes (e.g. >512-byte request line) before
+    // closing so BSD/macOS does not send TCP RST and wipe the response in flight.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(50),
+        tokio::io::copy(&mut (&mut stream).take(8192), &mut tokio::io::sink()),
+    )
+    .await;
     Ok(())
 }
 

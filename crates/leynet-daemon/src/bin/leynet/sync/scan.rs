@@ -371,7 +371,10 @@ mod tests {
         // Only its time changes, which nobody needs to hear.
         let revision = folder.state.lock().await.index.revision();
         let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        fs::File::open(at("hello.txt"))?.set_modified(old)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(at("hello.txt"))?
+            .set_modified(old)?;
         assert!(folder.refresh().await?);
         assert_eq!(folder.state.lock().await.index.revision(), revision);
 
@@ -406,7 +409,10 @@ mod tests {
             fs::write(&path, text)?;
             // A file system with a coarse clock gives both the same time.
             let now = std::time::UNIX_EPOCH + Duration::from_secs(disk::now_ms() / 1000);
-            fs::File::open(&path)?.set_modified(now)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(now)?;
             folder.refresh().await?;
             let found = entry(&folder, "a.txt").await.map(|e| e.sha256);
             assert_eq!(found, Some(Sha::of(text.as_bytes())));

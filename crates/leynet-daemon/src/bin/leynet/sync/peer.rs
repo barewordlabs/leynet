@@ -822,6 +822,7 @@ mod tests {
             };
             let (temp, mut file) = disk::create_temp(&folder.root)?;
             file.write_all(b"new")?;
+            drop(file);
             let ready = Ready {
                 action,
                 temp: Some(temp),
