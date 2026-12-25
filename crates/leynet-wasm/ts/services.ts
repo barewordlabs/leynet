@@ -8,9 +8,16 @@
  *    `receiveBlob`) using standard WebCrypto `crypto.subtle` (browser + Node).
  */
 
-import type { LeyNetWebClient } from "./client.js";
+import type { LeyNetWebClient, RtcDataChannelLike, WebRTCDataChannelCarrier } from "./client.js";
 import type { InboundChannelMessage, MeshEvent } from "./protocol.js";
-import { LeyNetWasmError, bytesToHex } from "./wasm.js";
+import {
+  LeyNetWasmError,
+  WasmSha256,
+  bytesToHex,
+  hexToBytes,
+  sha256Bytes as wasmSha256Bytes,
+  sha256Hex as wasmSha256Hex,
+} from "./wasm.js";
 
 const MAX_LNC1_MESSAGE = 65_536;
 const RPC_HEADER_LEN = 9;
@@ -683,11 +690,8 @@ export interface ReceivedBlob extends BlobTransferReceipt {
   data: Uint8Array;
 }
 
-async function sha256Hex(data: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", copy.buffer);
-  return bytesToHex(new Uint8Array(digest));
+function sha256Hex(client: LeyNetWebClient, data: Uint8Array): string {
+  return wasmSha256Hex(client.wasm, data);
 }
 
 function encodeBlobControl(obj: Record<string, unknown>): Uint8Array {
@@ -854,7 +858,7 @@ export async function sendBlob(
   if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > MAX_BLOB_CHUNK_SIZE) {
     throw new Error(`chunkSize must be 1..=${MAX_BLOB_CHUNK_SIZE}`);
   }
-  const digest = await sha256Hex(data);
+  const digest = sha256Hex(client, data);
   const deadline = Date.now() + timeoutMs;
   const queue = subscribeChannelQueue(client, peerId, scope, channelId);
 
@@ -1081,7 +1085,7 @@ export async function receiveBlob(
     }
 
     // 4) Verify full SHA-256 digest before accepting and emitting receipt.
-    const actualSha = await sha256Hex(output);
+    const actualSha = sha256Hex(client, output);
     if (actualSha !== expectedSha) {
       failRemote(transferId, "SHA-256 digest verification failed");
     }
@@ -1103,5 +1107,1087 @@ export async function receiveBlob(
     };
   } finally {
     queue.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical native-compatible LFT1 streaming file transfer (`specs/leynet-v1.md`)
+// ---------------------------------------------------------------------------
+
+const LFT_MAGIC_OFFER = new Uint8Array([0x4c, 0x46, 0x54, 0x31]); // LFT1
+const LFT_MAGIC_OFFSET = new Uint8Array([0x4c, 0x46, 0x4f, 0x31]); // LFO1
+const LFT_MAGIC_PREFIX = new Uint8Array([0x4c, 0x46, 0x50, 0x31]); // LFP1
+const LFT_MAGIC_AGREE = new Uint8Array([0x4c, 0x46, 0x41, 0x31]); // LFA1
+const LFT_MAGIC_END = new Uint8Array([0x4c, 0x46, 0x45, 0x31]); // LFE1
+const LFT_MAGIC_RECEIPT = new Uint8Array([0x4c, 0x46, 0x52, 0x31]); // LFR1
+const LFT_CHUNK_BYTES = MAX_LNC1_MESSAGE; // 65,536 bytes exact wire chunk size
+
+/** Byte stream source accepted by {@link sendFile} for O(1)-RAM streaming. */
+export interface FileStreamSource {
+  /** Exact total file size in bytes. */
+  readonly size: number;
+  /** Optional pre-computed 32-byte or 64-hex-char SHA-256 digest of the full file. */
+  readonly sha256?: Uint8Array | string;
+  /** Open a byte stream starting at `offset` (`0 <= offset <= size`). */
+  openStream(offset: number): AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
+}
+
+export type FileSendSource = Uint8Array | FileStreamSource;
+
+/** Time that a file may take by default: 30 s, and more for 8 KiB per second. */
+function transferTimeMs(bytes: number): number {
+  return 30_000 + Math.ceil((bytes * 1000) / 8192);
+}
+
+export interface FileTransferProgress {
+  readonly bytes: number;
+  readonly total: number;
+  readonly resumedFrom: number;
+}
+
+export interface FileSendOptions {
+  /** Overall transfer timeout in milliseconds. By default a large file gets more time. */
+  timeoutMs?: number;
+  /** Grace period waiting for receiver close after `LFR1` (default `500` ms). */
+  closeGraceMs?: number;
+  /** Optional progress callback reporting sent bytes. */
+  onProgress?: (progress: FileTransferProgress) => void;
+}
+
+/** Existing prefix specification for resumable {@link receiveFile} transfers. */
+export type FileReceivePrefix =
+  | Uint8Array
+  | {
+      readonly length: number;
+      openStream(): AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
+    };
+
+export interface FileReceiveOptions {
+  /** Maximum accepted file size in bytes (enforced fail-closed before allocation/writing). */
+  maxBytes: number;
+  /** Optional already-staged prefix to verify and resume from. */
+  existingPrefix?: FileReceivePrefix;
+  /** Optional streaming chunk sink; when provided, avoids buffering the file in memory. */
+  onChunk?: (chunk: Uint8Array, offset: number) => void | Promise<void>;
+  /** Optional WHATWG `WritableStream<Uint8Array>` sink for O(1)-RAM streaming. */
+  writable?: WritableStream<Uint8Array>;
+  /** Overall transfer timeout in milliseconds. By default a large file gets more time. */
+  timeoutMs?: number;
+  /** Optional progress callback reporting received bytes. */
+  onProgress?: (progress: FileTransferProgress) => void;
+}
+
+export interface FileTransferReceipt {
+  readonly bytes: number;
+  readonly resumedFrom: number;
+  readonly sha256: Uint8Array;
+  readonly sha256Hex: string;
+}
+
+export interface ReceivedFile extends FileTransferReceipt {
+  /** Present when neither `onChunk` nor `writable` is supplied; omitted in streaming mode. */
+  readonly data?: Uint8Array;
+}
+
+function bytesEqualConstantTime(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+}
+
+function normalizeDigest32(value: Uint8Array | string): Uint8Array {
+  const raw = typeof value === "string" ? hexToBytes(value) : value;
+  if (raw.byteLength !== 32) {
+    throw new Error("SHA-256 digest must be exactly 32 bytes");
+  }
+  return raw;
+}
+
+function encodeLftRecord(magic: Uint8Array, ...parts: Uint8Array[]): Uint8Array {
+  let total = magic.byteLength;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  out.set(magic, 0);
+  let off = magic.byteLength;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function encodeU64Be(value: number): Uint8Array {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`invalid u64 length: ${value}`);
+  }
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, BigInt(value), false);
+  return buf;
+}
+
+function decodeU64Be(bytes: Uint8Array): number {
+  if (bytes.byteLength !== 8) {
+    throw new Error("expected 8-byte u64");
+  }
+  const big = new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, false);
+  if (big > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("file size exceeds JavaScript safe integer range");
+  }
+  return Number(big);
+}
+
+function expectLftRecord(payload: Uint8Array, magic: Uint8Array, bodyLen: number): Uint8Array {
+  if (payload.byteLength !== magic.byteLength + bodyLen) {
+    throw new Error(
+      `unexpected LFT record length ${payload.byteLength} (expected ${magic.byteLength + bodyLen})`,
+    );
+  }
+  for (let i = 0; i < magic.byteLength; i++) {
+    if (payload[i] !== magic[i]) {
+      throw new Error("unexpected LFT record magic");
+    }
+  }
+  return payload.subarray(magic.byteLength);
+}
+
+async function* iterateStream(
+  source: AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
+): AsyncIterableIterator<Uint8Array> {
+  if (typeof (source as ReadableStream<Uint8Array>).getReader === "function") {
+    const reader = (source as ReadableStream<Uint8Array>).getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        if (value && value.byteLength > 0) {
+          yield value instanceof Uint8Array ? value : new Uint8Array(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    for await (const chunk of source as AsyncIterable<Uint8Array>) {
+      if (chunk.byteLength > 0) {
+        yield chunk;
+      }
+    }
+  }
+}
+
+async function hashStreamPrefix(
+  client: LeyNetWebClient,
+  stream: AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>,
+  exactBytes: number,
+  extraHasher?: WasmSha256,
+): Promise<Uint8Array> {
+  const hasher = new WasmSha256(client.wasm);
+  let seen = 0;
+  try {
+    for await (const chunk of iterateStream(stream)) {
+      if (seen >= exactBytes) break;
+      const take = Math.min(chunk.byteLength, exactBytes - seen);
+      const slice = take === chunk.byteLength ? chunk : chunk.subarray(0, take);
+      hasher.update(slice);
+      extraHasher?.update(slice);
+      seen += take;
+      if (seen >= exactBytes) break;
+    }
+    if (seen !== exactBytes) {
+      throw new Error(`stream ended early at ${seen} bytes (expected ${exactBytes})`);
+    }
+    return hasher.digest();
+  } finally {
+    hasher.destroy();
+  }
+}
+
+async function sendPacedMessage(
+  client: LeyNetWebClient,
+  peerId: string,
+  scope: number,
+  channelId: number,
+  payload: Uint8Array,
+  deadline: number,
+  checkAbort: () => void,
+): Promise<number> {
+  for (;;) {
+    checkAbort();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error("file transfer timed out");
+    }
+    try {
+      const { summary } = client.sendMessageWithSummary(peerId, scope, channelId, payload, {
+        streamId: RPC_STREAM_ID,
+      });
+      return summary.frames_queued;
+    } catch (err) {
+      if (isFull(err)) {
+        client.pumpTick();
+        await sleepMs(Math.min(PACING_STEP_MS, remaining));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Send a file using LeyNet's canonical native-compatible `LFT1` wire protocol
+ * (`specs/leynet-v1.md` §"File transfer records", wire-identical to
+ * `crates/leynet-host/src/transfer.rs`).
+ *
+ * Accepts either an in-memory `Uint8Array` or a streaming {@link FileStreamSource}
+ * (`ReadableStream` / `AsyncIterable`) for O(1)-RAM transfers of arbitrary size.
+ */
+export async function sendFile(
+  client: LeyNetWebClient,
+  peerId: string,
+  scope: number,
+  channelId: number,
+  source: FileSendSource,
+  options: FileSendOptions = {},
+): Promise<FileTransferReceipt> {
+  const closeGraceMs = options.closeGraceMs ?? 500;
+
+  const totalSize = source instanceof Uint8Array ? source.byteLength : source.size;
+  if (!Number.isSafeInteger(totalSize) || totalSize < 0) {
+    throw new Error("file size must be a non-negative safe integer");
+  }
+  const deadline = Date.now() + (options.timeoutMs ?? transferTimeMs(totalSize));
+
+  let sha256: Uint8Array;
+  if (source instanceof Uint8Array) {
+    sha256 = wasmSha256Bytes(client.wasm, source);
+  } else if (source.sha256 !== undefined) {
+    sha256 = normalizeDigest32(source.sha256);
+  } else {
+    sha256 = await hashStreamPrefix(client, source.openStream(0), totalSize);
+  }
+
+  const queue = subscribeChannelQueue(client, peerId, scope, channelId);
+  const checkAbort = () => {
+    const term = queue.terminalError();
+    if (term) throw term;
+  };
+
+  try {
+    // 1) Offer: LFT1 || bytes (u64 BE) || sha256 (32 B).
+    await sendPacedMessage(
+      client,
+      peerId,
+      scope,
+      channelId,
+      encodeLftRecord(LFT_MAGIC_OFFER, encodeU64Be(totalSize), sha256),
+      deadline,
+      checkAbort,
+    );
+
+    // 2) Receiver offset: LFO1 || resumedFrom (u64 BE).
+    const offMsg = await queue.next(Math.max(1, deadline - Date.now()));
+    const resumedFrom = decodeU64Be(expectLftRecord(offMsg.payload, LFT_MAGIC_OFFSET, 8));
+    if (resumedFrom > totalSize) {
+      throw new Error(`receiver requested resume offset ${resumedFrom} beyond size ${totalSize}`);
+    }
+
+    // 3) Prefix digest: LFP1 || sha256(0..resumedFrom).
+    const prefixSha =
+      source instanceof Uint8Array
+        ? wasmSha256Bytes(client.wasm, source.subarray(0, resumedFrom))
+        : resumedFrom === 0
+          ? wasmSha256Bytes(client.wasm, new Uint8Array(0))
+          : await hashStreamPrefix(client, source.openStream(0), resumedFrom);
+    await sendPacedMessage(
+      client,
+      peerId,
+      scope,
+      channelId,
+      encodeLftRecord(LFT_MAGIC_PREFIX, prefixSha),
+      deadline,
+      checkAbort,
+    );
+
+    // 4) Receiver agreement: LFA1.
+    const agreeMsg = await queue.next(Math.max(1, deadline - Date.now()));
+    expectLftRecord(agreeMsg.payload, LFT_MAGIC_AGREE, 0);
+
+    // 5) Stream remaining bytes in exact min(65,536, remaining) raw messages.
+    let offset = resumedFrom;
+    options.onProgress?.({ bytes: offset, total: totalSize, resumedFrom });
+
+    if (source instanceof Uint8Array) {
+      while (offset < totalSize) {
+        const end = Math.min(offset + LFT_CHUNK_BYTES, totalSize);
+        const queued = await sendPacedMessage(
+          client,
+          peerId,
+          scope,
+          channelId,
+          source.subarray(offset, end),
+          deadline,
+          checkAbort,
+        );
+        offset = end;
+        options.onProgress?.({ bytes: offset, total: totalSize, resumedFrom });
+        if (queued >= BLOB_QUEUED_FRAME_WATERMARK && offset < totalSize) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) await sleepMs(Math.min(PACING_STEP_MS, remaining));
+        }
+      }
+    } else if (offset < totalSize) {
+      let remainingToSend = totalSize - offset;
+      const chunkBuf = new Uint8Array(Math.min(LFT_CHUNK_BYTES, remainingToSend));
+      let filled = 0;
+
+      for await (const piece of iterateStream(source.openStream(resumedFrom))) {
+        let pos = 0;
+        while (pos < piece.byteLength && remainingToSend > 0) {
+          const targetLen = Math.min(LFT_CHUNK_BYTES, remainingToSend);
+          const need = targetLen - filled;
+          const take = Math.min(need, piece.byteLength - pos);
+          chunkBuf.set(piece.subarray(pos, pos + take), filled);
+          filled += take;
+          pos += take;
+
+          if (filled === targetLen) {
+            const frame = targetLen === chunkBuf.byteLength ? chunkBuf : chunkBuf.subarray(0, targetLen);
+            const queued = await sendPacedMessage(
+              client,
+              peerId,
+              scope,
+              channelId,
+              frame,
+              deadline,
+              checkAbort,
+            );
+            offset += targetLen;
+            remainingToSend -= targetLen;
+            filled = 0;
+            options.onProgress?.({ bytes: offset, total: totalSize, resumedFrom });
+            if (queued >= BLOB_QUEUED_FRAME_WATERMARK && remainingToSend > 0) {
+              const remMs = deadline - Date.now();
+              if (remMs > 0) await sleepMs(Math.min(PACING_STEP_MS, remMs));
+            }
+          }
+        }
+        if (remainingToSend === 0) break;
+      }
+      if (remainingToSend !== 0 || filled !== 0) {
+        throw new Error(`file stream ended early at ${offset} bytes (expected ${totalSize})`);
+      }
+    }
+
+    // 6) End digest: LFE1 || sha256.
+    await sendPacedMessage(
+      client,
+      peerId,
+      scope,
+      channelId,
+      encodeLftRecord(LFT_MAGIC_END, sha256),
+      deadline,
+      checkAbort,
+    );
+
+    // 7) Verified receipt: LFR1 || sha256.
+    const receiptMsg = await queue.next(Math.max(1, deadline - Date.now()));
+    const receiptSha = expectLftRecord(receiptMsg.payload, LFT_MAGIC_RECEIPT, 32);
+    if (!bytesEqualConstantTime(receiptSha, sha256)) {
+      throw new Error("receiver LFR1 SHA-256 receipt mismatch");
+    }
+
+    // Hold briefly so our ACK for LFR1 flushes cleanly before callers close the channel.
+    if (closeGraceMs > 0 && !queue.terminalError()) {
+      client.pumpTick();
+      await Promise.race([
+        queue.next(closeGraceMs).catch(() => null),
+        sleepMs(closeGraceMs),
+      ]);
+    }
+
+    return {
+      bytes: totalSize,
+      resumedFrom,
+      sha256: sha256.slice(),
+      sha256Hex: bytesToHex(sha256),
+    };
+  } finally {
+    queue.close();
+  }
+}
+
+/**
+ * Receive a file using LeyNet's canonical native-compatible `LFT1` wire protocol
+ * (`specs/leynet-v1.md` §"File transfer records", wire-identical to
+ * `crates/leynet-host/src/transfer.rs`).
+ *
+ * Supply `onChunk` or `writable` for O(1)-RAM streaming without buffering the
+ * file in memory; omit both to receive the verified bytes in `result.data`.
+ */
+export async function receiveFile(
+  client: LeyNetWebClient,
+  peerId: string,
+  scope: number,
+  channelId: number,
+  options: FileReceiveOptions,
+): Promise<ReceivedFile> {
+  if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 0) {
+    throw new Error("maxBytes must be a non-negative safe integer");
+  }
+  if (options.onChunk && options.writable) {
+    throw new Error("specify at most one of onChunk or writable");
+  }
+  let deadline = Date.now() + (options.timeoutMs ?? transferTimeMs(0));
+  const queue = subscribeChannelQueue(client, peerId, scope, channelId);
+  const fullHasher = new WasmSha256(client.wasm);
+  let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  let writerClosed = false;
+
+  const checkAbort = () => {
+    const term = queue.terminalError();
+    if (term) throw term;
+  };
+
+  try {
+    // 1) Await offer and validate total size BEFORE allocating or opening sinks.
+    const offerMsg = await queue.next(Math.max(1, deadline - Date.now()));
+    const offerBody = expectLftRecord(offerMsg.payload, LFT_MAGIC_OFFER, 40);
+    const totalSize = decodeU64Be(offerBody.subarray(0, 8));
+    const expectedSha = offerBody.subarray(8, 40).slice();
+    if (totalSize > options.maxBytes) {
+      throw new Error(`file size ${totalSize} exceeds maxBytes ${options.maxBytes}`);
+    }
+    if (options.timeoutMs === undefined) {
+      deadline = Date.now() + transferTimeMs(totalSize);
+    }
+
+    // 2) Inspect & hash any locally staged prefix, then advertise LFO1(resumedFrom).
+    let resumedFrom = 0;
+    let localPrefixSha: Uint8Array;
+    const streamingSink = Boolean(options.onChunk || options.writable);
+    const output = streamingSink ? null : new Uint8Array(totalSize);
+
+    if (options.existingPrefix instanceof Uint8Array) {
+      if (options.existingPrefix.byteLength > totalSize) {
+        throw new Error("existingPrefix exceeds offered file size");
+      }
+      resumedFrom = options.existingPrefix.byteLength;
+      localPrefixSha = wasmSha256Bytes(client.wasm, options.existingPrefix);
+      fullHasher.update(options.existingPrefix);
+      if (output && resumedFrom > 0) {
+        output.set(options.existingPrefix, 0);
+      }
+    } else if (options.existingPrefix) {
+      if (!Number.isSafeInteger(options.existingPrefix.length) || options.existingPrefix.length < 0) {
+        throw new Error("existingPrefix length must be a non-negative safe integer");
+      }
+      if (options.existingPrefix.length > totalSize) {
+        throw new Error("existingPrefix exceeds offered file size");
+      }
+      resumedFrom = options.existingPrefix.length;
+      localPrefixSha =
+        resumedFrom === 0
+          ? wasmSha256Bytes(client.wasm, new Uint8Array(0))
+          : await hashStreamPrefix(
+              client,
+              options.existingPrefix.openStream(),
+              resumedFrom,
+              fullHasher,
+            );
+    } else {
+      localPrefixSha = wasmSha256Bytes(client.wasm, new Uint8Array(0));
+    }
+
+    await sendPacedMessage(
+      client,
+      peerId,
+      scope,
+      channelId,
+      encodeLftRecord(LFT_MAGIC_OFFSET, encodeU64Be(resumedFrom)),
+      deadline,
+      checkAbort,
+    );
+
+    // 3) Verify sender's prefix digest (LFP1) before agreeing (LFA1).
+    const prefixMsg = await queue.next(Math.max(1, deadline - Date.now()));
+    const senderPrefixSha = expectLftRecord(prefixMsg.payload, LFT_MAGIC_PREFIX, 32);
+    if (!bytesEqualConstantTime(senderPrefixSha, localPrefixSha)) {
+      throw new Error("LFP1 prefix SHA-256 mismatch");
+    }
+
+    await sendPacedMessage(client, peerId, scope, channelId, LFT_MAGIC_AGREE, deadline, checkAbort);
+
+    if (options.writable) {
+      writer = options.writable.getWriter();
+    }
+
+    // 4) Receive exact min(65,536, remaining) raw chunks.
+    let received = resumedFrom;
+    options.onProgress?.({ bytes: received, total: totalSize, resumedFrom });
+
+    while (received < totalSize) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("file transfer timed out");
+      }
+      const msg = await queue.next(remaining);
+      const expectedLen = Math.min(LFT_CHUNK_BYTES, totalSize - received);
+      if (msg.payload.byteLength !== expectedLen) {
+        throw new Error(
+          `invalid LFT chunk length ${msg.payload.byteLength} (expected ${expectedLen})`,
+        );
+      }
+      fullHasher.update(msg.payload);
+      if (writer) {
+        await writer.write(msg.payload);
+      } else if (options.onChunk) {
+        await options.onChunk(msg.payload, received);
+      } else if (output) {
+        output.set(msg.payload, received);
+      }
+      received += expectedLen;
+      options.onProgress?.({ bytes: received, total: totalSize, resumedFrom });
+    }
+
+    // 5) Verify LFE1 + computed full SHA-256 BEFORE closing sink & emitting LFR1.
+    const endMsg = await queue.next(Math.max(1, deadline - Date.now()));
+    const endSha = expectLftRecord(endMsg.payload, LFT_MAGIC_END, 32);
+    const actualSha = fullHasher.digest();
+    if (
+      !bytesEqualConstantTime(endSha, expectedSha) ||
+      !bytesEqualConstantTime(actualSha, expectedSha)
+    ) {
+      throw new Error("LFT1 SHA-256 verification failed");
+    }
+
+    if (writer) {
+      await writer.close();
+      writerClosed = true;
+    }
+
+    // 6) Publish verified LFR1 receipt.
+    await sendPacedMessage(
+      client,
+      peerId,
+      scope,
+      channelId,
+      encodeLftRecord(LFT_MAGIC_RECEIPT, actualSha),
+      deadline,
+      checkAbort,
+    );
+
+    const receipt: ReceivedFile = {
+      bytes: totalSize,
+      resumedFrom,
+      sha256: actualSha,
+      sha256Hex: bytesToHex(actualSha),
+      ...(output ? { data: output } : {}),
+    };
+    return receipt;
+  } catch (err) {
+    if (writer && !writerClosed) {
+      await writer.abort(err).catch(() => {});
+    }
+    throw err;
+  } finally {
+    fullHasher.destroy();
+    if (writer) {
+      try {
+        writer.releaseLock();
+      } catch {
+        // Ignore lock release errors after abort/close.
+      }
+    }
+    queue.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical LND1 datagram framing (`specs/leynet-v1.md` §"Datagrams")
+// ---------------------------------------------------------------------------
+
+const LND1_MAGIC = new Uint8Array([0x4c, 0x4e, 0x44, 0x31]); // LND1
+export const LND1_HEADER_LEN = 20;
+export const LND1_MAX_PAYLOAD = 1_200;
+
+export interface DecodedDatagram {
+  readonly seq: bigint;
+  readonly expiresAtMs: bigint;
+  readonly payload: Uint8Array;
+}
+
+/** Encode one canonical `LND1` datagram record (`specs/leynet-v1.md`). */
+export function encodeDatagram(
+  seq: bigint,
+  payload: Uint8Array,
+  expiresAtMs: bigint | number = 0n,
+): Uint8Array {
+  if (seq <= 0n || seq > 0xffff_ffff_ffff_ffffn) {
+    throw new Error("LND1 sequence must be a positive u64");
+  }
+  const expiry = typeof expiresAtMs === "bigint" ? expiresAtMs : BigInt(Math.trunc(expiresAtMs));
+  if (expiry < 0n || expiry > 0xffff_ffff_ffff_ffffn) {
+    throw new Error("LND1 expiresAtMs must be a valid u64");
+  }
+  if (payload.byteLength > LND1_MAX_PAYLOAD) {
+    throw new Error(
+      `LND1 datagram payload (${payload.byteLength} bytes) exceeds maximum (${LND1_MAX_PAYLOAD})`,
+    );
+  }
+  const out = new Uint8Array(LND1_HEADER_LEN + payload.byteLength);
+  out.set(LND1_MAGIC, 0);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setBigUint64(4, seq, false);
+  view.setBigUint64(12, expiry, false);
+  out.set(payload, LND1_HEADER_LEN);
+  return out;
+}
+
+/** Decode and strictly validate one canonical `LND1` datagram record. */
+export function decodeDatagram(bytes: Uint8Array): DecodedDatagram {
+  if (bytes.byteLength < LND1_HEADER_LEN || bytes.byteLength > LND1_HEADER_LEN + LND1_MAX_PAYLOAD) {
+    throw new Error(`LND1 datagram length ${bytes.byteLength} out of bounds`);
+  }
+  for (let i = 0; i < 4; i++) {
+    if (bytes[i] !== LND1_MAGIC[i]) {
+      throw new Error("invalid LND1 datagram magic");
+    }
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const seq = view.getBigUint64(4, false);
+  if (seq === 0n) {
+    throw new Error("LND1 datagram has zero sequence");
+  }
+  const expiresAtMs = view.getBigUint64(12, false);
+  return {
+    seq,
+    expiresAtMs,
+    payload: bytes.subarray(LND1_HEADER_LEN),
+  };
+}
+
+export type DatagramMode = "datagram" | "sequenced" | "latest";
+
+export interface DatagramChannelOptions {
+  /** Delivery semantics matching Purposes 4 (`datagram`), 5 (`sequenced`), 6 (`latest`). */
+  mode?: DatagramMode;
+  /** Default lifetime in milliseconds (`0` disables expiry). */
+  defaultTtlMs?: number;
+  /** Maximum unread datagrams queued before dropping oldest (ignored in `latest` mode). */
+  maxQueue?: number;
+  /** Clock provider (defaults to `Date.now`). */
+  nowMs?: () => number;
+}
+
+/**
+ * `LND1` datagram / sequenced / latest-only session layered over a LeyNet channel.
+ * Enforces `<= 1,200` byte payloads, UTC expiration discard, monotonic sequence
+ * filtering (`sequenced`/`latest`), and latest-only coalescing (`latest`).
+ */
+export class DatagramChannel {
+  private readonly mode: DatagramMode;
+  private readonly defaultTtlMs: number;
+  private readonly maxQueue: number;
+  private readonly nowMs: () => number;
+  private nextSeq = 1n;
+  private highestSeq = 0n;
+  private readonly queue: DecodedDatagram[] = [];
+  private readonly listeners = new Set<(dgram: DecodedDatagram) => void>();
+  private readonly waiters: Array<{
+    resolve: (d: DecodedDatagram) => void;
+    reject: (e: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private readonly unsubMsg: () => void;
+  private readonly unsubEvents: () => void;
+  private closed = false;
+  private terminalErr: Error | null = null;
+
+  constructor(
+    private readonly client: LeyNetWebClient,
+    readonly peerId: string,
+    readonly scope: number,
+    readonly channelId: number,
+    options: DatagramChannelOptions = {},
+  ) {
+    this.mode = options.mode ?? "datagram";
+    this.defaultTtlMs = options.defaultTtlMs ?? 0;
+    this.maxQueue = Math.max(1, options.maxQueue ?? 64);
+    this.nowMs = options.nowMs ?? (() => Date.now());
+
+    this.unsubMsg = client.onMessage((msg) => {
+      let decoded: DecodedDatagram;
+      try {
+        decoded = decodeDatagram(msg.payload);
+      } catch {
+        return;
+      }
+      const now = BigInt(Math.trunc(this.nowMs()));
+      if (decoded.expiresAtMs > 0n && now > decoded.expiresAtMs) {
+        return;
+      }
+      if (this.mode !== "datagram") {
+        if (decoded.seq <= this.highestSeq) {
+          return;
+        }
+        this.highestSeq = decoded.seq;
+      }
+      for (const listener of this.listeners) {
+        listener(decoded);
+      }
+      const waiter = this.waiters.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(decoded);
+        return;
+      }
+      if (this.mode === "latest") {
+        this.queue.length = 0;
+        this.queue.push(decoded);
+      } else {
+        this.queue.push(decoded);
+        while (this.queue.length > this.maxQueue) {
+          this.queue.shift();
+        }
+      }
+    }, onChannel(peerId, scope, channelId));
+
+    this.unsubEvents = client.onEvent((event) => {
+      const reason = channelTeardownReason(event, this.peerId, this.scope, this.channelId);
+      if (!reason || this.terminalErr) return;
+      this.terminalErr = new Error(`datagram channel terminated: ${reason}`);
+      this.failWaiters(this.terminalErr);
+    });
+  }
+
+  /** Send one `LND1` datagram (`<= 1,200` bytes) and return its assigned sequence number. */
+  send(payload: Uint8Array | string, ttlMs = this.defaultTtlMs): bigint {
+    if (this.closed) {
+      throw new Error("DatagramChannel is closed");
+    }
+    const bytes = typeof payload === "string" ? TEXT_ENCODER.encode(payload) : payload;
+    const seq = this.nextSeq++;
+    const expiresAtMs = ttlMs > 0 ? BigInt(Math.trunc(this.nowMs() + ttlMs)) : 0n;
+    const frame = encodeDatagram(seq, bytes, expiresAtMs);
+    this.client.sendMessage(this.peerId, this.scope, this.channelId, frame, {
+      streamId: RPC_STREAM_ID,
+    });
+    return seq;
+  }
+
+  onDatagram(listener: (dgram: DecodedDatagram) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Receive the next non-expired datagram (or the newest one in `latest` mode). */
+  next(timeoutMs = 15_000): Promise<DecodedDatagram> {
+    const now = BigInt(Math.trunc(this.nowMs()));
+    while (this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      if (next.expiresAtMs === 0n || now <= next.expiresAtMs) {
+        return Promise.resolve(next);
+      }
+    }
+    if (this.terminalErr) {
+      return Promise.reject(this.terminalErr);
+    }
+    if (this.closed) {
+      return Promise.reject(new Error("DatagramChannel is closed"));
+    }
+    return new Promise<DecodedDatagram>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(new Error("timed out waiting for LND1 datagram"));
+      }, Math.max(1, timeoutMs));
+      this.waiters.push({ resolve, reject, timer });
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.unsubMsg();
+    this.unsubEvents();
+    this.queue.length = 0;
+    this.listeners.clear();
+    this.failWaiters(new Error("DatagramChannel closed"));
+  }
+
+  private failWaiters(err: Error): void {
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated glare-safe WebRTC SDP/ICE signaling over LNC1
+// ---------------------------------------------------------------------------
+
+/** Structural subset of standard `RTCSessionDescriptionInit`. */
+export interface RtcSessionDescriptionLike {
+  readonly type: "offer" | "answer" | string;
+  readonly sdp?: string;
+}
+
+/** Structural subset of standard `RTCIceCandidateInit`. */
+export interface RtcIceCandidateLike {
+  readonly candidate?: string;
+  readonly sdpMid?: string | null;
+  readonly sdpMLineIndex?: number | null;
+}
+
+/** Minimal structural subset of `RTCPeerConnection` (browser, Node, or mock). */
+export interface RtcPeerConnectionLike {
+  readonly signalingState?: string;
+  createDataChannel(
+    label: string,
+    init?: { ordered?: boolean; maxRetransmits?: number },
+  ): RtcDataChannelLike;
+  createOffer(): Promise<RtcSessionDescriptionLike>;
+  createAnswer(): Promise<RtcSessionDescriptionLike>;
+  setLocalDescription(desc?: RtcSessionDescriptionLike): Promise<void>;
+  setRemoteDescription(desc: RtcSessionDescriptionLike): Promise<void>;
+  addIceCandidate(candidate: RtcIceCandidateLike | null): Promise<void>;
+  addEventListener(type: string, listener: (event: unknown) => void): void;
+  removeEventListener(type: string, listener: (event: unknown) => void): void;
+  close(): void;
+}
+
+export interface WebRTCSignalingOptions {
+  /** Peer connection to negotiate over the authenticated `LNC1` channel. */
+  peerConnection: RtcPeerConnectionLike;
+  /** Carrier to automatically attach the negotiated `"leynet"` `RTCDataChannel` to. */
+  carrier: WebRTCDataChannelCarrier;
+  /** DataChannel label (default `"leynet"`). */
+  channelLabel?: string;
+  /** Whether to create an unordered, zero-retransmit channel matching UDP (default `false`). */
+  ordered?: boolean;
+}
+
+const MAX_SIGNALING_JSON_BYTES = 32_768;
+
+/**
+ * Authenticated WebRTC SDP/ICE signaling over an open `LNC1` channel.
+ *
+ * Uses LeyNet's deterministic peer-ID ordering (`polite = client.id > peerId`)
+ * to resolve offer glare without external signaling servers, then automatically
+ * attaches the resulting `RTCDataChannel` to {@link WebRTCDataChannelCarrier}
+ * so encrypted `LNM1` traffic upgrades off `/v1/meet` to direct P2P WebRTC.
+ */
+export class WebRTCSignaling {
+  readonly polite: boolean;
+  private readonly pc: RtcPeerConnectionLike;
+  private readonly carrier: WebRTCDataChannelCarrier;
+  private readonly label: string;
+  private readonly ordered: boolean;
+  private readonly sender: FrameSender;
+  private readonly unsubMsg: () => void;
+  private readonly unsubEvents: () => void;
+  private makingOffer = false;
+  private ignoreOffer = false;
+  private readyChannel: RtcDataChannelLike | null = null;
+  private readyResolve: ((ch: RtcDataChannelLike) => void) | null = null;
+  private readyReject: ((err: Error) => void) | null = null;
+  private readonly readyPromise: Promise<RtcDataChannelLike>;
+  private closed = false;
+
+  private readonly onIceCandidateBound: (ev: unknown) => void;
+  private readonly onDataChannelBound: (ev: unknown) => void;
+
+  constructor(
+    client: LeyNetWebClient,
+    readonly peerId: string,
+    readonly scope: number,
+    readonly channelId: number,
+    options: WebRTCSignalingOptions,
+  ) {
+    this.polite = client.id > peerId;
+    this.pc = options.peerConnection;
+    this.carrier = options.carrier;
+    this.label = options.channelLabel ?? "leynet";
+    this.ordered = options.ordered ?? false;
+    this.sender = new FrameSender(client, peerId, scope, channelId);
+
+    this.readyPromise = new Promise<RtcDataChannelLike>((resolve, reject) => {
+      this.readyResolve = resolve;
+      this.readyReject = reject;
+    });
+
+    this.onIceCandidateBound = (ev: unknown) => {
+      if (this.closed) return;
+      const cand = (ev as { candidate?: RtcIceCandidateLike | { toJSON?: () => RtcIceCandidateLike } | null })
+        ?.candidate;
+      if (!cand) return;
+      const serialized =
+        typeof (cand as { toJSON?: () => RtcIceCandidateLike }).toJSON === "function"
+          ? (cand as { toJSON: () => RtcIceCandidateLike }).toJSON()
+          : (cand as RtcIceCandidateLike);
+      this.sendSignal({ type: "ice", candidate: serialized });
+    };
+
+    this.onDataChannelBound = (ev: unknown) => {
+      const ch = (ev as { channel?: RtcDataChannelLike })?.channel;
+      if (ch) this.bindDataChannel(ch);
+    };
+
+    this.pc.addEventListener("icecandidate", this.onIceCandidateBound);
+    this.pc.addEventListener("datachannel", this.onDataChannelBound);
+
+    this.unsubMsg = client.onMessage((msg) => {
+      if (this.closed || msg.payload.byteLength > MAX_SIGNALING_JSON_BYTES) return;
+      let signal: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(TEXT_DECODER.decode(msg.payload));
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+        signal = parsed as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      void this.handleSignal(signal);
+    }, onChannel(peerId, scope, channelId));
+
+    this.unsubEvents = client.onEvent((event) => {
+      const reason = channelTeardownReason(event, this.peerId, this.scope, this.channelId);
+      if (reason && !this.readyChannel) {
+        this.failReady(new Error(`WebRTC signaling channel terminated: ${reason}`));
+      }
+    });
+  }
+
+  /** Initiate SDP negotiation (called by the impolite/offerer peer, or both for glare-safe setup). */
+  async start(): Promise<void> {
+    if (this.closed) {
+      throw new Error("WebRTCSignaling is closed");
+    }
+    if (!this.polite) {
+      const ch = this.pc.createDataChannel(this.label, {
+        ordered: this.ordered,
+        ...(this.ordered ? {} : { maxRetransmits: 0 }),
+      });
+      this.bindDataChannel(ch);
+      this.makingOffer = true;
+      try {
+        const offer = await this.pc.createOffer();
+        await this.pc.setLocalDescription(offer);
+        this.sendSignal({ type: "sdp", description: offer });
+      } finally {
+        this.makingOffer = false;
+      }
+    }
+  }
+
+  /** Wait until the direct `RTCDataChannel` is open and attached to {@link WebRTCDataChannelCarrier}. */
+  waitReady(timeoutMs = 15_000): Promise<RtcDataChannelLike> {
+    if (this.readyChannel) return Promise.resolve(this.readyChannel);
+    return new Promise<RtcDataChannelLike>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error("timed out waiting for direct WebRTC data channel"));
+      }, Math.max(1, timeoutMs));
+      this.readyPromise.then(
+        (ch) => {
+          clearTimeout(timer);
+          resolve(ch);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.unsubMsg();
+    this.unsubEvents();
+    this.pc.removeEventListener("icecandidate", this.onIceCandidateBound);
+    this.pc.removeEventListener("datachannel", this.onDataChannelBound);
+    this.sender.abandon(new Error("WebRTCSignaling closed"));
+    if (!this.readyChannel) {
+      this.failReady(new Error("WebRTCSignaling closed"));
+    }
+  }
+
+  private bindDataChannel(ch: RtcDataChannelLike): void {
+    const attach = () => {
+      if (this.closed || this.readyChannel) return;
+      this.readyChannel = ch;
+      this.carrier.attachPeer(this.peerId, ch);
+      if (this.readyResolve) {
+        const resolve = this.readyResolve;
+        this.readyResolve = null;
+        this.readyReject = null;
+        resolve(ch);
+      }
+    };
+    if (ch.readyState === "open") {
+      attach();
+    } else {
+      const onOpen = () => {
+        ch.removeEventListener("open", onOpen);
+        attach();
+      };
+      ch.addEventListener("open", onOpen);
+    }
+  }
+
+  private sendSignal(obj: Record<string, unknown>): void {
+    const encoded = TEXT_ENCODER.encode(JSON.stringify(obj));
+    if (encoded.byteLength > MAX_SIGNALING_JSON_BYTES) return;
+    this.sender.post(encoded);
+  }
+
+  private async handleSignal(signal: Record<string, unknown>): Promise<void> {
+    try {
+      if (signal["type"] === "sdp") {
+        const desc = signal["description"] as RtcSessionDescriptionLike | undefined;
+        if (!desc || typeof desc.type !== "string") return;
+        const offerCollision =
+          desc.type === "offer" &&
+          (this.makingOffer ||
+            (this.pc.signalingState !== undefined && this.pc.signalingState !== "stable"));
+        this.ignoreOffer = !this.polite && offerCollision;
+        if (this.ignoreOffer) return;
+
+        await this.pc.setRemoteDescription(desc);
+        if (desc.type === "offer") {
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          this.sendSignal({ type: "sdp", description: answer });
+        }
+      } else if (signal["type"] === "ice") {
+        const cand = signal["candidate"] as RtcIceCandidateLike | undefined;
+        if (!cand) return;
+        try {
+          await this.pc.addIceCandidate(cand);
+        } catch {
+          if (!this.ignoreOffer) throw new Error("failed to add remote ICE candidate");
+        }
+      }
+    } catch (err) {
+      if (!this.readyChannel) {
+        this.failReady(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  }
+
+  private failReady(err: Error): void {
+    if (this.readyReject) {
+      const reject = this.readyReject;
+      this.readyResolve = null;
+      this.readyReject = null;
+      reject(err);
+    }
   }
 }

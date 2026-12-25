@@ -54,7 +54,7 @@ def ensure_wasm_built(wasm_path: Path, rebuild: bool) -> Path:
         return wasm_path
     env = os.environ.copy()
     existing = env.get("RUSTFLAGS", "").strip()
-    flag = '--cfg getrandom_backend="custom"'
+    flag = '--cfg getrandom_backend="custom" -C opt-level=z -C strip=symbols'
     env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
     subprocess.run(
         [

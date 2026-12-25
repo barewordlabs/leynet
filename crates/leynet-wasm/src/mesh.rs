@@ -7,17 +7,18 @@ use std::time::Duration;
 
 use leynet_core::Instant;
 use leynet_core::channel::{
-    AppScope, ChannelEvent, ChannelFrame, ChannelProfile, ChannelResetInfo, ChannelSession,
+    AppScope, ChannelFrameRef, ChannelProfile, ChannelResetInfo, ChannelSession, ChannelStepEvent,
     FrameKind, MAX_WINDOW,
 };
 use leynet_core::config::{AddressPlan, MeshConfig, PortPlan, app_domain_from_namespace};
 use leynet_core::identity::{Id, Identity, parse_contact_card};
 use leynet_core::mesh::{
-    Access, Action, Contact, DATAGRAM, Mesh, Status, packet_addressed_to, packet_destination,
+    Access, Contact, DATAGRAM, Mesh, ReceivedAction, Status, packet_addressed_to,
+    packet_destination,
 };
 use leynet_core::rendezvous::{KIND_DATA, ROLE_JOINER, ROLE_OFFERER, Registration};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::clock::instant_from_ms;
 use crate::error::{AbiErrorCode, WasmError, WasmResult};
@@ -397,6 +398,10 @@ pub struct WasmMesh {
     channels: BTreeMap<ChannelKey, ManagedChannel>,
     pending_outbound: VecDeque<OutboundDatagram>,
     inbound_messages: VecDeque<InboundChannelMessage>,
+    rx_body: Vec<u8>,
+    ack_buf: Vec<u8>,
+    wire_buf: Box<[u8; DATAGRAM]>,
+    ready_seqs: Vec<(u32, usize)>,
 }
 
 impl WasmMesh {
@@ -491,6 +496,10 @@ impl WasmMesh {
             channels: BTreeMap::new(),
             pending_outbound: VecDeque::new(),
             inbound_messages: VecDeque::new(),
+            rx_body: Vec::with_capacity(DATAGRAM),
+            ack_buf: Vec::with_capacity(leynet_core::channel::HEADER_LEN + 128),
+            wire_buf: Box::new([0u8; DATAGRAM]),
+            ready_seqs: Vec::with_capacity(64),
         })
     }
 
@@ -730,46 +739,56 @@ impl WasmMesh {
         let now = instant_from_ms(now_ms);
         let switch_marker = self.config.port_plan.switch_marker();
         let is_handshake_response = bytes.len() > 36 && bytes[36] == 1;
-        let action = self.mesh.receive(switch_marker, bytes, now)?;
-        let mut events = Vec::new();
+        let mut rx_body = std::mem::take(&mut self.rx_body);
+        let step_result = (|| -> WasmResult<Vec<MeshEvent>> {
+            let action = self
+                .mesh
+                .receive_into(switch_marker, bytes, now, &mut rx_body)?;
+            let mut events = Vec::new();
 
-        match action {
-            Action::Send(datagram) => {
-                self.push_outbound_datagram(datagram.1)?;
-            }
-            Action::Introduce(first, second) => {
-                self.push_outbound_datagram(first.1)?;
-                self.push_outbound_datagram(second.1)?;
-            }
-            Action::Channel {
-                from,
-                scope,
-                path_revision,
-                body,
-            } => {
-                self.handle_inbound_channel_frame(
+            match action {
+                ReceivedAction::Send(datagram) => {
+                    self.push_outbound_datagram(datagram.1)?;
+                }
+                ReceivedAction::Introduce(first, second) => {
+                    self.push_outbound_datagram(first.1)?;
+                    self.push_outbound_datagram(second.1)?;
+                }
+                ReceivedAction::Channel {
                     from,
                     scope,
                     path_revision,
-                    &body,
-                    now,
-                    &mut events,
-                )?;
+                } => {
+                    self.handle_inbound_channel_frame(
+                        from,
+                        scope,
+                        path_revision,
+                        &rx_body,
+                        now,
+                        &mut events,
+                    )?;
+                }
+                ReceivedAction::None
+                | ReceivedAction::PathSample { .. }
+                | ReceivedAction::Frame(_)
+                | ReceivedAction::Service { .. } => {}
             }
-            Action::None
-            | Action::PathSample { .. }
-            | Action::Frame(_, _)
-            | Action::Service { .. } => {}
-        }
 
-        // Immediately emit the confirming heartbeat after accepting a Noise KK
-        // handshake response so handshakes settle in 1 RTT without waiting for
-        // the next periodic tick timer.
-        if is_handshake_response {
-            for datagram in self.mesh.tick(now) {
-                self.push_outbound_datagram(datagram.1)?;
+            // Immediately emit the confirming heartbeat after accepting a Noise KK
+            // handshake response so handshakes settle in 1 RTT without waiting for
+            // the next periodic tick timer.
+            if is_handshake_response {
+                for datagram in self.mesh.tick(now) {
+                    self.push_outbound_datagram(datagram.1)?;
+                }
             }
-        }
+
+            Ok(events)
+        })();
+        rx_body.zeroize();
+        rx_body.clear();
+        self.rx_body = rx_body;
+        let events = step_result?;
 
         Ok(StepSummary {
             outbound_count: self.pending_outbound.len(),
@@ -789,7 +808,6 @@ impl WasmMesh {
         }
 
         let keys: Vec<ChannelKey> = self.channels.keys().copied().collect();
-        let mut to_seal: Vec<(Id, AppScope, Vec<u8>)> = Vec::new();
         let mut remove_keys: Vec<ChannelKey> = Vec::new();
 
         for key in keys {
@@ -830,13 +848,32 @@ impl WasmMesh {
                 }
                 open.retransmits = open.retransmits.saturating_add(1);
                 open.last_sent = now;
-                to_seal.push((peer_id, scope, open.frame.clone()));
+                let _ = try_seal_into_outbound(
+                    &mut self.mesh,
+                    &mut self.wire_buf,
+                    &mut self.pending_outbound,
+                    peer_id,
+                    scope,
+                    &open.frame,
+                    now,
+                )?;
             }
 
-            match ch.session.poll_retransmits(now) {
-                Ok(frames) => {
-                    for frame in frames {
-                        to_seal.push((peer_id, scope, frame));
+            self.ready_seqs.clear();
+            match ch.session.poll_retransmit_seqs(now, &mut self.ready_seqs) {
+                Ok(_) => {
+                    for &(seq, _) in &self.ready_seqs {
+                        if let Some(frame) = ch.session.take_for_transmit(seq, now) {
+                            let _ = try_seal_into_outbound(
+                                &mut self.mesh,
+                                &mut self.wire_buf,
+                                &mut self.pending_outbound,
+                                peer_id,
+                                scope,
+                                frame,
+                                now,
+                            )?;
+                        }
                     }
                 }
                 Err(leynet_core::Error::Unavailable) => {
@@ -853,11 +890,6 @@ impl WasmMesh {
 
         for key in remove_keys {
             self.channels.remove(&key);
-        }
-        for (peer_id, scope, frame) in to_seal {
-            if let Ok((datagram, _)) = self.mesh.send_channel_frame(peer_id, scope, &frame, now) {
-                self.push_outbound_datagram(datagram.1)?;
-            }
         }
 
         Ok(StepSummary {
@@ -899,10 +931,15 @@ impl WasmMesh {
         let mut session = ChannelSession::new(peer_id, scope, path_revision, channel_id, profile)?
             .with_congestion_control();
         let open_frame = session.open_frame()?;
-        let (datagram, _) = self
-            .mesh
-            .send_channel_frame(peer_id, scope, &open_frame, now)?;
-        self.push_outbound_datagram(datagram.1)?;
+        seal_into_outbound(
+            &mut self.mesh,
+            &mut self.wire_buf,
+            &mut self.pending_outbound,
+            peer_id,
+            scope,
+            &open_frame,
+            now,
+        )?;
 
         self.channels.insert(
             key,
@@ -948,28 +985,37 @@ impl WasmMesh {
             .effective_path_revision(peer_id)
             .ok_or_else(|| WasmError::from(leynet_core::Error::NoRoute))?;
 
-        let (frames, frames_queued, inflight) = {
-            let ch = self
-                .channels
-                .get_mut(&key)
-                .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
-            if ch.session.path_revision() != current_rev {
-                // The next tick reports the reset to everyone who waits.
-                return Err(WasmError::from(leynet_core::Error::State));
-            }
-            let frames = ch
-                .session
-                .send_message(stream_id, payload, is_mutation, now)?;
-            (
-                frames,
-                ch.session.queued_count(),
-                ch.session.inflight_count(),
-            )
-        };
+        let ch = self
+            .channels
+            .get_mut(&key)
+            .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
+        if ch.session.path_revision() != current_rev {
+            // The next tick reports the reset to everyone who waits.
+            return Err(WasmError::from(leynet_core::Error::State));
+        }
+        self.ready_seqs.clear();
+        ch.session.enqueue_message_seqs(
+            stream_id,
+            payload,
+            is_mutation,
+            now,
+            &mut self.ready_seqs,
+        )?;
+        let frames_queued = ch.session.queued_count();
+        let inflight = ch.session.inflight_count();
 
-        for frame in frames {
-            let (datagram, _) = self.mesh.send_channel_frame(peer_id, scope, &frame, now)?;
-            self.push_outbound_datagram(datagram.1)?;
+        for &(seq, _) in &self.ready_seqs {
+            if let Some(frame) = ch.session.take_for_transmit(seq, now) {
+                seal_into_outbound(
+                    &mut self.mesh,
+                    &mut self.wire_buf,
+                    &mut self.pending_outbound,
+                    peer_id,
+                    scope,
+                    frame,
+                    now,
+                )?;
+            }
         }
 
         Ok(SendMessageSummary {
@@ -997,12 +1043,16 @@ impl WasmMesh {
             return Ok(self.pending_outbound.len());
         };
         let now = instant_from_ms(now_ms);
-        if let Ok(close_frame) = ch.session.close_frame()
-            && let Ok((datagram, _)) =
-                self.mesh
-                    .send_channel_frame(peer_id, scope, &close_frame, now)
-        {
-            self.push_outbound_datagram(datagram.1)?;
+        if let Ok(close_frame) = ch.session.close_frame() {
+            let _ = try_seal_into_outbound(
+                &mut self.mesh,
+                &mut self.wire_buf,
+                &mut self.pending_outbound,
+                peer_id,
+                scope,
+                &close_frame,
+                now,
+            )?;
         }
         Ok(self.pending_outbound.len())
     }
@@ -1069,12 +1119,13 @@ impl WasmMesh {
         now: Instant,
         events: &mut Vec<MeshEvent>,
     ) -> WasmResult<()> {
-        let frame = ChannelFrame::decode(body)?;
+        let frame = ChannelFrameRef::decode(body)?;
+        let kind = frame.kind;
         let channel_id = frame.channel_id;
         let key = (from, scope, channel_id);
 
         if !self.channels.contains_key(&key) {
-            if frame.kind != FrameKind::Open {
+            if kind != FrameKind::Open {
                 return Err(WasmError::from(leynet_core::Error::State));
             }
             if self.channels.len() >= MAX_WASM_CHANNELS {
@@ -1094,22 +1145,31 @@ impl WasmMesh {
             );
         }
 
-        let is_ack_or_data = matches!(frame.kind, FrameKind::Ack | FrameKind::Data);
-        let event = {
-            let ch = self
-                .channels
-                .get_mut(&key)
-                .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
-            if is_ack_or_data {
-                ch.pending_open = None;
-            }
-            ch.session.receive_decoded(frame, path_revision, now)?
-        };
+        let is_ack_or_data = matches!(kind, FrameKind::Ack | FrameKind::Data);
+        self.ready_seqs.clear();
+        let ch = self
+            .channels
+            .get_mut(&key)
+            .ok_or_else(|| WasmError::from(leynet_core::Error::State))?;
+        if is_ack_or_data {
+            ch.pending_open = None;
+        }
+        let step =
+            ch.session
+                .receive_frame_step(frame, path_revision, now, &mut self.ready_seqs)?;
 
-        match event {
-            ChannelEvent::Opened { ack_frame } => {
-                let (datagram, _) = self.mesh.send_channel_frame(from, scope, &ack_frame, now)?;
-                self.push_outbound_datagram(datagram.1)?;
+        match step {
+            ChannelStepEvent::Opened => {
+                ch.session.build_ack_frame_into(&mut self.ack_buf)?;
+                seal_into_outbound(
+                    &mut self.mesh,
+                    &mut self.wire_buf,
+                    &mut self.pending_outbound,
+                    from,
+                    scope,
+                    &self.ack_buf,
+                    now,
+                )?;
                 events.push(MeshEvent::ChannelOpened {
                     peer_id: from.text(),
                     scope: scope.wire_tag(),
@@ -1117,10 +1177,7 @@ impl WasmMesh {
                     path_revision,
                 });
             }
-            ChannelEvent::Messages {
-                messages,
-                ack_frame,
-            } => {
+            ChannelStepEvent::Data { messages } => {
                 if self.inbound_messages.len().saturating_add(messages.len()) > MAX_INBOUND_MESSAGES
                 {
                     return Err(WasmError::capacity("inbound channel message queue is full"));
@@ -1135,21 +1192,33 @@ impl WasmMesh {
                         payload: msg.payload,
                     });
                 }
-                let (datagram, _) = self.mesh.send_channel_frame(from, scope, &ack_frame, now)?;
-                self.push_outbound_datagram(datagram.1)?;
+                ch.session.build_ack_frame_into(&mut self.ack_buf)?;
+                seal_into_outbound(
+                    &mut self.mesh,
+                    &mut self.wire_buf,
+                    &mut self.pending_outbound,
+                    from,
+                    scope,
+                    &self.ack_buf,
+                    now,
+                )?;
             }
-            ChannelEvent::AckOnly { ack_frame } => {
-                let (datagram, _) = self.mesh.send_channel_frame(from, scope, &ack_frame, now)?;
-                self.push_outbound_datagram(datagram.1)?;
-            }
-            ChannelEvent::OutboundReady { frames } => {
-                for out_frame in frames {
-                    let (datagram, _) =
-                        self.mesh.send_channel_frame(from, scope, &out_frame, now)?;
-                    self.push_outbound_datagram(datagram.1)?;
+            ChannelStepEvent::Acked => {
+                for &(seq, _) in &self.ready_seqs {
+                    if let Some(out_frame) = ch.session.take_for_transmit(seq, now) {
+                        seal_into_outbound(
+                            &mut self.mesh,
+                            &mut self.wire_buf,
+                            &mut self.pending_outbound,
+                            from,
+                            scope,
+                            out_frame,
+                            now,
+                        )?;
+                    }
                 }
             }
-            ChannelEvent::StreamCancelled { stream_id } => {
+            ChannelStepEvent::StreamCancelled { stream_id } => {
                 events.push(MeshEvent::StreamCancelled {
                     peer_id: from.text(),
                     scope: scope.wire_tag(),
@@ -1157,7 +1226,7 @@ impl WasmMesh {
                     stream_id,
                 });
             }
-            ChannelEvent::Closed => {
+            ChannelStepEvent::Closed => {
                 self.channels.remove(&key);
                 events.push(MeshEvent::ChannelClosed {
                     peer_id: from.text(),
@@ -1165,7 +1234,7 @@ impl WasmMesh {
                     channel_id,
                 });
             }
-            ChannelEvent::RemoteError { code, detail } => {
+            ChannelStepEvent::RemoteError { code, detail } => {
                 self.channels.remove(&key);
                 events.push(MeshEvent::ChannelRemoteError {
                     peer_id: from.text(),
@@ -1175,13 +1244,59 @@ impl WasmMesh {
                     detail,
                 });
             }
-            ChannelEvent::ChannelReset(reset) => {
+            ChannelStepEvent::ChannelReset(reset) => {
                 self.channels.remove(&key);
                 events.push(reset_to_event(from, scope, channel_id, reset));
             }
         }
         Ok(())
     }
+}
+
+fn seal_into_outbound(
+    mesh: &mut Mesh,
+    wire_buf: &mut [u8; DATAGRAM],
+    pending: &mut VecDeque<OutboundDatagram>,
+    peer_id: Id,
+    scope: AppScope,
+    frame: &[u8],
+    now: Instant,
+) -> WasmResult<()> {
+    if pending.len() >= MAX_OUTBOUND_DATAGRAMS {
+        return Err(WasmError::capacity("outbound datagram queue is full"));
+    }
+    let (_, _, len) = mesh.send_channel_frame_into(peer_id, scope, frame, now, wire_buf)?;
+    let bytes = wire_buf[..len].to_vec();
+    let dest = packet_destination(&bytes)?;
+    pending.push_back(OutboundDatagram {
+        peer_id: dest,
+        bytes,
+    });
+    Ok(())
+}
+
+fn try_seal_into_outbound(
+    mesh: &mut Mesh,
+    wire_buf: &mut [u8; DATAGRAM],
+    pending: &mut VecDeque<OutboundDatagram>,
+    peer_id: Id,
+    scope: AppScope,
+    frame: &[u8],
+    now: Instant,
+) -> WasmResult<bool> {
+    if pending.len() >= MAX_OUTBOUND_DATAGRAMS {
+        return Err(WasmError::capacity("outbound datagram queue is full"));
+    }
+    let Ok((_, _, len)) = mesh.send_channel_frame_into(peer_id, scope, frame, now, wire_buf) else {
+        return Ok(false);
+    };
+    let bytes = wire_buf[..len].to_vec();
+    let dest = packet_destination(&bytes)?;
+    pending.push_back(OutboundDatagram {
+        peer_id: dest,
+        bytes,
+    });
+    Ok(true)
 }
 
 fn normalize_contact_input(input: WasmContactInput) -> WasmResult<WasmContactInput> {

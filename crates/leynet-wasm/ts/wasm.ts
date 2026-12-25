@@ -118,6 +118,11 @@ export interface LeyNetWasmExports extends WebAssembly.Exports {
     nowMs: bigint,
   ): number;
   leynet_wasm_mesh_farewell(handle: number, nowMs: bigint): number;
+
+  leynet_wasm_sha256_new(): number;
+  leynet_wasm_sha256_update(handle: number, dataPtr: number, dataLen: number): number;
+  leynet_wasm_sha256_finalize(handle: number): number;
+  leynet_wasm_sha256_destroy(handle: number): number;
 }
 
 /** Structured error thrown when a `leynet-wasm` C-ABI call fails. */
@@ -284,6 +289,76 @@ export class LeyNetWasm {
     const copy = new Uint8Array(this.exports.memory.buffer, ptr, len).slice();
     return TEXT_DECODER.decode(copy);
   }
+}
+
+const SHA256_CHUNK_BYTES = 256 * 1024;
+
+/**
+ * Incremental streaming SHA-256 hasher backed by `leynet-wasm` linear memory.
+ * Enables O(1)-RAM verification for arbitrary-size `LFT1` streams without
+ * copying full buffers or requiring secure-context `crypto.subtle`.
+ */
+export class WasmSha256 {
+  private handle: number;
+
+  constructor(private readonly wasm: LeyNetWasm) {
+    this.handle = wasm.checkStatus(wasm.exports.leynet_wasm_sha256_new());
+  }
+
+  /** Feed bytes into the streaming digest. */
+  update(bytes: Uint8Array): this {
+    if (this.handle <= 0) {
+      throw new LeyNetWasmError(-13, "invalid_handle: WasmSha256 already finalized or destroyed");
+    }
+    for (let offset = 0; offset < bytes.byteLength; offset += SHA256_CHUNK_BYTES) {
+      const slice = bytes.subarray(offset, Math.min(offset + SHA256_CHUNK_BYTES, bytes.byteLength));
+      this.wasm.withBytes(slice, (ptr, len) => {
+        this.wasm.checkStatus(this.wasm.exports.leynet_wasm_sha256_update(this.handle, ptr, len));
+      });
+    }
+    return this;
+  }
+
+  /** Consume this hasher and return the raw 32-byte SHA-256 digest. */
+  digest(): Uint8Array {
+    if (this.handle <= 0) {
+      throw new LeyNetWasmError(-13, "invalid_handle: WasmSha256 already finalized or destroyed");
+    }
+    const h = this.handle;
+    this.handle = 0;
+    this.wasm.checkStatus(this.wasm.exports.leynet_wasm_sha256_finalize(h));
+    return this.wasm.takeResultBytes();
+  }
+
+  /** Consume this hasher and return the 64-character lowercase hex SHA-256 digest. */
+  digestHex(): string {
+    return bytesToHex(this.digest());
+  }
+
+  /** Release the underlying WASM hasher handle without finalizing. */
+  destroy(): void {
+    if (this.handle > 0) {
+      const h = this.handle;
+      this.handle = 0;
+      this.wasm.exports.leynet_wasm_sha256_destroy(h);
+    }
+  }
+}
+
+/** Compute the raw 32-byte SHA-256 digest of `data` inside WASM without duplicating `data`. */
+export function sha256Bytes(wasm: LeyNetWasm, data: Uint8Array): Uint8Array {
+  const hasher = new WasmSha256(wasm);
+  try {
+    hasher.update(data);
+    return hasher.digest();
+  } finally {
+    hasher.destroy();
+  }
+}
+
+/** Compute the lowercase hex SHA-256 digest of `data` inside WASM without duplicating `data`. */
+export function sha256Hex(wasm: LeyNetWasm, data: Uint8Array): string {
+  return bytesToHex(sha256Bytes(wasm, data));
 }
 
 /**

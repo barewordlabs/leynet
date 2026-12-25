@@ -5,9 +5,12 @@
 export {
   LeyNetWasm,
   LeyNetWasmError,
+  WasmSha256,
   bytesToHex,
   hexToBytes,
   loadLeyNetWasm,
+  sha256Bytes,
+  sha256Hex,
   toU64Ms,
 } from "./wasm.js";
 export type { LeyNetWasmExports, LoadWasmOptions, WasmSource } from "./wasm.js";
@@ -67,22 +70,45 @@ export type {
 } from "./client.js";
 
 export {
+  DatagramChannel,
+  LND1_HEADER_LEN,
+  LND1_MAX_PAYLOAD,
   RpcClient,
   RpcIncomingCall,
   RpcOpcode,
   RpcResponseStream,
   RpcServer,
+  WebRTCSignaling,
+  decodeDatagram,
   decodeRpcFrame,
+  encodeDatagram,
   encodeRpcFrame,
   receiveBlob,
+  receiveFile,
   sendBlob,
+  sendFile,
 } from "./services.js";
 export type {
   BlobReceiveOptions,
   BlobSendOptions,
   BlobTransferProgress,
   BlobTransferReceipt,
+  DatagramChannelOptions,
+  DatagramMode,
+  DecodedDatagram,
   DecodedRpcFrame,
+  FileReceiveOptions,
+  FileReceivePrefix,
+  FileSendOptions,
+  FileSendSource,
+  FileStreamSource,
+  FileTransferProgress,
+  FileTransferReceipt,
   ReceivedBlob,
+  ReceivedFile,
   RpcRequestHandler,
+  RtcIceCandidateLike,
+  RtcPeerConnectionLike,
+  RtcSessionDescriptionLike,
+  WebRTCSignalingOptions,
 } from "./services.js";

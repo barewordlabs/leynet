@@ -27,12 +27,23 @@ import {
   BlobReceiveOptions,
   BlobSendOptions,
   BlobTransferReceipt,
+  DatagramChannel,
+  DatagramChannelOptions,
+  FileReceiveOptions,
+  FileSendOptions,
+  FileSendSource,
+  FileTransferReceipt,
   ReceivedBlob,
+  ReceivedFile,
   RpcClient,
   RpcRequestHandler,
   RpcServer,
+  WebRTCSignaling,
+  WebRTCSignalingOptions,
   receiveBlob as receiveBlobTransfer,
+  receiveFile as receiveFileTransfer,
   sendBlob as sendBlobTransfer,
+  sendFile as sendFileTransfer,
 } from "./services.js";
 
 const LNM1_MIN_LEN = 53;
@@ -980,6 +991,47 @@ export class LeyNetWebClient {
     options: BlobReceiveOptions,
   ): Promise<ReceivedBlob> {
     return receiveBlobTransfer(this, peerId, scope, channelId, options);
+  }
+
+  /** Send a file using LeyNet's canonical native-compatible `LFT1` streaming protocol. */
+  sendFile(
+    peerId: string,
+    scope: number,
+    channelId: number,
+    source: FileSendSource,
+    options?: FileSendOptions,
+  ): Promise<FileTransferReceipt> {
+    return sendFileTransfer(this, peerId, scope, channelId, source, options);
+  }
+
+  /** Receive a file using LeyNet's canonical native-compatible `LFT1` streaming protocol. */
+  receiveFile(
+    peerId: string,
+    scope: number,
+    channelId: number,
+    options: FileReceiveOptions,
+  ): Promise<ReceivedFile> {
+    return receiveFileTransfer(this, peerId, scope, channelId, options);
+  }
+
+  /** Create a canonical `LND1` datagram / sequenced / latest-only session on an open channel. */
+  createDatagramChannel(
+    peerId: string,
+    scope: number,
+    channelId: number,
+    options?: DatagramChannelOptions,
+  ): DatagramChannel {
+    return new DatagramChannel(this, peerId, scope, channelId, options);
+  }
+
+  /** Create a glare-safe authenticated WebRTC SDP/ICE signaling controller over an open `LNC1` channel. */
+  createWebRTCSignaling(
+    peerId: string,
+    scope: number,
+    channelId: number,
+    options: WebRTCSignalingOptions,
+  ): WebRTCSignaling {
+    return new WebRTCSignaling(this, peerId, scope, channelId, options);
   }
 
   /** Send `BYE` frames, stop timers, close all relays & carriers, and destroy WASM handles. */

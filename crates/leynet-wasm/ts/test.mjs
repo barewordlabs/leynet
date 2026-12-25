@@ -10,16 +10,20 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DatagramChannel,
   LeyNetMesh,
   LeyNetWasmError,
   LeyNetWebClient,
   PairingJoiner,
   PairingOfferer,
   RpcOpcode,
+  WasmSha256,
   WebRTCDataChannelCarrier,
+  decodeDatagram,
   decodeRpcFrame,
   deriveAppDomain,
   deriveProfileIdentity,
+  encodeDatagram,
   encodeRpcFrame,
   formatPairCode,
   generateIdentity,
@@ -658,11 +662,14 @@ test("2a. LIVE WebSocket /v1/meet interop against real Rust leynet-meet binary",
     await new Promise((r) => setTimeout(r, 50));
     proc.kill("SIGTERM");
     await new Promise((resolve) => {
-      proc.once("exit", resolve);
-      setTimeout(() => {
+      const killer = setTimeout(() => {
         proc.kill("SIGKILL");
         resolve();
       }, 2000);
+      proc.once("exit", () => {
+        clearTimeout(killer);
+        resolve();
+      });
     });
   }
 });
@@ -1150,6 +1157,32 @@ test("6. LIVE Native Rust leynet-host <-> leynet-wasm SPAKE2 + Noise KK + 36 KiB
       `rust-host-ack:${payload36k.byteLength}:${expectedPayloadSha}`,
     );
 
+    // Phase 2: Stream a 160 KiB file via canonical native-compatible LFT1 over channelId + 1
+    // with uneven 11 KiB source slices, exercising the Rust peer's 40 KiB verified prefix resume!
+    const fileChannelId = channelId + 1;
+    webClient.openChannel(rustPeerId, scope, fileChannelId);
+    const filePayload = makePatternBytes(160 * 1024, 131);
+    const expectedFileSha = crypto.createHash("sha256").update(filePayload).digest("hex");
+    const fileReceipt = await webClient.sendFile(
+      rustPeerId,
+      scope,
+      fileChannelId,
+      {
+        size: filePayload.byteLength,
+        openStream(offset) {
+          return (async function* () {
+            for (let pos = offset; pos < filePayload.byteLength; pos += 11_111) {
+              yield filePayload.subarray(pos, Math.min(pos + 11_111, filePayload.byteLength));
+            }
+          })();
+        },
+      },
+      { timeoutMs: 20_000, closeGraceMs: 1_500 },
+    );
+    assert.equal(fileReceipt.bytes, filePayload.byteLength);
+    assert.equal(fileReceipt.resumedFrom, 40 * 1024);
+    assert.equal(fileReceipt.sha256Hex, expectedFileSha);
+
     const rustExit = await new Promise((resolve) => {
       if (rustProc.exitCode !== null) return resolve(rustProc.exitCode);
       rustProc.once("exit", resolve);
@@ -1163,11 +1196,14 @@ test("6. LIVE Native Rust leynet-host <-> leynet-wasm SPAKE2 + Noise KK + 36 KiB
     await new Promise((r) => setTimeout(r, 50));
     meetProc.kill("SIGTERM");
     await new Promise((resolve) => {
-      meetProc.once("exit", resolve);
-      setTimeout(() => {
+      const killer = setTimeout(() => {
         meetProc.kill("SIGKILL");
         resolve();
       }, 2000);
+      meetProc.once("exit", () => {
+        clearTimeout(killer);
+        resolve();
+      });
     });
   }
 });
@@ -1333,6 +1369,253 @@ test("11. Concurrent nextMessage waiters consume distinct messages in FIFO order
     const rpcCall = alice.createRpcClient(bob.id, 3, 1).call("hang", 30_000).collect();
     alice.revokeScope(bob.id, 3);
     await assert.rejects(rpcCall, /RPC channel terminated: closed/);
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("12. Canonical LFT1 streaming sendFile/receiveFile (ReadableStream -> WritableStream, resume, fail-closed)", async () => {
+  const { alice, bob } = await connectedPair();
+  try {
+    // 1) Incremental WasmSha256 matches Node crypto SHA-256 across chunk boundaries.
+    const sample = makePatternBytes(300_000, 17);
+    const hasher = new WasmSha256(alice.wasm);
+    hasher.update(sample.subarray(0, 77_777));
+    hasher.update(sample.subarray(77_777));
+    assert.equal(
+      hasher.digestHex(),
+      crypto.createHash("sha256").update(sample).digest("hex"),
+    );
+
+    // 2) Full O(1)-RAM streaming transfer via ReadableStream -> WritableStream with uneven chunks.
+    alice.openChannel(bob.id, 3, 301);
+    const payload = makePatternBytes(220 * 1024, 41);
+    const expectedSha = crypto.createHash("sha256").update(payload).digest("hex");
+    const sunkChunks = [];
+    const writable = new WritableStream({
+      write(chunk) {
+        sunkChunks.push(chunk.slice());
+      },
+    });
+    const streamSource = {
+      size: payload.byteLength,
+      openStream(offset) {
+        let pos = offset;
+        return new ReadableStream({
+          pull(controller) {
+            if (pos >= payload.byteLength) {
+              controller.close();
+              return;
+            }
+            const end = Math.min(pos + 19_001, payload.byteLength);
+            controller.enqueue(payload.subarray(pos, end));
+            pos = end;
+          },
+        });
+      },
+    };
+    const [sendRes, recvRes] = await Promise.all([
+      alice.sendFile(bob.id, 3, 301, streamSource, { closeGraceMs: 50 }),
+      bob.receiveFile(alice.id, 3, 301, {
+        maxBytes: payload.byteLength,
+        writable,
+      }),
+    ]);
+    assert.equal(sendRes.bytes, payload.byteLength);
+    assert.equal(sendRes.resumedFrom, 0);
+    assert.equal(sendRes.sha256Hex, expectedSha);
+    assert.equal(recvRes.sha256Hex, expectedSha);
+    assert.equal(recvRes.data, undefined, "streaming sink must not buffer full payload in RAM");
+    assert.deepEqual(Buffer.concat(sunkChunks), Buffer.from(payload));
+
+    // 3) Streaming prefix resume (skips first 96 KiB on wire and verifies prefix digest via LFP1).
+    alice.openChannel(bob.id, 3, 302);
+    const prefixLen = 96 * 1024;
+    const tailChunks = [];
+    const [resSend, resRecv] = await Promise.all([
+      alice.sendFile(bob.id, 3, 302, payload, { closeGraceMs: 50 }),
+      bob.receiveFile(alice.id, 3, 302, {
+        maxBytes: payload.byteLength,
+        existingPrefix: {
+          length: prefixLen,
+          openStream() {
+            return (async function* () {
+              yield payload.subarray(0, 33_000);
+              yield payload.subarray(33_000, prefixLen);
+            })();
+          },
+        },
+        onChunk(chunk) {
+          tailChunks.push(chunk.slice());
+        },
+      }),
+    ]);
+    assert.equal(resSend.resumedFrom, prefixLen);
+    assert.equal(resRecv.resumedFrom, prefixLen);
+    assert.equal(resRecv.sha256Hex, expectedSha);
+    assert.deepEqual(
+      Buffer.concat([Buffer.from(payload.subarray(0, prefixLen)), ...tailChunks]),
+      Buffer.from(payload),
+    );
+
+    // 4) Fail closed on maxBytes violation BEFORE allocating and on tampered prefix mismatch.
+    alice.openChannel(bob.id, 3, 303);
+    const tooBigRecv = bob.receiveFile(alice.id, 3, 303, { maxBytes: 1024 });
+    const tooBigSend = alice.sendFile(bob.id, 3, 303, payload, { timeoutMs: 2_000, closeGraceMs: 0 });
+    await assert.rejects(tooBigRecv, /exceeds maxBytes/);
+    bob.closeChannel(alice.id, 3, 303);
+    await assert.rejects(tooBigSend);
+
+    alice.openChannel(bob.id, 3, 304);
+    const badPrefix = payload.subarray(0, 4096).slice();
+    badPrefix[0] ^= 0xff;
+    const badPrefixRecv = bob.receiveFile(alice.id, 3, 304, {
+      maxBytes: payload.byteLength,
+      existingPrefix: badPrefix,
+    });
+    const badPrefixSend = alice.sendFile(bob.id, 3, 304, payload, { timeoutMs: 2_000, closeGraceMs: 0 });
+    await assert.rejects(badPrefixRecv, /LFP1 prefix SHA-256 mismatch/);
+    bob.closeChannel(alice.id, 3, 304);
+    await assert.rejects(badPrefixSend);
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("13. Canonical LND1 datagram codec and DatagramChannel (sequenced, latest, expiry, bounds)", async () => {
+  const encoded = encodeDatagram(7n, new Uint8Array([1, 2, 3]), 123456n);
+  assert.equal(encoded.byteLength, 23);
+  assert.equal(Buffer.from(encoded.subarray(0, 4)).toString("ascii"), "LND1");
+  const decoded = decodeDatagram(encoded);
+  assert.equal(decoded.seq, 7n);
+  assert.equal(decoded.expiresAtMs, 123456n);
+  assert.deepEqual(decoded.payload, new Uint8Array([1, 2, 3]));
+
+  assert.throws(() => encodeDatagram(0n, new Uint8Array(0)), /positive u64/);
+  assert.throws(() => encodeDatagram(1n, new Uint8Array(1201)), /exceeds maximum/);
+  assert.throws(() => decodeDatagram(new Uint8Array(19)), /out of bounds/);
+
+  const { alice, bob } = await connectedPair();
+  try {
+    alice.openChannel(bob.id, 3, 401);
+    const now = 1_700_000_000_000;
+    const sender = alice.createDatagramChannel(bob.id, 3, 401, {
+      mode: "latest",
+      nowMs: () => now,
+    });
+    const receiver = bob.createDatagramChannel(alice.id, 3, 401, {
+      mode: "latest",
+      nowMs: () => now + 50,
+    });
+
+    // Inject an already-expired LND1 frame and an out-of-order frame; both must be dropped.
+    alice.sendMessage(bob.id, 3, 401, encodeDatagram(99n, new TextEncoder().encode("stale"), now + 10));
+    sender.send("v1", 500);
+    sender.send("v2", 500);
+    sender.send("v3", 500);
+
+    // Wait briefly so all 3 arrive before calling next(); latest mode keeps only "v3"!
+    await new Promise((r) => setTimeout(r, 150));
+    const latest = await receiver.next(2_000);
+    assert.equal(latest.seq, 3n);
+    assert.equal(new TextDecoder().decode(latest.payload), "v3");
+
+    sender.close();
+    receiver.close();
+  } finally {
+    alice.close();
+    bob.close();
+  }
+});
+
+test("14. Built-in glare-safe WebRTCSignaling negotiates direct RTCDataChannel over LNC1", async () => {
+  // Start over an initial mock carrier (acting as relay), then negotiate a brand-new
+  // direct RTCDataChannel via WebRTCSignaling and verify traffic switches to the new carrier!
+  const { alice, bob } = await connectedPair();
+
+  class MockPeerConnection {
+    constructor(name) {
+      this.name = name;
+      this.signalingState = "stable";
+      this.listeners = new Map();
+      this.peer = null;
+      this.localChannel = null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    }
+    createDataChannel(label) {
+      const [a, b] = createMockRtcDataChannelPair();
+      a.label = label;
+      b.label = label;
+      this.localChannel = a;
+      this.remoteChannel = b;
+      return a;
+    }
+    async createOffer() {
+      return { type: "offer", sdp: `v=0\r\n//from:${this.name}` };
+    }
+    async createAnswer() {
+      return { type: "answer", sdp: `v=0\r\n//from:${this.name}` };
+    }
+    async setLocalDescription(desc) {
+      this.signalingState = desc.type === "offer" ? "have-local-offer" : "stable";
+      queueMicrotask(() => {
+        this.emit("icecandidate", { candidate: { candidate: `cand-${this.name}`, sdpMid: "0" } });
+      });
+    }
+    async setRemoteDescription(desc) {
+      this.signalingState = desc.type === "offer" ? "have-remote-offer" : "stable";
+      if (desc.type === "offer" && this.peer?.remoteChannel) {
+        queueMicrotask(() => {
+          this.emit("datachannel", { channel: this.peer.remoteChannel });
+        });
+      }
+    }
+    async addIceCandidate(_cand) {}
+    close() {}
+  }
+
+  const pcA = new MockPeerConnection("alice");
+  const pcB = new MockPeerConnection("bob");
+  pcA.peer = pcB;
+  pcB.peer = pcA;
+
+  const directCarrierA = new WebRTCDataChannelCarrier();
+  const directCarrierB = new WebRTCDataChannelCarrier();
+  alice.registerCarrier(directCarrierA);
+  bob.registerCarrier(directCarrierB);
+
+  try {
+    alice.openChannel(bob.id, 3, 501);
+    const sigA = alice.createWebRTCSignaling(bob.id, 3, 501, {
+      peerConnection: pcA,
+      carrier: directCarrierA,
+    });
+    const sigB = bob.createWebRTCSignaling(alice.id, 3, 501, {
+      peerConnection: pcB,
+      carrier: directCarrierB,
+    });
+    assert.notEqual(sigA.polite, sigB.polite, "peer-ID ordering guarantees opposite politeness");
+
+    await Promise.all([sigA.start(), sigB.start()]);
+    const [chA, chB] = await Promise.all([sigA.waitReady(5_000), sigB.waitReady(5_000)]);
+    assert.equal(directCarrierA.isReady(bob.id), true);
+    assert.equal(directCarrierB.isReady(alice.id), true);
+    assert.equal(chA.label, "leynet");
+    assert.equal(chB.label, "leynet");
+
+    sigA.close();
+    sigB.close();
   } finally {
     alice.close();
     bob.close();

@@ -15,6 +15,7 @@ use leynet_core::channel::AppScope;
 use leynet_core::identity::Id;
 use leynet_core::mesh::DATAGRAM;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{WasmError, WasmResult, clear_last_error, record_error, snapshot_last_error};
@@ -113,6 +114,7 @@ static LAST_ERROR_BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 static OFFERERS: Mutex<HandleTable<WasmOfferer>> = Mutex::new(HandleTable::new());
 static JOINERS: Mutex<HandleTable<WasmJoiner>> = Mutex::new(HandleTable::new());
 static MESHES: Mutex<HandleTable<WasmMesh>> = Mutex::new(HandleTable::new());
+static HASHERS: Mutex<HandleTable<Sha256>> = Mutex::new(HandleTable::new());
 
 fn result_buf() -> &'static Mutex<Zeroizing<Vec<u8>>> {
     RESULT_BUF.get_or_init(|| Mutex::new(Zeroizing::new(Vec::new())))
@@ -1186,5 +1188,68 @@ pub extern "C" fn leynet_wasm_mesh_farewell(handle: i32, now_ms: u64) -> i32 {
             table.get_mut(handle)?.farewell(now_ms)?
         };
         store_result_json(&OutboundCountJson { outbound_count })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Incremental streaming SHA-256 (for O(1)-RAM LFT1 & blob verification)
+// ---------------------------------------------------------------------------
+
+/// Create a new incremental SHA-256 hasher handle (`>= 1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn leynet_wasm_sha256_new() -> i32 {
+    run_abi(|| {
+        HASHERS
+            .lock()
+            .map_err(|_| WasmError::internal("hasher table lock poisoned"))?
+            .insert(Sha256::new())
+    })
+}
+
+/// Feed `data_len` bytes into an incremental SHA-256 hasher handle.
+///
+/// # Safety
+///
+/// `data_ptr` must be valid for reads of `data_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_wasm_sha256_update(
+    handle: i32,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    run_abi(|| {
+        // SAFETY: Validated inside `read_input_slice`.
+        let chunk = unsafe { read_input_slice(data_ptr, data_len, MAX_ALLOC_BYTES)? };
+        let mut table = HASHERS
+            .lock()
+            .map_err(|_| WasmError::internal("hasher table lock poisoned"))?;
+        table.get_mut(handle)?.update(chunk);
+        Ok(0)
+    })
+}
+
+/// Finalize and consume an incremental SHA-256 hasher handle, writing the
+/// 32-byte digest to the shared result buffer and returning `32`.
+#[unsafe(no_mangle)]
+pub extern "C" fn leynet_wasm_sha256_finalize(handle: i32) -> i32 {
+    run_abi(|| {
+        let hasher = HASHERS
+            .lock()
+            .map_err(|_| WasmError::internal("hasher table lock poisoned"))?
+            .remove(handle)?;
+        let digest = hasher.finalize();
+        store_result_bytes(digest.to_vec())
+    })
+}
+
+/// Destroy an incremental SHA-256 hasher handle without finalizing.
+#[unsafe(no_mangle)]
+pub extern "C" fn leynet_wasm_sha256_destroy(handle: i32) -> i32 {
+    run_abi(|| {
+        let mut table = HASHERS
+            .lock()
+            .map_err(|_| WasmError::internal("hasher table lock poisoned"))?;
+        let _ = table.remove(handle)?;
+        Ok(0)
     })
 }

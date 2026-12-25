@@ -9,7 +9,7 @@ Standalone WebAssembly (`wasm32-unknown-unknown`) crate and zero-dependency Type
 - **One-Time Code SPAKE2 Pairing (`LNJ1` + `LNR1`):** Offerer (`ROLE_RESERVE` / `ROLE_OFFERER`) and Joiner (`ROLE_JOINER`) state machines, plus `lyn1/<endpoint>/<8digits>` and `leynet://pair/<hex>` deep-link formatting and parsing.
 - **Authenticated Noise KK Mesh (`LNM1`) + Bilateral Relay (`LNR1`):** Peer roster management, JSON state export/import, bilateral `/v1/meet` data-channel room registration frames, and a transport-agnostic datagram pump.
 - **Reliable Ordered Channels (`LNC1`):** Explicit `AppScope(1..=255)` authorization, CUBIC congestion control, SACK fast-retransmit and timeout recovery, and monotonic `path_revision` reset fencing.
-- **High-Level Streaming RPC & Verified Blob Transfer:** Wire-compatible multiplexed streaming RPC (`RpcClient` / `RpcServer`, matching `leynet-host/src/rpc.rs` opcodes and credit windowing) and SHA-256 verified, resumable chunked blob/file transfers (`sendBlob` / `receiveBlob`) over any open `LNC1` channel.
+- **High-Level Streaming RPC, Canonical File Transfer (`LFT1`), Datagrams (`LND1`), & WebRTC Signaling:** Wire-compatible multiplexed streaming RPC (`RpcClient` / `RpcServer`, matching `leynet-host/src/rpc.rs` opcodes and credit windowing), canonical native-compatible streaming file transfers (`sendFile` / `receiveFile` over `ReadableStream` / `WritableStream` with verified prefix resume and incremental WASM SHA-256), resumable chunked blob transfers (`sendBlob` / `receiveBlob`), canonical `LND1` datagrams (`DatagramChannel` with `datagram`/`sequenced`/`latest` delivery and expiry), and glare-safe `WebRTCSignaling` over any open `LNC1` channel.
 - **Pluggable Transports:** Works over `/v1/meet` WebSocket relays (both Rust `leynet-meet` and Cloudflare Workers `switch.mjs`) and direct peer-to-peer WebRTC `RTCDataChannel`s via `WebRTCDataChannelCarrier`.
 
 ## Building & Verifying
@@ -73,20 +73,26 @@ alice.sendMessage(paired.peerId, 7, 1, "hello over Noise KK + LNC1");
 
 Use `nextMessage()` instead of `onMessage()` to read messages one at a time. It returns them in order, including those that arrived since the last call, unless an `onMessage()` subscriber already took them.
 
-## Direct WebRTC `RTCDataChannel` Carrier
+## Direct WebRTC `RTCDataChannel` Carrier & Signaling
 
-`WebRTCDataChannelCarrier` lets peers deliver encrypted `LNM1` datagrams directly over WebRTC while keeping all authentication, replay protection, and `LNC1` ordering/retransmission inside `leynet-wasm`. When attached and open, `LeyNetWebClient` prefers the direct carrier and falls back automatically to `/v1/meet` if the data channel closes.
+`WebRTCDataChannelCarrier` lets peers deliver encrypted `LNM1` datagrams directly over WebRTC while keeping all authentication, replay protection, and `LNC1` ordering/retransmission inside `leynet-wasm`. Pair it with `WebRTCSignaling` to negotiate SDP offers/answers and ICE candidates over an already-authenticated `LNC1` channel with built-in polite/impolite glare resolution. When attached and open, `LeyNetWebClient` prefers the direct carrier and falls back automatically to `/v1/meet` if the data channel closes.
 
 ```ts
-import { LeyNetWebClient, WebRTCDataChannelCarrier } from "./dist/index.js";
+import { LeyNetWebClient, WebRTCDataChannelCarrier, WebRTCSignaling } from "./dist/index.js";
 
 const webrtc = new WebRTCDataChannelCarrier();
 client.registerCarrier(webrtc);
 
-// Once your RTCPeerConnection negotiates a binary RTCDataChannel for `peerId`:
+// Negotiate an RTCDataChannel over an authenticated LNC1 signaling scope, or
+// attach your own negotiated binary RTCDataChannel directly:
+const signaling = new WebRTCSignaling(client, webrtc, { scope: 240 });
 webrtc.attachPeer(peerId, dataChannel);
 await client.waitForPeerOnline(peerId);
 ```
+
+## Streaming File Transfers (`LFT1`) & Datagrams (`LND1`)
+
+`sendFile` / `receiveFile` speak LeyNet's canonical native `LFT1` wire protocol (interoperable with `leynet-host` and `leynet` CLI) using incremental WASM SHA-256 (`WasmSha256`) so multi-gigabyte streams use constant memory and support verified prefix resume. `DatagramChannel` speaks LeyNet's canonical `LND1` wire format for low-latency unreliable (`datagram`, `sequenced`, `latest`) payloads with optional TTL expiry.
 
 ## Security Notes
 

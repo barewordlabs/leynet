@@ -56,7 +56,7 @@ def main():
     print("==> 1. Build leynet-wasm for wasm32-unknown-unknown (--release --locked)")
     wasm_env = os.environ.copy()
     existing_flags = wasm_env.get("RUSTFLAGS", "").strip()
-    custom_flag = '--cfg getrandom_backend="custom"'
+    custom_flag = '--cfg getrandom_backend="custom" -C opt-level=z -C strip=symbols'
     wasm_env["RUSTFLAGS"] = f"{existing_flags} {custom_flag}".strip() if existing_flags else custom_flag
     run(
         [
@@ -119,6 +119,10 @@ def main():
         "leynet_wasm_mesh_open_channel",
         "leynet_wasm_mesh_send_message",
         "leynet_wasm_mesh_recv_message",
+        "leynet_wasm_sha256_new",
+        "leynet_wasm_sha256_update",
+        "leynet_wasm_sha256_finalize",
+        "leynet_wasm_sha256_destroy",
     ):
         if required_export not in exports:
             raise SystemExit(f"FAIL: missing required WASM export `{required_export}`")
