@@ -7,33 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **The browser package talks to native applications:** `client.peer(id)` in
-  `@barewordlabs/leynet-wasm` exchanges messages, files, streaming calls and
-  updates with the application API of `leynet-host` and its C, Swift, Kotlin,
-  Python and Node.js clients, in both directions. Interrupted files continue
-  where they stopped. The native application has to issue the pairing code. The
-  [guide](crates/leynet-wasm/README.md#who-it-can-talk-to) lists what works with
-  whom.
-- `leynet_core::channel::named` contains the state machine of named channels,
-  and `leynet_core::channel::SendWindow` the limit for unconfirmed data. Native
-  and browser applications now run the same code. The wire format is unchanged.
-
-### Fixed
-- A named channel could stay closed when a device started again while the
-  connection stood still for about five seconds. Both ends then ignored each
-  other's answers, until opening the channel timed out. This concerned native
-  applications too.
-- A native application kept waiting on a channel when the other device said
-  goodbye and left at once. Now the goodbye counts, and so do receipts that
-  arrive together with it, which were reported as `delivery_uncertain`.
-- The browser package sends less than a meeting point accepts from one
-  connection. Before, a file of more than 4 MiB on a fast connection made the
-  meeting point end the connection. Set `relayBytesPerSecond` if yours has
-  another limit.
-- A browser client in a hidden page, where timers run late, stays connected and
-  goes on sending.
-
 ## [0.1.0] - 2026-12-24
 
 Initial public release of LeyNet v1.
@@ -69,6 +42,12 @@ Initial public release of LeyNet v1.
   on `LeyNetKeyStore` and `LeyNetExtensions`; native Python `asyncio` SDK
   (`leynet.aio` / `AsyncNetwork`) and low-level packet `Host` across Python,
   Kotlin (with Gradle build files), and modularized 6-file Node.js C11 addon.
+- **The browser package talks to native applications:** `client.peer(id)` in
+  `@barewordlabs/leynet-wasm` exchanges messages, files, streaming calls and
+  updates with the application API of `leynet-host` and its C, Swift, Kotlin,
+  Python and Node.js clients, in both directions. Interrupted files continue
+  where they stopped. The native application has to issue the pairing code. The
+  guide in `crates/leynet-wasm/README.md` lists what works with whom.
 - Interactive, zero-dependency, CSP- and CSRF-hardened local mesh dashboard and
   control plane on `leynet up --http` (`http://localhost:<port>/`,
   `/_leynet/api/overview`, `/_leynet/api/{invite,invite/approve,invite/cancel,revoke,rename,transfers/cancel}`)
@@ -105,13 +84,13 @@ Initial public release of LeyNet v1.
   staging, `TransferControl`, durable reducers (`submit`/`begin`/`commit`),
   custom `Transport` carriers, runtime policy/multipath controls, and raw
   packet `inject`/`read`.
-- High-level application layer in `leynet-wasm` TypeScript/ESM SDK, for use
-  between its clients: multiplexed streaming RPC (`RpcClient`/`RpcServer` with
-  credit windowing, cancellation, and `FAIL` propagation), streaming file
-  transfer (`sendFile`/`receiveFile` over `ReadableStream` / `WritableStream`
-  with verified prefix resume and incremental WASM SHA-256), updates that expire
-  or replace each other (`DatagramChannel`), glare-safe `WebRTCSignaling`,
-  and SHA-256 verified resumable `sendBlob`/`receiveBlob`.
+- High-level application layer in `leynet-wasm` TypeScript/ESM SDK: multiplexed
+  streaming RPC (`RpcClient`/`RpcServer` with credit windowing, cancellation,
+  and `FAIL` propagation) and streaming file transfer (`sendFile`/`receiveFile`
+  over `ReadableStream` / `WritableStream` with verified prefix resume and
+  incremental WASM SHA-256). These work only between its own clients:
+  `DatagramChannel` (updates that expire or replace each other), glare-safe
+  `WebRTCSignaling`, and SHA-256 verified resumable `sendBlob`/`receiveBlob`.
 - Owner-authoritative mesh-wide guest grant distribution (`leynet.grants.v1.<owner_id>`
   cached to `owner-grants.json` on members) so `--only` scopes and TTL expiry
   enforce across every member peer-to-peer as well as on the owner.
@@ -139,7 +118,7 @@ Initial public release of LeyNet v1.
   implementing RFC 6887 PCP, RFC 6886 NAT-PMP, and SSRF-hardened UPnP-IGD with
   automatic lease renewal and release on shutdown.
 - `leynet-wasm` browser/WebAssembly crate (`wasm32-unknown-unknown`, importing
-  only `env.leynet_random`, ~241 KiB gzipped) and zero-dependency TypeScript/ESM
+  only `env.leynet_random`, ~259 KiB gzipped) and zero-dependency TypeScript/ESM
   SDK (`crates/leynet-wasm/ts/`) driving SPAKE2 pairing, bilateral `/v1/meet`
   WebSocket relays (interop-tested against both `leynet-meet` and Cloudflare
   Workers `switch.mjs`), reliable ordered `LNC1` channels, and pluggable
@@ -229,6 +208,9 @@ Initial public release of LeyNet v1.
   `validateContactCard` match the other clients.
 - `leynet-core` can seal and open packets in buffers that the caller keeps
   (`send_channel_frame_into`, `receive_into`, `receive_frame_step`).
+- `leynet_core::channel::named` contains the state machine of named channels,
+  and `leynet_core::channel::SendWindow` the limit for unconfirmed data. Native
+  and browser applications run the same code.
 - `examples/throughput.rs` moves a fixed amount of data to compare two builds.
 - `leynet.aio` is an `asyncio` client for Python, and `leynet.Host` gives access
   to raw packets and channels.
@@ -369,3 +351,17 @@ Initial public release of LeyNet v1.
   that the sender believed delivered. A message that was refused with an error
   never arrives after all, and a device that wakes up with much left to send
   goes on instead of failing.
+- A channel no longer stays closed when a device starts again while the
+  connection stands still for about five seconds. Both ends ignored each other's
+  answers until opening the channel timed out.
+- An application hears the goodbye of a device that leaves right after it, and
+  counts the receipts that arrive together with it. Before, it kept waiting on
+  the channel and reported delivered messages as `DeliveryUncertain`.
+- An idle channel no longer ends when its path changes at an unlucky moment. It
+  opens again, as after any other change.
+- The browser package sends less than a meeting point accepts from one
+  connection. Before, a file of more than 4 MiB on a fast connection made the
+  meeting point end the connection. Set `relayBytesPerSecond` if yours has
+  another limit.
+- A browser client in a hidden page, where timers run late, stays connected and
+  goes on sending.
