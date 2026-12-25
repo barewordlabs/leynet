@@ -194,11 +194,15 @@ static int64_t local_ipv4_io(void *ctx, char *out, size_t cap) {
 static void check_adapters(void) {
     uint8_t key[32] = {21};
     struct profile_adapter store = {0, INT64_MAX};
-    LeyNetExtensions hooks = {.context = &store, .retain = retain_store, .release = release_store,
+    LeyNetExtensions hooks = {.size = sizeof hooks, .context = &store, .retain = retain_store, .release = release_store,
         .load = read_store, .commit = reject_write};
     LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = "com.example.c",
         .extensions = &hooks};
     LeyNetNetwork *net = NULL;
+    hooks.size = 0;
+    assert(leynet_network_create(&options, &net) == LEYNET_INVALID_ARGUMENT);
+    assert(!net && store.references == 0);
+    hooks.size = sizeof hooks;
     assert(leynet_network_create(&options, &net) == LEYNET_CAPACITY);
     assert(!net && store.references == 0);
     store.length = 9;

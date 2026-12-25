@@ -586,6 +586,28 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     fun snapshot() = handle.access { n -> string { api.leynet_network_snapshot(n, it) } }
     fun lifecycle(op: Lifecycle) = handle.access { checked(api.leynet_network_lifecycle(it, op.ordinal.toByte())) }
 
+    /** Inject a raw L2 (layer=0) or L3 (layer=1) packet into the mesh. */
+    fun inject(data: ByteArray, layer: Int = 0) {
+        require(layer in 0..255)
+        handle.access { checked(api.leynet_network_inject(it, layer.toByte(), data, data.size.toLong())) }
+    }
+
+    /** Read one queued inbound L2/L3 packet, or return null if empty. */
+    fun readPacket(): Pair<Int, ByteArray>? = handle.access { n ->
+        val layer = ByteByReference()
+        val data = PointerByReference()
+        val len = LongByReference()
+        val status = api.leynet_network_read(n, layer, data, len)
+        if (status == Status.EMPTY.ordinal) return@access null
+        checked(status)
+        try {
+            val bytes = data.value?.getByteArray(0, Math.toIntExact(len.value)) ?: byteArrayOf()
+            (layer.value.toInt() and 0xFF) to bytes
+        } finally {
+            data.value?.let { api.leynet_bytes_free(it, len.value) }
+        }
+    }
+
     fun channel(
         peer: String,
         name: String,
@@ -636,6 +658,11 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
     override fun close() = handle.close()
 
     companion object {
+        fun version(): String = api.leynet_version().getString(0, "UTF-8")
+
+        fun validateContactCard(card: String): Boolean =
+            api.leynet_contact_validate(card.valid()) == Status.OK.ordinal
+
         suspend fun checkKeyStore(device: StaticKeys, salts: List<ByteArray> = emptyList()) =
             withContext(Dispatchers.IO) { Slots.checkSlots(device, salts) }
 

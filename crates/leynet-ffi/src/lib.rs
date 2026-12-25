@@ -276,6 +276,22 @@ pub extern "C" fn leynet_version() -> *const c_char {
     c"leynet/v1".as_ptr()
 }
 
+/// Calls `serve` again and again whenever this thread waits inside LeyNet, for
+/// runtimes where only this thread can run callbacks. Null ends it.
+///
+/// # Safety
+/// `serve` and `context` must stay valid until this thread replaces them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_thread_serve(
+    serve: Option<unsafe extern "C" fn(*mut c_void)>,
+    context: *mut c_void,
+) {
+    leynet_host::serve_while_waiting(serve.map(|serve| -> Box<dyn Fn()> {
+        // SAFETY: the caller keeps both valid while they are set.
+        Box::new(move || unsafe { serve(context) })
+    }));
+}
+
 /// Returns a static ASCII name for a `LeyNetStatus` code, or `"unknown"`.
 #[unsafe(no_mangle)]
 pub extern "C" fn leynet_status_name(status: i32) -> *const c_char {

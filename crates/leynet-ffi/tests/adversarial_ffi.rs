@@ -258,6 +258,7 @@ fn c_abi_null_pointers_wrong_sizes_and_invalid_utf8_fail_closed() {
 
 #[repr(C)]
 struct TestKeyStore {
+    size: usize,
     context: *mut c_void,
     retain: Option<unsafe extern "C" fn(*mut c_void)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -269,6 +270,7 @@ struct TestKeyStore {
 
 #[repr(C)]
 struct TestExtensions {
+    size: usize,
     context: *mut c_void,
     retain: Option<unsafe extern "C" fn(*mut c_void)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -294,8 +296,29 @@ fn c_abi_fault_injecting_callbacks_fail_closed_and_balance_refcounts() {
     let acc = unsafe { &*acc_ptr };
 
     unsafe {
+        // 0) Wrong struct sizes fail closed with InvalidArgument and zero retain calls.
+        let bad_size_ks = TestKeyStore {
+            size: 0,
+            context: acc_ptr as *mut c_void,
+            retain: Some(acc_retain),
+            release: Some(acc_release),
+            public_key: Some(bad_ks_pubkey),
+            agree: Some(fail_ks_agree),
+            hardware: 1,
+        };
+        assert_eq!(
+            leynet_key_store_check(
+                (&raw const bad_size_ks).cast::<LeyNetKeyStore>(),
+                ptr::null(),
+                0
+            ),
+            LeyNetStatus::InvalidArgument
+        );
+        assert_eq!(acc.retains.load(Ordering::SeqCst), 0);
+
         // 1) KeyStore returning all-zero key or false fails closed in leynet_key_store_check.
         let zero_ks = TestKeyStore {
+            size: std::mem::size_of::<TestKeyStore>(),
             context: acc_ptr as *mut c_void,
             retain: Some(acc_retain),
             release: Some(acc_release),
@@ -318,6 +341,7 @@ fn c_abi_fault_injecting_callbacks_fail_closed_and_balance_refcounts() {
         );
 
         let fail_ks = TestKeyStore {
+            size: std::mem::size_of::<TestKeyStore>(),
             context: acc_ptr as *mut c_void,
             retain: Some(acc_retain),
             release: Some(acc_release),
@@ -338,9 +362,9 @@ fn c_abi_fault_injecting_callbacks_fail_closed_and_balance_refcounts() {
             acc.releases.load(Ordering::SeqCst)
         );
 
-        // 2) Extensions whose load() returns -1 fails network creation cleanly AND balances retain/release.
-        acc.fail_load.store(true, Ordering::SeqCst);
-        let ext = TestExtensions {
+        // 2) Extensions with wrong size or missing retain fail closed BEFORE acquiring anything.
+        let bad_ext = TestExtensions {
+            size: std::mem::size_of::<TestExtensions>() + 8,
             context: acc_ptr as *mut c_void,
             retain: Some(acc_retain),
             release: Some(acc_release),
@@ -353,8 +377,28 @@ fn c_abi_fault_injecting_callbacks_fail_closed_and_balance_refcounts() {
         let ns = CString::new("com.example.ffi.fault").unwrap();
         let secret = [0x22u8; 32];
         let mut opts = default_opts(&secret, &ns);
-        opts.extensions = (&raw const ext).cast::<LeyNetExtensions>();
+        opts.extensions = (&raw const bad_ext).cast::<LeyNetExtensions>();
         let mut net: *mut LeyNetNetwork = ptr::null_mut();
+        assert_eq!(
+            leynet_network_create(&opts, &mut net),
+            LeyNetStatus::InvalidArgument
+        );
+        assert!(net.is_null());
+
+        // Extensions whose load() returns -1 fails network creation cleanly AND balances retain/release.
+        acc.fail_load.store(true, Ordering::SeqCst);
+        let ext = TestExtensions {
+            size: std::mem::size_of::<TestExtensions>(),
+            context: acc_ptr as *mut c_void,
+            retain: Some(acc_retain),
+            release: Some(acc_release),
+            load: Some(acc_load),
+            commit: Some(acc_commit),
+            allow: None,
+            load_directory: None,
+            commit_directory: None,
+        };
+        opts.extensions = (&raw const ext).cast::<LeyNetExtensions>();
         assert_ne!(leynet_network_create(&opts, &mut net), LeyNetStatus::Ok);
         assert!(net.is_null());
         assert_eq!(

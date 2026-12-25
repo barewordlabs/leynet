@@ -73,12 +73,16 @@ internal interface Api : Library {
         @JvmField var reconcile: Byte = 0
     }
 
+    fun leynet_version(): Pointer
+    fun leynet_contact_validate(card: String): Int
     fun leynet_last_error(): Pointer
     fun leynet_status_name(status: Int): Pointer
     fun leynet_network_create(options: Options, out: PointerByReference): Int
     fun leynet_network_owner(n: Pointer, out: PointerByReference): Int
     fun leynet_network_migrate(n: Pointer, io: Pointer): Int
     fun leynet_network_shutdown(n: Pointer): Int
+    fun leynet_network_inject(n: Pointer, layer: Byte, data: ByteArray, size: Long): Int
+    fun leynet_network_read(n: Pointer, layer: ByteByReference, data: PointerByReference, size: LongByReference): Int
     fun leynet_approval_confirm(a: Pointer, threshold: Byte, previous: String?, id: PointerByReference): Int
     fun leynet_messages_open(n: Pointer, options: ChannelOptions, out: PointerByReference): Int
     fun leynet_messages_send(c: Pointer, stream: Int, data: ByteArray, size: Long, timeout: Int): Int
@@ -207,6 +211,32 @@ internal interface Api : Library {
     fun leynet_transfer_command(t: Pointer, op: Byte): Int
     fun leynet_transfer_progress(t: Pointer, out: PointerByReference): Int
     fun leynet_transfer_free(t: Pointer)
+
+    fun leynet_host_create(secret32: Pointer, config: String?, profiles: String?, out: PointerByReference): Int
+    fun leynet_host_free(h: Pointer)
+    fun leynet_host_snapshot_json(h: Pointer, out: PointerByReference): Int
+    fun leynet_host_profiles_json(h: Pointer, out: PointerByReference): Int
+    fun leynet_host_start(h: Pointer, options: String?): Int
+    fun leynet_host_stop(h: Pointer): Int
+    fun leynet_host_trust_contact(h: Pointer, contact: String, outProfiles: PointerByReference): Int
+    fun leynet_host_forget_peer(h: Pointer, peerId: String, outProfiles: PointerByReference): Int
+    fun leynet_host_nearby(h: Pointer, peerId: String, endpoint: String?): Int
+    fun leynet_host_inject(h: Pointer, layer: Byte, data: ByteArray, size: Long): Int
+    fun leynet_host_read_packet(h: Pointer, layer: ByteByReference, data: PointerByReference, size: LongByReference): Int
+    fun leynet_host_grant_scope(h: Pointer, peerId: String, scope: Byte): Int
+    fun leynet_host_revoke_scope(h: Pointer, peerId: String, scope: Byte): Int
+    fun leynet_host_open_channel(h: Pointer, peerId: String, scope: Byte, out: PointerByReference): Int
+    fun leynet_channel_path_revision(ch: Pointer): Long
+    fun leynet_channel_send(ch: Pointer, frame: ByteArray, size: Long): Int
+    fun leynet_channel_recv(
+        ch: Pointer,
+        timeoutMs: Int,
+        isReset: ByteByReference,
+        pathRevision: LongByReference,
+        data: PointerByReference,
+        size: LongByReference
+    ): Int
+    fun leynet_channel_free(ch: Pointer)
 }
 
 internal val api by lazy {

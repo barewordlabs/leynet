@@ -112,7 +112,9 @@ static inline LeyNetKeyStore leynet_pkcs11_store(LeyNetPkcs11 *p) {
         LeyNetKeyStore empty = {0};
         return empty;
     }
-    LeyNetKeyStore keys = {p, p->retain, p->release, leynet_slot_public, leynet_slot_agree, true};
+    LeyNetKeyStore keys = {
+        sizeof(LeyNetKeyStore), p, p->retain, p->release, leynet_slot_public, leynet_slot_agree, true
+    };
     return keys;
 }
 #endif

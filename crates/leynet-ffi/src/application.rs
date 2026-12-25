@@ -35,7 +35,7 @@ fn run<T>(future: impl Future<Output = leynet_host::Result<T>>) -> Call<T> {
         ));
     }
     let rt = leynet_host::meeting::runtime()?;
-    rt.block_on(future).map_err(Into::into)
+    leynet_host::block_on(rt, future).map_err(Into::into)
 }
 
 fn run_status(make: impl FnOnce() -> Call<()>) -> Status {

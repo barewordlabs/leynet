@@ -326,10 +326,12 @@ def main() -> None:
             "package/README.md": ((NODE_DIR / "README.md").read_bytes(), False),
             "package/LICENSE": ((ROOT / "LICENSE").read_bytes(), False),
             "package/build.py": ((NODE_DIR / "build.py").read_bytes(), True),
-            "package/src/addon.c": ((NODE_DIR / "src/addon.c").read_bytes(), False),
             f"{native}/leynet_node.node": (addon_path.read_bytes(), True),
             f"{native}/{lib_name}": (staged_lib.read_bytes(), True),
         }
+
+        for path in sorted((NODE_DIR / "src").glob("*.[ch]")):
+            files[f"package/src/{path.name}"] = (path.read_bytes(), False)
 
         for path in sorted(dist_dir.rglob("*")):
             if path.is_file():

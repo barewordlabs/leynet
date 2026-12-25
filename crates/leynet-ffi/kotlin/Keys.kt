@@ -139,12 +139,14 @@ internal object Slots {
     private fun <T> withTable(device: StaticKeys, operation: (Pointer) -> T): T {
         val id = next.getAndIncrement()
         require(id > 0 && Native.POINTER_SIZE == 8)
-        return Memory(6L * Native.POINTER_SIZE).use { table ->
+        val tableSize = 7L * Native.POINTER_SIZE
+        return Memory(tableSize).use { table ->
             table.clear()
-            table.setPointer(0, Pointer(id))
-            table.setByte(5L * Native.POINTER_SIZE, device.isHardware.byte())
+            table.setLong(0, tableSize)
+            table.setPointer(1L * Native.POINTER_SIZE, Pointer(id))
+            table.setByte(6L * Native.POINTER_SIZE, device.isHardware.byte())
             listOf<Callback>(retain, release, publicKey, agree).forEachIndexed { i, cb ->
-                table.setPointer((i + 1L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
+                table.setPointer((i + 2L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
             }
             live[id] = Entry(device)
             try {
@@ -261,9 +263,11 @@ internal object Adapters {
     ): Pointer {
         val id = next.getAndIncrement()
         require(id > 0 && Native.POINTER_SIZE == 8)
-        return Memory(8L * Native.POINTER_SIZE).use { table ->
+        val tableSize = 9L * Native.POINTER_SIZE
+        return Memory(tableSize).use { table ->
             table.clear()
-            table.setPointer(0, Pointer(id))
+            table.setLong(0, tableSize)
+            table.setPointer(1L * Native.POINTER_SIZE, Pointer(id))
             val callbacks = listOf<Callback?>(
                 retain,
                 release,
@@ -274,7 +278,7 @@ internal object Adapters {
                 commitDirectory.takeIf { hooks.storage != null }
             )
             callbacks.forEachIndexed { i, cb ->
-                if (cb != null) table.setPointer((i + 1L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
+                if (cb != null) table.setPointer((i + 2L) * Native.POINTER_SIZE, CallbackReference.getFunctionPointer(cb))
             }
             live[id] = Context(hooks)
             try {

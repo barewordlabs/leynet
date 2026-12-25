@@ -5,7 +5,7 @@ Zero-npm-dependency native Node.js C Node-API (`NAPI_VERSION 8`) addon + strict 
 - Zero external npm packages (`node-gyp`, `ffi-napi`, and `@types/node` are NOT required).
 - All blocking FFI operations run off the JavaScript event loop on the addon's own threads, not on libuv's small shared pool. Calls that wait for a message, an event or a device never hold up other calls, `fs` or `dns`.
 - All thrown/rejected errors are `LeyNetError` instances with `.status`, `.statusName`, and redacted `.detail` from `leynet_last_error()`.
-- Full `leynet.h` application parity: every native handle (`Network`, `Channel`, `Listener`, `Service`, `Call`, `Events`, `Group`, `Topic`, `Subscriber`, `Approval`, `RecoveryWatch`, `TransferControl`, `Transport`) supports idempotent `close()` plus GC finalization with active-operation guards to prevent double-free or use-after-free.
+- Full `leynet.h` parity: every application handle (`Network`, `Channel`, `Listener`, `Service`, `Call`, `Events`, `Group`, `Topic`, `Subscriber`, `Approval`, `RecoveryWatch`, `TransferControl`, `Transport`) plus low-level packet-plane `Host` and `RawChannel` supports idempotent `close()` plus GC finalization with active-operation guards to prevent double-free or use-after-free.
 
 ## Install
 

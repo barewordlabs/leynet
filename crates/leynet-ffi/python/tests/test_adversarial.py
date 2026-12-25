@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -377,6 +378,224 @@ class TestLeyNetPythonAdversarial(unittest.TestCase):
             self.assertLess(time.monotonic() - t_close, 5.0)
             self.assertEqual(len(wait_errs), 1)
             self.assertEqual(len(accept_errs), 1)
+
+    def test_network_io_and_migrate_lifecycle_zero_leak(self) -> None:
+        from leynet import NetworkIo
+        from leynet.callbacks import _active_callback_count
+
+        with self.assertRaises(LeyNetError) as ctx:
+            NetworkIo(
+                valid="not-callable",  # type: ignore[arg-type]
+                resolve=lambda h, p: [],
+                bind_udp=lambda a: -1,
+                connect_tcp=lambda a, t: -1,
+            )
+        self.assertEqual(ctx.exception.status, Status.INVALID_ARGUMENT)
+
+        def make_io() -> NetworkIo:
+            return NetworkIo(
+                valid=lambda: True,
+                resolve=lambda host, port: [],
+                bind_udp=lambda local_addr: -1,
+                connect_tcp=lambda remote_addr, timeout_ms: -1,
+                local_ipv4=lambda: "127.0.0.1",
+                local_ipv6=lambda: None,
+            )
+
+        before = _active_callback_count()
+        with Network(
+            os.urandom(32),
+            "com.example.py.adv.netio",
+            config={"local_discovery": False},
+            network_io=make_io(),
+        ) as net:
+            net.migrate(make_io())
+            net.shutdown()
+        # Wait briefly for worker teardown to release NetworkIo references.
+        deadline = time.monotonic() + 5.0
+        while _active_callback_count() > before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(_active_callback_count(), before)
+
+    def test_asyncio_pairing_channels_rpc_file_and_cancellation(self) -> None:
+        """Verify first-class Python asyncio API end-to-end with async with/for and cancellation."""
+        import asyncio
+        from leynet import AsyncNetwork
+
+        async def scenario() -> None:
+            ns = "com.example.py.adv.asyncio"
+            async with (
+                await AsyncNetwork.open(os.urandom(32), ns) as owner,
+                await AsyncNetwork.open(os.urandom(32), ns) as guest,
+            ):
+                code = await owner.invite(Access.FULL)
+                guest_peer, owner_peer = await asyncio.gather(owner.accept(), guest.pair(code))
+                self.assertEqual((await guest.owner()).id, owner_peer.id)  # type: ignore[union-attr]
+
+                # Channels over asyncio.gather (`owner_peer` is on `guest`, `guest_peer` is on `owner`)
+                async with (
+                    await owner.listen("aio-chat", allow=[guest_peer.id]) as listener,
+                ):
+                    srv_ch, cli_ch = await asyncio.gather(
+                        listener.accept(timeout_ms=10000),
+                        owner_peer.channel("aio-chat", timeout_ms=10000),
+                    )
+                    async with srv_ch, cli_ch:
+                        await cli_ch.send(b"hello-asyncio")
+                        stream, data = await srv_ch.receive(timeout_ms=10000)
+                        self.assertEqual((stream, data), (1, b"hello-asyncio"))
+                        await srv_ch.queue(b"q1")
+                        await srv_ch.queue(b"q2")
+                        await srv_ch.flush(timeout_ms=10000)
+                        self.assertEqual((await cli_ch.receive(timeout_ms=10000))[1], b"q1")
+                        self.assertEqual((await cli_ch.receive(timeout_ms=10000))[1], b"q2")
+
+                # Streaming RPC + async for + task cancellation
+                # (`serve()` drives new opens while `accept()` is active.)
+                async with await owner.serve("aio-rpc", allow=[guest_peer.id]) as srv:
+                    first_accept = asyncio.create_task(srv.accept(timeout_ms=10000))
+                    async with await owner_peer.rpc("aio-rpc", timeout_ms=10000) as cli:
+                        call_cli = await cli.call(b"stream3", timeout_ms=10000)
+                        call_srv = await first_accept
+                        async with call_cli, call_srv:
+                            self.assertEqual(await call_srv.next(), b"stream3")
+                            await call_srv.reply(b"p1")
+                            await call_srv.reply(b"p2")
+                            await call_srv.reply(b"p3", finish=True)
+                            parts = [chunk async for chunk in call_cli]
+                            self.assertEqual(parts, [b"p1", b"p2", b"p3"])
+
+                        # Verify cancelling a blocked AsyncCall.next() cancels the native call cleanly.
+                        stall_cli, stall_srv = await asyncio.gather(
+                            cli.call(b"cancel-me", timeout_ms=10000),
+                            srv.accept(timeout_ms=10000),
+                        )
+                        async with stall_cli, stall_srv:
+                            self.assertEqual(await stall_srv.next(), b"cancel-me")
+                            waiter = asyncio.create_task(stall_cli.next())
+                            await asyncio.sleep(0.05)
+                            waiter.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await waiter
+
+                # File transfer via AsyncPeer
+                with tempfile.TemporaryDirectory() as tmp:
+                    src = Path(tmp) / "aio.bin"
+                    dst = Path(tmp) / "aio.out"
+                    payload = os.urandom(96 * 1024)
+                    src.write_bytes(payload)
+                    sent, recvd = await asyncio.gather(
+                        guest_peer.send_file("aio-file", src),
+                        owner_peer.receive_file("aio-file", dst, len(payload)),
+                    )
+                    self.assertEqual(sent.sha256, recvd.sha256)
+                    self.assertEqual(dst.read_bytes(), payload)
+
+                # AsyncEvents async for terminates cleanly on shutdown
+                async with owner.events() as evs:
+                    await owner.shutdown()
+                    seen = [ev["event"] async for ev in evs]
+                    self.assertIn("shutdown", seen)
+                await guest.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_asyncio_waits_lose_nothing_and_hold_up_nobody(self) -> None:
+        """Cancelled waits keep their message, and many waits leave room for a send."""
+        import asyncio
+        import leynet.aio as aio
+
+        async def scenario() -> None:
+            ns = "com.example.py.adv.waits"
+            async with (
+                await aio.AsyncNetwork.open(os.urandom(32), ns) as owner,
+                await aio.AsyncNetwork.open(os.urandom(32), ns) as guest,
+            ):
+                code = await owner.invite(Access.FULL)
+                to_guest, to_owner = await asyncio.gather(owner.accept(), guest.pair(code))
+
+                async def pair(name: str) -> tuple[aio.AsyncChannel, aio.AsyncChannel]:
+                    return await asyncio.gather(to_guest.channel(name), to_owner.channel(name))
+
+                left, right = await pair("news")
+                # Every wait gives up long before its message comes.
+                for i in range(5):
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(right.receive(), 0.02)
+                    await left.send(b"%d" % i)
+                    self.assertEqual((await right.receive(timeout_ms=10000))[1], b"%d" % i)
+                with self.assertRaises(LeyNetError) as nothing:
+                    await right.receive(timeout_ms=0)
+                self.assertEqual(nothing.exception.status, Status.TIMEOUT)
+                with self.assertRaises(LeyNetError):
+                    await right.receive(timeout_ms=-1)
+
+                # Silence does not end a loop over the messages.
+                quiet, aio._QUIET_MS = aio._QUIET_MS, 50
+                try:
+                    async def first() -> bytes:
+                        async for _, data in right:
+                            return data
+                        raise AssertionError("the loop ended")
+
+                    waiting = asyncio.create_task(first())
+                    await asyncio.sleep(0.3)
+                    await left.send(b"late")
+                    self.assertEqual(await asyncio.wait_for(waiting, 10), b"late")
+                finally:
+                    aio._QUIET_MS = quiet
+
+                # More waits than the default executor of asyncio has threads.
+                service = await owner.serve("many", allow=[to_guest.id])
+                accepts = [asyncio.create_task(service.accept()) for _ in range(48)]
+                await asyncio.sleep(0.2)
+                await asyncio.wait_for(left.send(b"through"), 10)
+                self.assertEqual((await right.receive(timeout_ms=10000))[1], b"through")
+                for task in accepts:
+                    task.cancel()
+                await asyncio.gather(*accepts, return_exceptions=True)
+
+                # A cancelled wait does not hold up the end either.
+                waiting = asyncio.create_task(right.receive())
+                await asyncio.sleep(0.05)
+                waiting.cancel()
+                started = time.monotonic()
+                await asyncio.gather(right.aclose(), left.aclose(), service.aclose())
+                self.assertLess(time.monotonic() - started, 10)
+
+        asyncio.run(asyncio.wait_for(scenario(), 120))
+
+    def test_host_and_raw_channel_abi(self) -> None:
+        """Verify lower-level Host packet ABI round-trip and fail-closed checks."""
+        from leynet import Host
+
+        secret = bytes([0x51]) * 32
+        with Host(secret) as host:
+            encoded = host.profiles_json()
+            parsed = json.loads(encoded)
+            self.assertEqual(parsed["format_version"], 1)
+
+            with Host(secret, profiles=encoded) as reopened:
+                self.assertEqual(reopened.profiles_json(), encoded)
+                reopened.start({"port": 0})
+                snap = reopened.snapshot()
+                self.assertIn("id", snap)
+                self.assertIsNone(reopened.read_packet())
+                with self.assertRaises(LeyNetError) as bad_layer:
+                    reopened.inject(99, b"bad")
+                self.assertEqual(bad_layer.exception.status, Status.INVALID_ARGUMENT)
+                reopened.stop()
+
+        # Future profile version, malformed JSON, and embedded NUL fail closed.
+        future = encoded.replace('"format_version":1', '"format_version":200')
+        for bad in (future, "[]"):
+            with self.assertRaises(LeyNetError) as ctx:
+                Host(secret, profiles=bad)
+            self.assertEqual(ctx.exception.status, Status.CONFIGURATION)
+
+        with self.assertRaises(LeyNetError) as nul_ctx:
+            Host(secret, config='{"local_discovery":false}\x00junk')
+        self.assertEqual(nul_ctx.exception.status, Status.INVALID_ARGUMENT)
 
 
 if __name__ == "__main__":

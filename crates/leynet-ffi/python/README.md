@@ -4,7 +4,7 @@ Zero-dependency native Python bindings (`ctypes`) for LeyNet's application C ABI
 
 - Requires Python 3.10+ and zero external packages (ships PEP 561 `py.typed` type annotations).
 - Loads `libleynet_ffi.{dylib,so}` / `leynet_ffi.dll` automatically from `LEYNET_LIB_PATH`, `CARGO_TARGET_DIR`, workspace `target/{debug,release}`, or standard library directories.
-- Full `leynet.h` application parity: every handle (`Network`, `Channel`, `Listener`, `Service`, `Call`, `Events`, `Group`, `Topic`, `Subscriber`, `Approval`, `RecoveryWatch`, `TransferControl`, `Transport`) is a context manager with an idempotent `close()`.
+- Full `leynet.h` parity: synchronous handles (`Network`, `Channel`, `Listener`, `Service`, `Call`, `Events`, `Group`, `Topic`, `Subscriber`, `Approval`, `RecoveryWatch`, `TransferControl`, `Transport`), native `asyncio` wrappers (`leynet.aio.AsyncNetwork` and friends), and the low-level packet-plane `Host` / `RawChannel` API — all context managers with idempotent `close()`.
 - All errors raise `LeyNetError` carrying `.status`, `.status_name`, and the redacted `.detail` from `leynet_last_error()`.
 
 ## Build the native library
@@ -93,3 +93,31 @@ with owner.events() as ev:
     owner.shutdown()
     event = ev.next(timeout_ms=2000)
 ```
+
+## Native `asyncio` API (`leynet.aio`)
+
+For async applications, `leynet.aio` exposes `AsyncNetwork`, `AsyncPeer`, `AsyncChannel`, `AsyncListener`, `AsyncService`, `AsyncCall`, `AsyncEvents`, `AsyncGroup`, `AsyncTopic`, `AsyncSubscriber`, `AsyncApproval`, and `AsyncRecoveryWatch` with `async with`, `async for`, and prompt task cancellation:
+
+```python
+import asyncio, os
+from leynet.aio import AsyncNetwork
+
+async def main() -> None:
+    async with AsyncNetwork(os.urandom(32), "com.example.demo") as owner, \
+               AsyncNetwork(os.urandom(32), "com.example.demo") as guest:
+        code = await owner.invite()
+        guest_id, owner_id = await asyncio.gather(owner.accept(), guest.pair(code))
+        async with await owner.listen("chat", [guest_id]) as listener:
+            server_ch, client_ch = await asyncio.gather(
+                listener.accept(),
+                guest.peer(owner_id).channel("chat"),
+            )
+            async with server_ch, client_ch:
+                await client_ch.send(b"hello async")
+                _, msg = await server_ch.receive()
+                assert msg == b"hello async"
+```
+
+## Low-level packet `Host` API
+
+For VPN/TUN extensions or custom packet planes, `leynet.Host` and `leynet.RawChannel` wrap `leynet_host_*` and `leynet_channel_*` directly.

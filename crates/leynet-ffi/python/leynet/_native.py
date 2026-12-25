@@ -52,12 +52,35 @@ EXT_ALLOW_CB = ctypes.CFUNCTYPE(
     ctypes.c_char_p,
     ctypes.c_uint8,
 )
+NETIO_VALID_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p)
+NETIO_RESOLVE_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int64,
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_uint16,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+)
+NETIO_BIND_UDP_CB = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_char_p)
+NETIO_CONNECT_TCP_CB = ctypes.CFUNCTYPE(
+    ctypes.c_ssize_t,
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_uint32,
+)
+NETIO_LOCAL_IP_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int64,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+)
 
 
 class LeyNetKeyStore(ctypes.Structure):
     """Exact ctypes layout for `struct LeyNetKeyStore` in `leynet.h`."""
 
     _fields_ = [
+        ("size", ctypes.c_size_t),
         ("context", ctypes.c_void_p),
         ("retain", LIFETIME_CB),
         ("release", LIFETIME_CB),
@@ -71,6 +94,7 @@ class LeyNetExtensions(ctypes.Structure):
     """Exact ctypes layout for `struct LeyNetExtensions` in `leynet.h`."""
 
     _fields_ = [
+        ("size", ctypes.c_size_t),
         ("context", ctypes.c_void_p),
         ("retain", LIFETIME_CB),
         ("release", LIFETIME_CB),
@@ -79,6 +103,23 @@ class LeyNetExtensions(ctypes.Structure):
         ("allow", EXT_ALLOW_CB),
         ("load_directory", EXT_READ_CB),
         ("commit_directory", EXT_WRITE_CB),
+    ]
+
+
+class LeyNetNetworkIo(ctypes.Structure):
+    """Exact ctypes layout for `struct LeyNetNetworkIo` in `leynet.h`."""
+
+    _fields_ = [
+        ("size", ctypes.c_size_t),
+        ("context", ctypes.c_void_p),
+        ("retain", LIFETIME_CB),
+        ("release", LIFETIME_CB),
+        ("valid", NETIO_VALID_CB),
+        ("resolve", NETIO_RESOLVE_CB),
+        ("bind_udp", NETIO_BIND_UDP_CB),
+        ("connect_tcp", NETIO_CONNECT_TCP_CB),
+        ("local_ipv4", NETIO_LOCAL_IP_CB),
+        ("local_ipv6", NETIO_LOCAL_IP_CB),
     ]
 
 
@@ -685,6 +726,71 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.leynet_network_read.argtypes = [c_void_p, ptr_uint8, ptr_void_p, ptr_size_t]
     lib.leynet_network_read.restype = c_int
+
+    lib.leynet_network_migrate.argtypes = [c_void_p, c_void_p]
+    lib.leynet_network_migrate.restype = c_int
+
+    # Lower-level packet-owning host and raw LNC1 channel ABI
+    lib.leynet_host_create.argtypes = [c_void_p, c_char_p, c_char_p, ptr_void_p]
+    lib.leynet_host_create.restype = c_int
+
+    lib.leynet_host_free.argtypes = [c_void_p]
+    lib.leynet_host_free.restype = None
+
+    lib.leynet_host_snapshot_json.argtypes = [c_void_p, ptr_void_p]
+    lib.leynet_host_snapshot_json.restype = c_int
+
+    lib.leynet_host_profiles_json.argtypes = [c_void_p, ptr_void_p]
+    lib.leynet_host_profiles_json.restype = c_int
+
+    lib.leynet_host_start.argtypes = [c_void_p, c_char_p]
+    lib.leynet_host_start.restype = c_int
+
+    lib.leynet_host_stop.argtypes = [c_void_p]
+    lib.leynet_host_stop.restype = c_int
+
+    lib.leynet_host_trust_contact.argtypes = [c_void_p, c_char_p, ptr_void_p]
+    lib.leynet_host_trust_contact.restype = c_int
+
+    lib.leynet_host_forget_peer.argtypes = [c_void_p, c_char_p, ptr_void_p]
+    lib.leynet_host_forget_peer.restype = c_int
+
+    lib.leynet_host_nearby.argtypes = [c_void_p, c_char_p, c_char_p]
+    lib.leynet_host_nearby.restype = c_int
+
+    lib.leynet_host_inject.argtypes = [c_void_p, c_uint8, c_void_p, c_size_t]
+    lib.leynet_host_inject.restype = c_int
+
+    lib.leynet_host_read_packet.argtypes = [c_void_p, ptr_uint8, ptr_void_p, ptr_size_t]
+    lib.leynet_host_read_packet.restype = c_int
+
+    lib.leynet_host_grant_scope.argtypes = [c_void_p, c_char_p, c_uint8]
+    lib.leynet_host_grant_scope.restype = c_int
+
+    lib.leynet_host_revoke_scope.argtypes = [c_void_p, c_char_p, c_uint8]
+    lib.leynet_host_revoke_scope.restype = c_int
+
+    lib.leynet_host_open_channel.argtypes = [c_void_p, c_char_p, c_uint8, ptr_void_p]
+    lib.leynet_host_open_channel.restype = c_int
+
+    lib.leynet_channel_path_revision.argtypes = [c_void_p]
+    lib.leynet_channel_path_revision.restype = c_uint64
+
+    lib.leynet_channel_send.argtypes = [c_void_p, c_void_p, c_size_t]
+    lib.leynet_channel_send.restype = c_int
+
+    lib.leynet_channel_recv.argtypes = [
+        c_void_p,
+        c_uint32,
+        ctypes.POINTER(c_bool),
+        ptr_uint64,
+        ptr_void_p,
+        ptr_size_t,
+    ]
+    lib.leynet_channel_recv.restype = c_int
+
+    lib.leynet_channel_free.argtypes = [c_void_p]
+    lib.leynet_channel_free.restype = None
 
 
 def get_lib() -> ctypes.CDLL:

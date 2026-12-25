@@ -20,7 +20,14 @@ NODE_DIR = Path(__file__).resolve().parent
 FFI_DIR = NODE_DIR.parent
 REPO_ROOT = FFI_DIR.parent.parent
 INCLUDE_LEYNET = FFI_DIR / "include"
-ADDON_SRC = NODE_DIR / "src" / "addon.c"
+ADDON_SRC_DIR = NODE_DIR / "src"
+ADDON_SRCS = [
+    ADDON_SRC_DIR / "addon.c",
+    ADDON_SRC_DIR / "addon_runtime.c",
+    ADDON_SRC_DIR / "addon_callbacks.c",
+    ADDON_SRC_DIR / "addon_sync.c",
+    ADDON_SRC_DIR / "addon_async.c",
+]
 
 
 def find_node(explicit: str | None) -> Path:
@@ -178,8 +185,10 @@ def build_addon(
 ) -> Path:
     if not (INCLUDE_LEYNET / "leynet.h").is_file():
         raise SystemExit(f"FAIL: leynet.h missing at {INCLUDE_LEYNET / 'leynet.h'}")
-    if not ADDON_SRC.is_file():
-        raise SystemExit(f"FAIL: addon source missing at {ADDON_SRC}")
+    for src in ADDON_SRCS:
+        if not src.is_file():
+            raise SystemExit(f"FAIL: addon source missing at {src}")
+    src_args = [str(src) for src in ADDON_SRCS]
 
     out_path = out_path.expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,7 +212,8 @@ def build_addon(
                 "/DNAPI_VERSION=8",
                 f"/I{node_include}",
                 f"/I{INCLUDE_LEYNET}",
-                str(ADDON_SRC),
+                f"/I{ADDON_SRC_DIR}",
+                *src_args,
                 f"/Fe:{out_path}",
                 "/link",
                 str(import_lib),
@@ -221,7 +231,8 @@ def build_addon(
                 "-DNAPI_VERSION=8",
                 f"-I{node_include}",
                 f"-I{INCLUDE_LEYNET}",
-                str(ADDON_SRC),
+                f"-I{ADDON_SRC_DIR}",
+                *src_args,
                 "-o",
                 str(out_path),
                 f"-L{lib_dir}",
@@ -240,7 +251,8 @@ def build_addon(
             "-DNAPI_VERSION=8",
             f"-I{node_include}",
             f"-I{INCLUDE_LEYNET}",
-            str(ADDON_SRC),
+            f"-I{ADDON_SRC_DIR}",
+            *src_args,
             "-o",
             str(out_path),
         ]

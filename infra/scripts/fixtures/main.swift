@@ -226,7 +226,113 @@ final class TestNetworkIo: LeyNetNetworkIo, @unchecked Sendable {
     func localIPv4() -> String? { "127.0.0.1" }
 }
 
+final class FaultyKeys: LeyNetStaticKeys, @unchecked Sendable {
+    enum Mode { case zeroKey, throwing }
+    let mode: Mode
+    init(_ mode: Mode) { self.mode = mode }
+    func publicKey(salt: Data?) throws -> Data {
+        switch mode {
+        case .zeroKey: return Data(repeating: 0, count: 32)
+        case .throwing: throw LeyNetError.unavailable
+        }
+    }
+    func agree(salt: Data?, publicKey: Data, peer: Data, into output: UnsafeMutableRawBufferPointer) throws {
+        throw LeyNetError.unavailable
+    }
+}
+
+final class FaultyStore: LeyNetProfileStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var failLoad: Bool
+    private var failCommit: Bool
+    private var data: Data?
+    init(failLoad: Bool, failCommit: Bool) {
+        self.failLoad = failLoad
+        self.failCommit = failCommit
+    }
+    func setFailCommit(_ flag: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        failCommit = flag
+    }
+    func load() throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if failLoad { throw LeyNetError.unavailable }
+        return data
+    }
+    func commit(_ profile: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if failCommit { throw LeyNetError.unavailable }
+        data = profile
+    }
+}
+
+func verifyAdversarialCallbacks() async throws {
+    // 1) Fault-injecting KeyStore (all-zero public key & throwing) must fail closed.
+    do {
+        try await LeyNetNetworkHandle.checkKeyStore(FaultyKeys(.zeroKey))
+        fatalError("accepted all-zero key store")
+    } catch is LeyNetError {}
+    do {
+        try await LeyNetNetworkHandle.checkKeyStore(FaultyKeys(.throwing))
+        fatalError("accepted throwing key store")
+    } catch is LeyNetError {}
+
+    // 2) Fault-injecting ProfileStore failing load() must fail network creation cleanly.
+    do {
+        _ = try LeyNetNetworkHandle(
+            secret32: Data(repeating: 77, count: 32),
+            namespace: "com.example.swift.adv.loadfail",
+            configJSON: #"{"local_discovery":false}"#,
+            extensions: NetworkExtensions(storage: FaultyStore(failLoad: true, failCommit: false))
+        )
+        fatalError("created network despite failing load()")
+    } catch LeyNetError.unavailable {}
+
+    // 3) Fault-injecting ProfileStore failing commit() fences durable profile mutations.
+    let store = FaultyStore(failLoad: false, failCommit: false)
+    let owner = try LeyNetNetworkHandle(
+        secret32: Data(repeating: 78, count: 32),
+        namespace: "com.example.swift.adv.commitfail",
+        configJSON: #"{"local_discovery":false}"#,
+        extensions: NetworkExtensions(storage: store)
+    )
+    let guest = try LeyNetNetworkHandle(
+        secret32: Data(repeating: 79, count: 32),
+        namespace: "com.example.swift.adv.commitfail",
+        configJSON: #"{"local_discovery":false}"#
+    )
+    let code = try await owner.invite()
+    async let accepted = owner.accept()
+    _ = try await guest.pair(code)
+    let guestId = try await accepted
+    store.setFailCommit(true)
+    do {
+        try await owner.setMember(guestId, name: "Fenced", access: .full)
+        fatalError("setMember succeeded despite failing commit()")
+    } catch is LeyNetError {}
+
+    // 4) Concurrent blocked event/listener waiters unwind cleanly on cancel & shutdown.
+    let c1 = try guest.eventSubscription()
+    let c2 = try guest.eventSubscription()
+    let listener = try await guest.listen("adv-wait")
+    let t1 = Task { try await c1.next(timeoutMilliseconds: 30000) }
+    let t2 = Task { try await c2.next(timeoutMilliseconds: 30000) }
+    let t3 = Task { try await listener.accept(timeoutMilliseconds: 30000) }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    t3.cancel()
+    do { _ = try await t3.value; fatalError("cancelled listener accept did not throw") } catch is CancellationError {}
+    await owner.shutdown()
+    await guest.shutdown()
+    let e1 = try await t1.value
+    let e2 = try await t2.value
+    precondition(e1.event == .shutdown && e2.event == .shutdown)
+}
+
 func verifyEvents() async throws {
+    precondition(LeyNetNetworkHandle.version == "leynet/v1")
     do {
         _ = try LeyNetNetworkHandle(secret32: Data(repeating: 53, count: 32), namespace: "com.example.observer",
                                     configJSON: #"{"unknown_option":1}"#)
@@ -266,6 +372,7 @@ func verifyEvents() async throws {
 
 func verifyMessages() async throws {
     try await verifyEvents()
+    try await verifyAdversarialCallbacks()
     let store = AppStore()
     let a = try LeyNetNetworkHandle(secret32: Data(repeating: 11, count: 32), namespace: "com.example.swift", configJSON: #"{"local_discovery":false}"#, profile: .mobile,
         extensions: NetworkExtensions(storage: store, allow: { _, name, _ in name != "forbidden" }))

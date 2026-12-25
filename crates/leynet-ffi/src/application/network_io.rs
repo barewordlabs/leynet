@@ -40,7 +40,15 @@ impl Drop for RetainedIo {
     }
 }
 
-pub(crate) struct NativeNetworkIo(Arc<RetainedIo>);
+pub(crate) struct NativeNetworkIo {
+    io: Arc<RetainedIo>,
+    since: std::time::Instant,
+    /// When `valid` last said yes, in milliseconds. [`GONE`] is final.
+    confirmed: std::sync::atomic::AtomicU64,
+}
+const GONE: u64 = u64::MAX;
+/// LeyNet asks for every packet, and a callback can take longer than a packet.
+const FRESH_MS: u64 = 50;
 
 impl LeyNetNetworkIo {
     pub(crate) unsafe fn acquire(ptr: *const Self) -> Call<Arc<dyn leynet_host::NetworkIo>> {
@@ -63,7 +71,11 @@ impl LeyNetNetworkIo {
             ));
         }
         unsafe { retain(table.context) };
-        Ok(Arc::new(NativeNetworkIo(Arc::new(RetainedIo(*table)))))
+        Ok(Arc::new(NativeNetworkIo {
+            io: Arc::new(RetainedIo(*table)),
+            since: std::time::Instant::now(),
+            confirmed: Default::default(),
+        }))
     }
 }
 
@@ -119,7 +131,7 @@ impl NativeNetworkIo {
     fn read_ip(&self, func: Option<LocalIp>) -> Option<String> {
         let func = func?;
         let mut buf = [0u8; 64];
-        let n = unsafe { func(self.0.0.context, buf.as_mut_ptr().cast(), buf.len()) };
+        let n = unsafe { func(self.io.0.context, buf.as_mut_ptr().cast(), buf.len()) };
         let len = usize::try_from(n)
             .ok()
             .filter(|l| *l > 0 && *l <= buf.len())?;
@@ -131,15 +143,33 @@ impl NativeNetworkIo {
 
 impl leynet_host::NetworkIo for NativeNetworkIo {
     fn valid(&self) -> bool {
-        let Some(func) = self.0.0.valid else {
-            return false;
-        };
-        unsafe { func(self.0.0.context) }
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let now = self.since.elapsed().as_millis() as u64 + 1;
+        match self.confirmed.load(Acquire) {
+            GONE => return false,
+            0 => {}
+            at if now.saturating_sub(at) < FRESH_MS => return true,
+            _ => {}
+        }
+        let valid = self
+            .io
+            .0
+            .valid
+            .is_some_and(|ask| unsafe { ask(self.io.0.context) });
+        if valid {
+            // Never bring back a generation that ended in the meantime.
+            let _ = self
+                .confirmed
+                .fetch_update(Release, Acquire, |at| (at != GONE).then_some(now));
+        } else {
+            self.confirmed.store(GONE, Release);
+        }
+        valid
     }
 
     fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let func = self
-            .0
+            .io
             .0
             .resolve
             .ok_or_else(|| io::Error::other("missing resolve callback"))?;
@@ -148,7 +178,7 @@ impl leynet_host::NetworkIo for NativeNetworkIo {
         let mut buf = vec![0u8; 4096];
         let n = unsafe {
             func(
-                self.0.0.context,
+                self.io.0.context,
                 c_host.as_ptr(),
                 port,
                 buf.as_mut_ptr().cast(),
@@ -180,35 +210,35 @@ impl leynet_host::NetworkIo for NativeNetworkIo {
 
     fn bind_udp(&self, local: SocketAddr) -> io::Result<UdpSocket> {
         let func = self
-            .0
+            .io
             .0
             .bind_udp
             .ok_or_else(|| io::Error::other("missing bind_udp callback"))?;
         let addr = CString::new(local.to_string())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid address"))?;
-        let raw = unsafe { func(self.0.0.context, addr.as_ptr()) };
+        let raw = unsafe { func(self.io.0.context, addr.as_ptr()) };
         udp_from_handle(raw)
     }
 
     fn connect_tcp(&self, remote: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         let func = self
-            .0
+            .io
             .0
             .connect_tcp
             .ok_or_else(|| io::Error::other("missing connect_tcp callback"))?;
         let addr = CString::new(remote.to_string())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid address"))?;
         let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        let raw = unsafe { func(self.0.0.context, addr.as_ptr(), ms) };
+        let raw = unsafe { func(self.io.0.context, addr.as_ptr(), ms) };
         tcp_from_handle(raw)
     }
 
     fn local_ipv4(&self) -> Option<Ipv4Addr> {
-        self.read_ip(self.0.0.local_ipv4)?.parse().ok()
+        self.read_ip(self.io.0.local_ipv4)?.parse().ok()
     }
 
     fn local_ipv6(&self) -> Option<Ipv6Addr> {
-        self.read_ip(self.0.0.local_ipv6)?.parse().ok()
+        self.read_ip(self.io.0.local_ipv6)?.parse().ok()
     }
 }
 

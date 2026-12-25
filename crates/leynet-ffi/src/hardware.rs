@@ -9,6 +9,7 @@ type Agree = unsafe extern "C" fn(*mut c_void, *const u8, *const u8, *const u8, 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LeyNetKeyStore {
+    size: usize,
     context: *mut c_void,
     retain: Option<Lifetime>,
     release: Option<Lifetime>,
@@ -35,6 +36,9 @@ pub(crate) struct Store(Arc<Retained>);
 
 impl LeyNetKeyStore {
     pub(crate) unsafe fn acquire(&self) -> Option<Store> {
+        if self.size != std::mem::size_of::<Self>() {
+            return None;
+        }
         self.release?;
         self.public_key?;
         self.agree?;
@@ -124,6 +128,7 @@ mod tests {
     #[test]
     fn key_store_rejects_non_canonical_public_key() {
         let bad_ks = LeyNetKeyStore {
+            size: std::mem::size_of::<LeyNetKeyStore>(),
             context: ptr::null_mut(),
             retain: Some(noop),
             release: Some(noop),
@@ -134,6 +139,23 @@ mod tests {
         assert_ne!(
             unsafe { leynet_key_store_check(&bad_ks, ptr::null(), 0) },
             LeyNetStatus::Ok
+        );
+    }
+
+    #[test]
+    fn key_store_rejects_wrong_struct_size() {
+        let bad_size = LeyNetKeyStore {
+            size: 0,
+            context: ptr::null_mut(),
+            retain: Some(noop),
+            release: Some(noop),
+            public_key: Some(bad_public),
+            agree: Some(dummy_agree),
+            hardware: 1,
+        };
+        assert_eq!(
+            unsafe { leynet_key_store_check(&bad_size, ptr::null(), 0) },
+            LeyNetStatus::InvalidArgument
         );
     }
 }

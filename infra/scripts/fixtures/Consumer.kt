@@ -54,6 +54,92 @@ private class TestNetworkIo : NetworkIo {
     override fun localIpv4() = "127.0.0.1"
 }
 
+private class FaultySlots(private val zeroKey: Boolean) : StaticKeys {
+    override fun publicKey(salt: ByteArray?): ByteArray =
+        if (zeroKey) ByteArray(32) else throw IllegalStateException("hsm fault")
+    override fun agree(salt: ByteArray?, publicKey: ByteArray, peer: ByteArray): ByteArray =
+        throw IllegalStateException("agree fault")
+}
+
+private class FaultyStore(
+    private val failLoad: Boolean,
+    @Volatile var failCommit: Boolean
+) : ProfileStore {
+    @Volatile private var data: ByteArray? = null
+    override fun load(): ByteArray? {
+        if (failLoad) throw IllegalStateException("load fault")
+        return data?.clone()
+    }
+    override fun commit(profile: ByteArray) {
+        if (failCommit) throw IllegalStateException("commit fault")
+        data = profile.clone()
+    }
+}
+
+private suspend fun verifyHostAndAdversarialCallbacks() = coroutineScope {
+    // 1) Lower-level Host packet ABI round-trip and fail-closed rejection.
+    val secret = ByteArray(32) { 81 }
+    val encoded = Host(secret).use { host ->
+        val profiles = host.profilesJson()
+        check(profiles.contains("\"format_version\":1"))
+        Host(secret, profilesJson = profiles).use { reopened ->
+            check(reopened.profilesJson() == profiles)
+            reopened.start("{\"port\":0}")
+            check(reopened.snapshotJson().contains("\"id\""))
+            check(reopened.readPacket() == null)
+            val badLayer = runCatching { reopened.inject(ByteArray(4), 99) }.exceptionOrNull() as? LeyNetException
+            check(badLayer?.status == Status.INVALID_ARGUMENT)
+            reopened.stop()
+        }
+        profiles
+    }
+    for (bad in listOf(encoded.replace("\"format_version\":1", "\"format_version\":200"), "[]")) {
+        val err = runCatching { Host(secret, profilesJson = bad) }.exceptionOrNull() as? LeyNetException
+        check(err?.status == Status.CONFIGURATION)
+    }
+    check(runCatching { Host(secret, configJson = "{\"local_discovery\":false}\u0000junk") }.isFailure)
+
+    // 2) Fault-injecting StaticKeys (all-zero and throwing) fail closed cleanly.
+    check(runCatching { Network.checkKeyStore(FaultySlots(true)) }.isFailure)
+    check(runCatching { Network.checkKeyStore(FaultySlots(false)) }.isFailure)
+
+    // 3) Fault-injecting ProfileStore failing load() fails creation cleanly.
+    val loadErr = runCatching {
+        Network(
+            ByteArray(32) { 71 },
+            "org.example.kotlin.adv.load",
+            extensions = NetworkExtensions(FaultyStore(failLoad = true, failCommit = false)),
+            config = "{\"local_discovery\":false}"
+        )
+    }.exceptionOrNull() as? LeyNetException
+    check(loadErr?.status == Status.UNAVAILABLE)
+
+    // 4) Failing commit() fences durable profile mutations without leaking or crashing.
+    val faulty = FaultyStore(failLoad = false, failCommit = false)
+    Network(
+        ByteArray(32) { 72 },
+        "org.example.kotlin.adv.commit",
+        extensions = NetworkExtensions(faulty),
+        config = "{\"local_discovery\":false}"
+    ).use { owner ->
+        Network(
+            ByteArray(32) { 73 },
+            "org.example.kotlin.adv.commit",
+            config = "{\"local_discovery\":false}"
+        ).use { guest ->
+            val code = owner.invite()
+            val accepted = async(Dispatchers.IO) { owner.acceptAsync() }
+            guest.pairPeer(code)
+            val guestId = accepted.await()
+            faulty.failCommit = true
+            val commitErr = runCatching { owner.setMember(guestId, "Fenced", Access.FULL) }.exceptionOrNull() as? LeyNetException
+            check(commitErr?.status == Status.UNAVAILABLE || commitErr?.status == Status.DELIVERY_UNCERTAIN)
+            owner.shutdown()
+            guest.shutdown()
+        }
+    }
+}
+
 // Closing stops a call that would otherwise wait for minutes, and a cancelled
 // coroutine can still stop its own call while close() waits for it.
 private suspend fun closesWhileBusy() = coroutineScope {
@@ -68,6 +154,7 @@ private suspend fun closesWhileBusy() = coroutineScope {
 }
 
 fun main(args: Array<String>) = runBlocking {
+    verifyHostAndAdversarialCallbacks()
     val folder = Files.createTempDirectory("leynet-").resolve("caf\u00e9")
     Network(ByteArray(32) { 91 }, "org.example.folder", directory = folder.toString()).close()
     check(Files.isDirectory(folder)) { "the folder's name was changed" }
@@ -77,6 +164,9 @@ fun main(args: Array<String>) = runBlocking {
     }.exceptionOrNull() as? LeyNetException
     check(badConfig?.status == Status.CONFIGURATION && badConfig.detail.contains("unknown_option"))
     check(Network.statusName(Status.CONFIGURATION) == "configuration")
+    check(Network.version() == "leynet/v1")
+    check(!Network.validateContactCard("lyn1-not-a-valid-card"))
+    check(!Network.validateContactCard(""))
     val unwrapped = runCatching {
         Network(ByteArray(32) { 92 }, "org.example.wrapped", requiring = KeyProtection.WRAPPED)
     }.exceptionOrNull() as? LeyNetException
@@ -87,6 +177,11 @@ fun main(args: Array<String>) = runBlocking {
         wrapped.shutdown()
     }
     Network(ByteArray(32) { 93 }, "org.example.io", config = "{\"local_discovery\":false}", networkIo = TestNetworkIo()).use { ioNet ->
+        check(Network.validateContactCard(ioNet.contactCard()))
+        val offlineRead = runCatching { ioNet.readPacket() }.exceptionOrNull() as? LeyNetException
+        check(offlineRead?.status == Status.STATE)
+        val badInject = runCatching { ioNet.inject(ByteArray(0), 1) }.exceptionOrNull() as? LeyNetException
+        check(badInject?.status == Status.INVALID_ARGUMENT)
         ioNet.migrate(TestNetworkIo())
         ioNet.shutdown()
     }
@@ -201,6 +296,9 @@ fun main(args: Array<String>) = runBlocking {
             check(a.devices("editor") == "[\"$guest\"]")
             check(a.devicesFor("editor") == listOf(guest) && a.accountPeer("editor") == guest)
             check(a.contactCard().startsWith("lyn1-") && a.diagnosticReport().channelLimit == a.pressure().channelLimit)
+            check(a.readPacket() == null)
+            val badLayer = runCatching { a.inject(ByteArray(16), 99) }.exceptionOrNull() as? LeyNetException
+            check(badLayer?.status == Status.INVALID_ARGUMENT)
             val policy = PathPreferences(metered = 2, lowPower = true, history = 48, carrier = 500u)
             a.updatePaths { view ->
                 check(view.running && view.peers.any { it.id == guest })

@@ -11,7 +11,21 @@ from .advanced import (
     TransferControl,
     Transport,
 )
-from .callbacks import ChannelKind, Extensions, KeyStore, check_key_store
+from .aio import (
+    AsyncApproval,
+    AsyncCall,
+    AsyncChannel,
+    AsyncEvents,
+    AsyncGroup,
+    AsyncListener,
+    AsyncNetwork,
+    AsyncPeer,
+    AsyncRecoveryWatch,
+    AsyncService,
+    AsyncSubscriber,
+    AsyncTopic,
+)
+from .callbacks import ChannelKind, Extensions, KeyStore, NetworkIo, check_key_store
 from .channels import (
     Call,
     Channel,
@@ -23,6 +37,7 @@ from .channels import (
     TransferReceipt,
 )
 from .errors import LeyNetError, Status
+from .host import Host, RawChannel, RawChannelEvent
 from .network import (
     Access,
     DeploymentProfile,
@@ -38,6 +53,18 @@ from .network import (
 __all__ = [
     "Access",
     "Approval",
+    "AsyncApproval",
+    "AsyncCall",
+    "AsyncChannel",
+    "AsyncEvents",
+    "AsyncGroup",
+    "AsyncListener",
+    "AsyncNetwork",
+    "AsyncPeer",
+    "AsyncRecoveryWatch",
+    "AsyncService",
+    "AsyncSubscriber",
+    "AsyncTopic",
     "Call",
     "Channel",
     "ChannelKind",
@@ -46,14 +73,18 @@ __all__ = [
     "Events",
     "Extensions",
     "Group",
+    "Host",
     "KeyProtection",
     "KeyStore",
     "LeyNetError",
     "Lifecycle",
     "Listener",
     "Network",
+    "NetworkIo",
     "Peer",
     "Priority",
+    "RawChannel",
+    "RawChannelEvent",
     "RecoveryWatch",
     "Service",
     "Status",

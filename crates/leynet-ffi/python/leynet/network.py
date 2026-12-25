@@ -36,7 +36,7 @@ from .advanced import (
     Transport,
     encode_peer_ids,
 )
-from .callbacks import Extensions, KeyStore, _release_token
+from .callbacks import Extensions, KeyStore, NetworkIo, _release_token
 from .channels import Channel, Delivery, Events, Listener, Priority, Service, TransferReceipt
 from .errors import LeyNetError, Status
 
@@ -244,6 +244,7 @@ class Network:
         *,
         key_store: KeyStore | None = None,
         extensions: Extensions | None = None,
+        network_io: NetworkIo | None = None,
         directory: str | os.PathLike[str] | None = None,
         meeting: str | None = None,
         config: str | dict[str, Any] | None = None,
@@ -270,6 +271,12 @@ class Network:
                 Status.INVALID_ARGUMENT,
                 "invalid_argument",
                 "extensions must be an Extensions instance.",
+            )
+        if network_io is not None and not isinstance(network_io, NetworkIo):
+            raise LeyNetError(
+                Status.INVALID_ARGUMENT,
+                "invalid_argument",
+                "network_io must be a NetworkIo instance.",
             )
         if wrapped and secret32 is None:
             raise LeyNetError(
@@ -309,6 +316,8 @@ class Network:
         ks_token = 0
         ext_table = None
         ext_token = 0
+        io_table = None
+        io_token = 0
         try:
             opts = LeyNetOptions()
             opts.size = ctypes.sizeof(LeyNetOptions)
@@ -332,7 +341,11 @@ class Network:
             else:
                 opts.extensions = None
 
-            opts.network_io = None
+            if network_io is not None:
+                io_table, io_token = network_io._to_c_table()
+                opts.network_io = ctypes.c_void_p(ctypes.addressof(io_table))
+            else:
+                opts.network_io = None
             opts.profile = int(profile)
             opts.wrapped = bool(wrapped)
             opts.require_protection = int(require_protection)
@@ -352,6 +365,8 @@ class Network:
                 _release_token(ks_token)
             if ext_token:
                 _release_token(ext_token)
+            if io_token:
+                _release_token(io_token)
 
     @classmethod
     def with_key_store(
@@ -360,6 +375,7 @@ class Network:
         namespace: str,
         *,
         extensions: Extensions | None = None,
+        network_io: NetworkIo | None = None,
         directory: str | os.PathLike[str] | None = None,
         meeting: str | None = None,
         config: str | dict[str, Any] | None = None,
@@ -372,6 +388,7 @@ class Network:
             namespace,
             key_store=key_store,
             extensions=extensions,
+            network_io=network_io,
             directory=directory,
             meeting=meeting,
             config=config,
@@ -379,6 +396,22 @@ class Network:
             wrapped=False,
             require_protection=require_protection,
         )
+
+    def migrate(self, network_io: NetworkIo) -> None:
+        """Replace the managed network generation after an interface change."""
+        if not isinstance(network_io, NetworkIo):
+            raise LeyNetError(
+                Status.INVALID_ARGUMENT,
+                "invalid_argument",
+                "network_io must be a NetworkIo instance.",
+            )
+        io_table, io_token = network_io._to_c_table()
+        try:
+            with self._handle.borrow() as ptr:
+                status = self._lib.leynet_network_migrate(ptr, ctypes.byref(io_table))
+                check_status(self._lib, status)
+        finally:
+            _release_token(io_token)
 
     def __enter__(self) -> Network:
         return self

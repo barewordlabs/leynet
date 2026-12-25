@@ -14,8 +14,14 @@ from ._native import (
     KEYSTORE_AGREE_CB,
     KEYSTORE_PUBLIC_CB,
     LIFETIME_CB,
+    NETIO_BIND_UDP_CB,
+    NETIO_CONNECT_TCP_CB,
+    NETIO_LOCAL_IP_CB,
+    NETIO_RESOLVE_CB,
+    NETIO_VALID_CB,
     LeyNetExtensions,
     LeyNetKeyStore,
+    LeyNetNetworkIo,
     check_status,
     get_lib,
 )
@@ -277,6 +283,7 @@ class KeyStore:
     def _to_c_table(self) -> tuple[LeyNetKeyStore, int]:
         token = _register_context(self)
         table = LeyNetKeyStore()
+        table.size = ctypes.sizeof(LeyNetKeyStore)
         table.context = ctypes.c_void_p(token)
         table.retain = _TRAMPOLINE_RETAIN
         table.release = _TRAMPOLINE_RELEASE
@@ -449,6 +456,7 @@ class Extensions:
         bound = _BoundExtensions(self)
         token = _register_context(bound)
         table = LeyNetExtensions()
+        table.size = ctypes.sizeof(LeyNetExtensions)
         table.context = ctypes.c_void_p(token)
         table.retain = _TRAMPOLINE_RETAIN
         table.release = _TRAMPOLINE_RELEASE
@@ -460,5 +468,164 @@ class Extensions:
         )
         table.commit_directory = (
             _TRAMPOLINE_EXT_COMMIT_DIR if self._commit_directory is not None else EXT_WRITE_CB()
+        )
+        return table, token
+
+
+def _write_utf8_buf(text: str | None, out_ptr: int | None, capacity: int) -> int:
+    if not text:
+        return 0
+    raw = text.encode("utf-8")
+    if len(raw) > capacity or not out_ptr:
+        return -1
+    ctypes.memmove(out_ptr, raw, len(raw))
+    return len(raw)
+
+
+def _cb_netio_valid(ctx: int | None) -> bool:
+    try:
+        obj = _lookup_context(ctx)
+        if not isinstance(obj, NetworkIo):
+            return False
+        return bool(obj._valid())
+    except BaseException:
+        return False
+
+
+def _cb_netio_resolve(
+    ctx: int | None,
+    host_ptr: bytes | None,
+    port: int,
+    out_ptr: int | None,
+    capacity: int,
+) -> int:
+    try:
+        obj = _lookup_context(ctx)
+        if not isinstance(obj, NetworkIo) or host_ptr is None:
+            return -1
+        host = host_ptr.decode("utf-8", errors="strict")
+        addrs = obj._resolve(host, int(port))
+        if isinstance(addrs, str):
+            text = addrs
+        else:
+            text = "\n".join(str(a) for a in addrs)
+        return _write_utf8_buf(text, out_ptr, int(capacity))
+    except BaseException:
+        return -1
+
+
+def _cb_netio_bind_udp(ctx: int | None, addr_ptr: bytes | None) -> int:
+    try:
+        obj = _lookup_context(ctx)
+        if not isinstance(obj, NetworkIo) or addr_ptr is None:
+            return -1
+        addr = addr_ptr.decode("utf-8", errors="strict")
+        fd = int(obj._bind_udp(addr))
+        return fd if fd >= 0 else -1
+    except BaseException:
+        return -1
+
+
+def _cb_netio_connect_tcp(ctx: int | None, addr_ptr: bytes | None, timeout_ms: int) -> int:
+    try:
+        obj = _lookup_context(ctx)
+        if not isinstance(obj, NetworkIo) or addr_ptr is None:
+            return -1
+        addr = addr_ptr.decode("utf-8", errors="strict")
+        fd = int(obj._connect_tcp(addr, int(timeout_ms)))
+        return fd if fd >= 0 else -1
+    except BaseException:
+        return -1
+
+
+def _cb_netio_local_ipv4(ctx: int | None, out_ptr: int | None, capacity: int) -> int:
+    try:
+        obj = _lookup_context(ctx)
+        if not isinstance(obj, NetworkIo) or obj._local_ipv4 is None:
+            return 0
+        return _write_utf8_buf(obj._local_ipv4(), out_ptr, int(capacity))
+    except BaseException:
+        return 0
+
+
+def _cb_netio_local_ipv6(ctx: int | None, out_ptr: int | None, capacity: int) -> int:
+    try:
+        obj = _lookup_context(ctx)
+        if not isinstance(obj, NetworkIo) or obj._local_ipv6 is None:
+            return 0
+        return _write_utf8_buf(obj._local_ipv6(), out_ptr, int(capacity))
+    except BaseException:
+        return 0
+
+
+_TRAMPOLINE_NETIO_VALID = NETIO_VALID_CB(_cb_netio_valid)
+_TRAMPOLINE_NETIO_RESOLVE = NETIO_RESOLVE_CB(_cb_netio_resolve)
+_TRAMPOLINE_NETIO_BIND_UDP = NETIO_BIND_UDP_CB(_cb_netio_bind_udp)
+_TRAMPOLINE_NETIO_CONNECT_TCP = NETIO_CONNECT_TCP_CB(_cb_netio_connect_tcp)
+_TRAMPOLINE_NETIO_LOCAL_IPV4 = NETIO_LOCAL_IP_CB(_cb_netio_local_ipv4)
+_TRAMPOLINE_NETIO_LOCAL_IPV6 = NETIO_LOCAL_IP_CB(_cb_netio_local_ipv6)
+
+
+class NetworkIo:
+    """Interface-scoped socket & DNS provider callbacks (`LeyNetNetworkIo`).
+
+    Pass to :class:`~leynet.Network` or :meth:`~leynet.Network.migrate` to bind
+    LeyNet to a specific network generation. ``bind_udp`` and ``connect_tcp``
+    return an owned OS socket handle (duplicated fd on Unix, SOCKET on Windows)
+    whose ownership transfers to LeyNet, or ``-1`` on error.
+    """
+
+    def __init__(
+        self,
+        *,
+        valid: Callable[[], bool],
+        resolve: Callable[[str, int], Sequence[str] | str],
+        bind_udp: Callable[[str], int],
+        connect_tcp: Callable[[str, int], int],
+        local_ipv4: Callable[[], str | None] | None = None,
+        local_ipv6: Callable[[], str | None] | None = None,
+    ) -> None:
+        for name, fn in (
+            ("valid", valid),
+            ("resolve", resolve),
+            ("bind_udp", bind_udp),
+            ("connect_tcp", connect_tcp),
+        ):
+            if not callable(fn):
+                raise LeyNetError(
+                    Status.INVALID_ARGUMENT,
+                    "invalid_argument",
+                    f"NetworkIo {name} must be callable.",
+                )
+        for name, fn in (("local_ipv4", local_ipv4), ("local_ipv6", local_ipv6)):
+            if fn is not None and not callable(fn):
+                raise LeyNetError(
+                    Status.INVALID_ARGUMENT,
+                    "invalid_argument",
+                    f"NetworkIo {name} must be callable.",
+                )
+        self._valid = valid
+        self._resolve = resolve
+        self._bind_udp = bind_udp
+        self._connect_tcp = connect_tcp
+        self._local_ipv4 = local_ipv4
+        self._local_ipv6 = local_ipv6
+
+    def _to_c_table(self) -> tuple[LeyNetNetworkIo, int]:
+        token = _register_context(self)
+        table = LeyNetNetworkIo()
+        table.size = ctypes.sizeof(LeyNetNetworkIo)
+        table.context = ctypes.c_void_p(token)
+        table.retain = _TRAMPOLINE_RETAIN
+        table.release = _TRAMPOLINE_RELEASE
+        table.valid = _TRAMPOLINE_NETIO_VALID
+        table.resolve = _TRAMPOLINE_NETIO_RESOLVE
+        table.bind_udp = _TRAMPOLINE_NETIO_BIND_UDP
+        table.connect_tcp = _TRAMPOLINE_NETIO_CONNECT_TCP
+        table.local_ipv4 = (
+            _TRAMPOLINE_NETIO_LOCAL_IPV4 if self._local_ipv4 is not None else NETIO_LOCAL_IP_CB()
+        )
+        table.local_ipv6 = (
+            _TRAMPOLINE_NETIO_LOCAL_IPV6 if self._local_ipv6 is not None else NETIO_LOCAL_IP_CB()
         )
         return table, token

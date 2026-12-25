@@ -60,6 +60,7 @@ typedef struct LeyNetMessages LeyNetMessages;
  * return the raw X25519 result, never the private key. Set hardware only if
  * you verified that the keys cannot leave the device. */
 typedef struct LeyNetKeyStore {
+    size_t size;
     void *context;
     void (*retain)(void *);
     void (*release)(void *);
@@ -83,6 +84,7 @@ LeyNetStatus leynet_key_store_check(const LeyNetKeyStore *, const uint8_t *salts
  * member's copy of the owner's directory, at most 4 MiB, so that the member
  * can restart while the owner is away. Losing that copy is harmless. */
 typedef struct LeyNetExtensions {
+    size_t size;
     void *context;
     void (*retain)(void *);
     void (*release)(void *);
@@ -387,6 +389,13 @@ void leynet_network_free(LeyNetNetwork *);
 typedef bool (*LeyNetPacketCallback)(void *user_data, const uint8_t *data, size_t len);
 
 const char *leynet_version(void);
+/* For a runtime in which only one thread can run callbacks, such as JavaScript.
+ * LeyNet may hold a lock during a callback. If that thread then waits for the
+ * same lock in another call, neither side could go on. So whenever the calling
+ * thread waits inside LeyNet, it calls `serve` again and again. `serve` runs the
+ * callbacks that are asked for, returns within a few milliseconds and makes no
+ * LeyNet calls. NULL ends it. Not needed where callbacks run on any thread. */
+void leynet_thread_serve(void (*serve)(void *context), void *context);
 /* Static ASCII name for a LeyNetStatus code (e.g. "ok", "configuration"), or
  * "unknown" for an unrecognized value. Never freed. */
 const char *leynet_status_name(LeyNetStatus status);

@@ -8,6 +8,7 @@ type Allow = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u8)
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LeyNetExtensions {
+    size: usize,
     context: *mut c_void,
     retain: Option<Lifetime>,
     release: Option<Lifetime>,
@@ -161,7 +162,9 @@ pub unsafe extern "C" fn leynet_network_create(
                 return Err(fail(Status::InvalidArgument, "wrapped requires secret32."));
             }
             if hooks.is_some_and(|h| {
-                h.release.is_none()
+                h.size != std::mem::size_of::<LeyNetExtensions>()
+                    || h.retain.is_none()
+                    || h.release.is_none()
                     || h.load.is_some() != h.commit.is_some()
                     || h.load_directory.is_some() != h.commit_directory.is_some()
                     || (h.load_directory.is_some() && h.load.is_none())

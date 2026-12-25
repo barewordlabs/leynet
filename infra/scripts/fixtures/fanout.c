@@ -87,7 +87,7 @@ int main(void) {
     uint8_t key[32];
     memset(key, 61, sizeof key);
     LeyNetNetwork *owner = NULL;
-    LeyNetExtensions hooks = {.retain = retain, .release = release, .load = load, .commit = commit};
+    LeyNetExtensions hooks = {.size = sizeof hooks, .retain = retain, .release = release, .load = load, .commit = commit};
     LeyNetOptions options = {.size = sizeof options, .secret32 = key, .app_namespace = domain,
         .extensions = &hooks, .profile = PROFILE};
     CHECK(leynet_network_create(&options, &owner) == LEYNET_OK);

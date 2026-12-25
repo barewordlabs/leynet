@@ -119,8 +119,8 @@ class TestLeyNetPython(unittest.TestCase):
             self.assertEqual(ctypes.sizeof(LeyNetOptions), 80)
             self.assertEqual(ctypes.sizeof(LeyNetChannelOptions), 40)
             self.assertEqual(ctypes.sizeof(LeyNetTransferOptions), 56)
-            self.assertEqual(ctypes.sizeof(LeyNetKeyStore), 48)
-            self.assertEqual(ctypes.sizeof(LeyNetExtensions), 64)
+            self.assertEqual(ctypes.sizeof(LeyNetKeyStore), 56)
+            self.assertEqual(ctypes.sizeof(LeyNetExtensions), 72)
         self.assertEqual(ctypes.sizeof(LeyNetTransferReceipt), 48)
 
     def test_invalid_config_and_redacted_errors(self) -> None:

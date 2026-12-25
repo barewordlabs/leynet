@@ -212,6 +212,7 @@ interface NativeNetworkOpenOptions {
   secret32?: Uint8Array | null;
   keyStore?: KeyStoreOptions | null;
   extensions?: ExtensionsOptions | null;
+  networkIo?: NetworkIoOptions | null;
   namespace: string;
   directory?: string | null;
   meeting?: string | null;
@@ -353,6 +354,29 @@ interface NativeAddon {
   transportEgress(tr: NativeHandle, index: number): { peer: string; data: Uint8Array } | null;
   transportFree(tr: NativeHandle): void;
 
+  hostCreate(
+    secret32: Uint8Array,
+    configJson?: string | null,
+    profilesJson?: string | null,
+  ): NativeHandle;
+  hostFree(host: NativeHandle): void;
+  hostProfilesJson(host: NativeHandle): string;
+  hostSnapshotJson(host: NativeHandle): string;
+  hostStart(host: NativeHandle, optionsJson?: string | null): void;
+  hostStop(host: NativeHandle): void;
+  hostTrustContact(host: NativeHandle, contactJson: string): string;
+  hostForgetPeer(host: NativeHandle, peerId: string): string;
+  hostNearby(host: NativeHandle, peerId: string, endpoint: string | null): void;
+  hostInject(host: NativeHandle, layer: number, data: Uint8Array): void;
+  hostReadPacket(host: NativeHandle): { layer: number; data: Uint8Array } | null;
+  hostGrantScope(host: NativeHandle, peerId: string, scope: number): void;
+  hostRevokeScope(host: NativeHandle, peerId: string, scope: number): void;
+  hostOpenChannel(host: NativeHandle, peerId: string, scope: number): NativeHandle;
+  rawChannelPathRevision(ch: NativeHandle): number;
+  rawChannelSend(ch: NativeHandle, frame: Uint8Array): void;
+  rawChannelRecv(ch: NativeHandle, timeoutMs?: number): Promise<RawChannelEvent>;
+  rawChannelFree(ch: NativeHandle): void;
+
   networkInvite(net: NativeHandle, access: number): Promise<string>;
   networkAccept(net: NativeHandle): Promise<string>;
   networkPair(net: NativeHandle, code: string): Promise<string>;
@@ -360,6 +384,7 @@ interface NativeAddon {
   networkRevoke(net: NativeHandle, peerId: string): Promise<void>;
   networkForget(net: NativeHandle, peerId: string): Promise<void>;
   networkLifecycle(net: NativeHandle, operation: number): Promise<void>;
+  networkMigrate(net: NativeHandle, networkIo: NetworkIoOptions): Promise<void>;
   networkShutdown(net: NativeHandle): Promise<void>;
 
   channelOpen(net: NativeHandle, options: NativeChannelOpenOptions): Promise<NativeHandle>;
@@ -545,6 +570,22 @@ export interface ExtensionsOptions {
   commitDirectory?: (data: Uint8Array) => boolean;
 }
 
+/** Interface-scoped socket & DNS provider callbacks (`LeyNetNetworkIo`). */
+export interface NetworkIoOptions {
+  /** Return `true` while this network generation remains valid. */
+  valid: () => boolean;
+  /** Resolve `host:port` to `"ip:port"` entries (array or newline-separated string). */
+  resolve: (host: string, port: number) => readonly string[] | string;
+  /** Bind a UDP socket on `localAddr` and return an owned OS fd/SOCKET (or `-1` on error). */
+  bindUdp: (localAddr: string) => number;
+  /** Connect a TCP socket to `remoteAddr` within `timeoutMs` and return an owned OS fd/SOCKET (or `-1`). */
+  connectTcp: (remoteAddr: string, timeoutMs: number) => number;
+  /** Optional local IPv4 address string for direct-path hints. */
+  localIpv4?: () => string | null | undefined;
+  /** Optional local IPv6 address string for direct-path hints. */
+  localIpv6?: () => string | null | undefined;
+}
+
 export interface NetworkOptions {
   secret32: Uint8Array;
   namespace: string;
@@ -560,6 +601,7 @@ export interface NetworkOpenOptions {
   secret32?: Uint8Array;
   keyStore?: KeyStoreOptions;
   extensions?: ExtensionsOptions;
+  networkIo?: NetworkIoOptions;
   namespace: string;
   directory?: string;
   meeting?: string;
@@ -1453,6 +1495,7 @@ export class Network {
         secret32: options.secret32 ?? null,
         keyStore: options.keyStore ?? null,
         extensions: options.extensions ?? null,
+        networkIo: options.networkIo ?? null,
         namespace: options.namespace,
         directory: options.directory ?? null,
         meeting: options.meeting ?? null,
@@ -1897,6 +1940,11 @@ export class Network {
     await asyncCall(() => this._addon.networkLifecycle(this._handle, operation));
   }
 
+  /** Replace the managed network generation after an interface change. */
+  async migrate(networkIo: NetworkIoOptions): Promise<void> {
+    await asyncCall(() => this._addon.networkMigrate(this._handle, networkIo));
+  }
+
   /** Gracefully flush and stop the network without freeing the handle. Idempotent. */
   async shutdown(): Promise<void> {
     await asyncCall(() => this._addon.networkShutdown(this._handle));
@@ -1929,5 +1977,137 @@ export class Network {
   /** @internal */
   async _runTransfer(options: NativeTransferOptions): Promise<TransferReceipt> {
     return await asyncCall(() => this._addon.transferRun(this._handle, options));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lower-level packet-owning Host (`LeyNetHost`) & RawChannel (`LeyNetChannel`)
+// ---------------------------------------------------------------------------
+
+/** Inbound raw `LNC1` frame or path-revision reset received on a {@link RawChannel}. */
+export interface RawChannelEvent {
+  readonly isReset: boolean;
+  readonly pathRevision: number;
+  readonly data: Uint8Array;
+}
+
+/** Raw scoped `LNC1` frame handle opened on a {@link Host} (`LeyNetChannel`). */
+export class RawChannel {
+  /** @internal */
+  constructor(
+    private readonly _addon: NativeAddon,
+    private readonly _handle: NativeHandle,
+    private readonly _parent: Host,
+  ) {
+    void this._parent;
+  }
+
+  /** Monotonic transport `path_revision` bound to this channel. */
+  get pathRevision(): number {
+    return syncCall(() => this._addon.rawChannelPathRevision(this._handle));
+  }
+
+  /** Send one raw `LNC1` frame over the bound peer and scope. */
+  send(frame: Uint8Array): void {
+    syncCall(() => this._addon.rawChannelSend(this._handle, frame));
+  }
+
+  /** Receive the next raw `LNC1` frame or path-revision reset off the event loop. */
+  async recv(timeoutMs = 30_000): Promise<RawChannelEvent> {
+    return await asyncCall(() => this._addon.rawChannelRecv(this._handle, timeoutMs));
+  }
+
+  /** Idempotently close and release this raw channel handle. */
+  close(): void {
+    syncCall(() => this._addon.rawChannelFree(this._handle));
+  }
+}
+
+export interface HostOptions {
+  secret32: Uint8Array;
+  config?: string | Record<string, unknown>;
+  profiles?: string;
+}
+
+/** Lower-level packet-owning LeyNet host handle (`LeyNetHost`). */
+export class Host {
+  private readonly _addon: NativeAddon;
+  private readonly _handle: NativeHandle;
+
+  constructor(options: HostOptions) {
+    this._addon = loadAddon();
+    const configJson =
+      options.config === undefined
+        ? null
+        : typeof options.config === "string"
+          ? options.config
+          : JSON.stringify(options.config);
+    this._handle = syncCall(() =>
+      this._addon.hostCreate(options.secret32, configJson, options.profiles ?? null),
+    );
+  }
+
+  profilesJson(): string {
+    return syncCall(() => this._addon.hostProfilesJson(this._handle));
+  }
+
+  snapshotJson(): string {
+    return syncCall(() => this._addon.hostSnapshotJson(this._handle));
+  }
+
+  snapshot<T = Record<string, unknown>>(): T {
+    return JSON.parse(this.snapshotJson()) as T;
+  }
+
+  start(options?: string | Record<string, unknown>): void {
+    const json =
+      options === undefined
+        ? null
+        : typeof options === "string"
+          ? options
+          : JSON.stringify(options);
+    syncCall(() => this._addon.hostStart(this._handle, json));
+  }
+
+  stop(): void {
+    syncCall(() => this._addon.hostStop(this._handle));
+  }
+
+  trustContact(contact: string | Record<string, unknown>): string {
+    const json = typeof contact === "string" ? contact : JSON.stringify(contact);
+    return syncCall(() => this._addon.hostTrustContact(this._handle, json));
+  }
+
+  forgetPeer(peerId: string): string {
+    return syncCall(() => this._addon.hostForgetPeer(this._handle, peerId));
+  }
+
+  setNearby(peerId: string, endpoint: string | null): void {
+    syncCall(() => this._addon.hostNearby(this._handle, peerId, endpoint));
+  }
+
+  inject(layer: number, data: Uint8Array): void {
+    syncCall(() => this._addon.hostInject(this._handle, layer, data));
+  }
+
+  readPacket(): { layer: number; data: Uint8Array } | null {
+    return syncCall(() => this._addon.hostReadPacket(this._handle));
+  }
+
+  grantScope(peerId: string, scope: number): void {
+    syncCall(() => this._addon.hostGrantScope(this._handle, peerId, scope));
+  }
+
+  revokeScope(peerId: string, scope: number): void {
+    syncCall(() => this._addon.hostRevokeScope(this._handle, peerId, scope));
+  }
+
+  openChannel(peerId: string, scope: number): RawChannel {
+    const handle = syncCall(() => this._addon.hostOpenChannel(this._handle, peerId, scope));
+    return new RawChannel(this._addon, handle, this);
+  }
+
+  close(): void {
+    syncCall(() => this._addon.hostFree(this._handle));
   }
 }

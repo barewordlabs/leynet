@@ -39,6 +39,9 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
     internal let raw: OpaquePointer
     public enum Access: UInt8, Sendable { case full = 0, services = 1, packets = 2 }
 
+    /// Protocol identifier returned by `leynet_version()` (for example `"leynet/v1"`).
+    public static var version: String { String(cString: leynet_version()) }
+
     /// Set `wrapped` if the key is stored encrypted by a platform key.
     public init(
         secret32: Data,

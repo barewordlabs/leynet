@@ -5,6 +5,7 @@ import {
   diffieHellman,
   randomBytes,
 } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -17,6 +18,7 @@ const moduleSpecifier = process.env.LEYNET_NODE_MODULE
 const {
   Access,
   Delivery,
+  Host,
   LeyNetError,
   Network,
   Status,
@@ -302,4 +304,148 @@ test("adversarial: non-integer, NaN, Infinity, and overflowing numeric args fail
     await net.shutdown();
     net.close();
   }
+});
+
+test("adversarial: NetworkIo open, migrate, validation, and zero callback leak", async () => {
+  await assert.rejects(
+    () =>
+      Network.open({
+        secret32: randomBytes(32),
+        namespace: "com.example.node.adv.netio.bad",
+        networkIo: { valid: "not-a-fn" },
+      }),
+    (err) => err instanceof LeyNetError && err.status === Status.INVALID_ARGUMENT,
+  );
+
+  const makeIo = () => ({
+    valid: () => true,
+    resolve: () => [],
+    bindUdp: () => -1,
+    connectTcp: () => -1,
+    localIpv4: () => "127.0.0.1",
+    localIpv6: () => null,
+  });
+
+  const before = _activeCallbackCount();
+  const net = await Network.open({
+    secret32: randomBytes(32),
+    namespace: "com.example.node.adv.netio",
+    config: { local_discovery: false },
+    networkIo: makeIo(),
+  });
+  try {
+    await net.migrate(makeIo());
+    await net.shutdown();
+  } finally {
+    net.close();
+  }
+  // Also migrate a network initially opened without JS callbacks onto a JS
+  // networkIo and close it directly without shutdown to prove async_free
+  // prevents main-thread callback deadlock.
+  const plain = await Network.open({
+    secret32: randomBytes(32),
+    namespace: "com.example.node.adv.netio.plain",
+    config: { local_discovery: false },
+  });
+  try {
+    await plain.migrate(makeIo());
+  } finally {
+    plain.close();
+  }
+  const deadline = Date.now() + 5000;
+  while (_activeCallbackCount() > before && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(_activeCallbackCount(), before);
+});
+
+/* Runs in its own process, because a frozen one cannot time itself out. */
+async function callWhileCallbacksAreNeeded(moduleUrl) {
+  const { randomBytes } = await import("node:crypto");
+  const { Access, Network } = await import(moduleUrl);
+  let saved = null;
+  let commits = 0;
+  const options = { namespace: "com.example.node.adv.freeze", config: { local_discovery: false } };
+  const owner = await Network.open({
+    ...options,
+    secret32: randomBytes(32),
+    extensions: {
+      load: () => saved,
+      commit: (bytes) => {
+        saved = Buffer.from(bytes);
+        commits += 1;
+        return true;
+      },
+    },
+  });
+  const guest = new Network({ ...options, secret32: randomBytes(32) });
+  const code = await owner.invite(Access.FULL);
+  const [guestId] = await Promise.all([owner.accept(), guest.pair(code)]);
+  // LeyNet holds its lock until `commit` returns. JavaScript never goes back to
+  // its event loop here, and asks for the same lock all the time.
+  for (let round = 0; round < 5; round += 1) {
+    const before = commits;
+    const change = owner.setMember(guestId, `Laptop ${round}`, Access.FULL);
+    const end = Date.now() + 10_000;
+    while (commits === before && Date.now() < end) owner.snapshot();
+    if (commits === before) throw new Error("the change was never saved");
+    await change;
+  }
+  owner.close();
+  guest.close();
+  console.log("never froze");
+}
+
+test("adversarial: a synchronous call never freezes while LeyNet needs a callback", () => {
+  const script = `${callWhileCallbacksAreNeeded}\nawait callWhileCallbacksAreNeeded(${JSON.stringify(moduleSpecifier)});`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    timeout: 90_000,
+    killSignal: "SIGKILL",
+  });
+  assert.equal(child.signal, null, "the process froze");
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /never froze/);
+});
+
+test("adversarial: Host packet ABI round-trip, bounds, and fail-closed rejection", () => {
+  const secret = Buffer.alloc(32, 0x51);
+  const host = new Host({ secret32: secret });
+  let encoded;
+  try {
+    encoded = host.profilesJson();
+    const parsed = JSON.parse(encoded);
+    assert.equal(parsed.format_version, 1);
+
+    const reopened = new Host({ secret32: secret, profiles: encoded });
+    try {
+      assert.equal(reopened.profilesJson(), encoded);
+      reopened.start({ port: 0 });
+      const snap = reopened.snapshot();
+      assert.equal(typeof snap.id, "string");
+      assert.equal(reopened.readPacket(), null);
+      assert.throws(
+        () => reopened.inject(99, Buffer.from("bad")),
+        (err) => err instanceof LeyNetError && err.status === Status.INVALID_ARGUMENT,
+      );
+      reopened.stop();
+    } finally {
+      reopened.close();
+      reopened.close(); // idempotent double close
+    }
+  } finally {
+    host.close();
+  }
+
+  const future = encoded.replace('"format_version":1', '"format_version":200');
+  for (const bad of [future, "[]"]) {
+    assert.throws(
+      () => new Host({ secret32: secret, profiles: bad }),
+      (err) => err instanceof LeyNetError && err.status === Status.CONFIGURATION,
+    );
+  }
+  assert.throws(
+    () => new Host({ secret32: secret, config: '{"local_discovery":false}\0junk' }),
+    (err) => err instanceof LeyNetError && err.status === Status.INVALID_ARGUMENT,
+  );
 });

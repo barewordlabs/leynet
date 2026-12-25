@@ -84,11 +84,15 @@ Complete programs: [Swift](https://github.com/barewordlabs/leynet/blob/main/infr
 - Call `leynet_network_shutdown`, Swift `await network.shutdown()` or Kotlin
   `network.shutdown()` to flush relays off the UI thread before freeing the
   handle. It is idempotent.
-- Supply `LeyNetOptions.network_io` (Swift `LeyNetNetworkIo`, Kotlin
-  `NetworkIo`) to bind DNS, UDP and TCP sockets to a specific platform
+- Supply `LeyNetOptions.network_io` (Swift `LeyNetNetworkIo`, Kotlin and
+  Python `NetworkIo`, Node.js `networkIo`) to bind DNS, UDP and TCP sockets to a specific platform
   interface generation (such as iOS `NEPacketTunnelProvider` or Android
   `VpnService`), and call `leynet_network_migrate` / `migrate(networkIo:)` /
   `migrate(networkIo)` on interface change.
+- If only one thread of your runtime can run callbacks, name a function with
+  `leynet_thread_serve` on that thread. LeyNet calls it whenever the thread waits
+  for a lock, so a callback and a call can never block each other. The Node.js
+  client does this for you.
 - A timeout of zero means no limit unless the header says otherwise.
 - A failed send that had started may still have arrived. Check before you
   repeat something with an effect.

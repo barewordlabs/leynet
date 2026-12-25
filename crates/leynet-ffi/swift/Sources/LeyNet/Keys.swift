@@ -40,6 +40,7 @@ internal final class KeyContext {
     }
     func table() -> LeyNetKeyStore {
         LeyNetKeyStore(
+            size: MemoryLayout<LeyNetKeyStore>.size,
             context: Unmanaged.passUnretained(self).toOpaque(),
             retain: { if let p = $0 { _ = KeyContext.context(p).retain() } },
             release: { if let p = $0 { KeyContext.context(p).release() } },
@@ -153,6 +154,7 @@ internal final class ExtensionContext {
     }
     func table() -> LeyNetExtensions {
         var table = LeyNetExtensions()
+        table.size = MemoryLayout<LeyNetExtensions>.size
         table.context = Unmanaged.passUnretained(self).toOpaque()
         table.retain = { if let p = $0 { _ = ExtensionContext.context(p).retain() } }
         table.release = { if let p = $0 { ExtensionContext.context(p).release() } }
