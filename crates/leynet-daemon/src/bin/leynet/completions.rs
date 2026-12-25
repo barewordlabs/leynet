@@ -91,7 +91,7 @@ const BASH: &str = r#"_leynet_completions() {
             COMPREPLY=( $(compgen -W "--listen --name --allow --home --profile --help" -- "$cur") )
             ;;
         up)
-            COMPREPLY=( $(compgen -W "--inbox --max-file-mib --max-pending-mib --share --forward --sync --share-proxy --socks --http --allow --home --profile --help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--inbox --max-file-mib --max-pending-mib --share --forward --sync --share-proxy --proxy-egress --socks --http --allow --home --profile --help" -- "$cur") )
             ;;
         relay)
             COMPREPLY=( $(compgen -W "--none --home --profile --help" -- "$cur") )
@@ -120,9 +120,9 @@ const BASH: &str = r#"_leynet_completions() {
             if [[ -z "$sub" ]]; then
                 COMPREPLY=( $(compgen -W "print install uninstall status" -- "$cur") )
             elif [[ "$sub" == "print" ]]; then
-                COMPREPLY=( $(compgen -W "--inbox --max-file-mib --max-pending-mib --share --forward --sync --share-proxy --socks --http --allow --target --home --profile" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--inbox --max-file-mib --max-pending-mib --share --forward --sync --share-proxy --proxy-egress --socks --http --allow --target --home --profile" -- "$cur") )
             elif [[ "$sub" == "install" ]]; then
-                COMPREPLY=( $(compgen -W "--inbox --max-file-mib --max-pending-mib --share --forward --sync --share-proxy --socks --http --allow --no-start --home --profile" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--inbox --max-file-mib --max-pending-mib --share --forward --sync --share-proxy --proxy-egress --socks --http --allow --no-start --home --profile" -- "$cur") )
             fi
             ;;
         completions)
@@ -202,7 +202,7 @@ _leynet() {
                     _arguments '--listen[Wait for incoming pipe]' '--name[Pipe stream name]:name:' '*--allow[Allow device]:device:' '1:device:'
                     ;;
                 up)
-                    _arguments '--inbox[Save incoming files in folder]:folder:_files -/' '--max-file-mib[Max single file MiB]:mib:' '--max-pending-mib[Max pending MiB]:mib:' '*--share[Share NAME=HOST:PORT]:spec:' '*--forward[Forward [ADDR:]PORT=DEVICE/NAME]:spec:' '*--sync[Sync NAME=DIR]:spec:' '--share-proxy[Share SOCKS5 proxy]' '*--socks[Forward SOCKS5 [ADDR:]PORT=DEVICE]:spec:' '--http[HTTP host proxy [ADDR:]PORT]:addr:' '*--allow[Allow device]:device:'
+                    _arguments '--inbox[Save incoming files in folder]:folder:_files -/' '--max-file-mib[Max single file MiB]:mib:' '--max-pending-mib[Max pending MiB]:mib:' '*--share[Share NAME=HOST:PORT]:spec:' '*--forward[Forward [ADDR:]PORT=DEVICE/NAME]:spec:' '*--sync[Sync NAME=DIR]:spec:' '--share-proxy[Share SOCKS5 proxy]' '--proxy-egress[SOCKS5 egress policy]:policy:(lan internet any)' '*--socks[Forward SOCKS5 [ADDR:]PORT=DEVICE]:spec:' '--http[HTTP host proxy [ADDR:]PORT]:addr:' '*--allow[Allow device]:device:'
                     ;;
                 key)
                     _values 'key action' 'protect[Encrypt identity.key into identity.enc]' 'rotate[Change passphrase on identity.enc]' 'status[Show key protection status]'
@@ -278,6 +278,7 @@ complete -c leynet -n "__fish_seen_subcommand_from up" -l share -r -d "Share NAM
 complete -c leynet -n "__fish_seen_subcommand_from up" -l forward -r -d "Forward [ADDR:]PORT=DEVICE/NAME"
 complete -c leynet -n "__fish_seen_subcommand_from up" -l sync -r -d "Sync NAME=DIR"
 complete -c leynet -n "__fish_seen_subcommand_from up" -l share-proxy -d "Offer SOCKS5 proxy"
+complete -c leynet -n "__fish_seen_subcommand_from up" -l proxy-egress -r -a "lan internet any" -d "SOCKS5 egress policy"
 complete -c leynet -n "__fish_seen_subcommand_from up" -l socks -r -d "Expose remote SOCKS5 proxy"
 complete -c leynet -n "__fish_seen_subcommand_from up" -l http -r -d "HTTP host proxy [ADDR:]PORT"
 complete -c leynet -n "__fish_seen_subcommand_from up" -l allow -r -d "Allow device"
@@ -308,11 +309,11 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName leyn
         'remove' { @('--yes') }
         'leave' { @('--yes') }
         'pipe' { @('--listen','--name','--allow') }
-        'up' { @('--inbox','--max-file-mib','--max-pending-mib','--share','--forward','--sync','--share-proxy','--socks','--http','--allow') }
+        'up' { @('--inbox','--max-file-mib','--max-pending-mib','--share','--forward','--sync','--share-proxy','--proxy-egress','--socks','--http','--allow') }
         'relay' { @('--none') }
         'profiles' { @('--json') }
         'key' { @('protect','rotate','status') }
-        'service' { @('print','install','uninstall','status','--target','--no-start','--inbox','--share','--forward','--sync','--share-proxy','--socks','--http','--allow') }
+        'service' { @('print','install','uninstall','status','--target','--no-start','--inbox','--share','--forward','--sync','--share-proxy','--proxy-egress','--socks','--http','--allow') }
         'completions' { @('bash','zsh','fish','powershell') }
         default { @('--home','--profile','--help') }
     }

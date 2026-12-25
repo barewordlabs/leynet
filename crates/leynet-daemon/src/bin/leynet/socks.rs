@@ -48,6 +48,87 @@ const SERVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PEER_ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNSPECIFIED_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
+/// Destination egress policy enforced by `--share-proxy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ProxyEgress {
+    /// Allow public internet and private LAN hosts; block loopback, link-local /
+    /// cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, and multicast.
+    #[default]
+    Lan,
+    /// Allow globally routable public internet hosts only (also blocks RFC 1918,
+    /// CGNAT `100.64.0.0/10`, and IPv6 ULA `fc00::/7`).
+    Internet,
+    /// Allow all valid destinations, including loopback (explicit opt-in).
+    Any,
+}
+
+impl ProxyEgress {
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Internet => "internet",
+            Self::Any => "any",
+        }
+    }
+
+    /// Fail-closed check applied to every resolved destination IP before dialing.
+    pub fn permits(self, ip: IpAddr) -> bool {
+        if self == Self::Any {
+            return true;
+        }
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                if a == 0
+                    || a >= 224
+                    || v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || (a == 198 && (b == 18 || b == 19))
+                    || [a, b, c] == [192, 0, 0]
+                {
+                    return false;
+                }
+                if self == Self::Internet
+                    && (v4.is_private() || (a == 100 && (64..128).contains(&b)))
+                {
+                    return false;
+                }
+                true
+            }
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+                let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+                let is_6to4 = segs[0] == 0x2002;
+                let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_link_local
+                    || is_site_local
+                    || is_doc
+                    || is_nat64
+                    || is_6to4
+                    || is_teredo
+                {
+                    return false;
+                }
+                if self == Self::Internet && is_ula {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SocksForward {
     listen: SocketAddr,
@@ -520,7 +601,7 @@ async fn handle_client(
     Ok(())
 }
 
-pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>) -> Result<()> {
+pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) -> Result<()> {
     let own = loop {
         let snapshot = node.snapshot()?;
         if snapshot.owner.is_some() {
@@ -593,36 +674,91 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>) -> Result<()> {
                 return;
             };
 
-            let tcp = match tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                TcpStream::connect((connect.host.as_str(), connect.port)),
-            )
-            .await
-            {
-                Ok(Ok(tcp)) => tcp,
-                Ok(Err(err)) => {
-                    let _ = send_socks_reply(
-                        request,
-                        &SocksReply::Failed {
-                            code: io_error_to_reply_code(err.kind()),
-                            reason: "Target connection failed.".into(),
-                        },
-                    )
-                    .await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = send_socks_reply(
-                        request,
-                        &SocksReply::Failed {
-                            code: REP_TTL_EXPIRED,
-                            reason: "Target connection timed out.".into(),
-                        },
-                    )
-                    .await;
-                    return;
-                }
+            // Resolve once and dial the validated SocketAddrs directly so DNS
+            // rebinding cannot bypass egress policy between check and connect.
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
+            let resolved: Vec<SocketAddr> = match connect.host.parse::<IpAddr>() {
+                Ok(ip) => vec![SocketAddr::new(ip, connect.port)],
+                Err(_) => match tokio::time::timeout_at(
+                    deadline,
+                    tokio::net::lookup_host((connect.host.as_str(), connect.port)),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => addrs.collect(),
+                    Ok(Err(err)) => {
+                        let _ = send_socks_reply(
+                            request,
+                            &SocksReply::Failed {
+                                code: io_error_to_reply_code(err.kind()),
+                                reason: "Target host lookup failed.".into(),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = send_socks_reply(
+                            request,
+                            &SocksReply::Failed {
+                                code: REP_TTL_EXPIRED,
+                                reason: "Target lookup timed out.".into(),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                },
             };
+            if resolved.is_empty() {
+                let _ = send_socks_reply(
+                    request,
+                    &SocksReply::Failed {
+                        code: REP_HOST_UNREACHABLE,
+                        reason: "Target host resolved to no addresses.".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+            if resolved.iter().any(|addr| !egress.permits(addr.ip())) {
+                let _ = send_socks_reply(
+                    request,
+                    &SocksReply::Failed {
+                        code: REP_NOT_ALLOWED,
+                        reason: "Destination address is blocked by proxy egress policy.".into(),
+                    },
+                )
+                .await;
+                return;
+            }
+
+            let tcp =
+                match tokio::time::timeout_at(deadline, TcpStream::connect(&resolved[..])).await {
+                    Ok(Ok(tcp)) => tcp,
+                    Ok(Err(err)) => {
+                        let _ = send_socks_reply(
+                            request,
+                            &SocksReply::Failed {
+                                code: io_error_to_reply_code(err.kind()),
+                                reason: "Target connection failed.".into(),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = send_socks_reply(
+                            request,
+                            &SocksReply::Failed {
+                                code: REP_TTL_EXPIRED,
+                                reason: "Target connection timed out.".into(),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                };
 
             let _ = tcp.set_nodelay(true);
             let (bind_ip, bind_port) = tcp
@@ -949,5 +1085,73 @@ mod tests {
                 bind_port: 12345,
             }
         );
+    }
+
+    #[test]
+    fn proxy_egress_blocks_loopback_metadata_mapped_and_private_ranges() {
+        let parse = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Default Lan policy blocks loopback, cloud metadata, unspecified,
+        // multicast, NAT64, 6to4, Teredo, and IPv4-mapped bypasses.
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
+            "2001::1",
+        ] {
+            assert!(
+                !ProxyEgress::Lan.permits(parse(blocked)),
+                "Lan must block {blocked}"
+            );
+            assert!(
+                !ProxyEgress::Internet.permits(parse(blocked)),
+                "Internet must block {blocked}"
+            );
+            assert!(
+                ProxyEgress::Any.permits(parse(blocked)),
+                "Any must allow {blocked}"
+            );
+        }
+        // RFC 1918 / CGNAT / ULA allowed in Lan, blocked in Internet.
+        for private in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "::ffff:10.0.0.1",
+            "fc00::1",
+            "fd4c:4559:1::1",
+        ] {
+            assert!(
+                ProxyEgress::Lan.permits(parse(private)),
+                "Lan must allow {private}"
+            );
+            assert!(
+                !ProxyEgress::Internet.permits(parse(private)),
+                "Internet must block {private}"
+            );
+        }
+        // Public routable unicast allowed by all policies.
+        for public in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+            assert!(ProxyEgress::Lan.permits(parse(public)));
+            assert!(ProxyEgress::Internet.permits(parse(public)));
+            assert!(ProxyEgress::Any.permits(parse(public)));
+        }
     }
 }

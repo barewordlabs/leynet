@@ -87,15 +87,25 @@ fn join(owner: &Device, member: &Device, name: &str) -> Result<()> {
 fn port() -> Result<u16> {
     static USED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut held = Vec::new();
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let p = listener.local_addr()?.port();
-        if USED.lock().unwrap_or_else(|e| e.into_inner()).insert(p) {
-            return Ok(p);
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let base = 20_000u16 + ((std::process::id() as u16).wrapping_mul(137) % 10_000);
+    for _ in 0..12_000 {
+        let step = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = 20_000 + (base.wrapping_add(step) % 12_000);
+        if !USED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(candidate)
+        {
+            continue;
         }
-        held.push(listener);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], candidate));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(candidate),
+            _ => continue,
+        }
     }
+    Err(Error::other("no free local test port"))
 }
 
 fn wait(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -379,7 +389,7 @@ fn socks5_malformed_requests_and_concurrent_tunnels() -> Result<()> {
 
     let socks_port = port()?;
     let socks_addr: SocketAddr = ([127, 0, 0, 1], socks_port).into();
-    let _owner_up = owner.up(&["--share-proxy"])?;
+    let _owner_up = owner.up(&["--share-proxy", "--proxy-egress", "any"])?;
     let _laptop_up = laptop.up(&["--socks", &format!("{socks_port}=owner")])?;
 
     wait("socks5 listener bound", || {
@@ -466,6 +476,76 @@ fn socks5_malformed_requests_and_concurrent_tunnels() -> Result<()> {
 
     stop_echo.store(true, Ordering::Relaxed);
     let _ = echo_thread.join();
+    Ok(())
+}
+
+#[test]
+fn adversarial_socks5_default_egress_blocks_loopback_and_cloud_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let owner = Device(dir.path().join("owner"));
+    let laptop = Device(dir.path().join("laptop"));
+
+    let lan_port = port()?;
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{lan_port}")])?;
+    join(&owner, &laptop, "laptop")?;
+
+    // Start a real local listener on 127.0.0.1 to prove the proxy blocks it
+    // before dialing (RFC 1928 0x02 Connection not allowed).
+    let local_srv = TcpListener::bind("127.0.0.1:0")?;
+    let local_port = local_srv.local_addr()?.port();
+
+    let socks_port = port()?;
+    let socks_addr: SocketAddr = ([127, 0, 0, 1], socks_port).into();
+    let _owner_up = owner.up(&["--share-proxy"])?;
+    let _laptop_up = laptop.up(&["--socks", &format!("{socks_port}=owner")])?;
+
+    wait("socks5 listener bound", || {
+        Ok(TcpStream::connect(socks_addr).is_ok())
+    })?;
+    wait("owner sees laptop online", || {
+        let out = owner.ok(&["status"])?;
+        Ok(out
+            .lines()
+            .any(|l| l.starts_with("laptop") && l.contains("online")))
+    })?;
+
+    let send_connect = |req: &[u8]| -> Result<u8> {
+        let mut s = TcpStream::connect(socks_addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(&[0x05, 0x01, 0x00])?;
+        let mut g = [0u8; 2];
+        s.read_exact(&mut g)?;
+        assert_eq!(g, [0x05, 0x00]);
+        s.write_all(req)?;
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep)?;
+        assert_eq!(rep[0], 0x05);
+        Ok(rep[1])
+    };
+
+    // 1) IPv4 loopback (127.0.0.1) blocked with 0x02.
+    let mut r = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    r.extend_from_slice(&local_port.to_be_bytes());
+    assert_eq!(send_connect(&r)?, 0x02, "127.0.0.1 must be blocked");
+
+    // 2) Domain "localhost" blocked with 0x02 after DNS resolution.
+    let mut r = vec![0x05, 0x01, 0x00, 0x03, 9];
+    r.extend_from_slice(b"localhost");
+    r.extend_from_slice(&local_port.to_be_bytes());
+    assert_eq!(send_connect(&r)?, 0x02, "localhost must be blocked");
+
+    // 3) Cloud metadata (169.254.169.254:80) blocked with 0x02.
+    let mut r = vec![0x05, 0x01, 0x00, 0x01, 169, 254, 169, 254];
+    r.extend_from_slice(&80u16.to_be_bytes());
+    assert_eq!(send_connect(&r)?, 0x02, "169.254.169.254 must be blocked");
+
+    // 4) IPv4-mapped IPv6 loopback (::ffff:127.0.0.1) blocked with 0x02.
+    let mut r = vec![0x05, 0x01, 0x00, 0x04];
+    r.extend_from_slice(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+    r.extend_from_slice(&local_port.to_be_bytes());
+    assert_eq!(send_connect(&r)?, 0x02, "::ffff:127.0.0.1 must be blocked");
+
+    drop(local_srv);
     Ok(())
 }
 

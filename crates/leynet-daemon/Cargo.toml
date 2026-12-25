@@ -33,6 +33,7 @@ getrandom.workspace = true
 hex = { workspace = true, features = ["serde"] }
 leynet-core = { workspace = true, features = ["serde", "channel", "psk-rpc"] }
 leynet-host = { workspace = true, features = ["resident", "psk-gateway"] }
+aws-lc-rs.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

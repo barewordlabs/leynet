@@ -106,6 +106,7 @@ pub struct Up {
     pub forwards: Vec<Forward>,
     pub syncs: Vec<crate::sync::SyncSpec>,
     pub share_proxy: bool,
+    pub proxy_egress: crate::socks::ProxyEgress,
     pub socks: Vec<crate::socks::SocksForward>,
     pub http: Option<crate::discovery::HttpBind>,
     pub allow: Vec<String>,
@@ -598,6 +599,7 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     }
     let syncs = up.syncs.clone();
     let share_proxy = up.share_proxy;
+    let proxy_egress = up.proxy_egress;
     let advertised = crate::discovery::AdvertisedServices {
         shares: up.shares.iter().map(|s| s.name.clone()).collect(),
         inbox: up.inbox.is_some(),
@@ -636,7 +638,11 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         ));
     }
     if share_proxy {
-        tasks.spawn(crate::socks::serve(server.node.clone(), allowed));
+        tasks.spawn(crate::socks::serve(
+            server.node.clone(),
+            allowed,
+            proxy_egress,
+        ));
     }
     for (listener, forward) in socks_listeners {
         tasks.spawn(crate::socks::forward(

@@ -150,6 +150,10 @@ fn build_args(home: &Home, up: &UpArgs) -> Result<Vec<String>> {
     }
     if up.share_proxy {
         args.push("--share-proxy".into());
+        if up.proxy_egress != crate::socks::ProxyEgress::Lan {
+            args.push("--proxy-egress".into());
+            args.push(up.proxy_egress.as_cli_str().into());
+        }
     }
     for socks in &up.socks {
         let spec = format!("{}={}", socks.listen(), socks.peer());

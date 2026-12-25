@@ -83,15 +83,25 @@ fn join(owner: &Device, member: &Device, name: &str) -> Result<()> {
 fn port() -> Result<u16> {
     static USED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut held = Vec::new();
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let p = listener.local_addr()?.port();
-        if USED.lock().unwrap_or_else(|e| e.into_inner()).insert(p) {
-            return Ok(p);
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let base = 20_000u16 + ((std::process::id() as u16).wrapping_mul(137) % 10_000);
+    for _ in 0..12_000 {
+        let step = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = 20_000 + (base.wrapping_add(step) % 12_000);
+        if !USED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(candidate)
+        {
+            continue;
         }
-        held.push(listener);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], candidate));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(candidate),
+            _ => continue,
+        }
     }
+    Err(Error::other("no free local test port"))
 }
 
 fn wait(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {

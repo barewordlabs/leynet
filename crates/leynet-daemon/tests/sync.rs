@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Error, Result, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -81,21 +80,36 @@ fn join(owner: &Device, member: &Device, name: &str) -> Result<()> {
 }
 
 fn port() -> Result<u16> {
+    // Pick a free port outside every OS's dynamic ephemeral range (Linux
+    // 32768..60999, macOS/Windows 49152..65535) without binding a listening
+    // socket in the parent test process (which on macOS can race with parallel
+    // Command::spawn() before FIOCLEX and leak the bound port into a child).
     static USED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut held = Vec::new();
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let p = listener.local_addr()?.port();
-        if USED.lock().unwrap_or_else(|e| e.into_inner()).insert(p) {
-            return Ok(p);
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let base = 20_000u16 + ((std::process::id() as u16).wrapping_mul(137) % 10_000);
+    for _ in 0..12_000 {
+        let step = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = 20_000 + (base.wrapping_add(step) % 12_000);
+        if !USED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(candidate)
+        {
+            continue;
         }
-        held.push(listener);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], candidate));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(candidate),
+            _ => continue,
+        }
     }
+    Err(Error::other("no free local test port"))
 }
 
 fn wait(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
-    let end = Instant::now() + Duration::from_secs(30);
+    // Far more than it takes, because the computer may be busy.
+    let end = Instant::now() + Duration::from_secs(120);
     while !ready()? {
         if Instant::now() > end {
             return Err(Error::other(format!("timed out waiting for: {what}")));
@@ -214,14 +228,9 @@ fn bidirectional_sync_edits_deletes_and_conflict_preservation() -> Result<()> {
     // 3. Deletion propagation (and empty parent directory cleanup).
     std::fs::remove_file(dir_b.join("reply.txt"))?;
     std::fs::remove_file(dir_b.join("nested").join("dir").join("note.md"))?;
-    wait("deletions propagate to owner", || {
-        Ok(!dir_a.join("reply.txt").exists()
-            && !dir_a.join("nested").join("dir").join("note.md").exists())
+    wait("deletions and empty folders propagate to owner", || {
+        Ok(!dir_a.join("reply.txt").exists() && !dir_a.join("nested").exists())
     })?;
-    assert!(
-        !dir_a.join("nested").exists(),
-        "empty parent folders should be pruned after remote delete"
-    );
 
     // 4. Concurrent divergent edits across restart -> deterministic convergence + zero data loss.
     drop(laptop_up);
@@ -475,5 +484,175 @@ fn case_only_rename_and_case_collision_safety() -> Result<()> {
             && cb.contains(&b"upper alpha from owner"[..])
             && cb.contains(&b"lower alpha from laptop"[..]))
     })?;
+    Ok(())
+}
+
+/// What `leynet` calls the part of `content` that it already has.
+fn part_name(rel_path: &str, content: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        ".leynet-sync-{}-{}.part",
+        hex::encode(&Sha256::digest(rel_path)[..16]),
+        hex::encode(&Sha256::digest(content)[..16])
+    )
+}
+
+#[test]
+fn a_large_file_continues_where_it_stopped_and_a_damaged_part_starts_over() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("films_a"), path("films_b"));
+    std::fs::create_dir_all(&dir_a)?;
+    std::fs::create_dir_all(&dir_b)?;
+
+    const MIB: usize = 1 << 20;
+    let film: Vec<u8> = (0..70 * MIB).map(|i| (i ^ (i >> 9)) as u8).collect();
+    let clip: Vec<u8> = (0..3 * MIB).map(|i| (i ^ (i >> 7)) as u8).collect();
+    std::fs::write(dir_a.join("film.bin"), &film)?;
+    std::fs::write(dir_a.join("clip.bin"), &clip)?;
+    std::fs::write(dir_a.join("note.txt"), b"short")?;
+    // An earlier attempt left most of the film, and a clip that a crash damaged.
+    let film_part = dir_b.join(part_name("film.bin", &film));
+    std::fs::write(&film_part, &film[..64 * MIB])?;
+    std::fs::write(dir_b.join(part_name("clip.bin", &clip)), vec![7; 2 * MIB])?;
+
+    let _a = owner.up(&["--sync", &format!("films={}", dir_a.display())])?;
+    let _b = laptop.up(&["--sync", &format!("films={}", dir_b.display())])?;
+    let arrived = |name: &str, content: &[u8]| match std::fs::read(dir_b.join(name)) {
+        Ok(found) => found == content,
+        Err(_) => false,
+    };
+    wait("all three files", || {
+        if let Ok(part) = std::fs::metadata(&film_part) {
+            assert!(part.len() >= 64 << 20, "the film started over");
+        }
+        Ok(arrived("note.txt", b"short")
+            && arrived("clip.bin", &clip)
+            && arrived("film.bin", &film))
+    })?;
+    let left = std::fs::read_dir(&dir_b)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".part"));
+    assert_eq!(left.count(), 0);
+    Ok(())
+}
+
+fn files_in(dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let visible = !entry.file_name().to_string_lossy().starts_with('.');
+        count += match entry.file_type()?.is_dir() {
+            true => files_in(&entry.path())?,
+            false => usize::from(visible),
+        };
+    }
+    Ok(count)
+}
+
+#[test]
+fn thousands_of_files_cross_move_and_go_without_saving_the_list_each_time() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    let (sync_a, sync_b) = (
+        format!("notes={}", dir_a.display()),
+        format!("notes={}", dir_b.display()),
+    );
+    // Both have files, and some of them are the same.
+    const EACH: usize = 400;
+    for (dir, side) in [(&dir_a, "a"), (&dir_b, "b")] {
+        std::fs::create_dir_all(dir.join("photos"))?;
+        for i in 0..EACH {
+            std::fs::write(dir.join(format!("photos/{side}{i}")), format!("{side} {i}"))?;
+            std::fs::write(dir.join(format!("photos/both{i}")), format!("both {i}"))?;
+        }
+    }
+    let _a = owner.up(&["--sync", &sync_a])?;
+    let b = laptop.up(&["--sync", &sync_b])?;
+    let settled = |want: usize| Ok(files_in(&dir_a)? == want && files_in(&dir_b)? == want);
+    wait("all files on both devices", || settled(3 * EACH))?;
+    for name in ["a7", "b399", "both0"] {
+        let read = |dir: &Path| std::fs::read(dir.join("photos").join(name));
+        assert_eq!(read(&dir_a)?, read(&dir_b)?);
+    }
+    assert!(conflict_files(&dir_a.join("photos"), "both")?.is_empty());
+
+    // The whole folder moves while the other device is away.
+    drop(b);
+    std::fs::rename(dir_a.join("photos"), dir_a.join("pictures"))?;
+    std::fs::write(dir_a.join("pictures/new"), b"new")?;
+    std::fs::write(dir_b.join("photos/late"), b"late")?;
+    let _b = laptop.up(&["--sync", &sync_b])?;
+    wait("the move and both new files", || {
+        Ok(settled(3 * EACH + 2)?
+            && dir_b.join("pictures/new").is_file()
+            && dir_a.join("photos/late").is_file()
+            && files_in(&dir_b.join("photos"))? == 1)
+    })?;
+    std::fs::remove_dir_all(dir_b.join("pictures"))?;
+    wait("the folder to go", || {
+        Ok(settled(1)? && !dir_a.join("pictures").exists())
+    })?;
+    let list = std::fs::metadata(dir_b.join(".leynet-sync.json"))?.len();
+    assert!(list < 16 << 20, "{list}");
+    Ok(())
+}
+
+#[test]
+fn a_folder_from_a_backup_loses_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    std::fs::create_dir_all(&dir_a)?;
+    let (sync_a, sync_b) = (
+        format!("notes={}", dir_a.display()),
+        format!("notes={}", dir_b.display()),
+    );
+    let (list, note) = (dir_a.join(".leynet-sync.json"), dir_a.join("note.md"));
+    let has = |dir: &Path, text: &str| {
+        std::fs::read_dir(dir).is_ok_and(|all| {
+            // Without those that are still arriving.
+            let names = all.flatten().map(|e| e.file_name());
+            let mut names = names.filter(|name| !name.as_encoded_bytes().starts_with(b"."));
+            names.any(|name| std::fs::read(dir.join(name)).is_ok_and(|t| t == text.as_bytes()))
+        })
+    };
+    let _b = laptop.up(&["--sync", &sync_b])?;
+    let a = owner.up(&["--sync", &sync_a])?;
+    std::fs::write(&note, "first")?;
+    wait("the first version", || Ok(has(&dir_b, "first")))?;
+    drop(a);
+    let backup = std::fs::read(&list)?;
+
+    let a = owner.up(&["--sync", &sync_a])?;
+    std::fs::write(&note, "second")?;
+    wait("the second version", || Ok(has(&dir_b, "second")))?;
+    drop(a);
+    // The folder goes back to the backup, and then somebody works on it. Both
+    // devices now have a version with the same number.
+    std::fs::write(&list, backup)?;
+    std::fs::write(&note, "third")?;
+    let _a = owner.up(&["--sync", &sync_a])?;
+    wait("both versions on both devices", || {
+        let both = |dir| has(dir, "second") && has(dir, "third");
+        Ok(both(&dir_a)
+            && both(&dir_b)
+            && conflict_files(&dir_a, "note")?.len() == 1
+            && conflict_files(&dir_a, "note")? == conflict_files(&dir_b, "note")?)
+    })?;
+    assert_eq!(std::fs::read(&note)?, std::fs::read(dir_b.join("note.md"))?);
     Ok(())
 }

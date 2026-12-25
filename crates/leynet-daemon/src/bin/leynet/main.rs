@@ -324,6 +324,9 @@ pub struct UpArgs {
     /// Offer an authenticated RFC 1928 SOCKS5 proxy to allowed devices.
     #[arg(long)]
     pub share_proxy: bool,
+    /// Destination policy for `--share-proxy` (`lan` blocks loopback/metadata, `internet` allows public only, `any` allows loopback).
+    #[arg(long, value_enum, default_value_t = socks::ProxyEgress::Lan)]
+    pub proxy_egress: socks::ProxyEgress,
     /// Expose a remote device's SOCKS5 proxy on a local port, such as 1080=home.
     #[arg(long, value_name = "[ADDRESS:]PORT=DEVICE")]
     pub socks: Vec<socks::SocksForward>,
@@ -400,6 +403,7 @@ async fn run(cli: Cli) -> Result<()> {
                     forwards: args.forward,
                     syncs: args.sync,
                     share_proxy: args.share_proxy,
+                    proxy_egress: args.proxy_egress,
                     socks: args.socks,
                     http: args.http,
                     allow: args.allow,
@@ -476,7 +480,17 @@ async fn run(cli: Cli) -> Result<()> {
     result
 }
 
+/// glibc keeps free memory for each thread and does not give it back. With the
+/// many short tasks here that more than doubles what a large sync takes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn share_free_memory() {
+    // SAFETY: no other thread exists yet, and the value is a valid one.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    share_free_memory();
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
