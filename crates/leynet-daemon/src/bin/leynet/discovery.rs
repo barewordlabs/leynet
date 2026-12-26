@@ -4,28 +4,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{StreamExt, stream};
-use leynet_host::{Error, identity::Id, mesh::Status};
+use leynet_host::{Error, Peer, identity::Id, mesh::Status};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use crate::Result;
-use crate::node::Node;
+use crate::node::{Meant, Node, OWNER, Tunnel, Waiting, meant};
 use crate::serve::Call;
-use crate::tunnel;
+use crate::{Failure, Result, tunnel};
 
-const SHARE_CHANNEL: &str = "leynet.share";
 const MAX_DISCOVERY_REQUEST: usize = 256;
 const MAX_DISCOVERY_RESPONSE: usize = 16 * 1024;
 const MAX_ADVERTISED_ITEMS: usize = 128;
@@ -34,9 +30,14 @@ const DISCOVER_CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const DISCOVER_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVER_RETRY_DELAY: Duration = Duration::from_millis(150);
 
-const MAX_PROXY_CONNECTIONS: usize = 64;
+/// Local connections. Those that go on to a device have a lower limit.
+const MAX_PROXY_CONNECTIONS: usize = 256;
 const MAX_HTTP_HEADER_BYTES: usize = 65_536;
 const MAX_CONTROL_BODY_BYTES: usize = 4_096;
+/// Transfers that the page lists. There can be many thousands.
+const MAX_SHOWN_TRANSFERS: usize = 100;
+/// How long a browser waits for the name of a device that this one does not know.
+const PROXY_NAMES: Duration = Duration::from_secs(3);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_CHUNK: usize = 4096;
 
@@ -144,6 +145,7 @@ fn valid_device_host(host: &str) -> bool {
     !host.is_empty() && host.len() <= 253 && host.split('.').all(valid_dns_label)
 }
 
+/// Keeps a text from another device within bounds and on one line.
 fn sanitize_text(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|c| !c.is_control())
@@ -193,20 +195,18 @@ fn filter_advertised(
     }
 }
 
-fn host_label_for_peer(
-    status: &Status,
-    is_owner: bool,
-    has_owner: bool,
-    duplicate_name: bool,
-) -> String {
-    let lower = status.name.to_ascii_lowercase();
-    if valid_dns_label(&lower) && !duplicate_name && (is_owner || !has_owner || lower != "owner") {
-        return lower;
+/// What to call one of the devices in an address and in a command. It always leads
+/// back to exactly this device.
+fn host_label_for_peer(devices: &[Status], owner: Option<&str>, place: usize) -> String {
+    let Status { id, name, .. } = &devices[place];
+    let label = name.to_ascii_lowercase();
+    if valid_dns_label(&label) && meant(devices, owner, &label) == Meant::One(place) {
+        return label;
     }
-    if is_owner {
-        return "owner".to_owned();
+    match owner == Some(id) {
+        true => OWNER.to_owned(),
+        false => id.clone(),
     }
-    status.id.to_ascii_lowercase()
 }
 
 fn entries_for_peer(
@@ -391,42 +391,27 @@ async fn query_peer(node: &Node, status: &Status, limit: Duration) -> Option<Adv
 }
 
 async fn discover_entries(node: &Node, per_peer_timeout: Duration) -> Result<Vec<DiscoveredEntry>> {
-    let all_devices = node.devices()?;
-    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for d in &all_devices {
-        *name_counts.entry(d.name.to_ascii_lowercase()).or_insert(0) += 1;
-    }
-    let owner_id = node.net.owner().ok().flatten().map(|peer| peer.id());
-    let has_owner = owner_id.is_some();
-
-    let online: Vec<Status> = all_devices.into_iter().filter(|d| d.online).collect();
-    if online.is_empty() {
-        return Ok(Vec::new());
-    }
+    let devices = &node.devices()?;
+    let owner = node.owner_id()?;
+    let mut online: Vec<_> = (0..devices.len()).collect();
+    online.retain(|place| devices[*place].online);
 
     let concurrency = node.parallelism().max(1);
-    let results: Vec<(Status, Option<AdvertisedServices>)> = stream::iter(online)
-        .map(|status| async move {
-            let advertised = query_peer(node, &status, per_peer_timeout).await;
-            (status, advertised)
+    let results: Vec<(usize, Option<AdvertisedServices>)> = stream::iter(online)
+        .map(|place| async move {
+            let advertised = query_peer(node, &devices[place], per_peer_timeout).await;
+            (place, advertised)
         })
         .buffer_unordered(concurrency)
         .collect()
         .await;
 
     let mut entries = Vec::new();
-    for (status, advertised) in results {
-        let Some(advertised) = advertised else {
-            continue;
-        };
-        let is_owner = owner_id.is_some_and(|oid| Id::parse(&status.id).ok() == Some(oid));
-        let duplicate_name = name_counts
-            .get(&status.name.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0)
-            > 1;
-        let host_label = host_label_for_peer(&status, is_owner, has_owner, duplicate_name);
-        entries.extend(entries_for_peer(&status, &advertised, &host_label));
+    for (place, advertised) in results {
+        if let Some(advertised) = advertised {
+            let host_label = host_label_for_peer(devices, owner.as_deref(), place);
+            entries.extend(entries_for_peer(&devices[place], &advertised, &host_label));
+        }
     }
     sort_entries(&mut entries);
     Ok(entries)
@@ -480,6 +465,7 @@ pub async fn serve(
             {
                 return;
             }
+            node.grants.wait_known(&node.net, peer_id).await;
             let visible = filter_advertised(&advertised, |cap| node.grants.permits(peer_id, cap));
             if let Ok(data) = serde_json::to_vec(&visible)
                 && data.len() <= MAX_DISCOVERY_RESPONSE
@@ -932,6 +918,7 @@ const DASHBOARD_JS: &str = r#"(function () {
   "use strict";
 
   var POLL_MS = 4000;
+  var NO_DEVICES = "This network has no other devices yet. Add one with: leynet invite";
   var autoRefresh = true;
   var timer = null;
   var inFlight = false;
@@ -940,6 +927,33 @@ const DASHBOARD_JS: &str = r#"(function () {
 
   var csrfMeta = document.querySelector('meta[name="leynet-csrf"]');
   var csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
+
+  // The page keeps its key for the next time. Unlike a cookie, no other port of this
+  // computer gets to see that. Without storage only the whole address opens it.
+  var KEY = "leynet-key";
+  function stored(key) {
+    try {
+      if (key === null) window.localStorage.removeItem(KEY);
+      else if (key) window.localStorage.setItem(KEY, key);
+      return window.localStorage.getItem(KEY);
+    } catch (_e) {
+      return null;
+    }
+  }
+  var usedKey = new URLSearchParams(window.location.search).get("key");
+  if (csrfToken) {
+    stored(usedKey);
+  } else if (stored() && stored() !== usedKey) {
+    window.location.replace("/?key=" + encodeURIComponent(stored()));
+    return;
+  } else {
+    // leynet up has started again since, and made a new one.
+    stored(null);
+  }
+  // Keep the key out of sight, and out of the history.
+  if (window.location.search) {
+    window.history.replaceState(null, "", window.location.pathname);
+  }
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -969,7 +983,7 @@ const DASHBOARD_JS: &str = r#"(function () {
 
   function postControl(path, payload) {
     if (!csrfToken) {
-      return Promise.reject(new Error("Control actions require a loopback session."));
+      return Promise.reject(new Error("Open the address that leynet up printed when it started."));
     }
     return fetch(path, {
       method: "POST",
@@ -1037,15 +1051,54 @@ const DASHBOARD_JS: &str = r#"(function () {
     return wrap;
   }
 
-  function copyButton(text) {
-    var btn = el("button", "btn btn-copy", "Copy");
+  // Shows what is new, and leaves alone what is the same. Otherwise every refresh would
+  // take away the keyboard focus, a selection and the place of a screen reader. What
+  // does something has "data-for", which says exactly what it does and for whom, so a
+  // button never stays for another device than the one it was made for.
+  function update(old, fresh) {
+    if (old.isEqualNode(fresh)) return;
+    var alike = old.nodeType === 1 && fresh.nodeType === 1 && !old.hasAttribute("data-for") &&
+      old.cloneNode(false).isEqualNode(fresh.cloneNode(false));
+    if (alike) fill(old, fresh);
+    else old.parentNode.replaceChild(fresh, old);
+  }
+
+  function fill(box, fresh) {
+    var now = Array.prototype.slice.call(box.childNodes);
+    var next = Array.prototype.slice.call(fresh.childNodes);
+    next.forEach(function (node, i) {
+      if (i < now.length) update(now[i], node);
+      else box.appendChild(node);
+    });
+    now.slice(next.length).forEach(function (node) { box.removeChild(node); });
+  }
+
+  function show(box, parts) {
+    var fresh = document.createElement("div");
+    parts.forEach(function (part) { fresh.appendChild(part); });
+    var had = document.activeElement;
+    var key = had && box.contains(had) ? had.getAttribute("data-for") : null;
+    fill(box, fresh);
+    if (key === null || document.activeElement === had) return;
+    // The rows moved. The same button may be in another one now.
+    var all = Array.prototype.slice.call(box.querySelectorAll("[data-for]"));
+    var again = all.filter(function (one) { return one.getAttribute("data-for") === key; })[0];
+    if (again) again.focus();
+  }
+
+  // The label says what the button copies. If there are many of a kind, which one
+  // follows from the place on the page, and "which" says it to a screen reader.
+  function copyButton(text, label, which) {
+    var btn = el("button", "btn btn-copy", label);
     btn.type = "button";
+    if (which) btn.setAttribute("aria-label", label + " " + which);
+    btn.setAttribute("data-for", "copy " + text);
     btn.addEventListener("click", function () {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(function () {
           btn.textContent = "Copied";
           window.setTimeout(function () {
-            btn.textContent = "Copy";
+            btn.textContent = label;
           }, 1500);
         }).catch(function () {});
       }
@@ -1068,12 +1121,11 @@ const DASHBOARD_JS: &str = r#"(function () {
     if (toggleInviteBtn) toggleInviteBtn.classList.remove("hidden");
 
     if (!inviteStatus && !lastInviteSecret) {
-      clear(statusEl);
+      show(statusEl, []);
       return;
     }
 
     section.classList.remove("hidden");
-    clear(statusEl);
     var box = el("div", "invite-box");
 
     if (inviteStatus) {
@@ -1095,6 +1147,7 @@ const DASHBOARD_JS: &str = r#"(function () {
 
         var approveBtn = el("button", "btn btn-primary btn-sm", "Approve");
         approveBtn.type = "button";
+        approveBtn.setAttribute("data-for", "approve " + inviteStatus.candidate_peer_id);
         approveBtn.addEventListener("click", function () {
           approveBtn.disabled = true;
           postControl("/_leynet/api/invite/approve", {})
@@ -1111,6 +1164,7 @@ const DASHBOARD_JS: &str = r#"(function () {
 
         var declineBtn = el("button", "btn btn-danger btn-sm", "Decline");
         declineBtn.type = "button";
+        declineBtn.setAttribute("data-for", "decline " + inviteStatus.candidate_peer_id);
         declineBtn.addEventListener("click", function () {
           postControl("/_leynet/api/invite/cancel", {})
             .then(function () {
@@ -1137,10 +1191,11 @@ const DASHBOARD_JS: &str = r#"(function () {
       var codeRow = el("div", "actions");
       codeRow.appendChild(el("strong", null, "One-time code:"));
       codeRow.appendChild(el("code", null, lastInviteSecret.code));
-      codeRow.appendChild(copyButton(lastInviteSecret.code));
-      codeRow.appendChild(copyButton(lastInviteSecret.link));
+      codeRow.appendChild(copyButton(lastInviteSecret.code, "Copy code"));
+      codeRow.appendChild(copyButton(lastInviteSecret.link, "Copy link"));
       var cancelBtn = el("button", "btn btn-danger btn-sm", "Cancel Invite");
       cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-for", "cancel " + lastInviteSecret.code);
       cancelBtn.addEventListener("click", function () {
         postControl("/_leynet/api/invite/cancel", {})
           .then(function () {
@@ -1160,7 +1215,7 @@ const DASHBOARD_JS: &str = r#"(function () {
       }
     }
 
-    statusEl.appendChild(box);
+    show(statusEl, [box]);
   }
 
   function renderOverview(data) {
@@ -1168,8 +1223,8 @@ const DASHBOARD_JS: &str = r#"(function () {
     var selfBadge = document.getElementById("self-meta");
     if (selfBadge) {
       clear(selfBadge);
-      selfBadge.appendChild(document.createTextNode("Device "));
-      selfBadge.appendChild(el("code", null, data.self_id || "unknown"));
+      selfBadge.appendChild(document.createTextNode("Device " + (data.self_name ? data.self_name + " " : "")));
+      selfBadge.appendChild(el("code", null, data.self_id || "without an ID yet"));
       selfBadge.appendChild(document.createTextNode(" (" + currentRole + ") · Local proxy port " + data.listen_port));
     }
 
@@ -1204,19 +1259,17 @@ const DASHBOARD_JS: &str = r#"(function () {
 
     var noticesBox = document.getElementById("notices-box");
     if (noticesBox) {
-      clear(noticesBox);
       var notices = (data.health && data.health.notices) ? data.health.notices : [];
-      notices.forEach(function (n) {
+      show(noticesBox, notices.map(function (n) {
         var box = el("div", "notice");
         box.appendChild(el("strong", null, n.title || "Notice"));
         box.appendChild(document.createTextNode(n.detail || ""));
-        noticesBox.appendChild(box);
-      });
+        return box;
+      }));
     }
 
     var servicesBody = document.getElementById("services-body");
     if (servicesBody) {
-      clear(servicesBody);
       var serviceRows = services.map(function (s) {
         var tr = el("tr");
         tr.appendChild(el("td", null, s.device));
@@ -1233,26 +1286,26 @@ const DASHBOARD_JS: &str = r#"(function () {
         if (s.url && s.url.indexOf("http://") === 0) {
           var link = el("a", null, s.url);
           link.href = s.url;
+          link.setAttribute("data-for", "open " + s.url);
           tdAccess.appendChild(link);
         } else {
           tdAccess.appendChild(el("code", null, s.hint));
-          tdAccess.appendChild(copyButton(s.hint));
+          tdAccess.appendChild(copyButton(s.hint, "Copy command", "for " + s.service + " on " + s.device));
         }
         tr.appendChild(tdAccess);
         return tr;
       });
-      servicesBody.appendChild(
+      show(servicesBody, [
         makeTable(
           ["Device", "ID", "Kind", "Service", "Access"],
           serviceRows,
           "No shared services discovered on currently online devices."
         )
-      );
+      ]);
     }
 
     var peersBody = document.getElementById("peers-body");
     if (peersBody) {
-      clear(peersBody);
       var canManagePeers = currentRole === "owner" && Boolean(csrfToken);
       var peerRows = peers.map(function (p) {
         var tr = el("tr");
@@ -1267,14 +1320,13 @@ const DASHBOARD_JS: &str = r#"(function () {
         tr.appendChild(tdState);
         var tdLat = el("td", null, (p.online && p.latency_ms !== null && p.latency_ms !== undefined) ? (p.latency_ms + " ms") : "-");
         tr.appendChild(tdLat);
-        var tdAddr = el("td");
-        tdAddr.appendChild(el("code", null, p.address || "-"));
-        tr.appendChild(tdAddr);
         if (canManagePeers) {
           var tdAct = el("td");
           var acts = el("div", "actions");
           var renameBtn = el("button", "btn btn-sm", "Rename");
           renameBtn.type = "button";
+          renameBtn.setAttribute("data-for", "rename " + p.id);
+          renameBtn.setAttribute("aria-label", "Rename " + p.name);
           renameBtn.addEventListener("click", function () {
             var nextName = window.prompt("New display name for " + p.name + " (" + p.id + "):", p.name);
             if (!nextName || nextName.trim() === "" || nextName.trim() === p.name) return;
@@ -1287,6 +1339,8 @@ const DASHBOARD_JS: &str = r#"(function () {
           });
           var revokeBtn = el("button", "btn btn-danger btn-sm", "Revoke");
           revokeBtn.type = "button";
+          revokeBtn.setAttribute("data-for", "revoke " + p.id);
+          revokeBtn.setAttribute("aria-label", "Revoke " + p.name);
           revokeBtn.addEventListener("click", function () {
             if (!window.confirm("Revoke " + p.name + " (" + p.id + ") and refuse future connections?")) return;
             postControl("/_leynet/api/revoke", { peer_id: p.id })
@@ -1303,20 +1357,19 @@ const DASHBOARD_JS: &str = r#"(function () {
         }
         return tr;
       });
-      peersBody.appendChild(
+      show(peersBody, [
         makeTable(
           canManagePeers
-            ? ["Device", "ID", "Path", "Latency", "Mesh Address", "Actions"]
-            : ["Device", "ID", "Path", "Latency", "Mesh Address"],
+            ? ["Device", "ID", "Path", "Latency", "Actions"]
+            : ["Device", "ID", "Path", "Latency"],
           peerRows,
-          "No other devices are enrolled in this network yet."
+          NO_DEVICES
         )
-      );
+      ]);
     }
 
     var transfersBody = document.getElementById("transfers-body");
     if (transfersBody) {
-      clear(transfersBody);
       var canCancelTransfers = Boolean(csrfToken);
       var transferRows = transfers.map(function (t) {
         var tr = el("tr");
@@ -1333,6 +1386,8 @@ const DASHBOARD_JS: &str = r#"(function () {
           var tdAct = el("td");
           var cancelBtn = el("button", "btn btn-danger btn-sm", "Cancel");
           cancelBtn.type = "button";
+          cancelBtn.setAttribute("aria-label", "Cancel " + t.name);
+          cancelBtn.setAttribute("data-for", "cancel " + t.direction + " " + t.id);
           cancelBtn.addEventListener("click", function () {
             postControl("/_leynet/api/transfers/cancel", { id: t.id })
               .then(function () {
@@ -1346,7 +1401,7 @@ const DASHBOARD_JS: &str = r#"(function () {
         }
         return tr;
       });
-      transfersBody.appendChild(
+      var transferParts = [
         makeTable(
           canCancelTransfers
             ? ["ID", "Direction", "Peer", "File", "Size", "Actions"]
@@ -1354,12 +1409,17 @@ const DASHBOARD_JS: &str = r#"(function () {
           transferRows,
           "No active or unfinished transfers."
         )
-      );
+      ];
+      if (data.more_transfers > 0) {
+        transferParts.push(
+          el("p", "empty", "And " + data.more_transfers + " more. Run leynet transfers to see them all.")
+        );
+      }
+      show(transfersBody, transferParts);
     }
 
     var grantsBody = document.getElementById("grants-body");
     if (grantsBody) {
-      clear(grantsBody);
       var grantRows = grants.map(function (g) {
         var tr = el("tr");
         var label = g.name ? (g.name + " (" + g.peer_id + ")") : g.peer_id;
@@ -1374,13 +1434,13 @@ const DASHBOARD_JS: &str = r#"(function () {
         tr.appendChild(tdExp);
         return tr;
       });
-      grantsBody.appendChild(
+      show(grantsBody, [
         makeTable(
           ["Guest", "Allowed Scopes", "Expires"],
           grantRows,
           "No active guest grants."
         )
-      );
+      ]);
     }
 
     renderInvitePanel(data.invite || null);
@@ -1495,7 +1555,6 @@ struct DashboardPeer {
     relayed: bool,
     path: &'static str,
     latency_ms: Option<u64>,
-    address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1539,7 +1598,9 @@ struct DashboardInviteStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct DashboardOverview {
-    self_id: String,
+    /// None until the first invitation, which gives the owner its ID.
+    self_id: Option<String>,
+    self_name: Option<String>,
     role: &'static str,
     listen_port: u16,
     now_unix: u64,
@@ -1547,6 +1608,8 @@ struct DashboardOverview {
     peers: Vec<DashboardPeer>,
     services: Vec<DashboardService>,
     transfers: Vec<DashboardTransfer>,
+    /// How many there are beyond those.
+    more_transfers: usize,
     grants: Vec<DashboardGrant>,
     invite: Option<DashboardInviteStatus>,
 }
@@ -1554,6 +1617,9 @@ struct DashboardOverview {
 struct ActiveDashboardInvite {
     id: u64,
     status: DashboardInviteStatus,
+    /// The invitation of this page. It leads nowhere once that is over, so the
+    /// page cannot withdraw one that a command has made since.
+    invitation: Weak<Waiting>,
     decision_tx: Option<oneshot::Sender<Option<String>>>,
     task: Option<tokio::task::AbortHandle>,
 }
@@ -1566,7 +1632,67 @@ impl Drop for ActiveDashboardInvite {
     }
 }
 
+fn random_secret() -> Result<Zeroizing<String>> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *raw).map_err(|_| Error::Entropy)?;
+    Ok(Zeroizing::new(hex::encode(*raw)))
+}
+
+/// Who may change something on the page. Every program and user on this computer
+/// can reach it, but only `leynet up` tells the address with the key. A page that
+/// was opened with that keeps the key in the storage of the browser, which belongs
+/// to this port. A cookie would go to every port of the computer.
+pub struct Page {
+    port: u16,
+    /// The page can be opened under the name localhost.
+    local: bool,
+    key: Zeroizing<String>,
+}
+
+impl Page {
+    pub fn new(listen: SocketAddr) -> Result<Self> {
+        Ok(Self {
+            port: listen.port(),
+            local: listen.ip().is_loopback() || listen.ip().is_unspecified(),
+            key: random_secret()?,
+        })
+    }
+
+    /// The address to manage this device at. None if it cannot be managed so.
+    pub fn address(&self) -> Option<Zeroizing<String>> {
+        let (port, key) = (self.port, self.key.as_str());
+        self.local
+            .then(|| Zeroizing::new(format!("http://localhost:{port}/?key={key}")))
+    }
+
+    fn opened(&self, target: &str) -> bool {
+        let query = target.split_once('?').map_or("", |(_, query)| query);
+        query
+            .split('&')
+            .filter_map(|part| part.strip_prefix("key="))
+            .any(|key| constant_time_eq(key.as_bytes(), self.key.as_bytes()))
+    }
+
+    /// Said on a page that cannot change anything.
+    fn hint(&self) -> String {
+        match self.local {
+            true => format!(
+                "To change something, open the address that leynet up printed when it started, on \
+                 the device where it runs. A background service has it in its log. It begins with \
+                 http://localhost:{}/?key=",
+                self.port
+            ),
+            false => {
+                "To change something from a page, leynet up --http has to listen on localhost \
+                      on that device."
+                    .into()
+            }
+        }
+    }
+}
+
 struct DashboardControl {
+    page: Page,
     csrf_token: Zeroizing<String>,
     invite_op: AsyncMutex<()>,
     invite_seq: AtomicU64,
@@ -1574,11 +1700,10 @@ struct DashboardControl {
 }
 
 impl DashboardControl {
-    fn new() -> Result<Self> {
-        let mut raw = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *raw).map_err(|_| Error::Entropy)?;
+    fn new(page: Page) -> Result<Self> {
         Ok(Self {
-            csrf_token: Zeroizing::new(hex::encode(*raw)),
+            page,
+            csrf_token: random_secret()?,
             invite_op: AsyncMutex::new(()),
             invite_seq: AtomicU64::new(0),
             invite: AsyncMutex::new(None),
@@ -1589,7 +1714,12 @@ impl DashboardControl {
         self.invite_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    async fn install_invite(&self, id: u64, status: DashboardInviteStatus) {
+    async fn install_invite(
+        &self,
+        id: u64,
+        status: DashboardInviteStatus,
+        invitation: Weak<Waiting>,
+    ) {
         let mut guard = self.invite.lock().await;
         if let Some(mut prev) = guard.take()
             && let Some(task) = prev.task.take()
@@ -1599,6 +1729,7 @@ impl DashboardControl {
         *guard = Some(ActiveDashboardInvite {
             id,
             status,
+            invitation,
             decision_tx: None,
             task: None,
         });
@@ -1630,14 +1761,16 @@ impl DashboardControl {
         false
     }
 
-    async fn take_and_abort_invite(&self) -> Option<u64> {
-        let mut guard = self.invite.lock().await;
-        guard.take().map(|mut prev| {
-            if let Some(task) = prev.task.take() {
-                task.abort();
-            }
-            prev.id
-        })
+    /// Withdraw the invitation that this page made, if it still waits.
+    async fn withdraw_invite(&self) -> Option<u64> {
+        let mut prev = self.invite.lock().await.take()?;
+        if let Some(task) = prev.task.take() {
+            task.abort();
+        }
+        if let Some(invitation) = prev.invitation.upgrade() {
+            invitation.withdraw().await;
+        }
+        Some(prev.id)
     }
 
     async fn invite_status(&self) -> Option<DashboardInviteStatus> {
@@ -1737,7 +1870,10 @@ fn verify_csrf_and_origin(
         return Err(CsrfFailure::Forbidden("Missing X-LeyNet-Token header."));
     };
     if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
-        return Err(CsrfFailure::Forbidden("Invalid X-LeyNet-Token header."));
+        return Err(CsrfFailure::Forbidden(
+            "Invalid X-LeyNet-Token header. Open the address that leynet up printed when it \
+             started last.",
+        ));
     }
     Ok(())
 }
@@ -1779,13 +1915,21 @@ struct CancelTransferApiRequest {
     id: String,
 }
 
+/// A new name for a device. Everybody in the network sees it, and nobody may take
+/// it for something else.
 pub fn validate_device_display_name(raw: &str) -> std::result::Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err("Device name must be 1 to 64 characters.");
     }
-    if trimmed.chars().any(char::is_control) {
-        return Err("Device name must not contain control characters.");
+    if !crate::grants::is_device_name(trimmed) {
+        return Err("Device name must not contain control characters or invisible ones.");
+    }
+    if trimmed.eq_ignore_ascii_case(OWNER) {
+        return Err("Owner always means the device that owns the network. Use another name.");
+    }
+    if crate::node::is_id(trimmed) {
+        return Err("Device name must not look like an ID.");
     }
     Ok(trimmed.to_owned())
 }
@@ -1836,6 +1980,25 @@ fn format_expiry_text(expires_at: Option<u64>, now_unix: u64) -> String {
     }
 }
 
+/// Names of services that a browser cannot open. Nobody else can tell what is behind
+/// a name, and an address for these would only fail.
+const NOT_WEB: [&str; 14] = [
+    "ftp",
+    "imap",
+    "mongodb",
+    "mosh",
+    "mqtt",
+    "mysql",
+    "postgres",
+    "postgresql",
+    "rdp",
+    "redis",
+    "sftp",
+    "smb",
+    "ssh",
+    "vnc",
+];
+
 fn dashboard_services_from_entries(
     entries: &[DiscoveredEntry],
     listen_port: u16,
@@ -1843,7 +2006,8 @@ fn dashboard_services_from_entries(
     entries
         .iter()
         .map(|entry| {
-            let url = (entry.row.kind == "tcp").then(|| {
+            let web = !NOT_WEB.contains(&&*entry.row.service.to_ascii_lowercase());
+            let url = (entry.row.kind == "tcp" && web).then(|| {
                 format!(
                     "http://{}.{}.localhost:{listen_port}/",
                     entry.row.service, entry.host_label
@@ -1868,16 +2032,17 @@ async fn build_dashboard_overview(
     entries: &[DiscoveredEntry],
     listen_port: u16,
 ) -> Result<DashboardOverview> {
-    let snapshot = node.snapshot()?;
+    let joined = node.net.snapshot()?.owner.is_some();
+    let snapshot = node.report()?;
     let now_unix = unix_now_secs();
-    let owns = node.owns(&snapshot);
+    let owns = snapshot.owner;
     let role = match owns {
         Some(true) => "owner",
         Some(false) => "member",
         None => "joining",
     };
 
-    let health = match node.net.health().await {
+    let health = match crate::jobs::client_health(node, node.grants.informed()).await {
         Ok(h) => DashboardHealth {
             summary: sanitize_text(&h.summary, 160),
             notices: h
@@ -1894,6 +2059,11 @@ async fn build_dashboard_overview(
             notices: Vec::new(),
         },
     };
+    let names: BTreeMap<String, String> = snapshot
+        .peers
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
 
     let mut peers: Vec<DashboardPeer> = snapshot
         .peers
@@ -1914,7 +2084,6 @@ async fn build_dashboard_overview(
                 relayed: p.relayed,
                 path,
                 latency_ms: p.latency_ms.filter(|_| p.online),
-                address: sanitize_text(&p.address, 64),
             }
         })
         .collect();
@@ -1932,7 +2101,7 @@ async fn build_dashboard_overview(
             transfers.push(DashboardTransfer {
                 id: sanitize_text(item.short(), 32),
                 direction: "sending",
-                device: sanitize_text(&item.device, 64),
+                device: sanitize_text(names.get(&item.peer).unwrap_or(&item.device), 64),
                 name: sanitize_text(&item.display_name(), 120),
                 size: item.size,
             });
@@ -1948,12 +2117,16 @@ async fn build_dashboard_overview(
             transfers.push(DashboardTransfer {
                 id: sanitize_text(&item.id(), 32),
                 direction: "receiving",
-                device: sanitize_text(item.peer(), 64),
+                device: sanitize_text(names.get(item.peer()).map_or(item.peer(), |n| n), 64),
                 name: sanitize_text(file_name, 120),
                 size: item.size,
             });
         }
     }
+
+    // The page asks for all of this every few seconds.
+    let more_transfers = transfers.len().saturating_sub(MAX_SHOWN_TRANSFERS);
+    transfers.truncate(MAX_SHOWN_TRANSFERS);
 
     let mut grants = Vec::new();
     if owns == Some(true) {
@@ -1970,11 +2143,13 @@ async fn build_dashboard_overview(
             }
         }
     } else if let Ok(synced) = node.grants.synced_list() {
-        for entry in synced {
+        for entry in synced.into_iter().flatten() {
             let expired = entry.expires_at.is_some_and(|exp| exp <= now_unix);
             grants.push(DashboardGrant {
                 peer_id: sanitize_text(&entry.peer_id, 64),
-                name: None,
+                name: names
+                    .get(&entry.peer_id)
+                    .map(|name| sanitize_text(name, 64)),
                 scopes: entry.allowed_services,
                 expires_at: entry.expires_at,
                 expired,
@@ -1985,7 +2160,8 @@ async fn build_dashboard_overview(
     let invite = control.invite_status().await;
 
     Ok(DashboardOverview {
-        self_id: sanitize_text(&snapshot.id, 64),
+        self_id: joined.then(|| sanitize_text(&snapshot.id, 64)),
+        self_name: node.grants.own_name(&snapshot.id),
         role,
         listen_port,
         now_unix,
@@ -1993,12 +2169,18 @@ async fn build_dashboard_overview(
         peers,
         services: dashboard_services_from_entries(entries, listen_port),
         transfers,
+        more_transfers,
         grants,
         invite,
     })
 }
 
-fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>) -> String {
+/// Without a token the page can only look, and `hint` says how to change that.
+fn render_dashboard_html(
+    overview: &DashboardOverview,
+    csrf_token: Option<&str>,
+    hint: &str,
+) -> String {
     let online_peers = overview.peers.iter().filter(|p| p.online).count();
     let direct_peers = overview
         .peers
@@ -2045,7 +2227,7 @@ fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>)
          <header>\n\
          <div class=\"brand\">\n\
          <h1>LeyNet Mesh Dashboard</h1>\n\
-         <p id=\"self-meta\">Device <code>{}</code> ({}) &middot; Local proxy port {}</p>\n\
+         <p id=\"self-meta\">Device {}<code>{}</code> ({}) &middot; Local proxy port {}</p>\n\
          </div>\n\
          <div class=\"controls\">\n\
          <span id=\"health-pill\" class=\"{health_class}\">{}</span>\n\
@@ -2071,12 +2253,26 @@ fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>)
          <div id=\"invite-live-status\"></div>\n\
          </div>\n\
          </section>",
-        escape_html(&overview.self_id),
+        escape_html(
+            &overview
+                .self_name
+                .as_ref()
+                .map_or(String::new(), |n| format!("{n} "))
+        ),
+        escape_html(overview.self_id.as_deref().unwrap_or("without an ID yet")),
         escape_html(overview.role),
         overview.listen_port,
         escape_html(&overview.health.summary),
     );
 
+    if csrf_token.is_none() {
+        let _ = writeln!(
+            html,
+            "<div class=\"notices\"><div id=\"look-only\" class=\"notice\">\
+             <strong>Look only</strong>{}</div></div>",
+            escape_html(hint),
+        );
+    }
     html.push_str("<div id=\"notices-box\" class=\"notices\">\n");
     for notice in &overview.health.notices {
         let _ = writeln!(
@@ -2147,12 +2343,12 @@ fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>)
     );
     if overview.peers.is_empty() {
         html.push_str(
-            "<p class=\"empty\">No other devices are enrolled in this network yet.</p>\n",
+            "<p class=\"empty\">This network has no other devices yet. Add one with: leynet invite</p>\n",
         );
     } else {
         html.push_str(
             "<div class=\"table-wrap\"><table>\n\
-             <thead><tr><th>Device</th><th>ID</th><th>Path</th><th>Latency</th><th>Mesh Address</th></tr></thead>\n\
+             <thead><tr><th>Device</th><th>ID</th><th>Path</th><th>Latency</th></tr></thead>\n\
              <tbody>\n",
         );
         for peer in &overview.peers {
@@ -2168,10 +2364,9 @@ fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>)
                 .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"));
             let _ = writeln!(
                 html,
-                "<tr><td>{}</td><td><code>{}</code></td><td><span class=\"{pill_class}\">{label}</span></td><td>{latency}</td><td><code>{}</code></td></tr>",
+                "<tr><td>{}</td><td><code>{}</code></td><td><span class=\"{pill_class}\">{label}</span></td><td>{latency}</td></tr>",
                 escape_html(&peer.name),
                 escape_html(&peer.id),
-                escape_html(&peer.address),
             );
         }
         html.push_str("</tbody>\n</table></div>\n");
@@ -2204,6 +2399,13 @@ fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>)
             );
         }
         html.push_str("</tbody>\n</table></div>\n");
+        if overview.more_transfers > 0 {
+            let _ = writeln!(
+                html,
+                "<p class=\"empty\">And {} more. Run leynet transfers to see them all.</p>",
+                overview.more_transfers
+            );
+        }
     }
     html.push_str("</div>\n</section>\n");
 
@@ -2265,7 +2467,8 @@ fn render_dashboard_html(overview: &DashboardOverview, csrf_token: Option<&str>)
 #[cfg(test)]
 fn render_landing_html(entries: &[DiscoveredEntry], listen_port: u16) -> String {
     let overview = DashboardOverview {
-        self_id: "self".into(),
+        self_id: Some("self".into()),
+        self_name: Some("<b>me".into()),
         role: "member",
         listen_port,
         now_unix: 0,
@@ -2276,10 +2479,11 @@ fn render_landing_html(entries: &[DiscoveredEntry], listen_port: u16) -> String 
         peers: Vec::new(),
         services: dashboard_services_from_entries(entries, listen_port),
         transfers: Vec::new(),
+        more_transfers: 7,
         grants: Vec::new(),
         invite: None,
     };
-    render_dashboard_html(&overview, None)
+    render_dashboard_html(&overview, None, "")
 }
 
 async fn write_http_response<W: AsyncWrite + Unpin>(
@@ -2306,66 +2510,6 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
         writer.write_all(body).await?;
     }
     writer.flush().await
-}
-
-struct PrefixedReader<R> {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: R,
-}
-
-impl<R> PrefixedReader<R> {
-    fn new(prefix: Vec<u8>, inner: R) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            inner,
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let remaining = self.prefix.len().saturating_sub(self.offset);
-        if remaining > 0 {
-            let to_copy = remaining.min(buf.remaining());
-            let end = self.offset.saturating_add(to_copy);
-            if let Some(slice) = self.prefix.get(self.offset..end) {
-                buf.put_slice(slice);
-                self.offset = end;
-            } else {
-                self.prefix = Vec::new();
-                self.offset = 0;
-                return Pin::new(&mut self.inner).poll_read(cx, buf);
-            }
-            if self.offset >= self.prefix.len() {
-                self.prefix = Vec::new();
-                self.offset = 0;
-            }
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-async fn find_peer_for_proxy(node: &Node, device: &str) -> Result<(leynet_host::Peer, Status)> {
-    let end = Instant::now() + Duration::from_secs(3);
-    loop {
-        match node.find(device) {
-            Ok(found) => return Ok(found),
-            Err(e) => {
-                let waiting_for_directory = node.snapshot().ok().and_then(|s| s.owner).is_none();
-                if !waiting_for_directory || Instant::now() >= end {
-                    return Err(e);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
 }
 
 async fn read_bounded_body(
@@ -2530,6 +2674,12 @@ async fn handle_control_post(
                 },
                 _ => None,
             };
+            if let Some(name) = &validated_name
+                && let Err(e) = node.is_free(name, Some(""))
+            {
+                write_json_error(socket, 409, "Conflict", &e.to_string()).await;
+                return;
+            }
             // A blank entry is refused, not skipped. Skipping the last one would
             // remove the restriction.
             let ttl = req.ttl.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -2546,12 +2696,16 @@ async fn handle_control_post(
             // stale background tasks cannot cancel or clobber a newer invitation.
             let (code_text, link_text, qr_text) = {
                 let _invite_op = control.invite_op.lock().await;
-                control.take_and_abort_invite().await;
-                let _ = node.net.cancel_invite().await;
+                control.withdraw_invite().await;
                 let _ = node.grants.sweep_expired(&node.net).await;
 
-                let pair_code = match node.net.invite_with_access(crate::node::ACCESS).await {
-                    Ok(code) => code,
+                let (invitation, pair_code) = match node.invite().await {
+                    Ok(created) => created,
+                    // A command waits for its own device.
+                    Err(Failure::Message(text)) => {
+                        write_json_error(socket, 409, "Conflict", &text).await;
+                        return;
+                    }
                     Err(e) => {
                         write_json_error(socket, 503, "Service Unavailable", &e.to_string()).await;
                         return;
@@ -2576,14 +2730,17 @@ async fn handle_control_post(
                 // Install the active invite state BEFORE spawning the reviewer task
                 // so a fast review() completion always observes this invite's slot.
                 let invite_id = control.next_invite_id();
-                control.install_invite(invite_id, initial_status).await;
+                control
+                    .install_invite(invite_id, initial_status, invitation.watch())
+                    .await;
 
                 let node_bg = node.clone();
                 let control_bg = control.clone();
                 let name_bg = validated_name.clone();
                 let limits_bg = limits.clone();
                 let handle = tokio::spawn(async move {
-                    let pending = match node_bg.net.review().await {
+                    // The invitation is taken back when this task ends.
+                    let pending = match invitation.review().await {
                         Ok(p) => p,
                         Err(e) => {
                             let msg = sanitize_text(&e.to_string(), 160);
@@ -2598,13 +2755,16 @@ async fn handle_control_post(
                     };
                     let peer_id = pending.enrollment().peer;
                     let peer_text = peer_id.text();
+                    let left = pending.remaining();
                     let (tx, rx) = oneshot::channel::<Option<String>>();
                     let installed = control_bg
                         .update_invite_if_current(invite_id, |active| {
                             active.status.stage = "awaiting_approval";
                             active.status.candidate_peer_id = Some(peer_text.clone());
-                            active.status.message =
-                                format!("Device {peer_text} entered the code. Approve within 12s.");
+                            active.status.message = format!(
+                                "Device {peer_text} entered the code. It waits for {} seconds.",
+                                left.as_secs()
+                            );
                             active.decision_tx = Some(tx);
                         })
                         .await;
@@ -2613,7 +2773,7 @@ async fn handle_control_post(
                         drop(pending);
                         return;
                     }
-                    match tokio::time::timeout(Duration::from_secs(12), rx).await {
+                    match tokio::time::timeout(left, rx).await {
                         Ok(Ok(override_name)) => {
                             // Too late to abort this task. A cancellation or a new
                             // invitation withdraws the approval itself instead.
@@ -2645,8 +2805,7 @@ async fn handle_control_post(
                         }
                         _ => {
                             drop(pending);
-                            let _op = control_bg.invite_op.lock().await;
-                            let still_current = control_bg
+                            control_bg
                                 .update_invite_if_current(invite_id, |active| {
                                     active.status.stage = "failed";
                                     active.status.message =
@@ -2654,9 +2813,6 @@ async fn handle_control_post(
                                     active.decision_tx = None;
                                 })
                                 .await;
-                            if still_current {
-                                let _ = node_bg.net.cancel_invite().await;
-                            }
                         }
                     }
                 });
@@ -2708,7 +2864,35 @@ async fn handle_control_post(
             };
             let tx = {
                 let mut guard = control.invite.lock().await;
-                guard.as_mut().and_then(|active| active.decision_tx.take())
+                let Some(active) = guard.as_mut() else {
+                    write_json_error(
+                        socket,
+                        409,
+                        "Conflict",
+                        "No device is currently awaiting approval.",
+                    )
+                    .await;
+                    return;
+                };
+                if active.decision_tx.is_none() {
+                    write_json_error(
+                        socket,
+                        409,
+                        "Conflict",
+                        "No device is currently awaiting approval.",
+                    )
+                    .await;
+                    return;
+                }
+                let effective_name = override_name.as_deref().or(active.status.name.as_deref());
+                if let Some(name) = effective_name {
+                    let candidate = active.status.candidate_peer_id.as_deref().unwrap_or("");
+                    if let Err(e) = node.is_free(name, Some(candidate)) {
+                        write_json_error(socket, 409, "Conflict", &e.to_string()).await;
+                        return;
+                    }
+                }
+                active.decision_tx.take()
             };
             let Some(tx) = tx else {
                 write_json_error(
@@ -2739,8 +2923,7 @@ async fn handle_control_post(
             }
             {
                 let _invite_op = control.invite_op.lock().await;
-                control.take_and_abort_invite().await;
-                let _ = node.net.cancel_invite().await;
+                control.withdraw_invite().await;
             }
             write_json_ok(socket, &serde_json::json!({ "ok": true })).await;
         }
@@ -2760,11 +2943,10 @@ async fn handle_control_post(
                 write_json_error(socket, 400, "Bad Request", "Invalid peer_id.").await;
                 return;
             };
-            if let Err(e) = node.net.revoke(id).await {
+            if let Err(e) = node.grants.dismiss(&node.net, id).await {
                 write_json_error(socket, 409, "Conflict", &e.to_string()).await;
                 return;
             }
-            let _ = node.grants.remove(id);
             write_json_ok(socket, &serde_json::json!({ "ok": true })).await;
         }
         "/_leynet/api/rename" => {
@@ -2793,6 +2975,10 @@ async fn handle_control_post(
                     return;
                 }
             };
+            if let Err(e) = node.is_free(&name, Some(&status.id)) {
+                write_json_error(socket, 409, "Conflict", &e.to_string()).await;
+                return;
+            }
             if let Err(e) = node
                 .net
                 .set_member(peer.id(), name.as_str(), status.access)
@@ -2802,6 +2988,7 @@ async fn handle_control_post(
                 return;
             }
             let _ = node.grants.rename(peer.id(), &name);
+            node.grants.invalidate();
             write_json_ok(socket, &serde_json::json!({ "ok": true, "name": name })).await;
         }
         "/_leynet/api/transfers/cancel" => {
@@ -3108,9 +3295,11 @@ async fn handle_landing(
                 return;
             }
         };
-        let csrf = (peer_is_loopback && is_loopback_host_header(&parsed.host))
-            .then_some(control.csrf_token.as_str());
-        let html = render_dashboard_html(&overview, csrf);
+        let page = &control.page;
+        let here = peer_is_loopback && is_loopback_host_header(&parsed.host);
+        let trusted = here && page.opened(&parsed.target);
+        let csrf = trusted.then_some(control.csrf_token.as_str());
+        let html = Zeroizing::new(render_dashboard_html(&overview, csrf, &page.hint()));
         let _ = write_http_response(
             socket,
             200,
@@ -3125,27 +3314,37 @@ async fn handle_landing(
     let _ = socket.shutdown().await;
 }
 
-async fn handle_http_connection(
-    node: Arc<Node>,
-    control: Arc<DashboardControl>,
-    mut socket: TcpStream,
+/// A connection that goes on to a service of another device.
+struct Joined {
+    peer: Peer,
+    stream: u32,
+    /// What was read of the request.
+    head: Vec<u8>,
+    _tunnel: Tunnel,
+}
+
+/// Read one request. None if it is answered here already.
+async fn handle_http_request(
+    node: &Arc<Node>,
+    control: &Arc<DashboardControl>,
+    socket: &mut TcpStream,
     listen_port: u16,
-) {
+) -> Option<Joined> {
     let _ = socket.set_nodelay(true);
     let peer_is_loopback = socket
         .peer_addr()
         .is_ok_and(|addr| addr.ip().to_canonical().is_loopback());
 
     let (buf, header_end) =
-        match tokio::time::timeout(HEADER_READ_TIMEOUT, read_http_head(&mut socket)).await {
+        match tokio::time::timeout(HEADER_READ_TIMEOUT, read_http_head(&mut *socket)).await {
             Ok(Ok(head)) => head,
             Ok(Err(HeaderReadError::Empty | HeaderReadError::Io)) => {
                 let _ = socket.shutdown().await;
-                return;
+                return None;
             }
             Ok(Err(HeaderReadError::TooLarge)) => {
                 let _ = write_http_response(
-                    &mut socket,
+                    socket,
                     431,
                     "Request Header Fields Too Large",
                     "text/plain; charset=utf-8",
@@ -3155,11 +3354,11 @@ async fn handle_http_connection(
                 )
                 .await;
                 let _ = socket.shutdown().await;
-                return;
+                return None;
             }
             Ok(Err(HeaderReadError::Malformed)) => {
                 let _ = write_http_response(
-                    &mut socket,
+                    socket,
                     400,
                     "Bad Request",
                     "text/plain; charset=utf-8",
@@ -3169,11 +3368,11 @@ async fn handle_http_connection(
                 )
                 .await;
                 let _ = socket.shutdown().await;
-                return;
+                return None;
             }
             Err(_) => {
                 let _ = write_http_response(
-                    &mut socket,
+                    socket,
                     408,
                     "Request Timeout",
                     "text/plain; charset=utf-8",
@@ -3183,20 +3382,20 @@ async fn handle_http_connection(
                 )
                 .await;
                 let _ = socket.shutdown().await;
-                return;
+                return None;
             }
         };
 
     let Some(raw_head) = buf.get(..header_end) else {
         let _ = socket.shutdown().await;
-        return;
+        return None;
     };
 
     let parsed = match parse_http_head(raw_head) {
         Ok(parsed) => parsed,
         Err(HttpParseError::Malformed) => {
             let _ = write_http_response(
-                &mut socket,
+                socket,
                 400,
                 "Bad Request",
                 "text/plain; charset=utf-8",
@@ -3206,14 +3405,14 @@ async fn handle_http_connection(
             )
             .await;
             let _ = socket.shutdown().await;
-            return;
+            return None;
         }
         Err(HttpParseError::UnrecognizedHost) => {
             let body = format!(
                 "Unrecognized Host header. Use http://<service>.<device>.localhost:{listen_port}/\n"
             );
             let _ = write_http_response(
-                &mut socket,
+                socket,
                 400,
                 "Bad Request",
                 "text/plain; charset=utf-8",
@@ -3223,7 +3422,7 @@ async fn handle_http_connection(
             )
             .await;
             let _ = socket.shutdown().await;
-            return;
+            return None;
         }
     };
 
@@ -3231,23 +3430,24 @@ async fn handle_http_connection(
         HttpRoute::Landing => {
             let initial_body = buf.get(header_end..).unwrap_or(&[]);
             handle_landing(
-                &node,
-                &control,
-                &mut socket,
+                node,
+                control,
+                socket,
                 &parsed,
                 initial_body,
                 listen_port,
                 peer_is_loopback,
             )
             .await;
+            None
         }
         HttpRoute::Service { service, device } => {
-            let (peer, status) = match find_peer_for_proxy(&node, device).await {
+            let (peer, status) = match node.find_soon(device, PROXY_NAMES).await {
                 Ok(found) => found,
-                Err(_) => {
-                    let body = format!("Device '{}' was not found.\n", sanitize_text(device, 64));
+                Err(e) => {
+                    let body = format!("{}\n", sanitize_text(&e.to_string(), 400));
                     let _ = write_http_response(
-                        &mut socket,
+                        socket,
                         404,
                         "Not Found",
                         "text/plain; charset=utf-8",
@@ -3257,10 +3457,27 @@ async fn handle_http_connection(
                     )
                     .await;
                     let _ = socket.shutdown().await;
-                    return;
+                    return None;
                 }
             };
 
+            let _tunnel = match node.tunnel(&peer).await {
+                Ok(tunnel) => tunnel,
+                Err(e) => {
+                    let _ = write_http_response(
+                        socket,
+                        503,
+                        "Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        format!("{e}\n").as_bytes(),
+                        "",
+                        true,
+                    )
+                    .await;
+                    let _ = socket.shutdown().await;
+                    return None;
+                }
+            };
             let stream = match node
                 .ask(
                     &peer,
@@ -3280,7 +3497,7 @@ async fn handle_http_connection(
                         format!("Bad Gateway: {detail}\n")
                     };
                     let _ = write_http_response(
-                        &mut socket,
+                        socket,
                         502,
                         "Bad Gateway",
                         "text/plain; charset=utf-8",
@@ -3290,22 +3507,25 @@ async fn handle_http_connection(
                     )
                     .await;
                     let _ = socket.shutdown().await;
-                    return;
+                    return None;
                 }
             };
 
-            let (read_half, write_half) = socket.into_split();
-            let prefixed_reader = PrefixedReader::new(buf, read_half);
-            let _ = tunnel::run_io(peer, SHARE_CHANNEL, stream, prefixed_reader, write_half).await;
+            Some(Joined {
+                peer,
+                stream,
+                head: buf,
+                _tunnel,
+            })
         }
     }
 }
 
 /// Run the local HTTP host proxy routing `<service>.<device>.localhost:<port>`.
-pub async fn http_proxy(node: Arc<Node>, listener: TcpListener) -> Result<()> {
+pub async fn http_proxy(node: Arc<Node>, listener: TcpListener, page: Page) -> Result<()> {
     let listen_port = listener.local_addr()?.port();
     let permits = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
-    let control = Arc::new(DashboardControl::new()?);
+    let control = Arc::new(DashboardControl::new(page)?);
 
     loop {
         let socket = match listener.accept().await {
@@ -3323,7 +3543,15 @@ pub async fn http_proxy(node: Arc<Node>, listener: TcpListener) -> Result<()> {
         let control = control.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            handle_http_connection(node, control, socket, listen_port).await;
+            let mut socket = socket;
+            match handle_http_request(&node, &control, &mut socket, listen_port).await {
+                Some(to) => {
+                    let (channel, over) = (tunnel::SHARE, node.left());
+                    let _ =
+                        tunnel::run_tcp(to.peer, channel, to.stream, socket, &to.head, over).await;
+                }
+                None => tunnel::leave(socket).await,
+            }
         });
     }
 }
@@ -3521,26 +3749,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn prefixed_reader_replays_exact_prefix_before_inner_stream() {
-        let (mut client, server) = tokio::io::duplex(128);
-        let prefix = b"POST /echo HTTP/1.1\r\nHost: app.owner.localhost\r\n\r\npart1-".to_vec();
-        client.write_all(b"part2-tail").await.unwrap();
-        drop(client);
-
-        let mut reader = PrefixedReader::new(prefix.clone(), server);
-        let mut out = Vec::new();
-        let mut small = [0u8; 7];
-        loop {
-            let n = reader.read(&mut small).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&small[..n]);
+    #[test]
+    fn only_the_key_opens_the_page_for_changes() {
+        let page = Page::new(([127, 0, 0, 1], 8080).into()).unwrap();
+        let other = Page::new(([127, 0, 0, 1], 9090).into()).unwrap();
+        let address = page.address().unwrap();
+        let target = address.strip_prefix("http://localhost:8080").unwrap();
+        let key = target.strip_prefix("/?key=").unwrap();
+        assert!(key.len() == 64 && page.opened(target) && !other.opened(target));
+        assert!(page.opened(&format!("/index.html?a=b&key={key}")));
+        for target in ["/", "/?key=", "/?key", "/?", &target[..69], "/#key="] {
+            assert!(!page.opened(target), "{target}");
         }
-        let mut expected = prefix;
-        expected.extend_from_slice(b"part2-tail");
-        assert_eq!(out, expected);
+
+        // Nobody can use the page of a network address to change something.
+        let remote = Page::new(([192, 168, 1, 5], 8080).into()).unwrap();
+        assert!(remote.address().is_none() && remote.hint().contains("listen on localhost"));
+        let everywhere = Page::new(([0, 0, 0, 0], 8080).into()).unwrap();
+        assert!(everywhere.address().is_some());
+        assert!(page.hint().ends_with("http://localhost:8080/?key="));
     }
 
     #[test]
@@ -3561,7 +3788,7 @@ mod tests {
             host_label: "owner".into(),
         }];
         let html = render_landing_html(&entries, 8080);
-        assert!(!html.contains("<img "));
+        assert!(!html.contains("<img ") && !html.contains("<b>"));
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("deadbeef&lt;1&gt;"));
         assert!(html.contains("http://app.owner.localhost:8080/"));
@@ -3606,56 +3833,79 @@ mod tests {
         assert!(rendered.contains("leynet up --forward PORT=owner/app"));
     }
 
+    /// An address of the page and the commands next to it lead back to the device
+    /// that they are for, whatever the others are called.
     #[test]
     fn host_label_handles_owner_spaces_and_collisions() {
-        let make_status = |id: &str, name: &str| Status {
-            id: id.into(),
-            name: name.into(),
-            address: "100.64.0.1".into(),
-            ipv6: "fd00::1".into(),
-            mac: "02:00:00:00:00:01".into(),
-            endpoint: None,
-            via: None,
-            meet: None,
-            online: true,
-            state: Default::default(),
-            gateway: false,
-            path_revision: 0,
-            service_grant: true,
-            automatic: false,
-            relayed: false,
-            direct_check: None,
-            access: crate::node::ACCESS,
-            latency_ms: None,
-            negotiated: None,
+        let labels = |owner: Option<&str>, devices: &[(&str, &str)]| -> Vec<String> {
+            let devices: Vec<_> = devices
+                .iter()
+                .map(|(id, name)| {
+                    let id = Id::parse(id).unwrap();
+                    crate::grants::tests::device(id, name)
+                })
+                .collect();
+            let label = |place| {
+                let label = host_label_for_peer(&devices, owner, place);
+                assert!(valid_device_host(&label), "{label}");
+                assert_eq!(meant(&devices, owner, &label), Meant::One(place));
+                label
+            };
+            (0..devices.len()).map(label).collect()
         };
-
-        let owner_default = make_status("bf572d8312b8d121", "Owner d121");
-        assert_eq!(
-            host_label_for_peer(&owner_default, true, true, false),
-            "owner"
+        const OWN: &str = "bf572d8312b8d121";
+        const ONE: &str = "1111222233334444";
+        const TWO: &str = "aaaabbbbccccdddd";
+        let some = labels(
+            Some(OWN),
+            &[(OWN, "Owner d121"), (ONE, "Laptop"), (TWO, "Bryan's Mac")],
         );
+        assert_eq!(some, ["owner", "laptop", TWO]);
+        // Two devices with one name, also if it is the owner's.
+        let same = labels(Some(OWN), &[(OWN, "desk"), (ONE, "Desk"), (TWO, "tv")]);
+        assert_eq!(same, ["owner", ONE, "tv"]);
+        // Names that already mean something else.
+        let taken = labels(Some(OWN), &[(OWN, "desk"), (ONE, "owner"), (TWO, ONE)]);
+        assert_eq!(taken, ["desk", ONE, TWO]);
+        // The start of another ID.
+        let start = labels(Some(OWN), &[(OWN, "tv"), (ONE, "aaaa"), (TWO, "bbbb")]);
+        assert_eq!(start, ["tv", ONE, "bbbb"]);
+        // The owner itself has no other owner.
+        assert_eq!(labels(None, &[(ONE, "owner")]), ["owner"]);
+    }
 
-        let laptop = make_status("1111222233334444", "Laptop");
-        assert_eq!(host_label_for_peer(&laptop, false, true, false), "laptop");
+    #[test]
+    fn new_names_can_be_told_apart_from_everything_else() {
+        for name in ["laptop", " Bryan's Mac ", "J\u{f6}rg", "0303", "owner 2"] {
+            assert_eq!(validate_device_display_name(name), Ok(name.trim().into()));
+        }
+        let long = "x".repeat(65);
+        for name in [
+            "",
+            " ",
+            "a\nb",
+            "a\u{202e}b",
+            "owner",
+            "Owner",
+            "0123456789abcDEF",
+            &long,
+        ] {
+            assert!(validate_device_display_name(name).is_err(), "{name:?}");
+        }
+    }
 
-        let spaced = make_status("aaaabbbbccccdddd", "Bryan's Mac");
+    /// Everybody can tell what a button copies, by its text and with a screen reader.
+    #[test]
+    fn every_button_that_copies_says_what() {
+        let calls = DASHBOARD_JS.split("(copyButton(").skip(1);
+        let calls: Vec<_> = calls.map(|c| c.split_once("));").unwrap().0).collect();
         assert_eq!(
-            host_label_for_peer(&spaced, false, true, false),
-            "aaaabbbbccccdddd"
-        );
-
-        // Duplicate name falls back to peer ID.
-        assert_eq!(
-            host_label_for_peer(&laptop, false, true, true),
-            "1111222233334444"
-        );
-
-        // Non-owner named "owner" falls back to peer ID when an owner exists.
-        let fake_owner = make_status("9999888877776666", "owner");
-        assert_eq!(
-            host_label_for_peer(&fake_owner, false, true, false),
-            "9999888877776666"
+            calls,
+            [
+                r#"lastInviteSecret.code, "Copy code""#,
+                r#"lastInviteSecret.link, "Copy link""#,
+                r#"s.hint, "Copy command", "for " + s.service + " on " + s.device"#,
+            ]
         );
     }
 
@@ -3842,7 +4092,8 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_invite_slot_installed_before_spawn_and_ignores_stale_tasks() {
-        let control = Arc::new(DashboardControl::new().unwrap());
+        let page = Page::new(([127, 0, 0, 1], 8080).into()).unwrap();
+        let control = Arc::new(DashboardControl::new(page).unwrap());
         let make_status = |msg: &str| DashboardInviteStatus {
             stage: "waiting_for_joiner",
             candidate_peer_id: None,
@@ -3855,7 +4106,9 @@ mod tests {
         // Install invite 1 BEFORE spawning its background task: even an immediate
         // update before attach_invite_task() sees the slot and succeeds.
         let id1 = control.next_invite_id();
-        control.install_invite(id1, make_status("first")).await;
+        control
+            .install_invite(id1, make_status("first"), Weak::new())
+            .await;
         let control_bg = control.clone();
         let h1 = tokio::spawn(async move {
             let updated = control_bg
@@ -3876,7 +4129,9 @@ mod tests {
 
         // Supersede with invite 2: task 1 is aborted and stale writes for id1 are ignored.
         let id2 = control.next_invite_id();
-        control.install_invite(id2, make_status("second")).await;
+        control
+            .install_invite(id2, make_status("second"), Weak::new())
+            .await;
         assert!(h1.await.unwrap_err().is_cancelled());
 
         let stale_ok = control
@@ -3897,7 +4152,7 @@ mod tests {
             .await;
         assert!(stale_handle.await.unwrap_err().is_cancelled());
 
-        assert_eq!(control.take_and_abort_invite().await, Some(id2));
+        assert_eq!(control.withdraw_invite().await, Some(id2));
         assert!(control.invite_status().await.is_none());
     }
 }

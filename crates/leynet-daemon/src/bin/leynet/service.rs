@@ -1,5 +1,6 @@
 //! Generate and manage a per-user background service for `leynet up`.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,6 +63,7 @@ pub async fn run(home: &Home, action: ServiceAction) -> Result<()> {
             let exe = current_executable()?;
             let args = build_args(home, &up)?;
             let rendered = render(target.unwrap_or_else(Target::current), home, &exe, &args)?;
+            passphrase_note(home);
             print!("{rendered}");
             Ok(())
         }
@@ -71,9 +73,45 @@ pub async fn run(home: &Home, action: ServiceAction) -> Result<()> {
     }
 }
 
+/// Say what a service needs that nobody can type a passphrase for. Not a part of
+/// the definition, which other programs read.
+fn passphrase_note(home: &Home) {
+    if home.is_protected() {
+        eprintln!(
+            "Note: this profile uses an encrypted key (identity.enc). Unattended startup requires providing LEYNET_KEY_PASSPHRASE in the service environment."
+        );
+    }
+}
+
 fn current_executable() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    let exe = std::path::absolute(std::env::current_exe()?)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    Ok(lasting_executable(&exe, &path))
+}
+
+/// A path to this program that still leads to it after an upgrade. Package
+/// managers put each version in a folder of its own, which they remove later,
+/// and keep a link to the current one.
+fn lasting_executable(exe: &Path, path: &OsStr) -> PathBuf {
+    let (Ok(real), Some(name)) = (exe.canonicalize(), exe.file_name()) else {
+        return exe.to_owned();
+    };
+    let linked = std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(name));
+    // Homebrew: PREFIX/Cellar/NAME/VERSION/bin/leynet and PREFIX/opt/NAME, which
+    // leads to the version in use. It counts if PATH does not contain the link.
+    let opt = real.ancestors().find_map(|version| {
+        let formula = version.parent()?;
+        let cellar = formula.parent().filter(|p| p.ends_with("Cellar"))?;
+        let opt = cellar.parent()?.join("opt").join(formula.file_name()?);
+        Some(opt.join(real.strip_prefix(version).ok()?))
+    });
+    linked
+        .chain(opt)
+        .find(|link| *link != real && link.canonicalize().is_ok_and(|to| to == real))
+        // Not the canonical path, because Windows cannot start a task with that.
+        .unwrap_or_else(|| exe.to_owned())
 }
 
 fn check_safe_arg(value: &str) -> Result<()> {
@@ -253,8 +291,32 @@ fn windows_quote(input: &str) -> String {
     out
 }
 
+/// PowerShell ends a quoted text at a typographic quote as well.
 fn powershell_quote(input: &str) -> String {
-    format!("'{}'", input.replace('\'', "''"))
+    let mut out = String::from("'");
+    for c in input.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// What launchd keeps of the messages of `leynet up`.
+fn log_path(home: &Home) -> PathBuf {
+    home.path().join("leynet-up.log")
+}
+
+/// How to read what the service says, such as the address to manage it at.
+fn messages(home: &Home) -> Option<String> {
+    match Target::current() {
+        Target::Launchd => Some(format!("cat \"{}\"", log_path(home).display())),
+        Target::Systemd => Some(format!("journalctl --user -u {}", systemd_unit_name(home))),
+        // The task has a window of its own.
+        Target::Windows => None,
+    }
 }
 
 pub fn render(target: Target, home: &Home, exe: &Path, args: &[String]) -> Result<String> {
@@ -265,7 +327,7 @@ pub fn render(target: Target, home: &Home, exe: &Path, args: &[String]) -> Resul
     match target {
         Target::Launchd => {
             let label = launchd_label(home);
-            let log_path = path_string(&home.path().join("leynet-up.log"))?;
+            let log_path = path_string(&log_path(home))?;
             let mut out = String::new();
             out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
             out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
@@ -334,7 +396,8 @@ pub fn render(target: Target, home: &Home, exe: &Path, args: &[String]) -> Resul
                 powershell_quote(&arg_list)
             );
             out.push_str("$trigger = New-ScheduledTaskTrigger -AtLogOn\n");
-            out.push_str("$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)\n");
+            // Windows ends a task after three days unless it says otherwise.
+            out.push_str("$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)\n");
             let _ = writeln!(
                 out,
                 "Register-ScheduledTask -TaskName {} -Action $action -Trigger $trigger -Settings $settings -Force",
@@ -343,6 +406,26 @@ pub fn render(target: Target, home: &Home, exe: &Path, args: &[String]) -> Resul
             Ok(out)
         }
     }
+}
+
+/// How a definition is saved. Without a mark at the start, the PowerShell that
+/// comes with Windows does not read a script as UTF-8.
+fn encode(target: Target, content: &str) -> Vec<u8> {
+    let mark = match target {
+        Target::Windows => "\u{feff}",
+        _ => "",
+    };
+    [mark, content].concat().into_bytes()
+}
+
+/// Makes systemd use a new definition. A unit that already runs keeps its old
+/// options until it is restarted, and `enable --now` does not do that.
+fn systemd_steps(unit: &str) -> [Vec<&str>; 3] {
+    [
+        vec!["--user", "daemon-reload"],
+        vec!["--user", "enable", unit],
+        vec!["--user", "restart", unit],
+    ]
 }
 
 fn service_file_path(home: &Home) -> Result<PathBuf> {
@@ -373,11 +456,7 @@ fn service_file_path(home: &Home) -> Result<PathBuf> {
 fn install(home: &Home, up: &UpArgs, no_start: bool) -> Result<()> {
     let _ = home.settings()?;
     home.check()?;
-    if home.is_protected() {
-        eprintln!(
-            "Note: this profile uses an encrypted key (identity.enc). Unattended startup requires providing LEYNET_KEY_PASSPHRASE in the service environment."
-        );
-    }
+    passphrase_note(home);
     let exe = current_executable()?;
     let args = build_args(home, up)?;
     let target = Target::current();
@@ -386,7 +465,7 @@ fn install(home: &Home, up: &UpArgs, no_start: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, content.as_bytes())?;
+    std::fs::write(&path, encode(target, &content))?;
     println!("Wrote service definition to {}.", path.display());
 
     if no_start {
@@ -414,19 +493,11 @@ fn install(home: &Home, up: &UpArgs, no_start: bool) -> Result<()> {
         }
         Target::Systemd => {
             let unit = systemd_unit_name(home);
-            let reload = Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .status()?;
-            if !reload.success() {
-                return Err("systemctl --user daemon-reload failed.".into());
-            }
-            let enable = Command::new("systemctl")
-                .args(["--user", "enable", "--now", &unit])
-                .status()?;
-            if !enable.success() {
-                return Err(Failure::Message(format!(
-                    "systemctl --user enable --now {unit} failed."
-                )));
+            for step in systemd_steps(&unit) {
+                if !Command::new("systemctl").args(&step).status()?.success() {
+                    let step = step.join(" ");
+                    return Err(Failure::Message(format!("systemctl {step} failed.")));
+                }
             }
             println!("Enabled and started systemd user unit {unit}.");
         }
@@ -436,6 +507,9 @@ fn install(home: &Home, up: &UpArgs, no_start: bool) -> Result<()> {
                 path.display()
             );
         }
+    }
+    if let Some(place) = messages(home) {
+        println!("Read its messages with: {place}");
     }
     Ok(())
 }
@@ -502,6 +576,9 @@ async fn status(home: &Home) -> Result<()> {
         "leynet up:    {}",
         if running { "running" } else { "stopped" }
     );
+    if let Some(place) = messages(home).filter(|_| installed) {
+        println!("Messages:     {place}");
+    }
     Ok(())
 }
 
@@ -528,6 +605,90 @@ mod tests {
         ] {
             assert_eq!(windows_quote(input), quoted);
         }
+    }
+
+    /// Homebrew removes the folder of the old version after an upgrade.
+    #[cfg(unix)]
+    #[test]
+    fn a_service_starts_the_program_that_an_upgrade_leaves() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let prefix = root.path().join("brew");
+        let install = |version: &str| -> Result<PathBuf> {
+            let folder = prefix.join("Cellar/leynet").join(version);
+            std::fs::create_dir_all(folder.join("bin"))?;
+            std::fs::create_dir_all(prefix.join("bin"))?;
+            std::fs::create_dir_all(prefix.join("opt"))?;
+            std::fs::write(folder.join("bin/leynet"), version)?;
+            for link in ["bin/leynet", "opt/leynet"] {
+                let _ = std::fs::remove_file(prefix.join(link));
+            }
+            let cellar = Path::new("../Cellar/leynet").join(version);
+            symlink(cellar.join("bin/leynet"), prefix.join("bin/leynet"))?;
+            symlink(cellar, prefix.join("opt/leynet"))?;
+            Ok(folder.join("bin/leynet").canonicalize()?)
+        };
+        // Linux only tells a program where it really is.
+        let old = install("0.1.0")?;
+        let bin = prefix.join("bin");
+        let path = std::env::join_paths([Path::new("/usr/bin"), &bin]).unwrap();
+        let by_path = lasting_executable(&old, &path);
+        let by_formula = lasting_executable(&old, OsStr::new("/usr/bin"));
+        assert_eq!(by_path, bin.join("leynet"));
+        assert!(by_formula.ends_with("brew/opt/leynet/bin/leynet"));
+
+        let new = install("0.2.0")?;
+        std::fs::remove_dir_all(prefix.join("Cellar/leynet/0.1.0"))?;
+        for service in [by_path, by_formula] {
+            assert_eq!(service.canonicalize()?, new);
+        }
+
+        // A program of the same name elsewhere is not this one, and a program
+        // that nothing links to is started where it is.
+        let other = root.path().join("other");
+        std::fs::create_dir(&other)?;
+        std::fs::write(other.join("leynet"), "")?;
+        let own = root.path().join("leynet");
+        std::fs::write(&own, "")?;
+        assert_eq!(lasting_executable(&own, other.as_os_str()), own);
+        let missing = root.path().join("missing");
+        assert_eq!(lasting_executable(&missing, &path), missing);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_unit_gets_its_new_options() {
+        let steps = systemd_steps("leynet.service").map(|step| step.join(" "));
+        assert_eq!(
+            steps,
+            [
+                "--user daemon-reload",
+                "--user enable leynet.service",
+                "--user restart leynet.service"
+            ]
+        );
+    }
+
+    /// PowerShell takes ‘ ’ ‚ and ‛ for a quote, and reads a script without a
+    /// mark in the old encoding of the computer.
+    #[test]
+    fn windows_powershell_reads_every_path() -> Result<()> {
+        assert_eq!(powershell_quote("it's"), "'it''s'");
+        for quote in ['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
+            let quoted = powershell_quote(&format!("a{quote};b"));
+            assert_eq!(quoted, format!("'a{quote}{quote};b'"));
+        }
+        let dir = tempfile::tempdir()?;
+        let home = Home::locate_profile(Some(dir.path().to_owned()), None)?;
+        let exe = Path::new("C:\\Users\\Jörg\\leynet.exe");
+        let script = render(Target::Windows, &home, exe, &["up".into()])?;
+        assert!(script.contains("-ExecutionTimeLimit ([TimeSpan]::Zero)"));
+        let saved = encode(Target::Windows, &script);
+        assert!(saved.starts_with(&[0xef, 0xbb, 0xbf]) && saved[3..] == *script.as_bytes());
+        for target in [Target::Launchd, Target::Systemd] {
+            assert_eq!(encode(target, "text"), b"text");
+        }
+        Ok(())
     }
 
     #[test]

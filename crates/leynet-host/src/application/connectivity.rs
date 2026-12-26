@@ -144,7 +144,30 @@ impl Peer {
     }
 }
 
+impl State {
+    /// Whether an unknown device may be a member all the same. Nobody can tell
+    /// while this network is paused, or before it has the owner's list of devices.
+    pub(super) fn roster_unknown(&self) -> Result<bool> {
+        use crate::mesh::DirectoryState;
+        Ok(!self.host.is_running() || self.host.directory_state()? == DirectoryState::Missing)
+    }
+    /// Fails only if this device certainly cannot use services any more.
+    fn check_service(&self, id: Id) -> Result<()> {
+        if self.roster_unknown()? || self.host.peer_status(id)?.access.service() {
+            return Ok(());
+        }
+        Err(Error::Denied)
+    }
+}
+
 impl LeyNet {
+    pub(crate) fn roster_unknown(&self) -> Result<bool> {
+        self.lock()?.roster_unknown()
+    }
+    pub(crate) fn check_service(&self, id: Id) -> Result<()> {
+        self.lock()?.check_service(id)
+    }
+
     // Subscribe before reading state. A change between the test and await
     // remains pending. Shutdown wakes waiters even if a mask is still set.
     pub(crate) async fn wait_admission(&self, id: Id, kind: ChannelKind) -> Result<()> {
@@ -157,9 +180,7 @@ impl LeyNet {
                 {
                     return Ok(());
                 }
-                if !state.host.peer_status(id)?.access.service() {
-                    return Err(Error::Denied);
-                }
+                state.check_service(id)?;
             }
             signal.changed().await.map_err(|_| Error::State)?;
         }

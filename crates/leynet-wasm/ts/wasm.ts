@@ -47,6 +47,7 @@ export interface LeyNetWasmExports extends WebAssembly.Exports {
   leynet_wasm_offerer_create(configPtr: number, configLen: number): number;
   leynet_wasm_offerer_step(handle: number, msgPtr: number, msgLen: number): number;
   leynet_wasm_offerer_confirm(handle: number): number;
+  leynet_wasm_offerer_refuse(handle: number): number;
   leynet_wasm_offerer_reset_for_retry(handle: number): number;
   leynet_wasm_offerer_destroy(handle: number): number;
 

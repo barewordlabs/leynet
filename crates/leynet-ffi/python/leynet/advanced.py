@@ -69,7 +69,11 @@ class Group:
     def __init__(self, raw_ptr: int, parent: object) -> None:
         self._lib = get_lib()
         self._parent = parent
-        self._handle = NativeHandle(raw_ptr, self._lib.leynet_group_free)
+        self._handle = NativeHandle(
+            raw_ptr,
+            self._lib.leynet_group_free,
+            cancel_fn=self._lib.leynet_group_cancel,
+        )
 
     def __enter__(self) -> Group:
         return self
@@ -92,7 +96,12 @@ class Group:
             return json.loads(take_c_string(self._lib, out.value))
 
     def close(self) -> None:
-        """Idempotently close and release this group handle."""
+        """Idempotently close and release this group handle.
+
+        A :meth:`send` or :meth:`Network.deliver_recovery` that still waits in another
+        thread ends with ``Status.CANCELLED`` and without a receipt. Some members can
+        have the message by then, so check with each before you send it again.
+        """
         self._handle.close()
 
 

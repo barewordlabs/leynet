@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ANSWER_TIMEOUT_MS,
   DATA_WAIT_TIMEOUT_MS,
   EXCHANGE_TIMEOUT_MS,
   FORWARD_IDLE_TIMEOUT_MS,
@@ -8,11 +9,15 @@ import {
   KIND_DATA,
   KIND_RENDEZVOUS,
   LNR1_VERSION,
+  MAX_QUEUED_BYTES,
+  MESSAGE_OVERHEAD,
   MeetingSwitchCore,
   OPENING_TIMEOUT_MS,
   PARITY_ANY,
   PARITY_EVEN,
   PARITY_ODD,
+  QUESTION,
+  QUEUE_SHARE,
   ROLE_JOINER,
   ROLE_OFFERER,
   ROLE_RESERVE,
@@ -30,6 +35,17 @@ class FakeWebSocket {
     this.attachment = null;
     this.sent = [];
     this.closed = null;
+    /** The lengths of what this device has not read. Null while it reads everything. */
+    this.unread = null;
+  }
+  get readyState() {
+    return this.closed ? 2 : 1;
+  }
+  get bufferedAmount() {
+    return (this.unread ?? []).reduce((sum, length) => sum + length, 0);
+  }
+  get memory() {
+    return this.bufferedAmount + (this.unread?.length ?? 0) * MESSAGE_OVERHEAD;
   }
   serializeAttachment(value) {
     this.attachment = JSON.parse(JSON.stringify(value));
@@ -39,7 +55,8 @@ class FakeWebSocket {
   }
   send(payload) {
     if (this.closed) throw new Error("socket closed");
-    this.sent.push(payload instanceof Uint8Array ? new Uint8Array(payload) : payload);
+    if (this.unread) this.unread.push(payload.byteLength);
+    else this.sent.push(payload instanceof Uint8Array ? new Uint8Array(payload) : payload);
   }
   close(code, reason) {
     if (!this.closed) {
@@ -56,7 +73,8 @@ function createHarness(limits) {
   const logs = [];
 
   const adapter = {
-    getWebSockets: () => [...accepted].filter((ws) => !ws.closed),
+    // Like the real one, with the newest first, and also those that are still closing.
+    getWebSockets: () => [...accepted].reverse(),
     acceptWebSocket: (ws) => {
       accepted.add(ws);
     },
@@ -77,6 +95,9 @@ function createHarness(limits) {
     get core() {
       return core;
     },
+    get now() {
+      return nowMs;
+    },
     get alarmMs() {
       return alarmMs;
     },
@@ -86,6 +107,11 @@ function createHarness(limits) {
     },
     hibernateAndWake() {
       core = new MeetingSwitchCore(adapter, limits);
+    },
+    /** The device has answered the close, or its connection is really gone. */
+    gone(ws) {
+      accepted.delete(ws);
+      core.handleClose(ws);
     },
     async connect(ip = "203.0.113.10") {
       const ws = new FakeWebSocket();
@@ -363,6 +389,283 @@ test("same-polarity DATA registration replaces the waiter that its device lost",
   assert.deepEqual(joiner.ws.sent, [new Uint8Array([1]), new Uint8Array([2])]);
 });
 
+/** Two devices that are connected, and their label. */
+async function matched(h, fill = 0xcd) {
+  const room = new Uint8Array(32).fill(fill);
+  const [host, guest] = [await h.connect(`198.51.${fill}.1`), await h.connect(`198.51.${fill}.2`)];
+  await h.core.handleMessage(host.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  await h.core.handleMessage(guest.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+  assert.equal(guest.ws.sent.length, 2);
+  return { room, host: host.ws, guest: guest.ws };
+}
+
+const QUESTION_BYTES = Uint8Array.from(QUESTION);
+
+test("a device that comes back over another network takes its peer along", async () => {
+  for (const [role, sleeps] of [
+    [ROLE_OFFERER, false],
+    [ROLE_JOINER, true],
+  ]) {
+    const h = createHarness();
+    const { room, host, guest } = await matched(h);
+    const [lost, peer] = role === ROLE_OFFERER ? [host, guest] : [guest, host];
+    h.advance(FORWARD_IDLE_TIMEOUT_MS / 2);
+    const again = await h.connect("203.0.113.77");
+    await h.core.handleMessage(again.ws, registration(KIND_DATA, role, 0, APP_A, room));
+    assert.deepEqual(again.ws.sent, [new Uint8Array([1])]);
+    // The old connection is asked, and nobody is there any more.
+    assert.deepEqual(lost.sent.at(-1), QUESTION_BYTES);
+    assert.equal(peer.sent.length, 2);
+    assert.ok(h.alarmMs <= h.now + ANSWER_TIMEOUT_MS);
+    if (sleeps) h.hibernateAndWake();
+    h.advance(ANSWER_TIMEOUT_MS - 1);
+    await h.core.handleMessage(peer, lnm1Frame(1, 2, 2, 100));
+    await h.core.handleAlarm();
+    assert.ok(!host.closed && !guest.closed);
+    h.advance(1);
+    await h.core.handleAlarm();
+    assert.ok(host.closed && guest.closed);
+    assert.equal(again.ws.closed, null);
+    // The peer has lost its connection and returns.
+    const back = await h.connect("203.0.113.78");
+    const other = role === ROLE_OFFERER ? ROLE_JOINER : ROLE_OFFERER;
+    await h.core.handleMessage(back.ws, registration(KIND_DATA, other, 0, APP_A, room));
+    assert.deepEqual(again.ws.sent.at(-1), new Uint8Array([2]));
+    const frame = lnm1Frame(1, 2, 2, 100);
+    await h.core.handleMessage(again.ws, frame);
+    assert.deepEqual(back.ws.sent.at(-1), frame);
+  }
+
+  // It is over at once if the old connection is known to be closed.
+  const h = createHarness();
+  const { room, host, guest } = await matched(h);
+  host.send = () => {
+    throw new Error("socket closed");
+  };
+  const again = await h.connect("203.0.113.77");
+  await h.core.handleMessage(again.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  assert.ok(host.closed && guest.closed);
+});
+
+test("two copies of a device leave each other alone", async () => {
+  const frame = lnm1Frame(1, 2, 2, 100);
+  // Any message shows that the older one is there. The switch sends none of them back.
+  for (const [answer, sleeps] of [
+    [QUESTION_BYTES, false],
+    [QUESTION_BYTES, true],
+    [frame, false],
+    [Uint8Array.of(8, 7, 6, 5, 4, 3, 2, 1), false],
+  ]) {
+    const h = createHarness();
+    const { room, host, guest } = await matched(h);
+    const copy = await h.connect("203.0.113.77");
+    await h.core.handleMessage(copy.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+    assert.deepEqual(host.sent.at(-1), QUESTION_BYTES);
+    h.advance(100);
+    const before = host.sent.length;
+    await h.core.handleMessage(host, answer);
+    assert.equal(host.sent.length, before + (answer.length === 8 && answer !== QUESTION_BYTES));
+    if (sleeps) h.hibernateAndWake();
+    h.advance(ANSWER_TIMEOUT_MS);
+    await h.core.handleAlarm();
+    assert.ok(!host.closed && !guest.closed && !copy.ws.closed);
+    // A second time as well, and once the first one leaves, the other takes over.
+    await h.core.handleMessage(copy.ws, frame).catch(() => {});
+    const next = await h.connect("203.0.113.78");
+    await h.core.handleMessage(next.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+    await h.core.handleMessage(host, QUESTION_BYTES);
+    h.advance(ANSWER_TIMEOUT_MS + 1000);
+    await h.core.handleAlarm();
+    assert.ok(!host.closed && !guest.closed);
+    h.gone(host);
+    assert.ok(guest.closed);
+    const back = await h.connect("203.0.113.79");
+    await h.core.handleMessage(back.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+    assert.deepEqual(next.ws.sent.at(-1), new Uint8Array([2]));
+  }
+
+  // Both devices run twice. Each pair stays as it is, however often somebody asks.
+  const h = createHarness();
+  const first = await matched(h);
+  const second = await matched(h);
+  const all = [first.host, first.guest, second.host, second.guest];
+  assert.deepEqual(first.host.sent.at(-1), QUESTION_BYTES);
+  assert.deepEqual(first.guest.sent.at(-1), QUESTION_BYTES);
+  for (let n = 0; n < 5; n++) {
+    for (const ws of all) await h.core.handleMessage(ws, QUESTION_BYTES);
+    h.advance(ANSWER_TIMEOUT_MS + 1000);
+    await h.core.handleAlarm();
+    assert.ok(all.every((ws) => !ws.closed));
+    const third = await h.connect("203.0.113.77");
+    await h.core.handleMessage(
+      third.ws,
+      registration(KIND_DATA, n % 2 ? ROLE_OFFERER : ROLE_JOINER, 0, APP_A, first.room),
+    );
+    h.gone(third.ws);
+  }
+  for (const [from, to] of [
+    [first.host, first.guest],
+    [second.guest, second.host],
+  ]) {
+    await h.core.handleMessage(from, frame);
+    assert.deepEqual(to.sent.at(-1), frame);
+  }
+  // The last question went to both guests, and the first one never answers.
+  h.advance(ANSWER_TIMEOUT_MS);
+  await h.core.handleAlarm();
+  assert.ok(first.host.closed && first.guest.closed);
+  assert.ok(!second.host.closed && !second.guest.closed);
+});
+
+test("a question that nobody answers ends one pair, and later ones do not delay that", async () => {
+  const h = createHarness();
+  const [first, second] = [await matched(h), await matched(h)];
+  const other = await matched(h, 0x77);
+  for (const ws of [first.guest, second.host, second.guest]) {
+    await h.core.handleMessage(ws, QUESTION_BYTES);
+  }
+  for (let n = 0; n < 3; n++) {
+    h.advance(ANSWER_TIMEOUT_MS / 3);
+    const again = await h.connect("203.0.113.77");
+    await h.core.handleMessage(
+      again.ws,
+      registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, first.room),
+    );
+    await h.core.handleMessage(second.host, lnm1Frame(1, 2, 2, 100));
+  }
+  await h.core.handleAlarm();
+  assert.ok(first.host.closed && first.guest.closed);
+  assert.ok(!second.host.closed && !second.guest.closed);
+  assert.equal(other.host.sent.length, 2, "nobody asks other rooms");
+});
+
+test("an echo that cannot be sent loses nothing that comes after it", async () => {
+  const h = createHarness();
+  const { host, guest } = await matched(h);
+  const [before, after] = [lnm1Frame(1, 2, 2, 100), lnm1Frame(1, 2, 2, 200)];
+  await h.core.handleMessage(host, before);
+  // The sender is gone already. Its last messages are still here.
+  const send = host.send;
+  host.send = () => {
+    throw new Error("socket closed");
+  };
+  await h.core.handleMessage(host, Uint8Array.of(8, 7, 6, 5, 4, 3, 2, 1));
+  await h.core.handleMessage(host, after);
+  host.send = send;
+  assert.deepEqual(guest.sent.slice(2), [before, after]);
+});
+
+test("a connection that still closes never comes back after hibernation", async () => {
+  const h = createHarness();
+  const room = new Uint8Array(32).fill(0xcd);
+  // This device changes its network while it waits, and its first connection is dead.
+  const [lost, again] = [await h.connect("198.51.100.1"), await h.connect("203.0.113.77")];
+  await h.core.handleMessage(lost.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  await h.core.handleMessage(again.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  assert.ok(lost.ws.closed);
+  h.hibernateAndWake();
+  const peer = await h.connect("198.51.100.2");
+  await h.core.handleMessage(peer.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+  assert.deepEqual(again.ws.sent.at(-1), new Uint8Array([2]));
+  assert.deepEqual(peer.ws.sent, [new Uint8Array([1]), new Uint8Array([2])]);
+  // The old one ends at last, which changes nothing.
+  h.hibernateAndWake();
+  h.gone(lost.ws);
+  const frame = lnm1Frame(1, 2, 2, 100);
+  await h.core.handleMessage(peer.ws, frame);
+  assert.deepEqual(again.ws.sent.at(-1), frame);
+  // It counts for nobody any more either.
+  assert.equal(h.core.socketsById.size, 2);
+  assert.equal(h.core.sourceCounts.has("198.51.100.1"), false);
+
+  // The same for a whole pair that was replaced.
+  const next = await h.connect("203.0.113.78");
+  await h.core.handleMessage(next.ws, registration(KIND_DATA, ROLE_OFFERER, 0, APP_A, room));
+  h.advance(ANSWER_TIMEOUT_MS);
+  await h.core.handleAlarm();
+  assert.ok(again.ws.closed && peer.ws.closed);
+  const asked = again.ws.sent.length;
+  h.hibernateAndWake();
+  const back = await h.connect("198.51.100.2");
+  await h.core.handleMessage(back.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
+  assert.deepEqual(back.ws.sent.at(-1), new Uint8Array([2]));
+  assert.equal(h.core.socketsById.size, 2);
+  assert.equal(again.ws.sent.length, asked);
+});
+
+test("receivers that do not read cannot fill the memory", async () => {
+  const flood = async (h, from, frame, count) => {
+    for (let n = 0; n < count; n++) {
+      if (n % 1000 === 0) h.advance(1000);
+      await h.core.handleMessage(from, frame);
+    }
+  };
+  for (const length of [53, 1690]) {
+    const h = createHarness({ perSource: 1000 });
+    const frame = lnm1Frame(1, 2, 2, length);
+    // One gets a good part of it, and its connection stays.
+    const first = await matched(h, 1);
+    first.guest.unread = [];
+    await flood(h, first.host, frame, 20_000);
+    const share = MAX_QUEUED_BYTES / 9;
+    assert.ok(first.guest.memory <= share + 2000 && first.guest.memory > share * 0.9);
+    assert.equal(first.guest.closed, null);
+    assert.equal(h.logs.filter((entry) => entry.reason === "slow_receiver").length, 1);
+
+    // Many share what there is, whether their connections are still open or not.
+    const slow = [first];
+    for (let fill = 2; fill <= 60; fill++) {
+      const pair = await matched(h, fill);
+      pair.guest.unread = [];
+      await flood(h, pair.host, frame, 3000);
+      if (fill % 2) h.gone(pair.host);
+      slow.push(pair);
+    }
+    const memory = () => slow.reduce((sum, { guest }) => sum + guest.memory, 0);
+    assert.ok(slow.some(({ guest }) => guest.closed));
+    assert.ok(memory() <= MAX_QUEUED_BYTES, `${memory()}`);
+    assert.ok(memory() > MAX_QUEUED_BYTES * 0.8);
+
+    // Whoever reads gets everything, whatever the others do.
+    const good = await matched(h, 90);
+    await flood(h, good.host, frame, 500);
+    assert.equal(good.guest.sent.length, 502);
+
+    // Also after hibernation, and once the others have left.
+    h.hibernateAndWake();
+    const another = await matched(h, 91);
+    another.guest.unread = [];
+    await flood(h, another.host, frame, 3000);
+    assert.ok(memory() + another.guest.memory <= MAX_QUEUED_BYTES * 1.3);
+    for (const { guest } of slow.slice(1)) h.gone(guest);
+    first.guest.unread = null;
+    await flood(h, first.host, frame, 1000);
+    assert.equal(first.guest.sent.length, 1002);
+    h.gone(another.guest);
+    assert.equal(h.core.queuedBytes, 0);
+    assert.equal(h.core.queues.size, 0);
+  }
+
+  // One that reads slowly all the time is not taken for one that does not.
+  const h = createHarness();
+  const { host, guest } = await matched(h);
+  guest.unread = [];
+  for (let n = 0; n < 50_000; n++) {
+    if (n % 1000 === 0) h.advance(1000);
+    await h.core.handleMessage(host, lnm1Frame(1, 2, 2, n % 2 ? 1690 : 60));
+    if (guest.unread.length > 500) guest.unread.shift();
+  }
+  assert.equal(guest.unread.length, 500);
+  assert.equal(h.logs.filter((entry) => entry.reason === "slow_receiver").length, 0);
+  assert.ok(h.core.queuedBytes < 2 * guest.memory);
+
+  // An echo is an answer that somebody has to read as well.
+  host.unread = [];
+  h.advance(1000);
+  await flood(h, host, Uint8Array.of(8, 7, 6, 5, 4, 3, 2, 1), 40_000);
+  assert.ok(host.memory < MAX_QUEUED_BYTES / QUEUE_SHARE);
+});
+
 test("same-polarity rendezvous registration is refused without disturbing waiter", async () => {
   const h = createHarness();
   const host1 = await h.connect("198.51.100.1");
@@ -598,7 +901,7 @@ test("structured logs never leak room keys, app domains, client IPs, or payload 
   assert.equal(serialized.includes("11223344"), false);
 });
 
-test("hibernation preserves admission state and matching clears both room labels", async () => {
+test("hibernation preserves admission state, and only a matched data pair keeps its label", async () => {
   const h = createHarness({ perSource: 1 });
   const room = new Uint8Array(32).fill(0x42);
   const a = await h.connect("192.0.2.9");
@@ -615,6 +918,16 @@ test("hibernation preserves admission state and matching clears both room labels
     const state = ws.deserializeAttachment();
     assert.equal(state.phase, "forwarding");
     assert.equal(state.roomKey, null);
+    assert.equal(state.pairKey, waiting.roomKey);
+  }
+  const [host, guest] = [await h.connect("192.0.2.10"), await h.connect("192.0.2.11")];
+  const join = (role, room) => registration(KIND_RENDEZVOUS, role, 7, APP_A, room);
+  await h.core.handleMessage(host.ws, join(ROLE_OFFERER, joinRoom("4", "2")));
+  await h.core.handleMessage(guest.ws, join(ROLE_JOINER, joinRoom("4", "2")));
+  for (const { ws } of [host, guest]) {
+    const state = ws.deserializeAttachment();
+    assert.equal(state.phase, "exchanging");
+    assert.ok(!state.roomKey && !state.pairKey);
   }
 });
 

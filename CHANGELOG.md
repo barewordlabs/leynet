@@ -12,9 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial public release of LeyNet v1.
 
 ### Changed since earlier commits
-- All wire and stored formats are now version 1, without support for the
-  formats of earlier commits. Devices and `leynetd` stores from those commits
-  must be set up again. Their files are refused and left as they are.
+- All wire protocols and core, host, and `leynetd` stored formats are now
+  version 1 (while the CLI transfer journal `transfers.json` is version 3,
+  reading v1/v2, and folder sync `.leynet-sync.json` is version 2, reading v1),
+  without support for the formats of earlier commits. Devices and `leynetd`
+  stores from those commits must be set up again. Their files are refused and
+  left as they are.
 - `require_negotiation` is gone from the Rust, C and daemon configuration. Peers
   always agree on versions during the handshake.
 - The C interface has one call for each job, with options structures, and
@@ -26,18 +29,28 @@ Initial public release of LeyNet v1.
   use the browser package. They now send messages of 8 bytes straight back, which
   tells browsers what has arrived. With an older one, browsers need a few seconds
   longer to connect, and large uploads can still break off as described below.
+  They also ask a device with such a message whether it is still there.
 
 ### Added
 - **SOCKS5 egress isolation (`--proxy-egress lan|internet|any`):** Default `lan`
   policy blocks loopback, link-local/cloud metadata (`169.254.0.0/16`),
-  IPv4-mapped/IPv4-compatible/SIIT IPv6 bypasses, NAT64/6to4/Teredo (via a
-  fail-closed IPv6 allowlist), and (under `internet`) RFC 1918 / CGNAT / ULA
-  ranges, resolving DNS once and dialing the validated IP to prevent DNS
-  rebinding.
+  IPv4-mapped/IPv4-compatible/SIIT IPv6 bypasses, 6to4, Teredo, local NAT64 and
+  NAT64 to addresses that are not public (via a fail-closed IPv6 allowlist), and
+  (under `internet`) RFC 1918 / CGNAT / ULA ranges, resolving DNS once and dialing
+  only validated IPs to prevent DNS rebinding.
 - **High-scale folder sync (`leynet up --sync`):** Modular delta-sync engine
   supporting up to `100,000` files per folder (up to `1 TiB` per file, 32 nested
   directories), summary-based change queries, local content-hash move/copy
-  deduplication, atomic `O_NOFOLLOW` writes, and `.conflict-*` preservation.
+  deduplication, atomic `O_NOFOLLOW` writes, unconditional SHA-256 verification
+  before destructive replacements or deletions (preserving local edits even when
+  size and modification time match), and `.conflict-*` preservation.
+- **Content-bound, fail-closed file transfers:** Queued sends bind to their
+  original SHA-256 digest (for both small and large files, plus `TransferJob`
+  binding), cancellations flush durably, damaged committed records in
+  `transfers.json` quarantine fail-closed without modifying the journal or
+  delivering cancelled files (surfaced in `leynet doctor` and CLI commands), and
+  device-key and LeyNet-home exclusions match folder sync across recursive send,
+  direct send, resume, and receive.
 - **Direct-path & hot-path efficiency:** Zero-allocation `leynet-core` hot
   paths (`Noise_KK` seal/receive, `LNC1` framing/ACK/SACK, `O(1)` unicast
   routing, `O(active)` peer ticks), best-effort UDP socket buffer tuning
@@ -58,7 +71,8 @@ Initial public release of LeyNet v1.
   displaying live peers, paths, latencies, services, transfers, and guest
   grants, with loopback-only constant-time token + Origin/Sec-Fetch-Site
   enforcement for browser-driven scoped/TTL guest invites, approvals, renames,
-  revocations, and transfer cancellations.
+  revocations, and transfer cancellations. `leynet up` prints an address with a
+  key, and only who opens that can change anything.
 - Live bounded LAN gateway probe (`leynet_host::host::portmap::probe_gateway`)
   in `leynet doctor [--json]` (verifying PCP/NAT-PMP/UPnP reachability and
   immediately releasing its test lease), plus dedicated `portmap` libFuzzer
@@ -228,7 +242,7 @@ Initial public release of LeyNet v1.
   `LEYNET_CONFIGURATION`.
 - Kotlin `Network` now wires `wrapped` to `LeyNetOptions.wrapped` so
   platform-wrapped keys satisfy `KeyProtection.WRAPPED`.
-- Swift SDK split into focused modules with a dedicated bounded worker queue
+- Swift SDK split into focused modules with its own bounded worker threads
   (replacing unbounded global GCD dispatch) and default `allow: nil` on
   `listen(_:allow:)`; Kotlin SDK split into matching modules.
 - `LeyNet::builder()` now preserves `.relay_fallback(...)` and
@@ -287,8 +301,10 @@ Initial public release of LeyNet v1.
 - A partial file that a crash damaged is discarded, so sending the file again
   works. Large files on slow disks no longer time out before they start.
 - LeyNet closes the port that it opened on the router when the network stops.
-- A device that changes networks reaches its peers through the meeting point at
-  once, not only after the old connection there has timed out.
+- A device that changes networks reaches its peers through the meeting point
+  within a few seconds, also if they were connected at that moment. The meeting
+  point asks the old connection whether anybody is still there, where it used to
+  wait until that had timed out.
 - An invitation code keeps working when the inviting device loses its connection
   to the meeting point for a moment.
 - Two lost probes far apart no longer make LeyNet treat a path as too small for
@@ -381,3 +397,242 @@ Initial public release of LeyNet v1.
 - `WebRTCSignaling` accepts a browser's `RTCPeerConnection` in TypeScript too, and
   its example in the guide opens the channel that it needs. Copied as it was, the
   example ended in a timeout.
+- A device that comes back after a change of network hears the others again at
+  once. If one of them had tried to reach it in the meantime, that one's messages
+  could stay unreadable for up to four and a half minutes.
+- Renewing the keys of a direct path no longer interrupts it. Every four and a half
+  minutes data took the relay for a moment, a host with `direct_only` stopped for
+  good, and a service behind a gateway looked unavailable.
+- Large networks and devices on slow connections get the list of devices whole. If
+  its parts took longer than four seconds to arrive, a new device never got it.
+- An owner that returns finds its members again within seconds, even at a crowded
+  meeting point. Members open connections of their own only for devices that they
+  cannot reach directly, a few at a time, and give them up for the owner. A dozen
+  devices behind one address could keep it out for good.
+- Everybody hears at once that a device leaves. Some still showed it as connected
+  for up to 30 seconds, and its last messages could get lost, so that `receive()`
+  waited forever.
+- A message that is longer than the receiver allows ends its channel. On a raw
+  channel its end arrived as a complete message.
+- A channel keeps to the window of its peer when the first acknowledgement gets
+  lost. It could send too much and end.
+- One device that stops reading can no longer fill the memory of a Cloudflare
+  meeting point, which serves everybody else as well.
+- A Cloudflare meeting point that wakes up does not take connections for alive that
+  it has closed. Two devices could miss each other for up to 42 seconds.
+- A browser client whose connection dies without a word connects again after 15
+  seconds. It could stay offline for many minutes.
+- In the browser package, a WebRTC path that stops working without closing gives
+  way to the meeting point within seconds. The peer went offline, although the
+  meeting point was there.
+- `WebRTCSignaling` leaves an application's own data channels alone.
+- Pairing in the browser fails on both sides if the approval takes too long. The
+  inviting side saved the contact, although the other device got an error. An
+  invitation ends at once when either device leaves, not after 26 seconds.
+- Stopping a host frees its port and its network interface before the call returns.
+- With an application's own `DatagramCarrier`, one device that cannot be reached no
+  longer keeps the others from connecting.
+- With port mapping, a device behind two routers announces an address that others
+  can reach.
+- On Windows, one refused or oversized packet no longer stops receiving for 200 ms.
+- The time that a computer sleeps counts for a saved list of devices after
+  `resume()` as well. A removed device could stay accepted for too long.
+- Closing an `RpcClient` in the browser ends its calls for the service as well, and a
+  new one on the same channel gets no replies that belong to the old one. Calls
+  fail at once when their `RpcServer` closes.
+- In the browser package, a filter or listener of the application that throws costs
+  nobody else a message, waiting without a time limit works, a stream that is only
+  read in part is closed, receipts arrive in any order, and `connectPeer()` can be
+  called again when the browser refused the WebSocket.
+- A Node.js worker thread or program that ends while a network with `keyStore`,
+  `extensions` or `networkIo` is open no longer aborts the process. These objects
+  can be instances of a class, whose functions are called as methods.
+- In Node.js, `close()` on a network, a channel, a group, a call or a recovery watch
+  ends the calls that still wait on it. Their promises stayed pending, and a waiting
+  `accept()` kept the program running for three minutes. `shutdown()`,
+  `cancelInvite()` and `close()` work however many calls are waiting, and
+  `topic.lag()` no longer freezes the program while `advance()` runs.
+- Closing a channel or a group in Python or Kotlin ends the calls that still wait on
+  it. `close()` itself waited until a device that was away came back. C has
+  `leynet_messages_cancel` and `leynet_group_cancel` for this, and Swift `cancel()`.
+- A Python program that ends while a network with its own callbacks is open really
+  ends. Up to Python 3.13 it hung.
+- In `leynet.aio`, cancelling `accept()` or `review()` withdraws the invitation. The
+  wait went on unseen and let in the next device.
+- In Swift and Kotlin, calls that wait for another device no longer hold up other
+  calls. With 64 of them, not even `shutdown()` got through.
+- In Swift, `delegated` refuses a threshold of 0, which approved a device without
+  any vote, and stops when its task is cancelled.
+- In Kotlin on a desktop, folder and channel names with accents work whatever the
+  computer's own encoding is.
+- The C header says which functions take a timeout of 0 as no limit. It gave that as
+  the general rule, although most of them return at once.
+- The limits of guests hold on every device. Each command of the owner tells the
+  others who belongs to the network and what its guests may do, not only
+  `leynet up`, and a device refuses everyone that the owner has not named. A guest
+  could use everything on devices that had not heard of its limits. A device that
+  has not heard from the owner yet lets only the owner in, and says what to do.
+- When the time of a guest is up, its open connections, proxy connections, pipes
+  and incoming files end, also on other devices while the owner is away. They
+  stayed open.
+- Only the command or page that made an invitation can withdraw it. A second
+  `leynet invite`, even one with a wrong option, cancelled the one that was
+  waiting, and its guest could end up with the limits of another one.
+- The page of `leynet up --http` takes orders only from a browser that has opened the
+  address with the key. Every program and user on the computer could invite and
+  remove devices with it.
+- A program at either end of a forwarded port, the shared proxy or a `.localhost`
+  address gets an error when its connection breaks off. Half a download looked
+  like a whole one.
+- Up to 72 connections with one device work at once, and further ones are refused
+  at once. Above about 30, new ones hung for half a minute.
+- `leynet up` accepts several `--socks` ports for the same device. Only the first
+  one worked.
+- The shared proxy also blocks the addresses in public and private ranges where
+  Alibaba Cloud, Azure, AWS and Google Cloud give out metadata.
+- A standby `leynetd` relay takes over with the certificate that is on the disk at
+  that moment. It used the one from its own start, which could have expired.
+- `leynet service install` starts a program that is still there after an upgrade with
+  Homebrew, and restarts a running systemd service with its new options. On
+  Windows the service no longer ends after three days, and paths can contain any
+  characters.
+- zsh completes the options of `leynet up` and `leynet create`.
+- While a device creates an invitation or waits for the approval to join, everything
+  else on its network goes on. `snapshot()` and `status()` hung for up to half a
+  minute, `suspend()` waited for the approval, and with a built-in meeting point
+  `invite()` could fail right after another device had left.
+- `review()` and `accept()` only take the device of the invitation that was active
+  when they started, and fail with `Cancelled` once that is withdrawn.
+- After a change of networks, `suspend()` or `resume()`, messages that have not left
+  the device take the next path, and the first call to a service connects again by
+  itself. They failed with `DeliveryUncertain`, and the channel ended.
+- `send()` no longer waits forever when its channel ends while it waits for room.
+- A large message gets its turn beside a busy channel. It could wait for as long as
+  smaller ones kept coming. A channel whose other end is gone no longer takes the
+  room of the others.
+- Durable transfers survive changes of the network and go on where the file stopped,
+  and a paused network uses up no attempts. The sender gave up at the first change,
+  and the receiver kept waiting.
+- A service that a member offers goes on after `suspend()` and `resume()`.
+- Taking away a device's access to services ends its open channels and calls at once.
+- An owner can still remove devices after 4,096 others have left. Each attempt failed
+  and stopped the network. When 4,096 devices are blocked, `revoke()` fails without
+  stopping it.
+- A faulty device no longer ends an ordered topic or a recovery pass for the others.
+- Storage that was just closed can be opened again at once, also while the application
+  starts another program. Now and then it was still taken for busy.
+- An owner whose handover was interrupted while it was saved does not start again
+  until its store has been reopened.
+- A cancelled call also ends on the other device if too many messages wait here.
+- A call ends at its time limit on both devices, also if the application keeps it
+  without reading the reply. The service waited for as long as that device was
+  there.
+- A guest without the right `sync:NAME` can no longer change files in that folder. When
+  the right ends, the other devices stop taking files from the guest within about a
+  second.
+- Folder sync leaves out LeyNet's own folder and every other LeyNet home, and never sends
+  or takes a file that can be the key of a device. Syncing a home folder could send the
+  private key, and a guest could stop the folder and the next `leynet up` with such a file.
+- A folder that cannot be synced no longer keeps the rest of `leynet up` from running. It
+  says why, and the folder starts once that is solved.
+- A folder with 100,000 files can be renamed or replaced. Files were deleted on the other
+  devices when there was no room for their new names.
+- Folder sync keeps both versions of a file after its list was lost or came back from a
+  backup. Edits could disappear, and new files with an old name were deleted.
+- Folders on another drive inside a synced folder are left out, and `leynet up` says so.
+  Unplugging such a drive deleted its files on all other devices. This also concerns
+  Btrfs subvolumes and Docker volumes.
+- Files and folders that move, or whose names change their case, are renamed on the other
+  devices, not sent or copied again. Large files were missing there meanwhile, and a
+  folder could stay empty.
+- A file can take the name of a folder, and the reverse. If both changed at the same time,
+  the file gets a conflict name on every device.
+- On a Mac, files with accents in their names sync on exFAT, FAT and HFS+ drives.
+- A file that does not fit on the disk is no longer downloaded again and again. It arrives
+  once there is room.
+- Conflict copies and partial downloads of a private file are private, too.
+- Two conflict copies from the same second are no longer mixed up, which could delete one
+  of them.
+- A device that only uses services can join whatever virtual address its ID leads to. In
+  a network with many devices joining failed by chance, and both sides got a misleading
+  message.
+- Received files can be saved on drives without hard links, such as those with exFAT. All
+  of a file arrived, but saving it failed, and the sender tried again without end.
+- Devices know each other by the names that the owner gave them. Between two members,
+  `leynet send phone` and `2222=laptop/ssh` said that there is no such device. New names
+  arrive within seconds, and the owner can name itself with `leynet rename owner NAME`.
+- A name that two devices share is an error everywhere, and a name never stands in for an
+  ID.
+- Right after `leynet create`, `leynet status`, `leynet doctor` and the dashboard no longer
+  say that the device is in no network. They say how to add the first device.
+- `leynet service print` says that a protected key needs `LEYNET_KEY_PASSPHRASE`, as
+  `leynet service install` does.
+- The buttons of an invitation on the dashboard say whether they copy the code or the
+  link.
+- An answer through a forwarded port, the proxy or the dashboard's addresses arrives
+  completely if the service closes while the program is still sending. It used to break
+  off in the middle.
+- The shared proxy reaches a host if at least one of its addresses is allowed. From
+  networks without IPv4 it also reaches hosts that only have IPv4.
+- `leynet send` takes folders with up to 50,000 files and leaves out hidden ones, and says
+  how many. One `.DS_Store` or more than 256 files stopped the whole folder.
+- `leynet cancel` and `leynet resume` accept the name of a folder that was sent.
+- Synced scripts stay executable and private files private. They arrived as ordinary files
+  that everybody on the computer could read.
+- `leynet up` says once that hidden files are not synced. They were left out without a
+  word.
+- A guest can no longer fill the memory and the disk of other devices with endless
+  histories of synced files.
+- A synced file never replaces one that appeared under its name a moment before.
+- Every connection opens about 50 ms faster. Forwarded ports, the proxy, calls and each
+  file of `leynet send` waited for a timer.
+- A new connection waits up to two seconds for the place of one that is just ending. Tools
+  with many short connections were refused below the limit. A few devices can also no
+  longer take all places together.
+- A client of a service, or a channel, can be opened again right after the last one was
+  dropped. That failed now and then with `state`.
+- A device that was declined, or that nobody approved in time, hears that. It was told that
+  its code did not match. There are now 20 seconds for the approval instead of 12.
+- A removed device and a guest whose time is over say so in `leynet status`. They looked as
+  if the owner was only away.
+- Two devices in a network cannot get the same name any more.
+- `leynetd invite` also prints the whole invitation that people enter on a device.
+- The dashboard offers no web address for services such as `ssh`, its buttons say for which
+  device they are, and it lists at most 100 transfers.
+- `Peer::status()` has no `address` and no `mac` for a device that only uses services,
+  because another one can have the same.
+- A file and a folder, or two folders, whose names differ only in case end up the same on
+  every device. On a Mac or Windows their files stayed missing for good. If one device
+  cannot have both names, one of them ends everywhere: a file gets a conflict name, and
+  two folders become one.
+- `leynet send` says when the other device's disk has no room for a file, and tries again
+  later. It blamed the network and filled the disk again and again, so that nothing else
+  fitted there.
+- Files sent with `leynet send` keep the time of their last change and stay executable.
+  Only their owner can read them, as before.
+- One symlink, one name that does not work everywhere or a ninth folder level no longer
+  stops a whole folder. `leynet send` leaves out what it cannot send, also empty folders,
+  and says what and why. It also names a file that is missing or cannot be read.
+- Many small files arrive more than a hundred times as fast. 3,000 of them took five
+  minutes and now need a few seconds.
+- Offers that are refused or never sent no longer leave folders in the inbox.
+- Folder sync no longer reports "No such file or directory" for files that arrive a moment
+  later.
+- Folder sync no longer leaves hidden partial copies behind when a file has ended or arrived
+  in another way. They took up space for a week.
+- A conflict copy that gets its first name back is no longer lost while another device is
+  still making the same copy.
+- `leynet status`, its `--json` form and the dashboard show synced folders with their
+  number of files, conflicts, what is not synced and why, and what stops them.
+- An exFAT drive on a Mac no longer keeps synced files and folders with names such as "é"
+  that were deleted elsewhere, and empty folders there give way to a file.
+- The connections of a guest end on its own computer too when its time is over. Programs
+  there waited for up to a minute and a half.
+- If a part of `leynet up` ever ends because of an error, the program fails with an error
+  too, so that a service starts it again. It ended as if somebody had stopped it.
+- The dashboard keeps the keyboard focus when it refreshes, every four seconds.
+- `--proxy-egress internet` no longer reaches devices in the same network that have a
+  public IPv6 address.
+- `FileStorage` says why it refuses a folder that others can open. That is now an I/O error
+  and no longer `denied`.
+- `leynet create` says what to do after a `leynet join` that failed.

@@ -60,7 +60,11 @@ class Channel:
     def __init__(self, raw_ptr: int, parent: object) -> None:
         self._lib = get_lib()
         self._parent = parent
-        self._handle = NativeHandle(raw_ptr, self._lib.leynet_messages_free)
+        self._handle = NativeHandle(
+            raw_ptr,
+            self._lib.leynet_messages_free,
+            cancel_fn=self._lib.leynet_messages_cancel,
+        )
 
     def __enter__(self) -> Channel:
         return self
@@ -144,7 +148,11 @@ class Channel:
             return json.loads(take_c_string(self._lib, out.value))
 
     def close(self) -> None:
-        """Idempotently close and release this channel handle."""
+        """Idempotently close and release this channel handle.
+
+        Calls that still wait on it in other threads end with ``Status.CANCELLED``.
+        Messages from :meth:`queue` can get lost, so call :meth:`flush` first.
+        """
         self._handle.close()
 
 

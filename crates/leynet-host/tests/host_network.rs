@@ -2,9 +2,9 @@
 //! multi-app `app_domain` isolation, direct-UDP upgrade, custom `PacketDevice`,
 //! `LNC1` reliable channels, and optional `psk-gateway` `LNS1` service RPCs.
 
-#[cfg(feature = "psk-gateway")]
-use std::net::SocketAddr;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use leynet_host::channel::{AppScope, ChannelEvent, ChannelProfile, ChannelSession};
 use leynet_host::config::{AddressPlan, PortPlan, app_domain_from_namespace};
 use leynet_host::identity::Identity;
-use leynet_host::meeting::Server;
+use leynet_host::meeting::{Limits, Server, Switch};
 use leynet_host::mesh::{Access, Contact, Layer};
 use leynet_host::rendezvous::SelectorPolicy;
 use leynet_host::{
-    ChannelInbound, Error, Host, HostConfig, LocalIpProvider, Options, PacketDevice, Profiles,
-    Result, claim_invite,
+    ChannelInbound, Error, Fence, Host, HostConfig, LocalIpProvider, Options, PacketDevice,
+    Profiles, Result, claim_invite,
 };
 
 const PURPOSE_NETWORK: u8 = 2;
@@ -853,5 +853,350 @@ fn full_profile_round_trips_and_checks_the_resource_boundary() -> Result<()> {
         assert_eq!(peer.address, one.address);
         assert_eq!(peer.state, one.state);
     }
+    Ok(())
+}
+
+fn contact(card: String) -> Contact {
+    Contact {
+        name: "Other".into(),
+        card,
+        endpoint: None,
+        via: None,
+        meet: None,
+        automatic: false,
+        access: Access::Full,
+    }
+}
+
+/// Says so once nobody has it any more.
+struct Tracked(Arc<AtomicU8>);
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl PacketDevice for Tracked {
+    fn layer(&self) -> Layer {
+        Layer::Ip
+    }
+    fn name(&self) -> &str {
+        "tracked0"
+    }
+    fn read(&mut self, _: &mut [u8]) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    fn write(&mut self, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stopped_host_has_released_its_port_and_its_interface() -> Result<()> {
+    let port = UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+    let other = Identity::from_secret([92; 32])?;
+    let mut host = Host::new([91; 32], vec![contact(other.contact())])?;
+    let options = Options {
+        port,
+        ..Default::default()
+    };
+    let mut restart = || {
+        for round in 0..100 {
+            let released = Arc::new(AtomicU8::new(0));
+            host.start_with_device(options, Box::new(Tracked(released.clone())))
+                .unwrap_or_else(|e| panic!("start {round}: {e:?}"));
+            if round % 3 == 0 {
+                // Let the worker get going.
+                thread::sleep(Duration::from_millis(2));
+            }
+            host.stop();
+            assert_eq!(released.load(Ordering::SeqCst), 1, "round {round}");
+        }
+    };
+    restart();
+    // An application may do this on its only thread, or on the one of LeyNet.
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(async { restart() });
+    leynet_host::meeting::runtime()?.block_on(async { restart() });
+    drop(UdpSocket::bind(("0.0.0.0", port))?);
+    Ok(())
+}
+
+#[test]
+fn a_host_has_96_channels_for_one_device_and_256_for_all() -> Result<()> {
+    let peers = (1..=3)
+        .map(|n| Identity::from_secret([170 + n; 32]))
+        .collect::<Result<Vec<_>>>()?;
+    let contacts = peers.iter().map(|peer| contact(peer.contact())).collect();
+    let mut host = Host::new([170; 32], contacts)?;
+    host.start(Options {
+        port: 0,
+        ..Default::default()
+    })?;
+    let open = |peer: &Identity, n: u8| {
+        let scope = AppScope::try_new(n).ok_or(Error::Configuration)?;
+        host.open_channel(peer.id, scope)
+    };
+    let mut channels = vec![];
+    for (peer, most) in peers.iter().zip([96, 96, 64]) {
+        for n in 1..=most {
+            channels.push(open(peer, n)?);
+        }
+        assert!(matches!(open(peer, most + 1), Err(Error::Capacity)));
+    }
+    assert_eq!(channels.len(), 256);
+    channels.pop();
+    channels.push(open(&peers[2], 200)?);
+    Ok(())
+}
+
+/// Until this is true. It takes seconds, and much longer with rooms in the way.
+fn wait(what: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(90);
+    while !done()? {
+        assert!(Instant::now() < end, "{what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Whether every member has its owner and knows the four others.
+fn all_connected(members: &[Host]) -> Result<bool> {
+    let mut all = true;
+    for member in members {
+        let now = member.snapshot()?;
+        all &= !now.reconnecting && now.peers.len() == 5;
+    }
+    Ok(all)
+}
+
+/// An owner and five members that only have the meeting point, which accepts so
+/// many connections from their address. The owner leaves for a while, twice.
+fn owner_returns(connections: usize, app: &str) -> Result<()> {
+    let limits = Limits {
+        per_source: connections,
+        ..Limits::default()
+    };
+    let server = Server::bind_with_limits(([127, 0, 0, 1], 0).into(), limits)?;
+    let ep = server.address().to_string();
+    let cfg = HostConfig {
+        app_domain: app_domain_from_namespace(app),
+        offline_window: Duration::from_secs(3600),
+        stun: Some(String::new()),
+        local_ip_provider: Arc::new(FixedIp(None)),
+        ..Default::default()
+    };
+    let mut owner = Host::with_config([180; 32], vec![], cfg.clone())?;
+    let any = SelectorPolicy::unrestricted;
+    let (_, mut code) = owner.create_managed_network(
+        "Crowd".into(),
+        ep.clone(),
+        Access::Full,
+        PURPOSE_NETWORK,
+        any(),
+        |_| Ok(()),
+    )?;
+    let mut members = vec![];
+    for n in 1..=5 {
+        let (member, _) = enroll_member(&mut owner, &ep, code.clone(), 180 + n, cfg.clone())?;
+        members.push(member);
+        if n < 5 {
+            (_, code) = owner.issue_member_invite(Access::Full, PURPOSE_NETWORK, any())?;
+        }
+    }
+    owner.start(Options::default())?;
+    for member in &mut members {
+        member.start(Options::default())?;
+    }
+    wait("everybody connects", || all_connected(&members))?;
+    // With room for all, everybody meets everybody. Otherwise some do.
+    let least = if connections > 100 { 4 } else { 1 };
+    for _ in 0..2 {
+        owner.stop();
+        wait("the members meet", || {
+            let mut met = 0;
+            for member in &members {
+                let now = member.snapshot()?;
+                let others = now.peers.iter().filter(|p| p.via.is_some() && p.online);
+                met += usize::from(now.reconnecting && others.count() >= least);
+            }
+            Ok(if least > 1 { met == 5 } else { met > 1 })
+        })?;
+        thread::sleep(Duration::from_secs(8));
+        owner.start(Options::default())?;
+        wait("the owner is back", || all_connected(&members))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_owner_returns_to_a_crowded_meeting_point() -> Result<()> {
+    owner_returns(16, "integration.example/crowded/v1")
+}
+
+#[test]
+fn an_owner_returns_to_a_meeting_point_with_room() -> Result<()> {
+    owner_returns(128, "integration.example/spacious/v1")
+}
+
+/// The network that a device is in. Its address belongs to it.
+#[derive(Clone, Default)]
+struct Roaming(Arc<AtomicU8>);
+impl Roaming {
+    fn current(&self) -> u8 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// The way to a meeting point from there. Whoever has left a network finds its
+    /// old connections open, and nothing passes them any more.
+    fn way(&self, to: SocketAddr) -> Result<SocketAddr> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let roaming = self.clone();
+        thread::spawn(move || {
+            for near in listener.incoming().flatten() {
+                let home = roaming.current();
+                let Ok(far) = TcpStream::connect(to) else {
+                    continue;
+                };
+                let (Ok(near_too), Ok(far_too)) = (near.try_clone(), far.try_clone()) else {
+                    continue;
+                };
+                for (mut from, mut into) in [(near, far), (far_too, near_too)] {
+                    let roaming = roaming.clone();
+                    thread::spawn(move || {
+                        let mut buffer = [0; 4096];
+                        loop {
+                            let read = from.read(&mut buffer).unwrap_or(0);
+                            while roaming.current() != home {
+                                thread::park();
+                            }
+                            if read == 0 || into.write_all(&buffer[..read]).is_err() {
+                                let _ = into.shutdown(Shutdown::Both);
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Ok(address)
+    }
+}
+impl LocalIpProvider for Roaming {
+    fn local_ipv4(&self) -> Option<Ipv4Addr> {
+        Some(Ipv4Addr::new(192, 0, 2, 10 + self.current()))
+    }
+}
+
+/// `leynet up` keeps running when a computer moves from one network to another.
+#[test]
+fn a_member_that_changes_networks_is_back_soon() -> Result<()> {
+    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+    let roaming = Roaming::default();
+    let way = roaming.way(server.address())?.to_string();
+    let cfg = |ip: Arc<dyn LocalIpProvider>| HostConfig {
+        app_domain: app_domain_from_namespace("integration.example/roaming/v1"),
+        stun: Some(String::new()),
+        local_ip_provider: ip,
+        ..Default::default()
+    };
+    let mut owner = Host::with_config([190; 32], vec![], cfg(Arc::new(FixedIp(None))))?;
+    let (_, code) = owner.create_managed_network(
+        "Roaming".into(),
+        server.address().to_string(),
+        Access::Full,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+        |_| Ok(()),
+    )?;
+    let config = cfg(Arc::new(roaming.clone()));
+    let (mut member, _) = enroll_member(&mut owner, &way, code, 191, config)?;
+    owner.start(Options::default())?;
+    member.start(Options::default())?;
+    let packet = ip_packet(&member, &owner)?;
+    let arrives = || -> Result<Option<()>> {
+        let _ = member.inject(Layer::Ip, &packet);
+        Ok(owner.read()?.map(drop))
+    };
+    poll(arrives)?;
+
+    roaming.0.fetch_add(1, Ordering::SeqCst);
+    // Those on their way before may still arrive.
+    thread::sleep(Duration::from_secs(1));
+    while owner.read()?.is_some() {}
+    // It takes about 10 s. Without a new address the devices need almost a minute.
+    let start = Instant::now();
+    while arrives()?.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(40), "still away");
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Somebody starts a second copy of a device. The meeting point then asks the first
+/// one whether it is still there.
+#[test]
+fn a_device_that_runs_twice_keeps_its_connection_and_its_channels() -> Result<()> {
+    let switch = Switch::new(Limits::default())?;
+    let traffic = switch.traffic();
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let ep = listener.local_addr()?.to_string();
+    let serving = leynet_host::meeting::runtime()?.spawn(async move {
+        let _ = switch.serve(listener, None, Fence::default()).await;
+    });
+    let cfg = HostConfig {
+        app_domain: app_domain_from_namespace("integration.example/twice/v1"),
+        stun: Some(String::new()),
+        local_ip_provider: Arc::new(FixedIp(None)),
+        ..Default::default()
+    };
+    let mut owner = Host::with_config([195; 32], vec![], cfg.clone())?;
+    let (_, code) = owner.create_managed_network(
+        "Twice".into(),
+        ep.clone(),
+        Access::Full,
+        PURPOSE_NETWORK,
+        SelectorPolicy::unrestricted(),
+        |_| Ok(()),
+    )?;
+    let (mut member, stored) = enroll_member(&mut owner, &ep, code, 196, cfg.clone())?;
+    owner.start(Options::default())?;
+    member.start(Options::default())?;
+    poll(|| {
+        let online = |host: &Host| {
+            host.snapshot()
+                .is_ok_and(|s| s.peers.iter().all(|p| p.online))
+        };
+        Ok((online(&owner) && online(&member)).then_some(()))
+    })?;
+    let scope = AppScope::from_wire_tag(79)?;
+    let channels = [
+        owner.open_channel(member.local_id()?, scope)?,
+        member.open_channel(owner.local_id()?, scope)?,
+    ];
+
+    let mut copy = Host::restore([196; 32], stored, cfg)?;
+    copy.start(Options::default())?;
+    poll(|| Ok((traffic.waiting.load(Ordering::Relaxed) == 1).then_some(())))?;
+    // The answer must come within 3 s.
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut n = 0u32;
+    while Instant::now() < end {
+        n += 1;
+        for channel in &channels {
+            channel.send_frame(&n.to_be_bytes())?;
+        }
+        for channel in &channels {
+            match channel.recv_timeout(Duration::from_secs(10)) {
+                Ok(ChannelInbound::Frame { body, .. }) => assert_eq!(body, n.to_be_bytes()),
+                other => panic!("after {n} frames: {other:?}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(copy.snapshot()?.reconnecting);
+    assert_eq!(traffic.pairs.load(Ordering::Relaxed), 1);
+    serving.abort();
     Ok(())
 }

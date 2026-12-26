@@ -24,13 +24,13 @@ use tokio::time::Instant;
 
 use crate::home::Home;
 use crate::jobs::{Console, Event, Job, show};
-use crate::node::Node;
+use crate::node::{Node, Tunnel};
 use crate::serve::{Connection, LEFT, hand_over};
 use crate::{Failure, Result, tunnel};
 
 /// Maximum JSON payload for pipe control RPC messages.
 const MAX_PIPE_MSG: usize = 512;
-/// How long to wait for `--allow` or member directory resolution.
+/// How long to wait for the name of a device that this one does not know yet.
 const DIRECTORY_WAIT: Duration = Duration::from_secs(15);
 /// How long an initiator retries opening the remote pipe service.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
@@ -72,6 +72,11 @@ fn pipe_service_name(peer_id: &str, name: &str) -> String {
 
 fn pipe_channel_name(name: &str) -> String {
     format!("leynet.pipe.{name}")
+}
+
+/// What a guest needs to use a pipe here.
+fn capability(name: &str) -> String {
+    format!("pipe:{name}")
 }
 
 fn sanitize_reason(reason: &str) -> String {
@@ -123,23 +128,6 @@ async fn stopped() {
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
-}
-
-async fn find_with_wait(node: &Node, wanted: &str, limit: Duration) -> Result<(Peer, Status)> {
-    let end = Instant::now() + limit;
-    loop {
-        match node.find(wanted) {
-            Ok(found) => return Ok(found),
-            Err(e) => {
-                // The owner already holds the authoritative roster locally.
-                let is_owner = node.snapshot().ok().and_then(|s| s.owner) == Some(true);
-                if is_owner || Instant::now() >= end {
-                    return Err(e);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
 }
 
 async fn send_reply(request: leynet_host::Request, reply: &PipeReply) -> Result<()> {
@@ -303,33 +291,44 @@ async fn feed(
     }
 }
 
-/// Carries both directions until they have ended. If `gone` completes first,
-/// the other device hears that the pipe broke.
+/// Carries both directions until they have ended. If `gone` completes first, or
+/// the other device may no longer use the pipe, both hear that the pipe broke.
 async fn bridge(
+    node: &Node,
     found: &Found,
     name: &str,
     (input, output): (Input, Output),
     gone: impl Future<Output = ()> + Send,
-) -> std::result::Result<(), Error> {
+) -> Result<()> {
     let (tell, told) = oneshot::channel::<()>();
     let broken = async {
         let _ = told.await;
     };
     let (peer, channel) = (found.peer.clone(), pipe_channel_name(name));
     let work = tunnel::run_until(peer, &channel, found.stream, input, output, broken);
+    let mut over = false;
     let end = async {
-        gone.await;
+        let capability = capability(name);
+        let refused = async {
+            match found.listening {
+                Some(_) => node.grants.ended(found.peer.id(), &capability).await,
+                // The other device decides who may use it.
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = gone => {}
+            () = refused => over = true,
+        }
         let _ = tell.send(());
         tokio::time::sleep(FAREWELL).await;
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = work => result,
         () = end => Err(Error::Cancelled),
-    }
-}
-
-fn explained(result: std::result::Result<(), Error>) -> Result<()> {
+    };
     result.map_err(|e| match e {
+        _ if over => "The other device may no longer use this pipe.".into(),
         Error::Cancelled => "The other device ended the pipe before it was complete.".into(),
         e => e.into(),
     })
@@ -339,7 +338,8 @@ fn explained(result: std::result::Result<(), Error>) -> Result<()> {
 struct Found {
     peer: Peer,
     stream: u32,
-    _listening: Option<Listening>,
+    listening: Option<Listening>,
+    _tunnel: Tunnel,
 }
 
 /// Keeps the name, and goes on answering the device that has the pipe.
@@ -379,18 +379,7 @@ impl Drop for Listening {
 async fn listen(node: &Node, wish: &Wish, console: &mut Console) -> Result<Found> {
     let Wish { name, allow, .. } = wish;
     let mut listening = Listening::new(node, name)?;
-    let mut allowed = BTreeSet::new();
-    for device in allow {
-        let end = Instant::now() + DIRECTORY_WAIT;
-        let peer = loop {
-            match node.find(device) {
-                Ok((peer, _)) => break peer,
-                Err(e) if Instant::now() >= end => return Err(e),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        };
-        allowed.insert(peer.id());
-    }
+    let allowed = crate::serve::allowed(node, allow).await?;
 
     let own = loop {
         let snapshot = node.snapshot()?;
@@ -401,7 +390,6 @@ async fn listen(node: &Node, wish: &Wish, console: &mut Console) -> Result<Found
     };
 
     let _ = node.grants.sweep_expired(&node.net).await;
-    let _ = crate::grants::sync_once(node).await;
     let service_name = pipe_service_name(&own, name);
     let services = node.net.serve(&service_name);
     let mut services = if allowed.is_empty() {
@@ -409,12 +397,12 @@ async fn listen(node: &Node, wish: &Wish, console: &mut Console) -> Result<Found
     } else {
         services.allow(allowed.iter().copied())
     };
-    let capability = format!("pipe:{name}");
+    let capability = capability(name);
 
     let note = format!("Listening for pipe '{name}' as {own}...");
     console.emit(Event::Note(note)).await?;
 
-    let (first_request, peer, stream) = loop {
+    let (first_request, peer, stream, tunnel) = loop {
         let request = match services.accept().await {
             Ok(request) => request,
             Err(_) => {
@@ -434,18 +422,19 @@ async fn listen(node: &Node, wish: &Wish, console: &mut Console) -> Result<Found
             .await;
             continue;
         }
-        if let Err(err) = node.grants.check(peer.id(), &capability) {
-            let _ = send_reply(
-                request,
-                &PipeReply::Refused {
-                    reason: err.to_string(),
-                },
-            )
-            .await;
-            continue;
-        }
-        match decode_open(&request.body) {
-            Ok(open) => break (request, peer, open.stream),
+        node.grants.wait_known(&node.net, peer.id()).await;
+        let asked = node.grants.check(peer.id(), &capability);
+        let asked = asked.map_err(|e| e.to_string());
+        let agreed = match asked.and_then(|()| decode_open(&request.body)) {
+            Ok(open) => {
+                let room = node.tunnels.accept(peer.id()).await;
+                room.map(|room| (open.stream, room))
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e),
+        };
+        match agreed {
+            Ok((stream, tunnel)) => break (request, peer, stream, tunnel),
             Err(reason) => {
                 let _ = send_reply(request, &PipeReply::Refused { reason }).await;
             }
@@ -478,7 +467,8 @@ async fn listen(node: &Node, wish: &Wish, console: &mut Console) -> Result<Found
     Ok(Found {
         peer,
         stream,
-        _listening: Some(listening),
+        listening: Some(listening),
+        _tunnel: tunnel,
     })
 }
 
@@ -536,14 +526,16 @@ async fn request_open(
 }
 
 async fn reach(node: &Node, wanted: &str, name: &str) -> Result<Found> {
-    let (peer, status) = find_with_wait(node, wanted, DIRECTORY_WAIT).await?;
+    let (peer, status) = node.find_soon(wanted, DIRECTORY_WAIT).await?;
     node.online(&peer, &status.name).await?;
+    let tunnel = node.tunnel(&peer).await?;
     let stream = random_stream_id()?;
     request_open(node, &peer, &status, name, stream).await?;
     Ok(Found {
         peer,
         stream,
-        _listening: None,
+        listening: None,
+        _tunnel: tunnel,
     })
 }
 
@@ -578,12 +570,12 @@ async fn alone(node: &Node, wish: &Wish) -> Result<()> {
         stopped().await;
         interrupted = true;
     };
-    let result = bridge(&found, &wish.name, (input, output), gone).await;
+    let result = bridge(node, &found, &wish.name, (input, output), gone).await;
     if interrupted {
         return Err(STOPPED.into());
     }
     let _ = writing.await;
-    fault.take().map_or(explained(result), |e| Err(e.into()))
+    fault.take().map_or(result, |e| Err(e.into()))
 }
 
 async fn event(read: &mut (impl AsyncRead + Unpin + Send)) -> Result<Event> {
@@ -746,8 +738,9 @@ where
             }
         }
     };
-    let (result, given) = tokio::join!(bridge(&found, &wish.name, (input, output), taking), giving);
-    let end = match explained(result) {
+    let work = bridge(node, &found, &wish.name, (input, output), taking);
+    let (result, given) = tokio::join!(work, giving);
+    let end = match result {
         Ok(()) => Event::Done,
         Err(e) => Event::Failed(e.to_string()),
     };

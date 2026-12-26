@@ -996,6 +996,12 @@ test("calls that wait never hold up other calls", async () => {
   }
 });
 
+test("the types say what the JSON holds", () => {
+  const types = readFileSync(new URL("./index.d.ts", moduleSpecifier), "utf8");
+  // Pending enrollments are a list of peer IDs, as in the other languages.
+  assert.match(types, /^\s*pending\(\): string\[\];$/m);
+});
+
 test("a worker thread can stop while calls still wait", async () => {
   const code = `
     const { parentPort } = require("node:worker_threads");

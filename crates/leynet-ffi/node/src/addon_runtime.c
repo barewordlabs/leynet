@@ -113,18 +113,20 @@ napi_value throw_last_leynet_error(napi_env env, LeyNetStatus status) {
 /* ------------------------------------------------------------------------- */
 
 /*
- * One pool for the process. It starts a thread whenever a job would otherwise
- * wait for another one, and drops threads that stay idle. Past the limit, jobs
- * wait in order.
+ * Pools for the process. One starts a thread whenever a job would otherwise wait
+ * for another one, and drops threads that stay idle. Past its limit, jobs wait in
+ * order. Jobs that end others have a pool of their own. They get through even
+ * when calls that wait have taken all threads of the first.
  */
 #define POOL_MAX_THREADS 1024
+#define STOP_POOL_MAX_THREADS 8
 #define POOL_IDLE_MS 10000u
 #define POOL_STACK_BYTES (4u * 1024u * 1024u)
 
 LnMutex g_cb_count_mu;
 int32_t g_active_cb_bridges = 0;
 
-static struct {
+typedef struct {
     LnMutex mu;
     LnCond work;
     Job *head;
@@ -132,7 +134,17 @@ static struct {
     int queued;
     int idle;
     int threads;
-} g_pool;
+    int max_threads;
+} Pool;
+
+static Pool g_pool;
+static Pool g_stop_pool;
+
+static void mailbox_ref(Mailbox *m) {
+    ln_mutex_lock(&m->mu);
+    m->refs++;
+    ln_mutex_unlock(&m->mu);
+}
 
 void mailbox_unref(Mailbox *m) {
     ln_mutex_lock(&m->mu);
@@ -151,9 +163,7 @@ Mailbox *mailbox_of(napi_env env) {
     if (napi_get_instance_data(env, (void **)&m) != napi_ok || m == NULL) {
         return NULL;
     }
-    ln_mutex_lock(&m->mu);
-    m->refs++;
-    ln_mutex_unlock(&m->mu);
+    mailbox_ref(m);
     return m;
 }
 
@@ -190,8 +200,28 @@ static bool answer_callback(napi_env env, Mailbox *m) {
 void deliver_callbacks(napi_env env, napi_value cb, void *context, void *data) {
     (void)cb;
     (void)context;
-    while (answer_callback(env, (Mailbox *)data)) {
+    Mailbox *m = (Mailbox *)data;
+    while (answer_callback(env, m)) {
     }
+    mailbox_unref(m);
+}
+
+/* Makes the event loop answer. False if the environment is ending. */
+static bool wake_javascript(CallbackBridge *b) {
+    /* Node.js can deliver this after everyone else is done with the mailbox. */
+    mailbox_ref(b->mailbox);
+    ln_mutex_lock(&b->mu);
+    bool sent = b->open &&
+                napi_call_threadsafe_function(b->tsfn, b->mailbox, napi_tsfn_nonblocking) == napi_ok;
+    if (!sent) {
+        /* A refusal also takes the function away from this bridge. */
+        b->open = false;
+    }
+    ln_mutex_unlock(&b->mu);
+    if (!sent) {
+        mailbox_unref(b->mailbox);
+    }
+    return sent;
 }
 
 /* From a synchronous call that waits for a lock. False gives up. */
@@ -235,7 +265,8 @@ static bool answer_myself(Mailbox *m, CallbackAsk *ask) {
 }
 
 /* True if the JS thread will answer `ask`, or has done so. */
-bool ask_javascript(Mailbox *m, napi_threadsafe_function tsfn, CallbackAsk *ask) {
+bool ask_javascript(CallbackBridge *b, CallbackAsk *ask) {
+    Mailbox *m = b->mailbox;
     if (ln_same_thread(m->thread, ln_this_thread())) {
         return answer_myself(m, ask);
     }
@@ -249,10 +280,10 @@ bool ask_javascript(Mailbox *m, napi_threadsafe_function tsfn, CallbackAsk *ask)
     m->last = ask;
     ln_cond_signal(&m->asked);
     ln_mutex_unlock(&m->mu);
-    if (napi_call_threadsafe_function(tsfn, m, napi_tsfn_nonblocking) == napi_ok) {
+    if (wake_javascript(b)) {
         return true;
     }
-    /* The environment is ending. Withdraw, unless an answer is on its way. */
+    /* Withdraw, unless an answer is on its way. */
     bool withdrawn = false;
     ln_mutex_lock(&m->mu);
     CallbackAsk *before = NULL;
@@ -321,40 +352,40 @@ static void pool_run(Job *job) {
 }
 
 #ifdef _WIN32
-static DWORD WINAPI pool_thread(LPVOID unused) {
+static DWORD WINAPI pool_thread(LPVOID context) {
 #else
-static void *pool_thread(void *unused) {
+static void *pool_thread(void *context) {
 #endif
-    (void)unused;
-    ln_mutex_lock(&g_pool.mu);
+    Pool *pool = (Pool *)context;
+    ln_mutex_lock(&pool->mu);
     for (;;) {
-        if (g_pool.head == NULL) {
-            g_pool.idle++;
-            ln_cond_wait_for(&g_pool.work, &g_pool.mu, POOL_IDLE_MS);
-            g_pool.idle--;
-            if (g_pool.head == NULL) {
+        if (pool->head == NULL) {
+            pool->idle++;
+            ln_cond_wait_for(&pool->work, &pool->mu, POOL_IDLE_MS);
+            pool->idle--;
+            if (pool->head == NULL) {
                 break;
             }
         }
-        Job *job = g_pool.head;
-        g_pool.head = job->next;
-        if (g_pool.head == NULL) {
-            g_pool.tail = NULL;
+        Job *job = pool->head;
+        pool->head = job->next;
+        if (pool->head == NULL) {
+            pool->tail = NULL;
         }
-        g_pool.queued--;
-        ln_mutex_unlock(&g_pool.mu);
+        pool->queued--;
+        ln_mutex_unlock(&pool->mu);
         pool_run(job);
-        ln_mutex_lock(&g_pool.mu);
+        ln_mutex_lock(&pool->mu);
     }
-    g_pool.threads--;
-    ln_mutex_unlock(&g_pool.mu);
+    pool->threads--;
+    ln_mutex_unlock(&pool->mu);
     return 0;
 }
 
-static bool pool_spawn(void) {
+static bool pool_spawn(Pool *pool) {
 #ifdef _WIN32
     HANDLE h = CreateThread(
-        NULL, POOL_STACK_BYTES, pool_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL
+        NULL, POOL_STACK_BYTES, pool_thread, pool, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL
     );
     if (h == NULL) {
         return false;
@@ -369,7 +400,7 @@ static bool pool_spawn(void) {
     }
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attr, POOL_STACK_BYTES);
-    int rc = pthread_create(&tid, &attr, pool_thread, NULL);
+    int rc = pthread_create(&tid, &attr, pool_thread, pool);
     pthread_attr_destroy(&attr);
     return rc == 0;
 #endif
@@ -377,23 +408,24 @@ static bool pool_spawn(void) {
 
 /* False if no thread can ever run the job. It still belongs to the caller. */
 static bool pool_submit(Job *job) {
+    Pool *pool = job->ends_others ? &g_stop_pool : &g_pool;
     job->next = NULL;
-    ln_mutex_lock(&g_pool.mu);
-    if (g_pool.queued + 1 > g_pool.idle && g_pool.threads < POOL_MAX_THREADS && pool_spawn()) {
-        g_pool.threads++;
+    ln_mutex_lock(&pool->mu);
+    if (pool->queued + 1 > pool->idle && pool->threads < pool->max_threads && pool_spawn(pool)) {
+        pool->threads++;
     }
-    bool accepted = g_pool.threads > 0;
+    bool accepted = pool->threads > 0;
     if (accepted) {
-        if (g_pool.tail == NULL) {
-            g_pool.head = job;
+        if (pool->tail == NULL) {
+            pool->head = job;
         } else {
-            g_pool.tail->next = job;
+            pool->tail->next = job;
         }
-        g_pool.tail = job;
-        g_pool.queued++;
-        ln_cond_signal(&g_pool.work);
+        pool->tail = job;
+        pool->queued++;
+        ln_cond_signal(&pool->work);
     }
-    ln_mutex_unlock(&g_pool.mu);
+    ln_mutex_unlock(&pool->mu);
     return accepted;
 }
 
@@ -431,6 +463,10 @@ bool submit_job(napi_env env, Job *job) {
 static void pool_init(void) {
     ln_mutex_init(&g_pool.mu);
     ln_cond_init(&g_pool.work);
+    g_pool.max_threads = POOL_MAX_THREADS;
+    ln_mutex_init(&g_stop_pool.mu);
+    ln_cond_init(&g_stop_pool.work);
+    g_stop_pool.max_threads = STOP_POOL_MAX_THREADS;
     ln_mutex_init(&g_cb_count_mu);
 #ifdef _WIN32
     HMODULE self = NULL;
@@ -533,6 +569,7 @@ void free_on_worker(napi_env env, void *ptr, HandleFreeFn free_fn) {
         f->job.run = free_job_run;
         f->job.done = free_job_done;
         f->job.abort = free_job_abort;
+        f->job.ends_others = free_fn == free_network_ptr;
         f->ptr = ptr;
         f->free_fn = free_fn;
         if (env != NULL && submit_job(env, &f->job)) {
@@ -565,8 +602,83 @@ void free_raw_channel_ptr(void *p) { leynet_channel_free((LeyNetChannel *)p); }
 
 typedef struct {
     Job job; /* First, so that a Job pointer is a CloseJob pointer. */
-    HandleBox *box;
+    HandleBox *box; /* The job counts as one of its `active_ops`. */
 } CloseJob;
+
+static void interrupt_done(napi_env env, Job *job) {
+    HandleBox *box = ((CloseJob *)job)->box;
+    free(job);
+    release_handle_op(env, box);
+}
+
+static void interrupt_abort(Job *job) {
+    interrupt_done(NULL, job);
+}
+
+static void interrupt_run(Job *job) {
+    HandleBox *box = ((CloseJob *)job)->box;
+    switch (box->kind) {
+        case HANDLE_NETWORK:
+            (void)leynet_network_shutdown((const LeyNetNetwork *)box->ptr);
+            break;
+        case HANDLE_CHANNEL:
+            (void)leynet_messages_cancel((const LeyNetMessages *)box->ptr);
+            break;
+        case HANDLE_GROUP:
+            (void)leynet_group_cancel((const LeyNetGroup *)box->ptr);
+            break;
+        case HANDLE_CALL:
+            (void)leynet_call_cancel((const LeyNetCall *)box->ptr);
+            break;
+        case HANDLE_RECOVERY_WATCH:
+            leynet_recovery_cancel((const LeyNetRecoveryWatch *)box->ptr);
+            break;
+        default:
+            break;
+    }
+    if (job->mailbox == NULL) {
+        interrupt_abort(job);
+    }
+}
+
+/*
+ * Whether calls use this handle, besides `own` ones, that only an interruption
+ * ends. An invitation can take minutes, and a channel, a group, a call or a watch
+ * can wait without a limit. Calls on other kinds end by themselves, after half a
+ * minute if they take no time limit. `mu` is held.
+ */
+static bool needs_interrupt(const HandleBox *box, int own) {
+    return box->active_ops > own &&
+           (box->kind == HANDLE_NETWORK || box->kind == HANDLE_CHANNEL ||
+            box->kind == HANDLE_GROUP || box->kind == HANDLE_CALL ||
+            box->kind == HANDLE_RECOVERY_WATCH);
+}
+
+/*
+ * End the calls that wait on a closed handle, so that none is left pending. On a
+ * worker thread, because a network takes a moment to say goodbye. This uses up
+ * one of the `active_ops`, which the caller has to add. `env` as in
+ * free_on_worker.
+ */
+static void interrupt_calls(napi_env env, HandleBox *box) {
+    CloseJob *c = (CloseJob *)calloc(1, sizeof(CloseJob));
+    if (c == NULL) {
+        release_handle_op(env, box);
+        return;
+    }
+    c->job.run = interrupt_run;
+    c->job.done = interrupt_done;
+    c->job.abort = interrupt_abort;
+    c->job.ends_others = true;
+    c->box = box;
+    if (env != NULL && submit_job(env, &c->job)) {
+        return;
+    }
+    c->job.mailbox = NULL;
+    if (!pool_submit(&c->job)) {
+        interrupt_done(env, &c->job);
+    }
+}
 
 static void close_job_run(Job *job) {
     (void)job;
@@ -575,7 +687,14 @@ static void close_job_run(Job *job) {
 static void close_job_done(napi_env env, Job *job) {
     HandleBox *box = ((CloseJob *)job)->box;
     free(job);
-    release_handle_op(env, box);
+    ln_mutex_lock(&box->mu);
+    bool interrupt = needs_interrupt(box, 1);
+    ln_mutex_unlock(&box->mu);
+    if (interrupt) {
+        interrupt_calls(env, box);
+    } else {
+        release_handle_op(env, box);
+    }
 }
 
 static void close_job_abort(Job *job) {
@@ -601,6 +720,7 @@ static void close_later(napi_env env, HandleBox *box) {
     c->job.run = close_job_run;
     c->job.done = close_job_done;
     c->job.abort = close_job_abort;
+    c->job.ends_others = true;
     c->box = box;
     if (!submit_job(env, &c->job)) {
         free(c);
@@ -622,6 +742,10 @@ void close_handle_box(napi_env env, HandleBox *box) {
     HandleFreeFn free_fn = NULL;
     bool async_free = false;
     ln_mutex_lock(&box->mu);
+    bool interrupt = !box->closed && needs_interrupt(box, 0);
+    if (interrupt) {
+        box->active_ops++;
+    }
     box->closed = true;
     if (box->active_ops == 0 && box->ptr != NULL) {
         to_free = box->ptr;
@@ -630,6 +754,9 @@ void close_handle_box(napi_env env, HandleBox *box) {
         async_free = box->async_free;
     }
     ln_mutex_unlock(&box->mu);
+    if (interrupt) {
+        interrupt_calls(env, box);
+    }
     if (to_free != NULL && free_fn != NULL) {
         if (async_free) {
             free_on_worker(env, to_free, free_fn);
@@ -674,17 +801,27 @@ void release_handle_op(napi_env env, HandleBox *box) {
     }
 }
 
+/*
+ * Nobody has the handle any more. Its calls go on if that was the garbage
+ * collector: their promises can still be in use. At the end of the environment
+ * nobody waits for them, and a network must not stay online because of one.
+ */
 static void finalize_handle_box(napi_env env, void *data, void *hint) {
     (void)env;
-    (void)hint;
     HandleBox *box = (HandleBox *)data;
-    if (box == NULL) {
-        return;
-    }
+    Mailbox *m = (Mailbox *)hint;
+    ln_mutex_lock(&m->mu);
+    bool ending = m->closed;
+    ln_mutex_unlock(&m->mu);
+    mailbox_unref(m);
     void *to_free = NULL;
     HandleFreeFn free_fn = NULL;
     bool destroy_box = false;
     ln_mutex_lock(&box->mu);
+    bool interrupt = ending && !box->closed && needs_interrupt(box, 0);
+    if (interrupt) {
+        box->active_ops++;
+    }
     box->closed = true;
     box->finalized = true;
     if (box->active_ops == 0) {
@@ -702,6 +839,9 @@ static void finalize_handle_box(napi_env env, void *data, void *hint) {
         free_on_worker(NULL, to_free, free_fn);
         t_collecting = false;
     }
+    if (interrupt) {
+        interrupt_calls(NULL, box);
+    }
     if (destroy_box) {
         ln_mutex_destroy(&box->mu);
         free(box);
@@ -718,8 +858,12 @@ napi_value wrap_handle_ex(
     if (ptr == NULL) {
         return throw_leynet_error(env, LEYNET_INTERNAL, "Native library returned a null handle.");
     }
-    HandleBox *box = (HandleBox *)calloc(1, sizeof(HandleBox));
+    Mailbox *m = mailbox_of(env);
+    HandleBox *box = m == NULL ? NULL : (HandleBox *)calloc(1, sizeof(HandleBox));
     if (box == NULL) {
+        if (m != NULL) {
+            mailbox_unref(m);
+        }
         if (async_free) {
             free_on_worker(NULL, ptr, free_fn);
         } else {
@@ -734,8 +878,9 @@ napi_value wrap_handle_ex(
     box->async_free = async_free;
 
     napi_value external = NULL;
-    napi_status st = napi_create_external(env, box, finalize_handle_box, NULL, &external);
+    napi_status st = napi_create_external(env, box, finalize_handle_box, m, &external);
     if (st != napi_ok) {
+        mailbox_unref(m);
         ln_mutex_destroy(&box->mu);
         free(box);
         if (async_free) {

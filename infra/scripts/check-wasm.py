@@ -203,11 +203,14 @@ def main():
     tests = (
         "test.mjs",
         "pacer.test.mjs",
+        "client.test.mjs",
         "adversarial.test.mjs",
         "named.test.mjs",
         "native.test.mjs",
     )
-    run([node, "--test", *(WASM_CRATE / "ts" / name for name in tests)], cwd=WASM_CRATE, env=test_env)
+    # A test that hangs fails with its name instead of holding up everything.
+    files = (WASM_CRATE / "ts" / name for name in tests)
+    run([node, "--test", "--test-timeout=180000", *files], cwd=WASM_CRATE, env=test_env)
 
     print("OK: leynet-wasm build, import audit, TypeScript check, and live E2E tests passed.")
 

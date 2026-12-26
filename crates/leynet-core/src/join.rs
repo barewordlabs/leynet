@@ -38,6 +38,10 @@ pub struct Exchange {
 
 pub struct Confirmation {
     expected: Tag,
+    /// What the offerer sends instead of its proof if it does not want this joiner.
+    /// Only somebody with the right code can make it.
+    refusal: Tag,
+    role: Role,
     peer: [u8; 32],
     secret: Zeroizing<[u8; 16]>,
 }
@@ -103,6 +107,8 @@ impl Exchange {
         };
         let offerer_proof = tag(&keys[..32])?;
         let joiner_proof = tag(&keys[32..64])?;
+        let mut refusal = tag(&keys[..32])?;
+        refusal.update(b"declined");
         let (outgoing, expected) = match self.role {
             Role::Offerer => (offerer_proof, joiner_proof),
             Role::Joiner => (joiner_proof, offerer_proof),
@@ -112,6 +118,8 @@ impl Exchange {
         Ok((
             Confirmation {
                 expected,
+                refusal,
+                role: self.role,
                 peer,
                 secret,
             },
@@ -121,11 +129,20 @@ impl Exchange {
 }
 
 impl Confirmation {
+    /// Fails with [`Error::Declined`] if the offerer knows the code but does not
+    /// want this joiner.
     pub fn verify(self, proof: &[u8; PROOF]) -> Result<([u8; 32], Zeroizing<[u8; 16]>)> {
+        if self.role == Role::Joiner && self.refusal.verify_slice(proof).is_ok() {
+            return Err(Error::Declined);
+        }
         self.expected
             .verify_slice(proof)
             .map_err(|_| Error::Authentication)?;
         Ok((self.peer, self.secret))
+    }
+    /// The offerer's answer to a joiner that has proved the code but is not wanted.
+    pub fn refusal(&self) -> [u8; PROOF] {
+        self.refusal.clone().finalize().into_bytes().into()
     }
 }
 
@@ -148,6 +165,27 @@ mod tests {
             let (c, _) = Exchange::start(Role::Offerer, b"00931245", &[3; 32], purpose)?;
             assert!(c.finish(&q)?.0.verify(&pb).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_shows_that_the_code_was_right() -> Result<()> {
+        let start = |code, role, key| Exchange::start(role, code, &[key; 32], 2);
+        let (a, p) = start(b"00931245", Role::Offerer, 3)?;
+        let (b, q) = start(b"00931245", Role::Joiner, 4)?;
+        let ((left, pa), (right, _)) = (a.finish(&q)?, b.finish(&p)?);
+        let refusal = left.refusal();
+        assert!(refusal != pa);
+        // The offerer never takes its own message for one of the joiner.
+        assert!(matches!(left.verify(&refusal), Err(Error::Authentication)));
+        assert!(matches!(right.verify(&refusal), Err(Error::Declined)));
+
+        // It says nothing to somebody who guessed another code.
+        let (b, q) = start(b"00931246", Role::Joiner, 4)?;
+        let (a, p) = start(b"00931245", Role::Offerer, 3)?;
+        let ((left, _), (right, _)) = (a.finish(&q)?, b.finish(&p)?);
+        let answer = right.verify(&left.refusal());
+        assert!(matches!(answer, Err(Error::Authentication)));
         Ok(())
     }
 

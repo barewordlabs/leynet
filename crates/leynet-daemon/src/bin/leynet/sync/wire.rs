@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,11 +11,12 @@ use aws_lc_rs::digest;
 use leynet_host::{Error, Request, Responses, ServiceClient, identity::Id};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::disk::{DiskStamp, Part, Temp};
 use super::entry::{Device, Sha, Summary, SyncEntry, validate_entry, validate_rel_path};
-use super::find::Finder;
+use super::room::Promise;
 use super::{Folder, blocking};
 use crate::Result;
 use crate::node::Node;
@@ -27,6 +28,8 @@ const MAX_HEADER_BYTES: usize = 4 * 1024;
 const PAGE: usize = 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 2 * PAGE;
 const CHUNK_SIZE: usize = 32 * 1024;
+/// A file up to this size is read, received and written at once.
+const SMALL: u64 = 64 * 1024;
 /// How long a device waits for news before it says that there are none.
 pub const HOLD: Duration = Duration::from_secs(25);
 /// Longest silence in an answer that has not ended. A change of path can lose
@@ -124,7 +127,10 @@ pub async fn serve(node: Arc<Node>, folder: Arc<Folder>, allowed: BTreeSet<Id>) 
         services.allow(allowed.iter().copied())
     };
     let sending = Arc::new(tokio::sync::Semaphore::new(SENDING));
+    // They end together with this task.
+    let mut answers = JoinSet::new();
     loop {
+        while answers.try_join_next().is_some() {}
         let request = match services.accept().await {
             Ok(request) => request,
             Err(_) => {
@@ -139,11 +145,16 @@ pub async fn serve(node: Arc<Node>, folder: Arc<Folder>, allowed: BTreeSet<Id>) 
         }
         let peer = Device::from(id);
         let (folder, node, sending) = (folder.clone(), node.clone(), sending.clone());
-        tokio::spawn(async move {
+        answers.spawn(async move {
             let right = format!("sync:{}", folder.name);
             let permitted = || node.grants.permits(id, &right);
-            if permitted() {
-                answer(folder, peer, request, &sending, permitted).await;
+            if !permitted() {
+                return;
+            }
+            // A large file can take longer than the right to have it.
+            tokio::select! {
+                () = answer(folder, peer, request, &sending, permitted) => {}
+                () = node.grants.ended(id, &right) => {}
             }
         });
     }
@@ -288,23 +299,35 @@ async fn send_file(
     let opening = folder.clone();
     let opened = blocking(move || Ok(opening.open_to_send(&path, &expected, offset))).await;
     let Ok(opened) = opened else { return };
-    let (header, file) = match opened {
-        Ok((size, file)) => {
+    let (header, source) = match opened {
+        Ok((size, source)) => {
             let sha256 = expected;
-            (FetchHeader::Ok { size, sha256 }, Some((size, file)))
+            (FetchHeader::Ok { size, sha256 }, Some((size, source)))
         }
         Err(header) => (header, None),
     };
     let Ok(header) = serde_json::to_vec(&header) else {
         return;
     };
-    let Some((size, file)) = file else {
+    let Some((size, source)) = source else {
         let _ = request.respond(header).await;
         return;
     };
     if request.chunk(header).await.is_err() {
         return;
     }
+    let file = match source {
+        Source::File(file) => file,
+        Source::Rest(data) => {
+            for chunk in data.chunks(CHUNK_SIZE) {
+                if request.chunk(chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = request.finish().await;
+            return;
+        }
+    };
     let mut file = tokio::fs::File::from_std(file);
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut sent = offset;
@@ -325,13 +348,20 @@ async fn send_file(
     }
 }
 
+/// Where the content comes from that a device asked for.
+enum Source {
+    /// All that it still needs.
+    Rest(Vec<u8>),
+    File(File),
+}
+
 impl Folder {
     fn open_to_send(
         &self,
         path: &str,
         expected: &Sha,
         offset: u64,
-    ) -> std::result::Result<(u64, File), FetchHeader> {
+    ) -> std::result::Result<(u64, Source), FetchHeader> {
         let refused = |reason: &str| FetchHeader::Refused {
             reason: reason.into(),
         };
@@ -349,7 +379,7 @@ impl Folder {
         if sha != *expected {
             return Err(FetchHeader::Changed);
         }
-        let opened = Finder::new(&self.root).open(path);
+        let opened = self.finder().open(path);
         let Ok(opened) = opened else {
             return Err(refused("file unavailable"));
         };
@@ -357,13 +387,24 @@ impl Folder {
             return Err(FetchHeader::NotFound);
         };
         // The next scan tells what it is now.
-        if size != meta.len() || stamp.is_some_and(|s| s != DiskStamp::of(&meta)) {
+        if size != meta.len()
+            || stamp.is_some_and(|s| !s.same_file(&DiskStamp::of_file(&file, &meta)))
+        {
             return Err(FetchHeader::Changed);
         }
-        if offset > size || file.seek(SeekFrom::Start(offset)).is_err() {
+        if offset > size || offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
             return Err(refused("invalid offset"));
         }
-        Ok((size, file))
+        let rest = size - offset;
+        if rest > SMALL {
+            return Ok((size, Source::File(file)));
+        }
+        let mut data = Vec::with_capacity(rest as usize + 1);
+        match file.take(rest + 1).read_to_end(&mut data) {
+            Ok(n) if n as u64 == rest => Ok((size, Source::Rest(data))),
+            Ok(_) => Err(FetchHeader::Changed),
+            Err(_) => Err(refused("file unavailable")),
+        }
     }
 }
 
@@ -452,8 +493,8 @@ pub async fn download(
     path: &str,
     entry: &SyncEntry,
     part_file: Part,
-    file: File,
-    offset: u64,
+    (file, offset): (File, u64),
+    mut promise: Promise,
 ) -> Result<Option<Temp>> {
     let (size, expected) = (entry.size, entry.sha256);
     let request = SyncRequest::Fetch {
@@ -472,6 +513,26 @@ pub async fn download(
         FetchHeader::Ok { size: s, sha256 } if s == size && sha256 == expected => {}
         FetchHeader::Ok { .. } => return Err(Error::Packet.into()),
         _ => return Ok(None),
+    }
+
+    if offset == 0 && size <= SMALL {
+        let mut data = Vec::with_capacity(size as usize);
+        while let Some(chunk) = part(&mut responses, IDLE_TIMEOUT).await? {
+            if data.len() + chunk.len() > size as usize {
+                return Err(Error::Packet.into());
+            }
+            data.extend_from_slice(&chunk);
+        }
+        if data.len() as u64 != size {
+            return Ok(None);
+        }
+        let entry = entry.clone();
+        return blocking(move || {
+            let done = part_file.fill(file, &data, &entry);
+            drop(promise);
+            done
+        })
+        .await;
     }
 
     let mut out = tokio::fs::File::from_std(file);
@@ -499,6 +560,7 @@ pub async fn download(
             part_file.discard();
             return Err(e.into());
         }
+        promise.spend(chunk.len());
     };
     if let Err(e) = out.flush().await {
         drop(out);
@@ -511,9 +573,9 @@ pub async fn download(
     if received != size {
         return Ok(None);
     }
-    let (file, mtime_ms) = (out.into_std().await, entry.mtime_ms);
+    let (file, entry) = (out.into_std().await, entry.clone());
     let known = sum.map(|sum| sum.finish().into());
-    blocking(move || part_file.finish(file, known, &expected, mtime_ms)).await
+    blocking(move || part_file.finish(file, known, &entry)).await
 }
 
 #[cfg(test)]

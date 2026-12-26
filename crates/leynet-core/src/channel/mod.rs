@@ -173,6 +173,8 @@ pub struct ChannelSession {
     highest_sent_seq: u32,
     fast_repairs: u64,
     peer_credit_limit: u32,
+    /// Whether the peer has stated its window. Until then ours has to do.
+    window_stated: bool,
     congestion: Option<Congestion>,
     /// In sequence order, with gaps where frames were acknowledged early.
     inflight: VecDeque<InflightFrame>,
@@ -219,6 +221,7 @@ impl ChannelSession {
             highest_sent_seq: 0,
             fast_repairs: 0,
             peer_credit_limit: u32::from(profile.initial_credit),
+            window_stated: false,
             congestion: None,
             inflight: VecDeque::new(),
             queued: VecDeque::new(),
@@ -430,6 +433,26 @@ impl ChannelSession {
             ack_seq: self.expected_recv_seq.saturating_sub(1),
             credit: 0,
             payload: Vec::new(),
+        }
+        .encode()
+    }
+
+    /// Builds an `ERROR` frame that tells the peer why this session has ended, for
+    /// example after a message that was too long. At most 1,198 bytes of `detail`.
+    pub fn error_frame(&mut self, code: u16, detail: &str) -> Result<Vec<u8>> {
+        self.end(SessionState::Closed);
+        let mut payload = code.to_be_bytes().to_vec();
+        payload.extend_from_slice(detail.as_bytes());
+        ChannelFrame {
+            version: VERSION,
+            kind: FrameKind::Error,
+            flags: 0,
+            channel_id: self.channel_id,
+            stream_id: 0,
+            seq: 0,
+            ack_seq: 0,
+            credit: 0,
+            payload,
         }
         .encode()
     }
@@ -668,6 +691,7 @@ impl ChannelSession {
         self.effective_max_send_message_bytes = peer_max.min(self.profile.max_message_bytes);
         let peer_credit = u16::from_be_bytes([payload[21], payload[22]]).max(1);
         self.peer_credit_limit = u32::from(peer_credit);
+        self.window_stated = true;
         self.opened = true;
         Ok(())
     }
@@ -915,6 +939,24 @@ impl ChannelSession {
         Ok(())
     }
 
+    /// Takes the next fragment in order and all that waited for it.
+    fn consume_ready(
+        &mut self,
+        stream_id: u32,
+        flags: u16,
+        payload: Cow<'_, [u8]>,
+        completed: &mut Vec<ReceivedMessage>,
+    ) -> Result<()> {
+        let most = self.profile.max_message_bytes.saturating_mul(2);
+        // Fast path: in-order delivery bypasses recv_window entirely.
+        self.consume_in_order(stream_id, flags, payload, most, completed)?;
+        while let Some(item) = self.recv_window.remove(&self.expected_recv_seq) {
+            let payload = Cow::Owned(item.payload);
+            self.consume_in_order(item.stream_id, item.flags, payload, most, completed)?;
+        }
+        Ok(())
+    }
+
     fn handle_data_parts(
         &mut self,
         stream_id: u32,
@@ -935,29 +977,17 @@ impl ChannelSession {
             return Err(Error::Capacity);
         }
 
-        let max_total_assembly = self.profile.max_message_bytes.saturating_mul(2);
         let mut completed = Vec::new();
         if seq == self.expected_recv_seq {
-            // Fast path: in-order delivery bypasses recv_window entirely.
-            self.consume_in_order(
-                stream_id,
-                flags,
-                payload,
-                max_total_assembly,
-                &mut completed,
-            )?;
-            if !self.recv_window.is_empty() {
-                while let Some(item) = self.recv_window.remove(&self.expected_recv_seq) {
-                    self.consume_in_order(
-                        item.stream_id,
-                        item.flags,
-                        Cow::Owned(item.payload),
-                        max_total_assembly,
-                        &mut completed,
-                    )?;
+            // The next acknowledgement would cover a fragment that is refused
+            // here, and the rest of its message would pass for a whole one.
+            return match self.consume_ready(stream_id, flags, payload, &mut completed) {
+                Ok(()) => Ok(completed),
+                Err(error) => {
+                    self.end(SessionState::Closed);
+                    Err(error)
                 }
-            }
-            return Ok(completed);
+            };
         }
 
         if let Some(existing) = self.recv_window.get(&seq) {
@@ -1066,12 +1096,14 @@ impl ChannelSession {
             }
             c.acknowledged(before - self.inflight.len(), ack_seq, now);
         }
-        // The first ACK states the peer's window. Later ones only extend it.
-        if self.highest_sent_seq == 0 {
-            self.peer_credit_limit = credit.into();
-        }
+        // The first ACK that arrives states the peer's window, also when an
+        // earlier one got lost. Later ones only extend it.
         let advertised_limit = ack_seq.saturating_add(u32::from(credit));
-        if advertised_limit > self.peer_credit_limit {
+        if !self.window_stated
+            || self.highest_sent_seq == 0
+            || advertised_limit > self.peer_credit_limit
+        {
+            self.window_stated = true;
             self.peer_credit_limit = advertised_limit;
         }
         if !self.queued.is_empty() {

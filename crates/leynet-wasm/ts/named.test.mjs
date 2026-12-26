@@ -76,6 +76,7 @@ test("A slow reader makes the sender wait, and the memory stays bounded", async 
     Array.from({ length: count }, (_, n) => a.send(content(65_536, n)).then(() => confirmed++)),
   );
   // Nobody reads. Wait until nothing more arrives.
+  while (confirmed < 32) await pause(10);
   for (let before = -1; before !== confirmed; await pause(400)) before = confirmed;
   assert.ok(confirmed >= 32 && confirmed <= 55, `${confirmed} messages were taken`);
   for (let n = 0; n < count; n++) same((await b.receive()).payload, content(65_536, n));
@@ -194,18 +195,23 @@ test("Updates may get lost, but never come late or in the wrong order", async (t
 
 test("An update expires on its way and while nobody reads it", async (t) => {
   const { toBob, toAlice, relay } = await connectedPair(t);
-  const [a, b] = await both(toBob, toAlice, "cursor", { kind: "datagram", ttlMs: 150 });
+  // The clock jumps, so that this does not depend on how fast the computer is.
+  const { now } = Date;
+  let ahead = 0;
+  t.mock.method(Date, "now", () => now() + ahead);
+  const [a, b] = await both(toBob, toAlice, "cursor", { kind: "datagram", ttlMs: 3000 });
   await a.send("in time");
   const message = await b.receive();
   assert.equal(text(message), "in time");
-  assert.ok(message.expiresAtMs > Date.now() - 1000 && message.expiresAtMs <= Date.now() + 150);
+  assert.ok(message.expiresAtMs > Date.now() - 3000 && message.expiresAtMs <= Date.now() + 3000);
 
   relay.held = [];
   await a.send("on its way");
-  await pause(200);
+  ahead += 3500;
   relay.release();
   await a.send("unread");
-  await pause(200);
+  await pause(50);
+  ahead += 3500;
   await a.send("fresh");
   assert.equal(text(await b.receive()), "fresh");
 });
@@ -264,11 +270,14 @@ test("A file arrives whole, continues where it stopped, and can fail", async (t)
 
   // The source breaks off in the middle. Both sides hear of it.
   const kept = [];
+  let arrived;
+  const something = new Promise((resolve) => (arrived = resolve));
   const broken = {
     size: data.byteLength,
     sha256: (await import("node:crypto")).createHash("sha256").update(data).digest("hex"),
     async *openStream() {
       yield data.subarray(0, 200_000);
+      await something;
       throw new Error("the disk is gone");
     },
   };
@@ -276,7 +285,10 @@ test("A file arrives whole, continues where it stopped, and can fail", async (t)
     toBob.sendFile("report", broken),
     toAlice.receiveFile("report", {
       maxBytes: data.byteLength,
-      onChunk: (chunk) => void kept.push(chunk.slice()),
+      onChunk: (chunk) => {
+        kept.push(chunk.slice());
+        arrived();
+      },
     }),
   ]);
   assert.match(String(sent.reason), /the disk is gone/);
@@ -642,6 +654,28 @@ test("A service client goes on after an attempt that failed late", async (t) => 
   assert.deepEqual((await (await service.call("three")).collect()).map(text), ["three"]);
 });
 
+test("A call that nobody reads ends at its time limit", async (t) => {
+  const { alice, bob, toAlice } = await connectedPair(t);
+  let ended;
+  const answered = new Promise((resolve) => (ended = resolve));
+  toAlice.serve("log", async (call) => {
+    if (text(call.body) !== "unread") return call.respond(call.body);
+    try {
+      while (true) await call.chunk("line");
+    } catch (error) {
+      ended(error);
+    }
+  });
+  const service = new ServiceClient(alice, bob.id, "log");
+  const unread = await service.call("unread", 1000);
+  // The server hears of it, although this side still keeps the call.
+  assert.match(String(await within(10_000, answered, "the end at the server")), /cancelled/i);
+  // What has arrived can still be read. Then it is clear that the rest is missing.
+  for (let n = 0; n < 16; n++) assert.equal(text(await unread.next()), "line");
+  await assert.rejects(unread.next(), /timed out/);
+  assert.deepEqual((await (await service.call("next")).collect()).map(text), ["next"]);
+});
+
 const MIB = 1024 * 1024;
 
 /** Both clients send more updates than may go at any time, until the test ends. */
@@ -719,12 +753,11 @@ test("A client gives up a relay that falls silent", async (t) => {
   await more(MIB / 4, "what comes first");
   assert.equal(relay.connections, 2);
   // Sending stops before the relay might have to read too much at once.
-  relay.echoes = "ignore";
+  relay.silence();
   for (let before = [-1]; `${before}` !== `${seen}`; await pause(400)) before = [...seen];
   assert.equal(relay.connections, 2);
   const { now } = performance;
   t.mock.method(performance, "now", () => now.call(performance) + 16_000);
-  relay.echoes = "send";
   await more(MIB / 4, "what comes over a new connection");
   assert.ok(relay.connections >= 4);
   assert.equal(relay.overloads, 0);

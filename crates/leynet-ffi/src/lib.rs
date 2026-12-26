@@ -141,7 +141,7 @@ impl From<Error> for LeyNetStatus {
             | Error::ServiceUnavailable
             | Error::CodeUnavailable => Self::Unavailable,
             Error::State | Error::Interface => Self::State,
-            Error::Denied => Self::Denied,
+            Error::Denied | Error::Declined => Self::Denied,
             Error::Capacity => Self::Capacity,
             Error::NoRoute => Self::NoRoute,
             Error::Packet | Error::ServiceHandshake | Error::ServiceReply => Self::Packet,

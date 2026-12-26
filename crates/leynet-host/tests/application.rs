@@ -20,6 +20,25 @@ async fn join(a: &LeyNet, b: &LeyNet) -> Result<(Peer, Peer)> {
     tokio::try_join!(a.accept(), b.pair(PairCode::parse(encoded)?))
 }
 
+/// An app that chose a folder like that has to learn what to change.
+#[cfg(unix)]
+#[test]
+fn storage_that_others_can_open_is_refused_with_the_reason() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("open");
+    std::fs::create_dir(&dir)?;
+    let allow = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    for mode in [0o755, 0o750, 0o701] {
+        allow(mode)?;
+        let refused = FileStorage::open(&dir).err().ok_or(Error::State)?;
+        assert!(refused.to_string().contains("mode 0700"), "{refused}");
+    }
+    allow(0o700)?;
+    drop(FileStorage::open(&dir)?);
+    Ok(())
+}
+
 #[tokio::test]
 async fn documents_and_service_across_restart() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -1003,6 +1022,47 @@ async fn listener_rearms_and_service_handles_recover_after_suspend() -> Result<(
         assert_eq!(replies.next().await?, Some(vec![3]));
         assert_eq!(replies.next().await?, None);
         Ok(())
+    })
+    .await
+    .map_err(|_| Error::Unavailable)?
+}
+
+/// Many programs open a client for one question and drop it, and then do the same
+/// again. The end of the first one takes a moment that nobody can wait for.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_was_dropped_can_be_opened_again_at_once() -> Result<()> {
+    let (owner, remote) = (ephemeral().await?, ephemeral().await?);
+    let (a, b) = join(&owner, &remote).await?;
+    let mut server = remote.serve("echo").allow([b.id()]);
+    let serve = async {
+        loop {
+            let request = server.accept().await?;
+            let body = request.body.clone();
+            // Whoever dropped the client does not want it any more.
+            let _ = request.respond(body).await;
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, Error>(())
+    };
+    let ask = async {
+        for n in 0..100u8 {
+            let client = a.service_client("echo").await?;
+            if n % 2 == 0 {
+                let mut reply = client.call([n], Duration::from_secs(15)).await?;
+                assert_eq!(reply.next().await?, Some(vec![n]));
+            }
+        }
+        // Two at the same time are still a mistake.
+        let _one = a.service_client("echo").await?;
+        let two = a.service_client("echo").await;
+        assert!(matches!(two, Err(Error::State)));
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            result = serve => result,
+            result = ask => result,
+        }
     })
     .await
     .map_err(|_| Error::Unavailable)?
@@ -4424,6 +4484,723 @@ async fn backup_cannot_duplicate_or_downgrade_primary() -> Result<()> {
             .build()
             .await;
         assert!(network.is_err());
+    }
+    Ok(())
+}
+
+/// Devices that all know each other, on a simulated network.
+#[cfg(feature = "simulation")]
+fn lab(seed: u8, devices: u8) -> Result<leynet_host::simulation::Lab> {
+    let keys = (0..devices).map(|n| Identity::from_secret([seed + n; 32]));
+    leynet_host::simulation::Lab::new(keys.collect::<Result<_>>()?, seed.into())
+}
+
+/// Both ends of a channel from the first device to the second.
+#[cfg(feature = "simulation")]
+async fn lab_channel(
+    lab: &mut leynet_host::simulation::Lab,
+    name: &str,
+    priority: leynet_host::Priority,
+) -> Result<(leynet_host::MessageChannel, leynet_host::MessageChannel)> {
+    let near = lab.peer(0, 1)?.channel(name).priority(priority);
+    let far = lab.peer(1, 0)?.channel(name).priority(priority);
+    let both = async { tokio::try_join!(near.open(), far.accept()) };
+    lab.run_until(Duration::from_secs(10), both).await
+}
+
+/// Eight messages, room for about four of them, and a device that is gone.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_send_that_waits_for_room_ends_with_its_channel() -> Result<()> {
+    let mut lab = lab(31, 2)?;
+    let (near, _far) = lab_channel(&mut lab, "documents", Default::default()).await?;
+    let near = std::sync::Arc::new(near);
+    lab.partition(&[0], &[1])?;
+    let sends: Vec<_> = (0..8)
+        .map(|n| {
+            let near = near.clone();
+            let message = vec![0; MAX_MESSAGE];
+            tokio::spawn(async move {
+                match n % 2 {
+                    0 => near.send(message).await,
+                    _ => near.queue(message).await?.delivered().await,
+                }
+            })
+        })
+        .collect();
+    lab.advance(Duration::from_secs(60)).await?;
+    assert!(sends.iter().all(|send| send.is_finished()));
+    let mut uncertain = 0;
+    for send in sends {
+        match send.await.unwrap() {
+            Err(Error::DeliveryUncertain) => uncertain += 1,
+            // Nothing of these has left the device.
+            Err(Error::State) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!((1..8).contains(&uncertain), "{uncertain}");
+    // None of them keeps room from the next channel, even if this one is kept.
+    assert_eq!(lab.host(0)?.pressure()?.in_flight_bytes, 0);
+    Ok(())
+}
+
+/// A channel notices the change within 50 ms. These messages come before that,
+/// at that moment and after it.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn what_is_sent_right_after_a_change_of_networks_arrives_once() -> Result<()> {
+    for pause in [false, true] {
+        for wait in 0..6 {
+            let mut lab = lab(41, 2)?;
+            let (near, far) = lab_channel(&mut lab, "documents", Default::default()).await?;
+            lab.advance(Duration::from_millis(10 * wait)).await?;
+            let node = lab.host(0)?;
+            let send = async {
+                if pause {
+                    node.suspend().await?;
+                    node.resume().await?;
+                } else {
+                    node.rebind().await?;
+                }
+                for n in 0..3 {
+                    near.send([n]).await?;
+                }
+                Ok(())
+            };
+            lab.run_until(Duration::from_secs(30), send).await?;
+            for n in 0..3 {
+                assert_eq!(far.receive().await?, [n]);
+            }
+            assert_eq!(far.stats()?.received, 3);
+        }
+    }
+    Ok(())
+}
+
+/// The channel has taken the message, but a slow connection still sends others.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_message_that_waits_for_its_turn_takes_the_next_path() -> Result<()> {
+    use leynet_host::Priority::Interactive;
+    let mut lab = lab(43, 2)?;
+    let (bulk, _other) = lab_channel(&mut lab, "bulk", Default::default()).await?;
+    let (near, far) = lab_channel(&mut lab, "notes", Interactive).await?;
+    let node = lab.host(0)?;
+    node.set_rate_limit(16384)?;
+    let long = bulk.queue(vec![0; MAX_MESSAGE]).await?;
+    lab.advance(Duration::from_millis(500)).await?;
+    let short = near.queue(b"short").await?;
+    while near.stats()?.pacing_queue == 0 {
+        lab.advance(Duration::from_millis(1)).await?;
+    }
+    lab.run_until(Duration::from_secs(1), node.rebind()).await?;
+    let limit = Duration::from_secs(30);
+    lab.run_until(limit, short.delivered()).await?;
+    assert_eq!(far.receive().await?, b"short");
+    assert_eq!(far.stats()?.received, 1);
+    // A part of this one had left.
+    let long = lab.run_until(limit, long.delivered()).await;
+    assert!(matches!(long, Err(Error::DeliveryUncertain)), "{long:?}");
+    Ok(())
+}
+
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_call_right_after_a_change_of_networks_is_answered() -> Result<()> {
+    const CALLS: u8 = 12;
+    let mut lab = lab(45, 2)?;
+    let (client, server) = (lab.peer(0, 1)?, lab.peer(1, 0)?);
+    let both =
+        async { tokio::try_join!(client.service_client("echo"), server.listen_service("echo")) };
+    let (client, mut server) = lab.run_until(Duration::from_secs(10), both).await?;
+    let served = tokio::spawn(async move {
+        let mut calls: Vec<u8> = Vec::new();
+        while calls.len() < CALLS.into() {
+            let Ok(request) = server.accept().await else {
+                break;
+            };
+            let body = request.body.clone();
+            calls.extend(&body);
+            let _ = request.respond(body).await;
+        }
+        calls
+    });
+    let node = lab.host(0)?;
+    for n in 0..CALLS {
+        lab.advance(Duration::from_millis(u64::from(n % 6) * 10))
+            .await?;
+        let call = async {
+            if n < CALLS / 2 {
+                node.rebind().await?;
+            } else {
+                node.suspend().await?;
+                node.resume().await?;
+            }
+            let mut reply = client.call([n], Duration::from_secs(20)).await?;
+            reply.next().await
+        };
+        let reply = lab.run_until(Duration::from_secs(30), call).await;
+        assert_eq!(reply?, Some(vec![n]), "call {n}");
+    }
+    // Nobody got a call twice.
+    assert_eq!(served.await.unwrap(), (0..CALLS).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// The application keeps a call without reading its reply. The server only has to
+/// wait for that until the time of the call is up.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_call_that_nobody_reads_ends_at_its_time_limit() -> Result<()> {
+    let mut lab = lab(47, 2)?;
+    let (client, server) = (lab.peer(0, 1)?, lab.peer(1, 0)?);
+    let both =
+        async { tokio::try_join!(client.service_client("log"), server.listen_service("log")) };
+    let (client, mut server) = lab.run_until(Duration::from_secs(10), both).await?;
+    // One beside it takes longer, and one ends before.
+    let exchange = async {
+        let mut long = client.call([1], Duration::from_secs(60)).await?;
+        let mut request = server.accept().await?;
+        drop(client.call([2], Duration::from_secs(1)).await?);
+        let mut unread = client.call([3], Duration::from_secs(5)).await?;
+        let mut stuck = loop {
+            let next = server.accept().await?;
+            if next.body == [3] {
+                break next;
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let error = loop {
+            if let Err(error) = stuck.chunk([4]).await {
+                break error;
+            }
+        };
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
+        let waited = start.elapsed().as_secs_f32();
+        assert!((4.0..7.0).contains(&waited), "{waited} s");
+        // What has arrived can still be read. Then it is clear that the rest is missing.
+        for _ in 0..16 {
+            assert_eq!(unread.next().await?, Some(vec![4]));
+        }
+        assert!(matches!(unread.next().await, Err(Error::DeliveryUncertain)));
+        request.chunk([5]).await?;
+        assert_eq!(long.next().await?, Some(vec![5]));
+        Ok(())
+    };
+    lab.run_until(Duration::from_secs(20), exchange).await
+}
+
+/// The connection carries less than the busy channel sends, so that its next
+/// message always waits.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_large_message_gets_through_beside_a_busy_channel() -> Result<()> {
+    use leynet_host::simulation::Link;
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering::Relaxed};
+    const RATE: u64 = 1 << 20;
+    // 16 messages may be under way, which limits the small ones to 320 KiB/s.
+    for (small, least) in [(1024, RATE / 5), (16384, RATE * 7 / 10)] {
+        let mut lab = lab(51, 2)?;
+        let (tx, rx) = lab_channel(&mut lab, "busy", Default::default()).await?;
+        let (big, far) = lab_channel(&mut lab, "large", Default::default()).await?;
+        let delay = Duration::from_millis(25);
+        for (from, to) in [(0, 1), (1, 0)] {
+            let link = Link {
+                delay,
+                ..Default::default()
+            };
+            lab.link(from, to, link)?;
+        }
+        lab.bandwidth(0, 1, RATE, 256 * 1024)?;
+        let received = Arc::new(AtomicUsize::new(0));
+        let count = received.clone();
+        let reading = tokio::spawn(async move {
+            while let Ok(message) = rx.receive().await {
+                count.fetch_add(message.len(), Relaxed);
+            }
+        });
+        let writing = tokio::spawn(async move {
+            while let Ok(receipt) = tx.queue(vec![1; small]).await {
+                drop(receipt);
+            }
+        });
+        lab.advance(Duration::from_secs(2)).await?;
+        let before = received.load(Relaxed);
+        lab.advance(Duration::from_secs(5)).await?;
+        let alone = (received.load(Relaxed) - before) as u64;
+        assert!(alone > 5 * least, "{small}: {alone} bytes in 5 s");
+        for _ in 0..5 {
+            let send = big.send(vec![2; MAX_MESSAGE]);
+            lab.run_until(Duration::from_secs(5), send).await?;
+            assert_eq!(far.receive().await?.len(), MAX_MESSAGE);
+        }
+        assert!(!writing.is_finished() && !reading.is_finished());
+        writing.abort();
+        reading.abort();
+    }
+    Ok(())
+}
+
+/// The other end of one channel is gone, and the application goes on writing.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_channel_that_waits_for_its_peer_leaves_room_for_others() -> Result<()> {
+    let mut lab = lab(55, 2)?;
+    let (left, gone) = lab_channel(&mut lab, "left", Default::default()).await?;
+    let (near, far) = lab_channel(&mut lab, "right", Default::default()).await?;
+    // Its goodbye does not arrive, because the network is away.
+    lab.partition(&[0], &[1])?;
+    drop(gone);
+    lab.advance(Duration::from_secs(1)).await?;
+    lab.heal()?;
+    lab.reset(0)?;
+    lab.advance(Duration::from_secs(3)).await?;
+    assert!(!left.stats()?.ready && near.stats()?.ready);
+    let waiting = tokio::spawn(async move {
+        while let Ok(receipt) = left.queue(vec![0; MAX_MESSAGE]).await {
+            drop(receipt);
+        }
+    });
+    lab.advance(Duration::from_secs(1)).await?;
+    let send = near.send(vec![1; MAX_MESSAGE]);
+    lab.run_until(Duration::from_secs(5), send).await?;
+    assert_eq!(far.receive().await?.len(), MAX_MESSAGE);
+    assert!(!waiting.is_finished());
+    waiting.abort();
+    Ok(())
+}
+
+/// Send a file at 1 MiB/s and disturb that. Each side may try again once, and
+/// both have to finish within a minute after that.
+#[cfg(feature = "simulation")]
+async fn transfer_in_lab(
+    mebibytes: u32,
+    disturb: impl AsyncFnOnce(
+        &mut leynet_host::simulation::Lab,
+        &[leynet_host::TransferControl; 2],
+    ) -> Result<()>,
+) -> Result<()> {
+    use leynet_host::TransferJob;
+    let mut lab = lab(61, 2)?;
+    lab.advance(Duration::from_secs(3)).await?;
+    lab.bandwidth(0, 1, 1 << 20, 256 * 1024)?;
+    let folder = tempfile::tempdir()?;
+    let path = |name| folder.path().join(name);
+    let data: Vec<u8> = (0..mebibytes << 20).map(|n| (n % 251) as u8).collect();
+    std::fs::write(path("source"), &data)?;
+    let (a, b) = (lab.peer(0, 1)?, lab.peer(1, 0)?);
+    let limit = Some(data.len() as u64);
+    let controls: [leynet_host::TransferControl; 2] = Default::default();
+    let send = TransferJob::open(a, "archive", path("source"), None, path("up")).await?;
+    let receive = TransferJob::open(b, "archive", path("target"), limit, path("down")).await?;
+    let send = send.spawn(controls[0].clone(), 2);
+    let receive = receive.spawn(controls[1].clone(), 2);
+    disturb(&mut lab, &controls).await?;
+    let both = async { Ok(tokio::join!(send, receive)) };
+    let (sent, received) = lab.run_until(Duration::from_secs(60), both).await?;
+    assert_eq!(sent.unwrap()?, received.unwrap()?);
+    assert_eq!(std::fs::read(path("target"))?, data);
+    Ok(())
+}
+
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn durable_transfers_survive_a_change_of_the_network() -> Result<()> {
+    // While both agree, while the file is on its way, and at the end of it.
+    for at in [60, 90, 110, 125, 500, 1100] {
+        for moved in 0..3 {
+            let result = transfer_in_lab(1, async |lab, _| {
+                lab.advance(Duration::from_millis(at)).await?;
+                match moved {
+                    // Both notice it at once.
+                    2 => lab.reset(0),
+                    device => lab.host(device)?.rebind().await,
+                }
+            });
+            let result = result.await;
+            assert!(result.is_ok(), "{moved} moved after {at} ms: {result:?}");
+        }
+    }
+    Ok(())
+}
+
+/// What the receiver has confirmed but not read yet is lost with the old path.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn durable_transfers_repeat_what_nobody_has_read() -> Result<()> {
+    for sender_waits in [false, true] {
+        transfer_in_lab(4, async |lab, [sender, receiver]| {
+            lab.advance(Duration::from_secs(1)).await?;
+            receiver.pause();
+            lab.advance(Duration::from_millis(300)).await?;
+            if sender_waits {
+                // Then nothing is under way, and it does not notice the change.
+                sender.pause();
+            }
+            lab.advance(Duration::from_secs(2)).await?;
+            lab.reset(0)?;
+            lab.advance(Duration::from_secs(2)).await?;
+            sender.resume();
+            receiver.resume();
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn durable_transfers_wait_while_the_application_pauses() -> Result<()> {
+    transfer_in_lab(4, async |lab, _| {
+        lab.advance(Duration::from_secs(1)).await?;
+        let nodes = [lab.host(0)?, lab.host(1)?];
+        for node in &nodes {
+            node.suspend().await?;
+        }
+        // Nothing is on its way now, so the lab need not take part in this.
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        for node in &nodes {
+            node.resume().await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// While it is paused, a member only knows the owner. The same is true for a while
+/// after that if the owner allows no time without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_offers_its_services_again_after_a_pause() -> Result<()> {
+    async fn online(net: &LeyNet, id: Id) -> Result<Peer> {
+        loop {
+            match net.peer(id) {
+                Ok(peer) if peer.status()?.online => return Ok(peer),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+    for window in [Duration::from_secs(3600), Duration::ZERO] {
+        let owner = LeyNet::builder()
+            .identity(Identity::generate()?)
+            .namespace("com.example.workspace")
+            .storage(MemoryStorage::default())
+            .offline_window(window)
+            .build()
+            .await?;
+        let (left, right) = (ephemeral().await?, ephemeral().await?);
+        let (a, _) = join(&owner, &left).await?;
+        let (b, _) = join(&owner, &right).await?;
+        let work = async {
+            let (to, from) = tokio::try_join!(online(&left, b.id()), online(&right, a.id()))?;
+            let mut listener = right.listen("notes").allow([a.id()]);
+            let (client, mut server) =
+                tokio::try_join!(to.service_client("tally"), from.listen_service("tally"))?;
+            right.suspend().await?;
+            // Everything that runs notices the pause in this time.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            right.resume().await?;
+            let answers = async {
+                loop {
+                    server.accept().await?.respond([2]).await.ok();
+                }
+                #[allow(unreachable_code)]
+                Ok::<_, Error>(())
+            };
+            let ask = async {
+                loop {
+                    let call = async {
+                        let mut reply = client.call([1], Duration::from_secs(20)).await?;
+                        reply.next().await
+                    };
+                    match call.await {
+                        // Sent before this device noticed the pause, or while the
+                        // owner did not list the other one.
+                        Err(Error::DeliveryUncertain | Error::NoRoute) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        reply => return reply,
+                    }
+                }
+            };
+            tokio::select! {
+                ended = answers => panic!("the service ended: {ended:?}"),
+                reply = ask => assert_eq!(reply?, Some(vec![2])),
+            }
+            let opening = to.channel("notes");
+            let (near, far) = tokio::try_join!(opening.open(), listener.accept_when_ready())?;
+            near.send(b"here").await?;
+            assert_eq!(far.receive().await?, b"here");
+            Ok::<_, Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(90), work)
+            .await
+            .map_err(|_| Error::Expired)??;
+    }
+    Ok(())
+}
+
+/// Somebody waits for the device of one invitation while another replaces it.
+#[tokio::test]
+async fn a_review_belongs_to_the_invitation_that_was_active() -> Result<()> {
+    let (owner, guest) = tokio::try_join!(ephemeral(), ephemeral())?;
+    owner.invite().await?;
+    let mut first = Box::pin(owner.review());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    owner.cancel_invite().await?;
+    let code = owner.invite().await?;
+    let limit = Duration::from_secs(30);
+    let joining = async {
+        let second = async {
+            let pending = owner.review().await?;
+            // The first one must not have taken this device.
+            assert!(matches!((&mut first).await, Err(Error::Cancelled)));
+            pending.approve().await
+        };
+        tokio::try_join!(second, guest.pair(code))
+    };
+    let (at_owner, _) = tokio::time::timeout(limit, joining)
+        .await
+        .map_err(|_| Error::Expired)??;
+    assert_eq!(owner.snapshot()?.peers[0].id, at_owner.id().text());
+
+    // Without another one it ends as well.
+    owner.invite().await?;
+    let mut waiting = Box::pin(owner.accept());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    owner.cancel_invite().await?;
+    let ended = tokio::time::timeout(limit, waiting).await;
+    assert!(matches!(ended, Ok(Err(Error::Cancelled))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn taking_away_access_ends_what_is_open() -> Result<()> {
+    let (owner, member) = tokio::try_join!(ephemeral(), ephemeral())?;
+    let (to_member, to_owner) = join(&owner, &member).await?;
+    let mut services = owner.serve("files").allow_members();
+    let answering = tokio::spawn(async move {
+        while let Ok(request) = services.accept().await {
+            let _ = request.respond(b"secret").await;
+        }
+    });
+    let ask = async |client: &leynet_host::ServiceClient, limit| {
+        client.call([], limit).await?.next().await
+    };
+    let limit = Duration::from_secs(30);
+    let work = async {
+        let client = to_owner.service_client("files").await?;
+        assert_eq!(ask(&client, limit).await?.as_deref(), Some(&b"secret"[..]));
+        let (near, far) = tokio::try_join!(
+            to_member.channel("notes").open(),
+            to_owner.channel("notes").accept()
+        )?;
+        near.send(b"hello").await?;
+        assert_eq!(far.receive().await?, b"hello");
+
+        let id = to_member.id();
+        owner.set_member(id, "Guest", Access::Packets).await?;
+        // The open channel ends, and there is no other way in.
+        assert!(near.receive().await.is_err());
+        assert!(near.send(b"more").await.is_err());
+        assert_eq!(near.stats()?.state, leynet_host::ChannelState::Denied);
+        assert!(matches!(
+            to_member.channel("notes").open().await,
+            Err(Error::Denied)
+        ));
+        for _ in 0..2 {
+            assert!(ask(&client, Duration::from_secs(3)).await.is_err());
+        }
+        assert_eq!(owner.pressure()?.active_channels, 0);
+
+        // The same client goes on when the owner gives the access back.
+        owner.set_member(id, "Guest", Access::Full).await?;
+        while !matches!(ask(&client, limit).await, Ok(Some(answer)) if answer == b"secret") {}
+        let near = to_member.channel("notes").open().await?;
+        near.send(b"again").await?;
+        assert_eq!(far.receive().await?, b"again");
+        Ok::<_, Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(120), work)
+        .await
+        .map_err(|_| Error::Expired)??;
+    answering.abort();
+    Ok(())
+}
+
+/// The successor may have taken over by now. Nobody knows, because the write of the
+/// handover was interrupted.
+#[cfg(feature = "simulation")]
+#[tokio::test]
+async fn an_owner_that_may_have_retired_does_not_come_back() -> Result<()> {
+    use leynet_host::simulation::{StorageFaults, WriteFault};
+    let folder = tempfile::tempdir()?;
+    let faults = StorageFaults::default();
+    let owner = LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.workspace")
+        .storage(faults.wrap(FileStorage::open(folder.path().join("owner"))?))
+        .build()
+        .await?;
+    let guest = ephemeral().await?;
+    let (successor, _) = join(&owner, &guest).await?;
+    faults.interrupt(0, WriteFault::AfterCommit)?;
+    let retired = owner.retire_owner(successor.id()).await;
+    assert!(matches!(retired, Err(Error::DeliveryUncertain)));
+    assert!(owner.rebind().await.is_err());
+    owner.suspend().await?;
+    assert!(owner.resume().await.is_err());
+    assert!(owner.invite().await.is_err());
+    assert!(!owner.snapshot()?.running);
+    owner.shutdown().await
+}
+
+/// A way to a meeting point that is only open from time to time.
+async fn gate(to: std::net::SocketAddr) -> Result<(String, tokio::sync::watch::Sender<bool>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let (open, opened) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let mut opened = opened.clone();
+            tokio::spawn(async move {
+                let _ = opened.wait_for(|open| *open).await;
+                if let Ok(mut far) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                }
+            });
+        }
+    });
+    Ok((address, open))
+}
+
+/// Fails if the network does not answer at once.
+async fn answers(network: &LeyNet) -> Result<leynet_host::Snapshot> {
+    let network = network.clone();
+    let asked = tokio::task::spawn_blocking(move || network.snapshot());
+    let answer = tokio::time::timeout(Duration::from_secs(2), asked).await;
+    answer
+        .map_err(|_| Error::Expired)?
+        .map_err(|_| Error::State)?
+}
+
+#[tokio::test]
+async fn a_slow_meeting_point_holds_up_nothing_but_the_invitation() -> Result<()> {
+    let server = leynet_host::meeting::Server::bind(([127, 0, 0, 1], 0).into())?;
+    let (endpoint, open) = gate(server.address()).await?;
+    let owner = LeyNet::builder()
+        .identity(Identity::generate()?)
+        .namespace("com.example.workspace")
+        .storage(MemoryStorage::default())
+        .meeting(endpoint)
+        .build()
+        .await?;
+    // The first invitation also creates the network. The next one does not.
+    for round in 0..2 {
+        let _ = open.send(false);
+        let inviting = tokio::spawn({
+            let owner = owner.clone();
+            async move { owner.invite().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!inviting.is_finished());
+        assert_eq!(answers(&owner).await?.running, round > 0);
+        // One at a time, as always.
+        assert!(matches!(owner.invite().await, Err(Error::State)));
+        // Whoever withdraws it meanwhile gets no code that leads nowhere.
+        owner.cancel_invite().await?;
+        let _ = open.send(true);
+        let result = inviting.await.map_err(|_| Error::State)?;
+        assert!(matches!(result, Err(Error::Cancelled)), "{round}");
+
+        let code = owner.invite().await?;
+        let guest = ephemeral().await?;
+        let limit = Duration::from_secs(30);
+        let joining = async { tokio::try_join!(owner.accept(), guest.pair(code)) };
+        let joined = tokio::time::timeout(limit, joining).await;
+        joined.map_err(|_| Error::Expired)??;
+        assert_eq!(answers(&owner).await?.peers.len(), round + 1);
+    }
+    Ok(())
+}
+
+/// Both devices are in front of people. One who typed the right code must not look
+/// for a mistake in it because the other one said no.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_device_hears_that_its_code_was_right() -> Result<()> {
+    let owner = ephemeral().await?;
+    let try_with = |code| async move { ephemeral().await?.pair(code).await.map(drop) };
+    // By the application, by nobody, and by a program that gives up the invitation.
+    for way in 0..3 {
+        let code = owner.invite().await?;
+        let decide = async {
+            if way == 0 {
+                return owner.accept_with(|_| async { false }).await.map(drop);
+            }
+            let pending = owner.review().await?;
+            let left = pending.remaining();
+            assert!(left > Duration::from_secs(10) && left <= Duration::from_secs(20));
+            if way == 2 {
+                owner.cancel_invite().await?;
+                return pending.approve().await.map(drop);
+            }
+            drop(pending);
+            Err(Error::Denied)
+        };
+        let (decided, joined) = tokio::join!(decide, try_with(code));
+        assert!(decided.is_err());
+        assert!(matches!(joined, Err(Error::Declined)), "{way}: {joined:?}");
+        assert!(owner.snapshot()?.peers.is_empty());
+    }
+    // A wrong code is still called that.
+    let code = owner.invite().await?.expose().to_owned();
+    let last = if code.ends_with('7') { '8' } else { '7' };
+    let wrong = format!("{}{last}", &code[..code.len() - 1]);
+    let joined = try_with(PairCode::parse(wrong)?).await;
+    assert!(matches!(joined, Err(Error::WrongCode)), "{joined:?}");
+    // And the right one works after that.
+    let guest = ephemeral().await?;
+    tokio::try_join!(owner.accept(), guest.pair(PairCode::parse(code)?))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_device_that_waits_for_its_approval_can_do_everything_else() -> Result<()> {
+    let owner = ephemeral().await?;
+    for pauses in [false, true] {
+        let guest = ephemeral().await?;
+        let code = owner.invite().await?;
+        let again = PairCode::parse(code.expose().to_owned())?;
+        let joining = tokio::spawn({
+            let guest = guest.clone();
+            async move { guest.pair(code).await.map(|peer| peer.id()) }
+        });
+        // A person looks at the request for a while.
+        let pending = owner.review().await?;
+        assert!(!answers(&guest).await?.running);
+        assert!(matches!(guest.pair(again).await, Err(Error::State)));
+        assert!(matches!(guest.invite().await, Err(Error::State)));
+        if pauses {
+            let paused = tokio::time::timeout(Duration::from_secs(2), guest.suspend()).await;
+            paused.map_err(|_| Error::Expired)??;
+        }
+        let approving = tokio::spawn(async move { pending.approve().await.map(|p| p.id()) });
+        if pauses {
+            // It is a member now, and starts when the application goes on.
+            let end = tokio::time::Instant::now() + Duration::from_secs(10);
+            while answers(&guest).await?.peers.is_empty() {
+                assert!(tokio::time::Instant::now() < end);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!answers(&guest).await?.running);
+            guest.resume().await?;
+        }
+        let at_guest = joining.await.map_err(|_| Error::State)??;
+        let at_owner = approving.await.map_err(|_| Error::State)??;
+        assert_eq!(at_guest.text(), owner.snapshot()?.id);
+        assert_eq!(at_owner.text(), guest.snapshot()?.id);
+        assert!(answers(&guest).await?.running);
     }
     Ok(())
 }

@@ -23,6 +23,7 @@ const {
   Network,
   Status,
   _activeCallbackCount,
+  checkKeyStore,
 } = await import(moduleSpecifier);
 
 const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
@@ -273,6 +274,216 @@ test("adversarial: parallel worker_threads load addon and terminate abruptly mid
   }
 });
 
+/* What a promise ends with. The limit is far above what any of this takes. */
+function outcome(promise) {
+  return Promise.race([
+    promise.then(
+      () => "done",
+      (err) => err.statusName ?? String(err),
+    ),
+    new Promise((resolve) => setTimeout(resolve, 60_000, "still waiting").unref()),
+  ]);
+}
+
+test("adversarial: close() on a network, a channel, a group, a call or a watch ends the calls that wait on it", async () => {
+  const options = { namespace: "com.example.node.adv.close", config: { local_discovery: false } };
+  const open = () => new Network({ ...options, secret32: randomBytes(32) });
+  const closed = /^(state|cancelled)$/;
+
+  // An invitation is good for three minutes, and so was a wait for it.
+  const alone = open();
+  await alone.invite();
+  const waiting = [alone.accept(), alone.review()].map(outcome);
+  const watch = alone.recoveryWatch();
+  const hint = outcome(watch.wait(120_000));
+  watch.close();
+  assert.equal(await hint, "cancelled");
+  alone.close();
+  alone.close();
+  for (const end of waiting) assert.match(await end, closed);
+
+  // Inside a callback, close() takes effect when the current call has returned.
+  let saved = null;
+  let onCommit = () => {};
+  const careful = await Network.open({
+    ...options,
+    secret32: randomBytes(32),
+    extensions: {
+      load: () => saved,
+      commit: (bytes) => {
+        saved = Buffer.from(bytes);
+        onCommit();
+        return true;
+      },
+    },
+  });
+  await careful.invite();
+  const accepting = outcome(careful.accept());
+  onCommit = () => careful.close();
+  assert.notEqual(await outcome(careful.setArchiveLimit(4)), "still waiting");
+  assert.match(await accepting, closed);
+
+  const [owner, guest] = [open(), open()];
+  try {
+    const code = await owner.invite(Access.FULL);
+    const [guestId, ownerId] = await Promise.all([owner.accept(), guest.pair(code)]);
+    const service = await owner.serve("slow", [guestId]);
+    const [call, incoming] = await Promise.all([
+      guest.peer(ownerId).rpc("slow").then((client) => client.call(Buffer.from("question"), 120_000)),
+      service.accept(60_000),
+    ]);
+    const answer = outcome(call.next());
+    call.close();
+    assert.equal(await answer, "cancelled");
+    incoming.close();
+
+    // A network takes everything along that was opened with it.
+    const [near, far, group, member] = await Promise.all([
+      owner.peer(guestId).channel("quiet"),
+      guest.peer(ownerId).channel("quiet"),
+      owner.group("news", [guestId]),
+      guest.peer(ownerId).channel("news"),
+    ]);
+    await owner.stageRecovery("later", [guestId], "news", Buffer.from("are you there?"));
+    const reading = outcome(far.receive(120_000));
+    guest.close();
+    assert.notEqual(await reading, "still waiting");
+
+    // Now the other device is away, and a send waits for it without a limit. Until
+    // the channel has noticed, a message can still set out.
+    const limit = Date.now() + 60_000;
+    while (near.stats().ready) {
+      assert.ok(Date.now() < limit, "the other device never went away");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await near.queue(Buffer.from("are you there?"));
+    const sends = [near.send(Buffer.from("hello?")), near.flush(), near.receive(120_000)].map(outcome);
+    near.close();
+    for (const end of sends) assert.equal(await end, "cancelled");
+    const news = [group.send(Buffer.from("hello?")), owner.deliverRecovery("later", group)].map(outcome);
+    group.close();
+    for (const end of news) assert.equal(await end, "cancelled");
+    member.close();
+
+    const rest = [
+      service.accept(120_000),
+      owner.listen("quieter", [guestId]).accept({ timeoutMs: 120_000 }),
+    ].map(outcome);
+    owner.close();
+    for (const end of rest) assert.notEqual(await end, "still waiting");
+  } finally {
+    owner.close();
+    guest.close();
+  }
+});
+
+test("adversarial: calls that end others get through when every thread waits", async () => {
+  const net = new Network({
+    secret32: randomBytes(32),
+    namespace: "com.example.node.adv.full",
+    config: { local_discovery: false },
+  });
+  // More than the addon has threads for.
+  const waits = Array.from({ length: 1100 }, () => net.recoveryWatch().wait(120_000));
+  assert.equal(await outcome(net.cancelInvite()), "done");
+  net.close();
+  assert.equal(await outcome(Promise.all(waits)), "done");
+});
+
+test("adversarial: callbacks are called as methods of their object", async () => {
+  // A private field throws for any other `this`.
+  class Keys {
+    #store = makeKeyStore();
+    publicKey(salt) {
+      return this.#store.publicKey(salt);
+    }
+    agree(salt, own, peer) {
+      return this.#store.agree(salt, own, peer);
+    }
+  }
+  class Store {
+    #saved = null;
+    asked = [];
+    load() {
+      return this.#saved;
+    }
+    commit(bytes) {
+      this.#saved = Buffer.from(bytes);
+      return true;
+    }
+    allow(_peer, name) {
+      this.asked.push(name);
+      return true;
+    }
+    get size() {
+      return this.#saved?.length ?? 0;
+    }
+  }
+  class Sockets {
+    #calls = new Set();
+    #note(name, answer) {
+      this.#calls.add(name);
+      return answer;
+    }
+    valid() {
+      return this.#note("valid", true);
+    }
+    resolve(host, port) {
+      return this.#note("resolve", [`${host}:${port}`]);
+    }
+    bindUdp() {
+      return this.#note("bindUdp", -1);
+    }
+    connectTcp() {
+      return this.#note("connectTcp", -1);
+    }
+    localIpv4() {
+      return this.#note("localIpv4", "127.0.0.1");
+    }
+    get calls() {
+      return [...this.#calls].sort();
+    }
+  }
+
+  const options = { namespace: "com.example.node.adv.this", config: { local_discovery: false } };
+  const keyStore = new Keys();
+  await checkKeyStore(keyStore);
+  const store = new Store();
+  const sockets = new Sockets();
+  const owner = await Network.open({ ...options, keyStore, extensions: store });
+  const guest = new Network({ ...options, secret32: randomBytes(32) });
+  const cutOff = await Network.open({ ...options, secret32: randomBytes(32), networkIo: sockets });
+  let id;
+  try {
+    const code = await owner.invite(Access.FULL);
+    // These sockets never open, but LeyNet has asked for them.
+    await assert.rejects(cutOff.pair(code), LeyNetError);
+    assert.ok(sockets.calls.includes("valid"), sockets.calls.join());
+    assert.ok(sockets.calls.includes("connectTcp"), sockets.calls.join());
+
+    const [guestId, ownerId] = await Promise.all([owner.accept(), guest.pair(code)]);
+    id = ownerId;
+    assert.ok(store.size > 0, "commit() saved nothing in its object");
+    const channels = await Promise.all([
+      owner.peer(guestId).channel("chat"),
+      guest.peer(ownerId).channel("chat"),
+    ]);
+    assert.ok(store.asked.includes("chat"));
+    for (const channel of channels) channel.close();
+    await owner.shutdown();
+  } finally {
+    for (const net of [owner, guest, cutOff]) net.close();
+  }
+  await waitForZeroCallbacks();
+
+  // load() finds what commit() has saved.
+  const again = await Network.open({ ...options, keyStore, extensions: store });
+  const { id: same, owner: owns } = again.snapshot();
+  again.close();
+  assert.deepEqual([same, owns], [id, true]);
+  await waitForZeroCallbacks();
+});
+
 test("adversarial: non-integer, NaN, Infinity, and overflowing numeric args fail closed", async () => {
   const net = new Network({
     secret32: randomBytes(32),
@@ -515,6 +726,153 @@ test("adversarial: a live network on the application's sockets never freezes a c
   assert.equal(child.signal, null, `the process froze or crashed: ${child.stderr}`);
   assert.equal(child.status, 0, child.stderr);
   assert.match(child.stdout, /answered every time/);
+});
+
+/* Opens one network for each kind of callbacks. `onLoad` runs inside a callback. */
+async function openWithCallbacks(moduleUrl, onLoad) {
+  const { createPublicKey, diffieHellman, generateKeyPairSync, randomBytes } = await import(
+    "node:crypto"
+  );
+  const { Network } = await import(moduleUrl);
+  const prefix = Buffer.from("302a300506032b656e032100", "hex");
+  const pairs = new Map();
+  const pair = (salt) => {
+    const name = salt === null ? "root" : Buffer.from(salt).toString("hex");
+    if (!pairs.has(name)) pairs.set(name, generateKeyPairSync("x25519"));
+    return pairs.get(name);
+  };
+  let saved = null;
+  let directory = null;
+  const kinds = [
+    {
+      keyStore: {
+        publicKey: (salt) => pair(salt).publicKey.export({ format: "der", type: "spki" }).subarray(-32),
+        agree: (salt, _own, peer) =>
+          diffieHellman({
+            privateKey: pair(salt).privateKey,
+            publicKey: createPublicKey({
+              key: Buffer.concat([prefix, peer]),
+              format: "der",
+              type: "spki",
+            }),
+          }),
+      },
+    },
+    {
+      secret32: randomBytes(32),
+      networkIo: {
+        valid: () => true,
+        resolve: () => [],
+        bindUdp: () => -1,
+        connectTcp: () => -1,
+      },
+    },
+    {
+      secret32: randomBytes(32),
+      extensions: {
+        load: () => {
+          onLoad();
+          return saved;
+        },
+        commit: (bytes) => {
+          saved = Buffer.from(bytes);
+          return true;
+        },
+        loadDirectory: () => directory,
+        commitDirectory: (bytes) => {
+          directory = Buffer.from(bytes);
+          return true;
+        },
+      },
+    },
+  ];
+  return await Promise.all(
+    kinds.map((kind) =>
+      Network.open({
+        namespace: "com.example.node.adv.outlive",
+        config: { local_discovery: false },
+        ...kind,
+      }),
+    ),
+  );
+}
+
+/* In a worker thread that ends in one `way` while LeyNet still has its callbacks. */
+async function endWithOpenNetworks(moduleUrl, way, ready) {
+  const open = await openWithCallbacks(moduleUrl, () => {
+    if (way === "exits while it opens") process.exit(0);
+  });
+  globalThis.keep = open;
+  if (way === "returns") return;
+  // This would go on for three minutes, and keep the network and its callbacks.
+  const inviting = open[2];
+  await inviting.invite();
+  void inviting.accept().catch(() => {});
+  if (way === "exits") process.exit(0);
+  ready();
+  setInterval(() => {}, 1000);
+}
+
+async function outliveWorkers(moduleUrl, workerCode) {
+  const { Worker } = await import("node:worker_threads");
+  const { _activeCallbackCount } = await import(moduleUrl);
+  for (const way of ["returns", "exits", "exits while it opens", "is terminated"]) {
+    const worker = new Worker(workerCode, {
+      eval: true,
+      execArgv: ["--input-type=module"],
+      workerData: way,
+    });
+    if (way === "is terminated") worker.once("message", () => worker.terminate());
+    await new Promise((resolve, reject) => {
+      worker.once("error", reject);
+      worker.once("exit", resolve);
+    });
+    // LeyNet closes the networks, and only then lets go of the callbacks.
+    const end = Date.now() + 60_000;
+    while (_activeCallbackCount() > 0) {
+      if (Date.now() > end) throw new Error(`a worker ${way}, and its networks stay open`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  console.log("went on after every worker");
+}
+
+test("adversarial: LeyNet can use callbacks for longer than their environment lives", () => {
+  // A mistake here ends the whole process, so it is not this one.
+  const url = JSON.stringify(moduleSpecifier);
+  const run = (script) => {
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 270_000,
+      killSignal: "SIGKILL",
+    });
+    const output = `${child.signal ?? child.status}\n${child.stdout}\n${child.stderr}`;
+    assert.equal(child.status, 0, output);
+    assert.doesNotMatch(child.stderr, /assert/i, output);
+    return child.stdout;
+  };
+
+  const workerCode = `
+    import { parentPort, workerData } from "node:worker_threads";
+    ${openWithCallbacks}
+    ${endWithOpenNetworks}
+    await endWithOpenNetworks(${url}, workerData, () => parentPort.postMessage("ready"));`;
+  assert.match(
+    run(`${outliveWorkers}\nawait outliveWorkers(${url}, ${JSON.stringify(workerCode)});`),
+    /went on after every worker/,
+  );
+
+  // The same at the end of a program, which close() lets end.
+  const program = `
+    ${openWithCallbacks}
+    globalThis.keep = await openWithCallbacks(${url}, () => {});
+    const { Network } = await import(${url});
+    const { randomBytes } = await import("node:crypto");
+    const net = new Network({ secret32: randomBytes(32), namespace: "com.example.node.adv.end" });
+    await net.invite();
+    net.accept().catch((err) => console.log("ended with", err.statusName));
+    net.close();`;
+  assert.match(run(program), /ended with (state|cancelled)/);
 });
 
 test("adversarial: Host packet ABI round-trip, bounds, and fail-closed rejection", () => {

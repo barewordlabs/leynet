@@ -153,12 +153,76 @@ private suspend fun closesWhileBusy() = coroutineScope {
     check(waiting.await().isFailure && runCatching { net.snapshot() }.isFailure)
 }
 
+// More calls wait here than Dispatchers.IO has threads. They may not hold up a
+// short call, or the one that ends them.
+private suspend fun waitingCallsHoldUpNobody() = coroutineScope {
+    val net = Network(ByteArray(32) { 95 }, "org.example.waiting", config = "{\"local_discovery\":false}")
+    net.invite()
+    val waiting = List(80) { async { runCatching { net.acceptAsync() } } }
+    delay(300)
+    val ending = thread(isDaemon = true) {
+        runBlocking {
+            runCatching { net.forgetAsync("0123456789abcdef") }
+            net.shutdown()
+        }
+    }
+    ending.join(15_000)
+    check(!ending.isAlive) { "a call waits behind those that wait for a device" }
+    check(waiting.all { it.await().isFailure })
+    net.close()
+}
+
+// A send without a limit waits for a device however long it is away. Closing the
+// channel or the group ends it, and does not wait for it.
+private suspend fun closingEndsWaitingCalls() = coroutineScope {
+    val config = "{\"local_discovery\":false}"
+    val owner = Network(ByteArray(32) { 96 }, "org.example.away", config = config)
+    val guest = Network(ByteArray(32) { 97 }, "org.example.away", config = config)
+    val code = owner.invite()
+    val accepted = async { owner.acceptAsync() }
+    val ownerId = guest.pairPeer(code).id
+    val far = listOf("away", "news").map { async { guest.channelAsync(ownerId, it) } }
+    val guestId = accepted.await()
+    val near = owner.channelAsync(guestId, "away")
+    val group = owner.openGroupAsync("news", listOf(guestId))
+    val asleep = far.map { it.await() }
+    owner.stageAsync("later", "news", listOf(guestId), "are you there?".toByteArray())
+    guest.shutdown()
+    // Until the channel has noticed, a message can still set out.
+    while (near.channelStatistics().ready) delay(5)
+    near.queue("are you there?".toByteArray())
+    val waiting = listOf(
+        async { runCatching { near.sendAsync("hello?".toByteArray(), timeoutMs = 0) } },
+        async { runCatching { near.flushAsync() } },
+        async { runCatching { near.receiveAsync(600_000) } },
+        async { runCatching { group.sendAsync("hello?".toByteArray()) } },
+        async { runCatching { group.deliverAsync(owner, "later") } }
+    )
+    delay(300)
+    val closing = thread(isDaemon = true) {
+        near.close()
+        group.close()
+    }
+    closing.join(15_000)
+    val closed = !closing.isAlive
+    // Ends the calls in any case, so that a failure can be reported.
+    owner.shutdown()
+    check(closed) { "close() waits for a device that is away" }
+    check(waiting.all { it.await().isFailure })
+    asleep.forEach { it.close() }
+    owner.close()
+    guest.close()
+}
+
 fun main(args: Array<String>) = runBlocking {
-    verifyHostAndAdversarialCallbacks()
+    // First of all: once the library is loaded, JNA has the right encoding anyway.
     val folder = Files.createTempDirectory("leynet-").resolve("caf\u00e9")
     Network(ByteArray(32) { 91 }, "org.example.folder", directory = folder.toString()).close()
     check(Files.isDirectory(folder)) { "the folder's name was changed" }
+    verifyHostAndAdversarialCallbacks()
     closesWhileBusy()
+    waitingCallsHoldUpNobody()
+    closingEndsWaitingCalls()
     val badConfig = runCatching {
         Network(ByteArray(32) { 92 }, "org.example.badcfg", config = "{\"unknown_option\":1}")
     }.exceptionOrNull() as? LeyNetException

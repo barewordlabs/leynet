@@ -338,6 +338,8 @@ impl Builder {
             meeting: self.meeting,
             station,
             closed: false,
+            resigned: false,
+            meeting_somebody: Default::default(),
             invite_generation: 0,
             conditions: Default::default(),
             preferences: Default::default(),
@@ -438,6 +440,11 @@ impl PendingApproval {
             access: self.access,
         }
     }
+    /// How much time is left to decide. The other device does not wait longer.
+    pub fn remaining(&self) -> Duration {
+        let now = tokio::time::Instant::now();
+        self.expires.saturating_duration_since(now)
+    }
     pub async fn approve(self) -> Result<Peer> {
         self.commit(None, vec![], false).await
     }
@@ -469,6 +476,9 @@ impl PendingApproval {
                     return Err(Error::Denied);
                 }
                 let previous = replace.map(|id| s.card(id)).transpose()?;
+                if replace.is_some() {
+                    s.store.check_block()?;
+                }
                 let approved = s
                     .host
                     .commit_approval(self.pair, self.access, replace, |p| match replace {
@@ -508,6 +518,11 @@ struct State {
     meeting: Option<String>,
     station: Option<Server>,
     closed: bool,
+    /// The store may already say that another device owns this network. This one
+    /// must not come back as a second owner.
+    resigned: bool,
+    /// Shared with an `invite()` or a `pair()` that talks to the meeting point.
+    meeting_somebody: Arc<()>,
     invite_generation: u64,
     // Per-open-job withdrawals survive an immediate re-enrollment.
     busy: std::collections::BTreeMap<String, std::collections::BTreeSet<Id>>,
@@ -515,6 +530,20 @@ struct State {
 }
 
 impl State {
+    fn check_owner(&self) -> Result<()> {
+        if self.resigned {
+            return Err(Error::DeliveryUncertain);
+        }
+        Ok(())
+    }
+    /// Fails while an `invite()` or `pair()` runs. Holds others back while the
+    /// result lives.
+    fn begin_meeting(&self) -> Result<Arc<()>> {
+        if Arc::strong_count(&self.meeting_somebody) > 1 {
+            return Err(Error::State);
+        }
+        Ok(self.meeting_somebody.clone())
+    }
     fn card(&self, id: Id) -> Result<String> {
         self.host
             .profiles()
@@ -592,6 +621,8 @@ impl LeyNet {
                 meeting: None,
                 station: None,
                 closed: false,
+                resigned: false,
+                meeting_somebody: Default::default(),
                 invite_generation: 0,
                 conditions: Default::default(),
                 preferences: Default::default(),
@@ -688,6 +719,7 @@ impl LeyNet {
             if io.is_some() && (s.station.is_some() || s.carrier.is_some()) {
                 return Err(Error::Denied);
             }
+            s.check_owner()?;
             rt.suspended.store(true, Ordering::Release);
             rt.epoch.fetch_add(1, Ordering::Release);
             s.host.stop();
@@ -709,45 +741,61 @@ impl LeyNet {
         self.invite_with_access(Access::Services).await
     }
     pub async fn invite_with_access(&self, access: Access) -> Result<PairCode> {
-        let rt = self.runtime.clone();
-        self.update(move |s| {
-            if s.carrier.is_some() {
-                return Err(Error::Denied);
+        let network = self.clone();
+        // The meeting point can take seconds to answer, so ask it without the lock.
+        // Everything else goes on meanwhile, also on the thread that may serve it.
+        blocking(move || {
+            let suspended = &network.runtime.suspended;
+            let policy = SelectorPolicy::unrestricted();
+            let (offer, endpoint, generation, _only) = {
+                let mut state = network.lock()?;
+                let s = &mut *state;
+                if s.carrier.is_some() {
+                    return Err(Error::Denied);
+                }
+                s.check_owner()?;
+                if suspended.load(Ordering::Acquire) {
+                    return Err(Error::State);
+                }
+                let only = s.begin_meeting()?;
+                let (offer, endpoint) = if let Some(group) = s.host.profiles().group() {
+                    let endpoint = group.meeting.clone();
+                    (s.host.prepare_invite(access, PURPOSE, policy)?, endpoint)
+                } else {
+                    let endpoint = if let Some(m) = &s.meeting {
+                        m.clone()
+                    } else {
+                        if s.host.config().network.is_some() {
+                            return Err(Error::Denied);
+                        }
+                        let server = Server::bind(([127, 0, 0, 1], 0).into())?;
+                        let endpoint = server.address().to_string();
+                        s.station = Some(server);
+                        s.store.local = true;
+                        endpoint
+                    };
+                    let name = "Workspace".into();
+                    let meeting = endpoint.clone();
+                    let offer = s
+                        .host
+                        .prepare_network(name, meeting, access, PURPOSE, policy)?;
+                    (offer, endpoint)
+                };
+                (offer, endpoint, s.invite_generation, only)
+            };
+            let (offered, digits) = offer.reserve()?;
+            let digits = Zeroizing::new(digits);
+            let mut state = network.lock()?;
+            let s = &mut *state;
+            if s.invite_generation != generation {
+                return Err(Error::Cancelled);
             }
-            if rt.suspended.load(Ordering::Acquire) {
+            s.check_owner()?;
+            if suspended.load(Ordering::Acquire) {
                 return Err(Error::State);
             }
-            let (endpoint, digits) = if let Some(group) = s.host.profiles().group() {
-                let endpoint = group.meeting.clone();
-                let (_, digits) =
-                    s.host
-                        .issue_member_invite(access, PURPOSE, SelectorPolicy::unrestricted())?;
-                (endpoint, digits)
-            } else {
-                let endpoint = if let Some(m) = &s.meeting {
-                    m.clone()
-                } else {
-                    if s.host.config().network.is_some() {
-                        return Err(Error::Denied);
-                    }
-                    let server = Server::bind(([127, 0, 0, 1], 0).into())?;
-                    let endpoint = server.address().to_string();
-                    s.station = Some(server);
-                    s.store.local = true;
-                    endpoint
-                };
-                let (_, digits) = s.host.create_managed_network(
-                    "Workspace".into(),
-                    endpoint.clone(),
-                    access,
-                    PURPOSE,
-                    SelectorPolicy::unrestricted(),
-                    |p| s.store.save(p),
-                )?;
-                (endpoint, digits)
-            };
+            s.host.install_invite(offered, |p| s.store.save(p))?;
             s.invite_generation = s.invite_generation.wrapping_add(1);
-            let digits = Zeroizing::new(digits);
             if !s.host.is_running() {
                 s.host.start(Options::default())?;
             }
@@ -768,7 +816,7 @@ impl LeyNet {
         self.accept_with(|_| async { true }).await
     }
     /// The decision runs outside the host lock. Cancellation or a superseding
-    /// invitation invalidates the decision. The joiner waits 15s for proof.
+    /// invitation invalidates the decision. There are 20s for it.
     pub async fn accept_with<F, Fut>(&self, approve: F) -> Result<Peer>
     where
         F: FnOnce(Enrollment) -> Fut,
@@ -783,18 +831,20 @@ impl LeyNet {
         }
         pending.approve().await
     }
+    /// Wait for the device that uses the current invitation. Fails with
+    /// [`Error::Cancelled`] once that one is withdrawn, also if another follows.
     pub async fn review(&self) -> Result<PendingApproval> {
         let rt = self.runtime.clone();
         let epoch = rt.generation();
-        let (pair, access, token) = loop {
-            if let Some(pending) = self
-                .update(|s| {
-                    Ok(s.host
-                        .poll_approval()?
-                        .map(|(pair, access)| (pair, access, s.invite_generation)))
-                })
-                .await?
-            {
+        let token = self.lock()?.invite_generation;
+        let (pair, access) = loop {
+            let poll = move |s: &mut State| {
+                if s.invite_generation != token {
+                    return Err(Error::Cancelled);
+                }
+                s.host.poll_approval()
+            };
+            if let Some(pending) = self.update(poll).await? {
                 break pending;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -814,7 +864,7 @@ impl LeyNet {
             epoch,
             network: self.clone(),
             access,
-            expires: tokio::time::Instant::now() + Duration::from_secs(12),
+            expires: tokio::time::Instant::now() + crate::invite::APPROVAL,
         })
     }
     /// Saved peers whose authenticated connection has not yet been observed.
@@ -855,9 +905,13 @@ impl LeyNet {
         self.pair_pinned(code, None).await
     }
     async fn pair_pinned(&self, code: PairCode, expected: Option<String>) -> Result<Peer> {
-        let rt = self.runtime.clone();
-        let id = self
-            .update(move |s| {
+        let network = self.clone();
+        // Somebody may have to approve this device first, which takes as long as it
+        // takes. So wait for that without the lock.
+        let id = blocking(move || {
+            let rt = &network.runtime;
+            let (joining, _only) = {
+                let mut s = network.lock()?;
                 if s.carrier.is_some() {
                     return Err(Error::Denied);
                 }
@@ -871,35 +925,34 @@ impl LeyNet {
                 if s.host.profiles().group().is_some() {
                     return Err(Error::State);
                 }
-                s.store.local = false;
-                s.host.join_managed_network(
-                    endpoint.into(),
-                    digits.into(),
-                    PURPOSE,
-                    "Workspace",
-                    |p| {
-                        let owner = p.peers().first().ok_or(Error::State)?;
-                        if expected.as_ref().is_some_and(|key| key != &owner.card)
-                            || !rt.policy.approve(
-                                &crate::identity::parse_contact_card(&owner.card)?,
-                                owner.access,
-                            )
-                        {
-                            return Err(Error::Denied);
-                        }
-                        s.store
-                            .stage(p, crate::mesh::contact_id(owner).ok_or(Error::State)?)
-                    },
-                )?;
+                let only = s.begin_meeting()?;
+                let (endpoint, digits) = (endpoint.into(), digits.into());
+                let joining = s
+                    .host
+                    .prepare_join(endpoint, digits, PURPOSE, "Workspace")?;
+                (joining, only)
+            };
+            let joined = joining.claim()?;
+            let owner = joined.owner().ok_or(Error::State)?;
+            let id = crate::mesh::contact_id(owner).ok_or(Error::State)?;
+            let key = crate::identity::parse_contact_card(&owner.card)?;
+            if expected.is_some_and(|key| key != owner.card)
+                || !rt.policy.approve(&key, owner.access)
+            {
+                return Err(Error::Denied);
+            }
+            let mut state = network.lock()?;
+            let s = &mut *state;
+            s.store.local = false;
+            s.host.install_join(joined, |p| s.store.stage(p, id))?;
+            // The owner has this device as a member now. If the application paused
+            // its network meanwhile, it starts with `resume()`.
+            if !rt.suspended.load(Ordering::Acquire) {
                 s.host.start(Options::default())?;
-                s.host
-                    .profiles()
-                    .peers()
-                    .first()
-                    .and_then(crate::mesh::contact_id)
-                    .ok_or(Error::State)
-            })
-            .await?;
+            }
+            Ok(id)
+        })
+        .await?;
         self.reconcile(id, Duration::from_secs(15)).await
     }
     pub fn peer(&self, id: Id) -> Result<Peer> {
@@ -1043,6 +1096,10 @@ impl LeyNet {
         let network = self.clone();
         blocking(move || {
             let mut state = network.lock()?;
+            // Nothing can be saved in a resident network, and a failed save stops it.
+            if state.store.storage.is_none() {
+                return Err(Error::Denied);
+            }
             let result = update(&mut state);
             let Some(id) = removed else { return result };
             if state
@@ -1091,6 +1148,9 @@ impl LeyNet {
                 return Err(Error::Denied);
             }
             let card = s.card(id)?;
+            if retire {
+                s.store.check_block()?;
+            }
             s.host
                 .forget_peer(id, |p| s.store.retire(p, id, card, None, retire))?;
             s.refresh_interests()
@@ -1434,6 +1494,273 @@ mod tests {
         // LeyNet has not noticed yet, so this first tries the direct path.
         assert!(!peer.status()?.relayed);
         channel.send_frame(b"over the relay")?;
+        Ok(())
+    }
+
+    fn old_device(n: u32) -> Result<(Id, String)> {
+        let mut key = [7; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        let old = Identity::from_secret(key)?;
+        Ok((old.id, old.contact()))
+    }
+
+    /// Lists of 4,096 devices that left, and of 4,096 that may not come back.
+    #[tokio::test]
+    async fn an_owner_can_always_remove_a_device() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("owner");
+        let build = || {
+            let builder = LeyNet::builder()
+                .identity(Identity::from_secret([3; 32])?)
+                .namespace("com.example.pair")
+                .storage(FileStorage::open(&path)?);
+            Ok::<_, Error>(builder.build())
+        };
+        let owner = build()?.await?;
+        let mut peers = Vec::new();
+        for _ in 0..4 {
+            let member = device().await?;
+            let code = owner.invite().await?;
+            peers.push(tokio::try_join!(owner.accept(), member.pair(code))?.0.id());
+        }
+        let [first, second, third, last] = peers[..] else {
+            return Err(Error::State);
+        };
+        let book = owner.recovery();
+        book.stage("note", "notes", [first, second], b"text")
+            .await?;
+        let limit = storage::MAX_REVOKED as u32;
+        let count = || Ok::<_, Error>(owner.lock()?.store.lifecycle.retired.len());
+        owner.forget(first).await?;
+        for n in 1..limit {
+            let (id, card) = old_device(n)?;
+            let retired = &mut owner.lock()?.store.lifecycle.retired;
+            retired.insert(id.text(), card);
+        }
+        assert_eq!(count()?, storage::MAX_REVOKED);
+        owner.forget(second).await?;
+        owner.revoke(third).await?;
+        assert_eq!(count()?, storage::MAX_REVOKED);
+        // What is stored still needs these two.
+        let named = |id: Id| {
+            let state = owner.lock()?;
+            Ok::<_, Error>(state.store.lifecycle.retired.contains_key(&id.text()))
+        };
+        assert!(named(first)? && named(second)? && named(third)?);
+        assert!(owner.snapshot()?.running);
+
+        // The other list has a limit that people can do something about.
+        for n in 1..limit {
+            owner.lock()?.store.revoked.insert(old_device(n)?.0);
+        }
+        assert!(matches!(owner.revoke(last).await, Err(Error::Capacity)));
+        let snapshot = owner.snapshot()?;
+        assert!(snapshot.running && snapshot.peers.len() == 1);
+        let code = owner.invite().await?;
+        let new = device().await?;
+        let joining = tokio::spawn(async move { new.pair(code).await.map(drop) });
+        let replaced = owner.review().await?.replace(last).await;
+        assert!(matches!(replaced, Err(Error::Capacity)));
+        joining.abort();
+        assert!(owner.snapshot()?.running);
+        owner.forget(last).await?;
+        assert!(owner.snapshot()?.peers.is_empty());
+        owner.shutdown().await?;
+        assert_eq!(build()?.await?.revoked()?.len(), storage::MAX_REVOKED);
+        Ok(())
+    }
+
+    /// A resident network has no storage. A write that fails would stop it.
+    #[tokio::test]
+    async fn a_network_without_storage_refuses_changes_and_goes_on() -> Result<()> {
+        let ((owner, member), _other) = pair().await?;
+        owner.lock()?.store.storage = None;
+        let (book, id) = (owner.recovery(), member.id());
+        let staged = book.stage("note", "notes", [id], b"text").await;
+        assert!(matches!(staged, Err(Error::Denied)));
+        assert!(matches!(owner.revoke(id).await, Err(Error::Denied)));
+        let access = owner.set_member(id, "Guest", Access::Packets).await;
+        assert!(matches!(access, Err(Error::Denied)));
+        assert!(owner.snapshot()?.running);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_ends_there_although_too_much_waits_here() -> Result<()> {
+        let ((_owner, to_member), (member, to_owner)) = pair().await?;
+        let (mut listener, client) = tokio::try_join!(
+            to_member.listen_service("slow"),
+            to_owner.service_client("slow")
+        )?;
+        let hour = Duration::from_secs(3600);
+        let mut call = client.call(b"wait", hour).await?;
+        let mut held = listener.accept().await?;
+        // Other channels to this device use all places in the queue.
+        let flow = member.runtime.flow(to_owner.id())?;
+        let mut waiting = Vec::new();
+        while let Ok(place) = flow.admit(Priority::Interactive) {
+            waiting.push(place);
+        }
+        call.cancel();
+        let early = tokio::time::timeout(Duration::from_millis(500), held.cancelled()).await;
+        assert!(early.is_err());
+        waiting.clear();
+        let limit = Duration::from_secs(20);
+        tokio::time::timeout(limit, held.cancelled())
+            .await
+            .map_err(|_| Error::Expired)?;
+        // The channel is still the same one.
+        let again = async {
+            let mut call = client.call(b"again", limit).await?;
+            call.next().await
+        };
+        let answer = async { listener.accept().await?.respond(b"here").await };
+        let (reply, _) = tokio::try_join!(again, answer)?;
+        assert_eq!(reply.as_deref(), Some(&b"here"[..]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_goes_on_after_a_reply_that_makes_no_sense() -> Result<()> {
+        let ((_owner, to_member), (_member, to_owner)) = pair().await?;
+        let serve = |probe| {
+            let settings = Settings {
+                passive: true,
+                probe,
+                ..Settings::default()
+            };
+            MessageChannel::configured(to_member.clone(), ChannelKind::Rpc, "odd", None, settings)
+        };
+        let (channel, client) = tokio::try_join!(serve(false), to_owner.service_client("odd"))?;
+        let limit = Duration::from_secs(20);
+        let call = |body: &'static [u8]| {
+            let client = client.clone();
+            async move { client.call(body, limit).await?.next().await }
+        };
+        let (lost, _) = tokio::join!(call(b"one"), async {
+            channel.receive().await?;
+            channel.send([9; 9]).await
+        });
+        assert!(matches!(lost, Err(Error::DeliveryUncertain)), "{lost:?}");
+        // The client hangs up, and its next call opens a new channel.
+        let ended = tokio::time::timeout(limit, channel.receive()).await;
+        assert!(matches!(ended, Ok(Err(Error::Unavailable))), "{ended:?}");
+        drop(channel);
+        let answer = async {
+            let channel = serve(true).await?;
+            let request = channel.receive().await?;
+            // The kind of the record, then the number of the call.
+            for (kind, body) in [(2, &b"fine"[..]), (3, b"")] {
+                let record = [&[kind], &request[1..9], body].concat();
+                channel.send(record).await?;
+            }
+            Ok(channel)
+        };
+        let (reply, _channel) = tokio::try_join!(call(b"two"), answer)?;
+        assert_eq!(reply.as_deref(), Some(&b"fine"[..]));
+        Ok(())
+    }
+
+    /// Opens the name properly each time, and then sends what does not belong there.
+    #[cfg(feature = "simulation")]
+    async fn misbehave(peer: Peer, kind: ChannelKind, name: &str) -> Result<()> {
+        use crate::channel::{
+            named::Binding,
+            routed::{Datagram, Event, Exchange},
+        };
+        let binding = Binding::new(kind, name, None)?;
+        let update = Datagram {
+            sequence: 1,
+            expires_ms: 0,
+            payload: b"x",
+        };
+        let (update, now) = (update.encode()?, || tokio::time::Instant::now().into_std());
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let network = &peer.network;
+            let Ok(handle) = network.channel(peer.id, binding.scope(), Some(binding.route()))
+            else {
+                continue;
+            };
+            let mut exchange = Exchange::new(binding.route())?;
+            while !exchange.settled() {
+                if let Some(hello) = exchange.poll(now()) {
+                    handle.send_frame(&hello)?;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                while let Ok(crate::ChannelInbound::Frame { body, .. }) =
+                    handle.recv_timeout(Duration::ZERO)
+                {
+                    match exchange.receive(&body, now())? {
+                        Event::Reply(answer) | Event::Established(answer) => {
+                            handle.send_frame(&answer)?
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            handle.send_frame(&exchange.frame(&update)?)?;
+        }
+    }
+
+    #[cfg(feature = "simulation")]
+    fn three_devices() -> Result<simulation::Lab> {
+        let keys = [71, 72, 73].map(|n| Identity::from_secret([n; 32]));
+        simulation::Lab::new(keys.into_iter().collect::<Result<_>>()?, 5)
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_faulty_device_does_not_end_a_topic_for_the_others() -> Result<()> {
+        let mut lab = three_devices()?;
+        lab.advance(Duration::from_secs(2)).await?;
+        let ids = [lab.peer(0, 1)?.id(), lab.peer(0, 2)?.id()];
+        let topic = lab.host(0)?;
+        let topic = topic.broadcast("docs", ids, MemoryStorage::default());
+        let topic = topic.await?;
+        let serving = topic.clone();
+        let running = tokio::spawn(async move { serving.run().await });
+        let service = "leynet.broadcast.v1.docs";
+        let faulty = misbehave(lab.peer(2, 0)?, ChannelKind::Rpc, service);
+        let faulty = tokio::spawn(faulty);
+        lab.advance(Duration::from_secs(20)).await?;
+        assert!(!running.is_finished(), "{:?}", running.await);
+        let reader = lab.peer(1, 0)?;
+        let read = async {
+            let client = reader.broadcast_client("docs").await?;
+            assert_eq!(client.send("edit", b"first").await?, 1);
+            client.next().await
+        };
+        let row = lab.run_until(Duration::from_secs(20), read).await?;
+        assert_eq!(row.ok_or(Error::State)?.payload, b"first");
+        assert!(!running.is_finished() && !faulty.is_finished());
+        running.abort();
+        faulty.abort();
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_faulty_device_does_not_end_recovery_for_the_others() -> Result<()> {
+        let mut lab = three_devices()?;
+        lab.advance(Duration::from_secs(2)).await?;
+        let (good, bad) = (lab.peer(0, 1)?.id(), lab.peer(0, 2)?.id());
+        let network = lab.host(0)?;
+        let book = network.recovery();
+        drop(book.stage("note", "notes", [good, bad], b"text").await?);
+        let faulty = misbehave(lab.peer(2, 0)?, ChannelKind::Messages, "notes");
+        let faulty = tokio::spawn(faulty);
+        let inbox = lab.peer(1, 0)?.channel("notes");
+        let pass =
+            async { tokio::try_join!(inbox.accept(), book.resume_safe(Duration::from_secs(10))) };
+        let (inbox, results) = lab.run_until(Duration::from_secs(30), pass).await?;
+        assert_eq!(inbox.receive().await?, b"text");
+        assert_eq!(results[0].outcome, RecoveryOutcome::Deferred);
+        let receipt = book.publication("note").await?.receipt();
+        assert_eq!(receipt.recipients[&good.text()], Delivery::Acknowledged);
+        assert_eq!(receipt.recipients[&bad.text()], Delivery::Pending);
+        assert!(!faulty.is_finished());
+        faulty.abort();
         Ok(())
     }
 

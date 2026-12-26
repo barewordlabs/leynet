@@ -19,7 +19,7 @@ public final class LeyNetServiceHandle: @unchecked Sendable {
 
     public func submit(_ data: Data, writer: String, timeoutMilliseconds: UInt32 = 30000) async throws -> OperationReceipt {
         guard !writer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             try data.withUnsafeBytes { bytes in
                 try decode(resultString {
                     leynet_service_submit(
@@ -36,7 +36,7 @@ public final class LeyNetServiceHandle: @unchecked Sendable {
     }
 
     public func commit(_ data: Data, sequence: UInt64, timeoutMilliseconds: UInt32 = 30000) async throws -> OperationReceipt {
-        try await offload {
+        try await offload(.waiting) {
             try data.withUnsafeBytes { bytes in
                 try decode(resultString {
                     leynet_service_commit(
@@ -53,7 +53,7 @@ public final class LeyNetServiceHandle: @unchecked Sendable {
     }
 
     public func call(_ data: Data, timeoutMilliseconds: UInt32 = 30000) async throws -> LeyNetCallHandle {
-        try await offload {
+        try await offload(.waiting) {
             var call: OpaquePointer?
             try data.withUnsafeBytes { bytes in
                 try checked(leynet_service_call(
@@ -102,7 +102,7 @@ public final class LeyNetCallHandle: @unchecked Sendable {
 
     private func operation<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withTaskCancellationHandler {
-            try await offload(body)
+            try await offload(.waiting, body)
         } onCancel: { self.cancel() }
     }
 
@@ -219,7 +219,7 @@ extension LeyNetNetworkHandle {
         timeoutMilliseconds: UInt32 = 30000
     ) async throws -> LeyNetServiceHandle {
         guard !name.utf8.contains(0), !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             var handle: OpaquePointer?
             try checked(leynet_service_open(self.raw, peer, name, listen, timeoutMilliseconds, &handle))
             guard let handle else { throw LeyNetError.internalError }
@@ -290,7 +290,7 @@ extension LeyNetNetworkHandle {
         guard file.isFileURL else { throw LeyNetError.invalidArgument }
         let transfer = try control ?? TransferControl()
         return try await withTaskCancellationHandler {
-            try await offload {
+            try await offload(.waiting) {
                 try withCStrings(text + [file.path]) { strings in
                     var options = LeyNetTransferOptions()
                     options.size = MemoryLayout<LeyNetTransferOptions>.size

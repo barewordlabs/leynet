@@ -3,7 +3,6 @@ package dev.bareword.leynet
 
 import com.sun.jna.Pointer
 import com.sun.jna.ptr.LongByReference
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -40,10 +39,10 @@ class Publication(val position: ULong, val author: String, val sequence: ULong, 
 
 class TopicClient internal constructor(raw: Pointer) : AutoCloseable {
     private val handle = Handle(raw, api::leynet_subscriber_free)
-    suspend fun sendAsync(bytes: ByteArray, writer: String) = durableIO { send(bytes, writer) }
-    suspend fun nextAsync() = withContext(Dispatchers.IO) { next() }
+    suspend fun sendAsync(bytes: ByteArray, writer: String) = durableIO(Workers.waiting) { send(bytes, writer) }
+    suspend fun nextAsync() = withContext(Workers.waiting) { next() }
 
-    suspend fun reconcileEpoch(writer: String, epoch: ULong): ULong? = durableIO {
+    suspend fun reconcileEpoch(writer: String, epoch: ULong): ULong? = durableIO(Workers.waiting) {
         handle.access {
             val position = LongByReference()
             checked(api.leynet_subscriber_reconcile(it, writer.valid(), epoch.toLong(), position))
@@ -51,7 +50,7 @@ class TopicClient internal constructor(raw: Pointer) : AutoCloseable {
         }
     }
 
-    suspend fun acknowledgeAsync(position: ULong) = durableIO { acknowledge(position) }
+    suspend fun acknowledgeAsync(position: ULong) = durableIO(Workers.waiting) { acknowledge(position) }
 
     fun send(bytes: ByteArray, writer: String): ULong = handle.access {
         val position = LongByReference()

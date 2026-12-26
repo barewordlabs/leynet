@@ -8,7 +8,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const CHECK: Duration = Duration::from_secs(5);
+// A process that is killed must not forget a device that has only just joined.
+const CHECK: Duration = Duration::from_secs(1);
+/// An owner has no such copy. It can become a member, but not often.
+const CHECK_AS_OWNER: Duration = Duration::from_secs(60);
 // Refresh an unchanged copy at this fraction of the window. A restart loses at
 // most that much of the time the owner allowed.
 const REFRESH: u32 = 48;
@@ -58,13 +61,14 @@ impl LeyNet {
         let network: Weak<Mutex<State>> = std::sync::Arc::downgrade(&self.inner);
         let mut closed = self.runtime.recovery_changed.subscribe();
         tokio::spawn(async move {
+            let mut pause = CHECK;
             loop {
                 tokio::select! {
                     _ = closed.wait_for(|closed| *closed) => return,
-                    _ = tokio::time::sleep(CHECK) => {}
+                    _ = tokio::time::sleep(pause) => {}
                 }
                 let network = network.clone();
-                if blocking(move || {
+                let checked = blocking(move || {
                     let Some(state) = network.upgrade() else {
                         return Err(Error::State);
                     };
@@ -72,16 +76,23 @@ impl LeyNet {
                     if state.closed {
                         return Err(Error::State);
                     }
+                    if state
+                        .host
+                        .profiles()
+                        .group()
+                        .is_some_and(|group| group.owner)
+                    {
+                        return Ok(CHECK_AS_OWNER);
+                    }
                     if state.host.is_running() {
                         // Retry a failed write on the next pass. Health reports it.
                         let _ = state.save_directory(false);
                     }
-                    Ok(())
-                })
-                .await
-                .is_err()
-                {
-                    return;
+                    Ok(CHECK)
+                });
+                match checked.await {
+                    Ok(next) => pause = next,
+                    Err(_) => return,
                 }
             }
         });

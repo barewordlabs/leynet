@@ -206,9 +206,10 @@ impl RecoveryBook {
                 }
                 let Ok(peer) = self.0.peer(id) else { continue };
                 let status = peer.status()?;
+                // One device that cannot take part must not keep the others waiting.
                 if status.state != crate::mesh::PeerState::Incompatible
                     && status.access.service()
-                    && job.pinned(&peer)?
+                    && job.pinned(&peer).unwrap_or(false)
                 {
                     peers.push(peer);
                 }
@@ -220,21 +221,12 @@ impl RecoveryBook {
             .await;
             let mut members = Vec::new();
             for (id, result) in opened {
-                match result {
-                    Ok(Ok(channel)) if self.0.runtime.permits(id, ChannelKind::Messages)? => {
-                        members.push((id, channel));
-                    }
-                    Ok(Err(
-                        Error::Denied
-                        | Error::Unavailable
-                        | Error::Capacity
-                        | Error::State
-                        | Error::NoRoute
-                        | Error::ServiceUnavailable,
-                    ))
-                    | Err(_)
-                    | Ok(Ok(_)) => {}
-                    Ok(Err(e)) => return Err(e),
+                // Opening changes nothing here, so each error only concerns this
+                // device. It can come from there.
+                if let Ok(Ok(channel)) = result
+                    && self.0.runtime.permits(id, ChannelKind::Messages)?
+                {
+                    members.push((id, channel));
                 }
             }
             if members.is_empty() || tokio::time::Instant::now() >= send_by {

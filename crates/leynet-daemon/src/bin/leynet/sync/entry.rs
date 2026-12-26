@@ -10,12 +10,15 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::rights::Agreed;
 use crate::transfers::file_name;
 
 pub const MAX_FILE_SIZE: u64 = 1 << 40;
-/// Devices that may have changed one file. Beyond that the least active ones
-/// are forgotten, which can cause a conflict copy but never a loss.
+/// Lists that may have changed one file. Beyond that the least active ones are
+/// forgotten, which can cause a conflict copy but never a loss.
 pub const MAX_CLOCK: usize = 1024;
+/// Most bytes of an entry as JSON without its path and its counts.
+const PLAIN: usize = 272;
 /// Folders inside each other, and bytes in a path with all of them.
 pub const MAX_DEPTH: usize = 32;
 pub const MAX_PATH: usize = 800;
@@ -23,6 +26,16 @@ pub const MAX_PATH: usize = 800;
 /// Bytes that are written as lowercase hex digits and accepted in no other form.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hex<const N: usize>([u8; N]);
+impl<const N: usize> Hex<N> {
+    pub fn bytes(&self) -> [u8; N] {
+        self.0
+    }
+}
+impl<const N: usize> Default for Hex<N> {
+    fn default() -> Self {
+        Self([0; N])
+    }
+}
 /// The SHA-256 digest of a file's content.
 pub type Sha = Hex<32>;
 pub type Device = Hex<8>;
@@ -44,6 +57,23 @@ impl From<digest::Digest> for Sha {
 impl From<leynet_host::identity::Id> for Device {
     fn from(id: leynet_host::identity::Id) -> Self {
         Self(*id.as_bytes())
+    }
+}
+impl Sha {
+    /// Its first bytes, as a name to count under.
+    pub fn start(&self) -> Device {
+        self.0
+            .first_chunk()
+            .copied()
+            .map_or_else(Device::default, Hex)
+    }
+}
+impl Device {
+    /// A name that nobody has used before.
+    pub fn random() -> Result<Self, leynet_host::Error> {
+        let mut id = [0; 8];
+        getrandom::fill(&mut id).map_err(|_| leynet_host::Error::Entropy)?;
+        Ok(Self(id))
     }
 }
 impl<const N: usize> fmt::Display for Hex<N> {
@@ -99,23 +129,51 @@ pub enum Order {
     Concurrent,
 }
 
-/// How often each device changed a file, sorted by device. Never empty.
+/// How often a file was changed, and by whom. Each device counts under the name
+/// of its list (see [`super::index::Index::writer`]). Sorted by name, never empty.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Clock(Box<[(Device, u64)]>);
 
 impl Clock {
     pub fn first(device: Device) -> Self {
-        Self(Box::new([(device, 1)]))
+        Self::counted(device, 1)
     }
+    pub fn counted(device: Device, changes: u64) -> Self {
+        Self(Box::new([(device, changes)]))
+    }
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.0.len()
     }
-    fn get(&self, device: &Device) -> u64 {
+    /// What it takes as JSON, which is more than in memory.
+    fn weight(&self) -> usize {
+        let digits = |n: &u64| n.checked_ilog10().map_or(1, |tens| tens as usize + 1);
+        self.0.iter().map(|(_, n)| 20 + digits(n)).sum()
+    }
+    /// How many changes this one has seen that the other has not.
+    pub fn ahead_of(&self, other: &Self) -> u64 {
+        let ahead = self
+            .0
+            .iter()
+            .map(|(name, n)| n.saturating_sub(other.get(name)));
+        ahead.fold(0, u64::saturating_add)
+    }
+    /// How many changes this one has seen. A later version has seen more.
+    pub fn total(&self) -> u64 {
+        let all = self.0.iter().map(|(_, n)| *n);
+        all.fold(0, u64::saturating_add)
+    }
+    /// How many changes under this name the file has seen.
+    pub fn get(&self, device: &Device) -> u64 {
         let found = self.0.binary_search_by_key(device, |(d, _)| *d);
         found
             .ok()
             .and_then(|i| self.0.get(i))
             .map_or(0, |(_, n)| *n)
+    }
+    /// Whether nobody else has changed the file.
+    pub fn is_only_from(&self, devices: &[Device]) -> bool {
+        self.0.iter().all(|(device, _)| devices.contains(device))
     }
     /// The clock after one more change on `device`.
     pub fn bumped(&self, device: Device) -> Self {
@@ -212,29 +270,46 @@ pub struct SyncEntry {
     pub deleted: bool,
     pub version: Clock,
     pub origin: Device,
+    /// They change without a new version of the content.
+    #[serde(default, skip_serializing_if = "Agreed::is_usual")]
+    pub rights: Agreed,
 }
 
 impl SyncEntry {
-    /// Whether both stand for the same file content, or for no file.
+    /// Whether both stand for the same file content, or for no file. A wrong
+    /// size makes it another content, which nobody can have.
     pub fn same_content(&self, other: &Self) -> bool {
-        self.deleted == other.deleted && (self.deleted || self.sha256 == other.sha256)
+        let content = |e: &Self| (e.sha256, e.size);
+        self.deleted == other.deleted && (self.deleted || content(self) == content(other))
     }
-    /// The entry after `own` deleted the file.
-    pub fn removed(&self, own: Device, now_ms: u64) -> Self {
+    /// The entry after `own` deleted the file, which it counts as `writer`.
+    pub fn removed(&self, own: Device, writer: Device, now_ms: u64) -> Self {
         Self {
             sha256: self.sha256,
             size: 0,
             mtime_ms: now_ms,
             deleted: true,
-            version: self.version.bumped(own),
+            version: self.version.bumped(writer),
             origin: own,
+            // A new file with this name goes on counting from here.
+            rights: self.rights,
         }
     }
-    /// Most bytes that this entry takes as JSON, together with its path.
+    /// Most bytes that this entry takes as JSON, together with its path. No
+    /// name that is allowed needs an escape.
     pub fn weight(&self, path: &str) -> usize {
-        2 * path.len() + 48 * self.version.len() + 224
+        path.len() + self.version.weight() + PLAIN
+    }
+    /// What it takes beyond what is usual. The number of entries is limited, so
+    /// only this part has to be counted.
+    pub fn bulk(&self, path: &str) -> usize {
+        self.weight(path).saturating_sub(PLAIN + USUAL)
     }
 }
+
+/// Bytes for the path and the counts of one file that nobody has to account for.
+/// Twenty names of lists fit next to a path of usual length.
+const USUAL: usize = 512;
 
 /// Validate a slash-separated relative path strictly inside a synced folder.
 /// Every part has to pass `transfers::file_name`, so hidden files, traversal, Windows
@@ -289,6 +364,10 @@ impl Summary {
             sum.update(&device.0);
             sum.update(&n.to_be_bytes());
         }
+        if !entry.rights.is_usual() {
+            sum.update(b"rights");
+            sum.update(&entry.rights.number().to_be_bytes());
+        }
         let sum = Sha::from(sum.finish()).0;
         let sum = sum
             .iter()
@@ -340,6 +419,7 @@ pub mod tests {
             deleted: false,
             version: clock(version),
             origin: device(origin),
+            rights: Agreed::default(),
         }
     }
     pub fn gone(data: &[u8], mtime_ms: u64, origin: &str, version: &[(&str, u64)]) -> SyncEntry {
@@ -407,6 +487,22 @@ pub mod tests {
             entry
         );
         assert!(good.len() + 8 < entry.weight("ok.txt"));
+        // The largest one, as it stands between two others.
+        let numbers = [(A, u64::MAX), (B, 1)];
+        let most = SyncEntry {
+            size: MAX_FILE_SIZE,
+            mtime_ms: u64::MAX,
+            rights: serde_json::from_str(
+                r#"{"executable":true,"private":true,"changes":1073741823}"#,
+            )
+            .expect("rights"),
+            ..live(b"x", 0, B, &numbers)
+        };
+        let text = serde_json::to_string(&BTreeMap::from([("p", &most)])).expect("json");
+        let spare = most.weight("p") - text.len();
+        assert!(spare < 24, "{spare} bytes for nothing");
+        let first = r#""rights":{"#;
+        assert!(text.contains(first) && !good.contains(first));
         let sha = entry.sha256.to_string();
         let many: Vec<_> = (0..=MAX_CLOCK).map(|i| format!("\"{i:016x}\":1")).collect();
         for (from, to) in [
@@ -440,6 +536,7 @@ pub mod tests {
         assert_eq!(a2.merged(&a1b1), clock(&[(A, 2), (B, 1)]));
         assert_eq!(a1.bumped(device(B)), a1b1);
         assert_eq!(a1.bumped(device(A)), a2);
+        assert!(a2.is_only_from(&[device(B), device(A)]) && !a1b1.is_only_from(&[device(A)]));
 
         // A file that too many devices changed stays valid, and a new change
         // still counts as one.
@@ -476,6 +573,12 @@ pub mod tests {
         assert_eq!(parts, [Summary::part("f7")]);
         let text = serde_json::to_vec(&two).expect("json");
         assert_eq!(serde_json::from_slice::<Summary>(&text).expect("same"), two);
+        // Other rights are a difference, but no other content.
+        let mut runs = entry.clone();
+        runs.rights = serde_json::from_str(r#"{"executable":true,"changes":1}"#).expect("rights");
+        two.add("f8", &entry);
+        two.add("f8", &runs);
+        assert!(one.differs(&two, Summary::part("f8")) && entry.same_content(&runs));
         assert!(serde_json::from_slice::<Summary>(b"[1,2]").is_err());
     }
 }

@@ -19,9 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
-use crate::config::Config;
-#[cfg(unix)]
-use crate::config::ReloadableCertResolver;
+use crate::config::{Config, ReloadableCertResolver};
 use crate::{Command, Failure, Result};
 #[cfg(not(unix))]
 use zeroize::Zeroizing;
@@ -64,9 +62,14 @@ impl Monitor {
 
     #[cfg(unix)]
     pub fn reload_tls(&self) {
-        let Some(tls) = self.current().and_then(|a| a.tls) else {
-            return;
-        };
+        if let Some(tls) = self.current().and_then(|a| a.tls) {
+            self.refresh(&tls);
+        }
+    }
+
+    /// Use the certificate that is on disk now. If it cannot be read, the one
+    /// from before stays.
+    pub fn refresh(&self, tls: &ReloadableCertResolver) {
         match tls.reload() {
             Ok(()) => tracing::info!(event = "tls_reloaded"),
             Err(error) => {
@@ -623,9 +626,9 @@ mod tests {
         let member = Status {
             id: "00112233445566ff".into(),
             name: "x".repeat(64),
-            address: "10.244.255.254".into(),
+            address: Some("10.244.255.254".into()),
             ipv6: "fd4c:4559:0001:0000:0011:2233:4455:66ff".into(),
-            mac: "02:11:22:33:44:55".into(),
+            mac: Some("02:11:22:33:44:55".into()),
             endpoint: Some(([255, 255, 255, 255], 65535).into()),
             via: Some("00112233445566ff".into()),
             meet: None,

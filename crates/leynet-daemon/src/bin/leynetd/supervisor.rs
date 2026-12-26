@@ -115,7 +115,12 @@ fn start(
             let traffic = switch.traffic();
             let (guard, runner) = (fence.clone(), switch.clone());
             let (tls_cfg, tls_resolver) = match tls {
-                Some((cfg, resolver)) => (Some(cfg), Some(resolver)),
+                Some((cfg, resolver)) => {
+                    // A standby can wait for longer than its certificate lasts,
+                    // and nothing tells it of a new one.
+                    monitor.refresh(&resolver);
+                    (Some(cfg), Some(resolver))
+                }
                 None => (None, None),
             };
             (
@@ -278,4 +283,150 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// One value in the encoding of certificates.
+    fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        let size = u16::try_from(body.len()).unwrap().to_be_bytes();
+        let head = match size {
+            [0, n] if n < 0x80 => vec![tag, n],
+            [0, n] => vec![tag, 0x81, n],
+            [high, low] => vec![tag, 0x82, high, low],
+        };
+        [head, body].concat()
+    }
+
+    fn pem(what: &str, data: &[u8]) -> String {
+        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = format!("-----BEGIN {what}-----\n");
+        for line in data.chunks(48) {
+            for three in line.chunks(3) {
+                let at = |n: usize| u32::from(three.get(n).copied().unwrap_or(0));
+                let bits = at(0) << 16 | at(1) << 8 | at(2);
+                for n in 0..4 {
+                    let digit = (bits >> (18 - 6 * n) & 63) as usize;
+                    let used = n <= three.len();
+                    text.push(if used { DIGITS[digit].into() } else { '=' });
+                }
+            }
+            text.push('\n');
+        }
+        text + &format!("-----END {what}-----\n")
+    }
+
+    /// A new certificate and its key. The openssl program must not make them here:
+    /// while a program starts, it holds the locks that other tests just gave up.
+    fn make(name: &str) -> [String; 2] {
+        use aws_lc_rs::{rand::SystemRandom, signature::*};
+        const EC_KEY: &[u8] = &[6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+        const P256: &[u8] = &[6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+        const ECDSA_SHA256: &[u8] = &[6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2];
+        const COMMON_NAME: &[u8] = &[6, 3, 0x55, 4, 3];
+        const OTHER_NAMES: &[u8] = &[6, 3, 0x55, 0x1d, 0x11];
+        let (random, kind) = (SystemRandom::new(), &ECDSA_P256_SHA256_ASN1_SIGNING);
+        let private = EcdsaKeyPair::generate_pkcs8(kind, &random).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(kind, private.as_ref()).unwrap();
+        let algorithm = der(0x30, &[ECDSA_SHA256]);
+        let common = der(0x30, &[COMMON_NAME, &der(0x0c, &[name.as_bytes()])]);
+        let subject = der(0x30, &[&der(0x31, &[&common])]);
+        let (from, to) = (b"260101000000Z", b"490101000000Z");
+        let valid = der(0x30, &[&der(0x17, &[from]), &der(0x17, &[to])]);
+        let point = der(3, &[&[0], key.public_key().as_ref()]);
+        let public = der(0x30, &[&der(0x30, &[EC_KEY, P256]), &point]);
+        let names = der(0x30, &[&der(0x82, &[name.as_bytes()])]);
+        let names = der(0x30, &[OTHER_NAMES, &der(4, &[&names])]);
+        let content = der(
+            0x30,
+            &[
+                // Version 3, number 1.
+                &[0xa0, 3, 2, 1, 2, 2, 1, 1],
+                &algorithm,
+                &subject,
+                &valid,
+                &subject,
+                &public,
+                &der(0xa3, &[&der(0x30, &[&names])]),
+            ],
+        );
+        let signature = key.sign(&random, &content).unwrap();
+        let signature = der(3, &[&[0], signature.as_ref()]);
+        let certificate = der(0x30, &[&content, &algorithm, &signature]);
+        [
+            pem("CERTIFICATE", &certificate),
+            pem("PRIVATE KEY", private.as_ref()),
+        ]
+    }
+
+    fn install(folder: &Path, pair: [&str; 2]) -> Result<()> {
+        for (name, text) in ["relay.crt", "relay.key"].into_iter().zip(pair) {
+            let path = folder.join(name);
+            std::fs::write(&path, text)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
+    /// The certificate that a relay uses once it takes over, if the files change
+    /// from `old` to `now` while it is a standby.
+    async fn after_waiting(old: [&str; 2], now: [&str; 2]) -> Result<(Vec<u8>, u64)> {
+        let tmp = tempfile::tempdir()?;
+        let folder = tmp.path();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+        install(folder, old)?;
+        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let file = folder.join("relay.json");
+        let tls = serde_json::json!({
+            "certificate": folder.join("relay.crt"),
+            "private_key": folder.join("relay.key"),
+        });
+        let config = serde_json::json!({
+            "cluster": "one",
+            "run_dir": folder,
+            "health": "127.0.0.1:9111",
+            "service": {"role": "relay", "listen": format!("127.0.0.1:{port}"), "tls": tls},
+        });
+        std::fs::write(&file, config.to_string())?;
+        let cfg = Config::read(&file)?;
+        let db = Arc::new(Store::connect(&cfg).await?);
+        db.insert(&[], true).await?;
+        let state = db.load().await?;
+        let prepared = prepare(&cfg, &state)?;
+        let Prepared::Relay(_, Some((_, certificate))) = &prepared else {
+            return Err(Failure::Tls);
+        };
+        let certificate = certificate.clone();
+
+        install(folder, now)?;
+        let monitor = Arc::new(Monitor::default());
+        let grant = db.acquire(&state).await?.ok_or(Failure::Fenced)?;
+        let process = start(&cfg, prepared, &grant, db.clone(), monitor.clone())?;
+        process.task.abort();
+        Ok((certificate.certificate(), monitor.errors.load(Relaxed)))
+    }
+
+    #[tokio::test]
+    async fn a_standby_takes_over_with_the_certificate_of_that_moment() -> Result<()> {
+        let made = ["old", "new"].map(make);
+        let [old, new] = made
+            .each_ref()
+            .map(|pair| pair.each_ref().map(String::as_str));
+        let [before, after] = [old, new].map(|[certificate, _]| {
+            let certificate = CertificateDer::from_pem_slice(certificate.as_bytes());
+            certificate.unwrap().to_vec()
+        });
+        assert_eq!(after_waiting(old, new).await?, (after, 0));
+        // A renewal that is not complete, and one that left nothing to read.
+        let half = [new[0], old[1]];
+        assert_eq!(after_waiting(old, half).await?, (before.clone(), 1));
+        assert_eq!(after_waiting(old, ["", ""]).await?, (before, 1));
+        Ok(())
+    }
 }

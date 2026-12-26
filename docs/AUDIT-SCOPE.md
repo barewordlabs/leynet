@@ -16,15 +16,15 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
 
 | Component | Path | Files | Approx. LOC | `unsafe` Surface |
 |---|---|---:|---:|---|
-| Sans-I/O protocol core | `crates/leynet-core/src` | 27 | 13,826 | None (`0`) |
-| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 47 | 24,434 | None (`0`) |
-| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,547 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
-| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 7 | 6,211 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
-| C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,808 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
-| Node.js C11 Node-API addon | `crates/leynet-ffi/node/src` | 6 | 6,676 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), dedicated worker pool handle refcounting, TSFN `KeyStore`/`Extensions`/`NetworkIo` bridges |
-| Python `ctypes` & `asyncio` bindings | `crates/leynet-ffi/python/leynet` | 9 | 4,956 | `ctypes` struct layouts & global refcounted callback registry |
-| CLI & production daemons | `crates/leynet-daemon/src` | 46 | 26,404 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags, Apple `fsync`/`fcntl`) |
-| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,121 | N/A (JavaScript, differential-tested against Rust `Switch`) |
+| Sans-I/O protocol core | `crates/leynet-core/src` | 28 | 15,452 | None (`0`) |
+| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 49 | 27,749 | None (`0`) |
+| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,611 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
+| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 7 | 6,486 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
+| C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,878 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
+| Node.js C11 Node-API addon | `crates/leynet-ffi/node/src` | 6 | 6,649 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), dedicated worker pool handle refcounting, TSFN `KeyStore`/`Extensions`/`NetworkIo` bridges |
+| Python `ctypes` & `asyncio` bindings | `crates/leynet-ffi/python/leynet` | 9 | 5,055 | `ctypes` struct layouts & global refcounted callback registry |
+| CLI & production daemons | `crates/leynet-daemon/src` | 54 | 41,808 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags, Apple `fsync`/`fcntl`, free disk space, Windows file numbers, Apple CoreFoundation for file names) |
+| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,227 | N/A (JavaScript, differential-tested against Rust `Switch`) |
 
 ## 2. Cryptographic Primitives & Key Management
 
@@ -84,13 +84,13 @@ an advisory scan does not show. `Cargo.lock` pins their versions and checksums.
    - Disabled by default (`port_mapping: false`). When enabled, responses are untrusted: must reject non-private gateways, cross-host SSRF URLs in SSDP `LOCATION`/`URLBase`/`controlURL`, HTTP redirects, oversized headers/bodies, and malformed chunked/XML payloads.
    - Review target: `crates/leynet-host/src/host/portmap.rs`.
 3. **Compromised or Scoped Mesh Peer (Guest Grants, Discovery, Sync, Pipes, SOCKS5):**
-   - Authenticated members can be limited by `--only` scopes and `--ttl` expiry enforced both on the owner and across other members via owner-authenticated policy sync (`leynet.grants.v1.<owner_id>`).
-   - Malicious peers must not escape `--inbox` or `--sync` directories via `..`, symlinks (`O_NOFOLLOW`), Windows device names, or case-collision tricks on case-insensitive filesystems (APFS/NTFS).
+   - Authenticated members can be limited by `--only` scopes and `--ttl` expiry enforced both on the owner and across other members via owner-authenticated policy sync (`leynet.grants.v1.<owner_id>`). The policy names every enrolled device. A member must refuse a device that its latest policy does not name, and everyone but the owner while it has none. The policy also carries the owner's names. No name may stand in for an ID or for `owner`, and one that fits two devices must be an error. Open tunnels, proxy connections, pipes and transfers must end together with the right to them.
+   - Malicious peers must not escape `--inbox` or `--sync` directories via `..`, symlinks (`O_NOFOLLOW`), Windows device names, or case-collision tricks on case-insensitive filesystems (APFS/NTFS). Folder sync must never read or write a LeyNet folder, whatever its spelling, link or profile, and a guest may only change folders for which it has `sync:NAME`. Files with the name and size of a device key must never be sent or accepted, and one device must not make another remember more than 32 MiB of long histories per folder.
    - `--share-proxy` enforces `--proxy-egress lan|internet|any` (default `lan`, fail-closed IPv6 allowlist + single-resolution IP dialing) to prevent loopback, cloud-metadata, IPv4-mapped/compatible, and DNS-rebinding SSRF.
    - Review targets: `crates/leynet-daemon/src/bin/leynet/{grants.rs,sync/,transfers.rs,socks.rs,pipe.rs,discovery.rs}`.
 4. **Localhost Browser / Cross-Origin Attackers (`leynet up --http`):**
    - The local HTTP host proxy routes `http://<service>.<device>.localhost:<port>/` and serves the local mesh dashboard & control plane at `/`, `/services.json`, `/_leynet/api/overview`, and `POST /_leynet/api/{invite,invite/approve,invite/cancel,revoke,rename,transfers/cancel}`.
-   - Must fail closed on duplicate/conflicting `Host` headers, headers > 64 KiB, control bodies > 4 KiB, non-loopback `Host`/`Origin` or cross-site `Sec-Fetch-Site`, missing/invalid constant-time `X-LeyNet-Token`, non-JSON `Content-Type`, XSS in device/service names, and must never expose private keys, active invite codes in `/overview`, full transfer tokens, or raw host paths.
+   - Must fail closed on duplicate/conflicting `Host` headers, headers > 64 KiB, control bodies > 4 KiB, non-loopback `Host`/`Origin` or cross-site `Sec-Fetch-Site`, missing/invalid constant-time `X-LeyNet-Token`, non-JSON `Content-Type`, XSS in device/service names, and must never expose private keys, active invite codes in `/overview`, full transfer tokens, or raw host paths. The token must only go to a request with the key from the address that `leynet up` prints, since every local program and user can reach the port. The page keeps that key in its own `localStorage`, which no other port can read.
    - Review target: `crates/leynet-daemon/src/bin/leynet/discovery.rs`.
 5. **FFI & Wasm Memory/Lifetime Boundaries:**
    - Rust `leynet-ffi` C ABI (`crates/leynet-ffi/src/`), `leynet_node.node` (`crates/leynet-ffi/node/src/`), Python `ctypes` callback registry (`crates/leynet-ffi/python/leynet/callbacks.py`), and `leynet-wasm` linear-memory ABI (`crates/leynet-wasm/src/abi.rs`).

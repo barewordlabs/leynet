@@ -383,6 +383,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.leynet_messages_peer.argtypes = [c_void_p, ptr_void_p]
     lib.leynet_messages_peer.restype = c_int
 
+    lib.leynet_messages_cancel.argtypes = [c_void_p]
+    lib.leynet_messages_cancel.restype = c_int
+
     lib.leynet_messages_free.argtypes = [c_void_p]
     lib.leynet_messages_free.restype = None
 
@@ -507,6 +510,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.leynet_group_send.argtypes = [c_void_p, c_void_p, c_size_t, ptr_void_p]
     lib.leynet_group_send.restype = c_int
+
+    lib.leynet_group_cancel.argtypes = [c_void_p]
+    lib.leynet_group_cancel.restype = c_int
 
     lib.leynet_group_free.argtypes = [c_void_p]
     lib.leynet_group_free.restype = None

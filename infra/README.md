@@ -320,7 +320,9 @@ checkout and release archive.
 - For the relay install the certificate chain in `service.tls.certificate`
   and the matching unencrypted PEM key in `service.tls.private_key`.
   Point the meeting hostname at the relay and route TCP 443 to its TLS
-  listener (8443 in the template). Test with the probe below.
+  listener (8443 in the template). Test with the probe below. After a renewal,
+  send `SIGHUP` to the active relay. A standby reads the files again when it
+  takes over.
 
 ```sh
 python3 -c 'import os, secrets; os.umask(0o077); open("wrapping.key", "xb").write(secrets.token_bytes(32))'
@@ -413,7 +415,8 @@ These fields of an owner's `service` object change how members behave.
 
 - Manage membership via the private control socket on the active owner as its service user. On Linux use
   `leynetd --config /etc/leynet/owner/config.json status|invite|cancel|member|remove`.
-  On macOS use `--config /usr/local/etc/leynet/owner.json`.
+  On macOS use `--config /usr/local/etc/leynet/owner.json`. Of what `invite` prints,
+  enter `invitation` on the new device.
 - Scrape `/metrics` on the loopback health port with `job="leynet"` and evaluate
   `alerts.yml`. Set distinct `cluster` and `role` labels. Set `ha="true"` on
   HA targets so redundancy alerts still fire when discovery drops to one

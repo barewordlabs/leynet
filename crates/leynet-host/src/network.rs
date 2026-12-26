@@ -34,6 +34,39 @@ pub(crate) fn tune_udp_buffers(socket: &UdpSocket) {
     }
 }
 
+/// Paces a loop that reads datagrams from a socket which reports errors. Most
+/// errors concern a single datagram. Windows, for example, reports an earlier one
+/// that nobody took, and one that was too long. Anybody can cause those, so a
+/// pause for them would lose what others send. Only a socket that fails again
+/// and again needs one, or the loop would never rest.
+#[derive(Default)]
+pub(crate) struct Trouble {
+    // Since the last datagram arrived.
+    failed: bool,
+}
+
+impl Trouble {
+    /// A datagram has arrived.
+    pub(crate) fn over(&mut self) {
+        self.failed = false;
+    }
+
+    /// Whether to wait for a moment before reading again.
+    pub(crate) fn pause(&mut self, error: &io::Error) -> bool {
+        // The standard library has no names for WSAEMSGSIZE and WSAENETRESET.
+        let single = matches!(error.raw_os_error(), Some(10040 | 10052))
+            || matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::TimedOut
+            );
+        !single && std::mem::replace(&mut self.failed, true)
+    }
+}
+
 /// A single externally validated network generation. Implementations must
 /// scope DNS and bind sockets before connect or send. Invalidation is final.
 /// A failed operation is never retried using the system network.
@@ -97,5 +130,33 @@ impl Network {
         };
         self.check()?;
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_single_datagram_makes_a_reader_pause() {
+        let mut trouble = Trouble::default();
+        // From Windows: too long, TTL expired, and an unreachable port.
+        for code in [10040, 10052] {
+            for _ in 0..100 {
+                assert!(!trouble.pause(&io::Error::from_raw_os_error(code)));
+            }
+        }
+        for _ in 0..100 {
+            assert!(!trouble.pause(&io::ErrorKind::ConnectionReset.into()));
+            assert!(!trouble.pause(&io::ErrorKind::ConnectionRefused.into()));
+        }
+        // A socket that no longer works must not keep the loop busy.
+        let broken = || io::Error::from(io::ErrorKind::NotConnected);
+        assert!(!trouble.pause(&broken()));
+        assert!(trouble.pause(&broken()));
+        assert!(!trouble.pause(&io::ErrorKind::ConnectionReset.into()));
+        assert!(trouble.pause(&broken()));
+        trouble.over();
+        assert!(!trouble.pause(&broken()));
     }
 }

@@ -84,6 +84,56 @@ def _pair_networks(
     return owner_id, accepted[0]
 
 
+def x25519(scalar_bytes: bytes, u_bytes: bytes) -> bytes:
+    """RFC 7748 scalar multiplication in plain Python, for key stores in tests."""
+    p = (1 << 255) - 19
+    a24 = 121665
+
+    def cswap(swap: int, x_2: int, x_3: int) -> tuple[int, int]:
+        dummy = (-swap) & (x_2 ^ x_3)
+        return x_2 ^ dummy, x_3 ^ dummy
+
+    k_arr = bytearray(scalar_bytes)
+    k_arr[0] &= 248
+    k_arr[31] &= 127
+    k_arr[31] |= 64
+    k = int.from_bytes(k_arr, "little")
+
+    u_arr = bytearray(u_bytes)
+    u_arr[31] &= 127
+    u = int.from_bytes(u_arr, "little") % p
+
+    x_1 = u
+    x_2, z_2 = 1, 0
+    x_3, z_3 = u, 1
+    swap = 0
+    for t in range(254, -1, -1):
+        k_t = (k >> t) & 1
+        swap ^= k_t
+        x_2, x_3 = cswap(swap, x_2, x_3)
+        z_2, z_3 = cswap(swap, z_2, z_3)
+        swap = k_t
+
+        a = (x_2 + z_2) % p
+        aa = (a * a) % p
+        b = (x_2 - z_2) % p
+        bb = (b * b) % p
+        e = (aa - bb) % p
+        c = (x_3 + z_3) % p
+        d = (x_3 - z_3) % p
+        da = (d * a) % p
+        cb = (c * b) % p
+        x_3 = pow(da + cb, 2, p)
+        z_3 = (x_1 * pow(da - cb, 2, p)) % p
+        x_2 = (aa * bb) % p
+        z_2 = (e * (aa + a24 * e)) % p
+
+    x_2, x_3 = cswap(swap, x_2, x_3)
+    z_2, z_3 = cswap(swap, z_2, z_3)
+    res = (x_2 * pow(z_2, p - 2, p)) % p
+    return res.to_bytes(32, "little")
+
+
 class TestLeyNetPython(unittest.TestCase):
     def test_version_status_names_and_abi_struct_sizes(self) -> None:
         self.assertEqual(version(), "leynet/v1")
@@ -638,55 +688,6 @@ class TestLeyNetPython(unittest.TestCase):
                 guest.shutdown()
 
     def test_custom_key_store_and_extensions_callbacks(self) -> None:
-        # Pure-Python RFC 7748 X25519 scalar multiplication (zero external deps).
-        p = (1 << 255) - 19
-        a24 = 121665
-
-        def cswap(swap: int, x_2: int, x_3: int) -> tuple[int, int]:
-            dummy = (-swap) & (x_2 ^ x_3)
-            return x_2 ^ dummy, x_3 ^ dummy
-
-        def x25519(scalar_bytes: bytes, u_bytes: bytes) -> bytes:
-            k_arr = bytearray(scalar_bytes)
-            k_arr[0] &= 248
-            k_arr[31] &= 127
-            k_arr[31] |= 64
-            k = int.from_bytes(k_arr, "little")
-
-            u_arr = bytearray(u_bytes)
-            u_arr[31] &= 127
-            u = int.from_bytes(u_arr, "little") % p
-
-            x_1 = u
-            x_2, z_2 = 1, 0
-            x_3, z_3 = u, 1
-            swap = 0
-            for t in range(254, -1, -1):
-                k_t = (k >> t) & 1
-                swap ^= k_t
-                x_2, x_3 = cswap(swap, x_2, x_3)
-                z_2, z_3 = cswap(swap, z_2, z_3)
-                swap = k_t
-
-                a = (x_2 + z_2) % p
-                aa = (a * a) % p
-                b = (x_2 - z_2) % p
-                bb = (b * b) % p
-                e = (aa - bb) % p
-                c = (x_3 + z_3) % p
-                d = (x_3 - z_3) % p
-                da = (d * a) % p
-                cb = (c * b) % p
-                x_3 = pow(da + cb, 2, p)
-                z_3 = (x_1 * pow(da - cb, 2, p)) % p
-                x_2 = (aa * bb) % p
-                z_2 = (e * (aa + a24 * e)) % p
-
-            x_2, x_3 = cswap(swap, x_2, x_3)
-            z_2, z_3 = cswap(swap, z_2, z_3)
-            res = (x_2 * pow(z_2, p - 2, p)) % p
-            return res.to_bytes(32, "little")
-
         basepoint = (9).to_bytes(32, "little")
         master_seed = os.urandom(32)
 

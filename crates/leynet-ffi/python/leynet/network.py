@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from enum import IntEnum
 import json
 import os
+import time
 from typing import Any, Sequence
+import weakref
 
 from ._native import (
     LeyNetChannelOptions,
@@ -36,7 +39,13 @@ from .advanced import (
     Transport,
     encode_peer_ids,
 )
-from .callbacks import Extensions, KeyStore, NetworkIo, _release_token
+from .callbacks import (
+    Extensions,
+    KeyStore,
+    NetworkIo,
+    _active_callback_count,
+    _release_token,
+)
 from .channels import Channel, Delivery, Events, Listener, Priority, Service, TransferReceipt
 from .errors import LeyNetError, Status
 
@@ -358,6 +367,8 @@ class Network:
                 self._lib.leynet_network_free,
                 cancel_fn=self._lib.leynet_network_shutdown,
             )
+            if ks_token or ext_token or io_token:
+                _calling_python.add(self)
         finally:
             if secret_buf is not None:
                 ctypes.memset(ctypes.addressof(secret_buf), 0, 32)
@@ -406,6 +417,7 @@ class Network:
                 "network_io must be a NetworkIo instance.",
             )
         io_table, io_token = network_io._to_c_table()
+        _calling_python.add(self)
         try:
             with self._handle.borrow() as ptr:
                 status = self._lib.leynet_network_migrate(ptr, ctypes.byref(io_table))
@@ -1189,3 +1201,28 @@ class Network:
                 resumed_from=int(receipt.resumed_from),
                 sha256=bytes(receipt.sha256),
             )
+
+
+# The networks that have callbacks in Python.
+_calling_python: weakref.WeakSet[Network] = weakref.WeakSet()
+
+
+def _close_before_exit() -> None:
+    """Close these networks while Python can still answer them.
+
+    Later, and up to Python 3.13, a thread that asks for the interpreter never
+    gets it. LeyNet would wait for a callback, and Python for LeyNet.
+    """
+    networks = list(_calling_python)
+    for network in networks:
+        network.close()
+    # Its own threads let go of the callbacks a moment later.
+    end = time.monotonic() + 0.5
+    while networks and _active_callback_count() and time.monotonic() < end:
+        time.sleep(0.005)
+
+
+atexit.register(_close_before_exit)
+if hasattr(os, "register_at_fork"):
+    # LeyNet does not run in a forked process, so closing would never end there.
+    os.register_at_fork(after_in_child=_calling_python.clear)

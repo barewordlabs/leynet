@@ -2,6 +2,8 @@
 
 /** A meeting point sends a message of this length straight back. */
 export const ECHO_BYTES = 8;
+/** `LNQ1`. With this it asks whether anybody is still there, and wants it back. */
+const QUESTION = [0x4c, 0x4e, 0x51, 0x31, 0, 0, 0, 0];
 /** What it counts for a message at least. */
 const LEAST_BYTES = 256;
 /** The time over which it counts. */
@@ -16,6 +18,9 @@ const MAX_REQUESTS = 64;
 const SILENCE_MS = 15_000;
 /** After so many connections in a row that ended before the first echo, do not ask. */
 const MAX_REFUSALS = 2;
+/** After so long without a sound, ask for an echo. After so much more, it is over. */
+const QUIET_MS = 10_000;
+const DEAD_MS = 5_000;
 
 function cost(message: Uint8Array): number {
   return Math.max(message.byteLength, LEAST_BYTES);
@@ -55,6 +60,9 @@ export class RelayPacer {
   private past = 0;
   /** Since when nothing but an echo can make room. */
   private silentSince: number | null = null;
+  /** When anything last arrived, and the question that was asked because of the silence. */
+  private heardAt = 0;
+  private question: { readonly at: number; looks: number } | null = null;
   /**
    * Connections in a row that ended before the first echo. An older meeting point does
    * not know them and ends a connection that asks. Then there is only the pace.
@@ -79,8 +87,13 @@ export class RelayPacer {
     this.flush();
   }
 
-  /** The meeting point has sent an echo. */
+  /** The meeting point has sent an echo, or its question. */
   echoed(message: Uint8Array): void {
+    if (QUESTION.every((byte, at) => message[at] === byte)) {
+      // The answer waits for nothing, or this connection would be taken for dead.
+      this.pass(message, performance.now());
+      return;
+    }
     const sent = new DataView(message.buffer, message.byteOffset).getFloat64(0);
     const index = this.requests.indexOf(sent);
     if (index < 0) return;
@@ -88,6 +101,29 @@ export class RelayPacer {
     this.read.push({ at: performance.now(), sent });
     this.silentSince = null;
     this.flush();
+  }
+
+  /** Anything has arrived on this connection. */
+  heard(): void {
+    this.heardAt = performance.now();
+    this.question = null;
+  }
+
+  /**
+   * Call this now and then. A connection can die without a word, for example with its
+   * network, and nobody but this side can find out. Native applications ask at the same
+   * times (`Leg::relay` in `crates/leynet-host/src/host/channels.rs`).
+   */
+  look(): void {
+    const now = performance.now();
+    if (this.question) {
+      // After the computer has slept, the answer may be here and not read yet.
+      this.question.looks += 1;
+      if (this.question.looks > 2 && now - this.question.at >= DEAD_MS) this.giveUp();
+    } else if (now - this.heardAt >= QUIET_MS && this.refusals < MAX_REFUSALS) {
+      this.question = { at: now, looks: 0 };
+      this.ask(now);
+    }
   }
 
   /** Send what may go now. Timers of a hidden page are late, so call this on any news. */
@@ -117,8 +153,19 @@ export class RelayPacer {
     this.waiting.length = this.requests.length = this.read.length = 0;
     this.due = this.sent = this.asked = this.past = 0;
     this.silentSince = null;
+    this.heard();
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
+  }
+
+  /**
+   * Forget what waits, and only send what comes from now on. This connection is about
+   * to end, and an answer that nobody takes could end it before the last messages have
+   * gone on to the peer.
+   */
+  finish(): void {
+    this.clear();
+    this.refusals = MAX_REFUSALS;
   }
 
   /** Whether there was one on this connection. Before the first, there is only the pace. */

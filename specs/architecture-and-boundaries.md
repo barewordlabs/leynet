@@ -156,6 +156,15 @@ client and Raft. No storage backend changes the public mesh wire formats.
   also against a native application that uses only `leynet_host::LeyNet`.
 - Named channels hold their scope only while they are open. A scope that the
   application did not grant itself admits no raw `LNC1` channel.
+- A data channel can stay open although its path is dead, in both directions or in
+  one. While datagrams leave, each end sends 5 bytes every second, `LNA1` and a
+  zero, and the other end answers with `LNA1` and a one. When nothing at all
+  arrives for 1.5 s, no answer for 5 s, or for a second only datagrams over the
+  meeting point, datagrams take the meeting point as well. After 5 s of silence,
+  or 20 s without an answer, they take only the meeting point, until answers
+  arrive again. These messages choose nothing but the path. WebRTC protects them
+  between its two ends, and whoever can change them there can also drop the
+  datagrams.
 
 ---
 

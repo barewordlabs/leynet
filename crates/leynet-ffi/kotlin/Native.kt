@@ -13,7 +13,9 @@ import com.sun.jna.ptr.PointerByReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -23,12 +25,22 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * LeyNet takes UTF-8. JNA encodes the strings of a structure as the computer does,
+ * unless the library was loaded before the first one was made.
+ */
+internal abstract class TextStructure : Structure() {
+    init {
+        setStringEncoding("UTF-8")
+    }
+}
+
 internal interface Api : Library {
     @Structure.FieldOrder(
         "structSize", "secret32", "keys", "namespace", "directory", "meeting", "config",
         "extensions", "networkIo", "profile", "wrapped", "required"
     )
-    class Options : Structure() {
+    class Options : TextStructure() {
         @JvmField var structSize = 0L
         @JvmField var secret32: Pointer? = null
         @JvmField var keys: Pointer? = null
@@ -47,7 +59,7 @@ internal interface Api : Library {
         "structSize", "peer", "name", "stream", "ttl", "timeout", "mode", "priority",
         "service", "passive"
     )
-    class ChannelOptions : Structure() {
+    class ChannelOptions : TextStructure() {
         @JvmField var structSize = 0L
         @JvmField var peer: String? = null
         @JvmField var name: String? = null
@@ -61,7 +73,7 @@ internal interface Api : Library {
     }
 
     @Structure.FieldOrder("structSize", "peer", "name", "path", "key", "limit", "receive", "attempts", "reconcile")
-    class TransferOptions : Structure() {
+    class TransferOptions : TextStructure() {
         @JvmField var structSize = 0L
         @JvmField var peer: String? = null
         @JvmField var name: String? = null
@@ -163,6 +175,7 @@ internal interface Api : Library {
     fun leynet_network_diagnostics(n: Pointer, out: PointerByReference): Int
     fun leynet_group_open(n: Pointer, peers: String, name: String, out: PointerByReference): Int
     fun leynet_group_send(g: Pointer, data: ByteArray, size: Long, receipt: PointerByReference): Int
+    fun leynet_group_cancel(g: Pointer): Int
     fun leynet_group_free(g: Pointer)
     fun leynet_approval_free(a: Pointer)
     fun leynet_network_pending(n: Pointer, out: PointerByReference): Int
@@ -206,6 +219,7 @@ internal interface Api : Library {
         n: Pointer, timeout: Int, stream: IntByReference, data: PointerByReference, size: LongByReference
     ): Int
     fun leynet_messages_stats(n: Pointer, out: PointerByReference): Int
+    fun leynet_messages_cancel(c: Pointer): Int
     fun leynet_messages_free(n: Pointer)
     fun leynet_transfer_create(): Pointer
     fun leynet_transfer_command(t: Pointer, op: Byte): Int
@@ -378,19 +392,35 @@ internal class Handle(
     }
 }
 
+/**
+ * Calls into LeyNet block a thread. Dispatchers.IO has 64 for the whole
+ * application, which is enough for calls that answer in a moment.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal object Workers {
+    /**
+     * For calls that wait for another device, some of them without a limit. Up
+     * to 1,024 run at the same time. Any more begin when others end.
+     */
+    val waiting: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1024)
+
+    /** For shutting down, which ends those. It gets through however many wait. */
+    val ending: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(8)
+}
+
 // Check cancellation at admission. Once a durable operation starts, return
 // its definitive native result even if the surrounding scope was cancelled.
-internal suspend fun <T> durableIO(operation: () -> T): T {
+internal suspend fun <T> durableIO(on: CoroutineDispatcher = Dispatchers.IO, operation: () -> T): T {
     currentCoroutineContext().ensureActive()
-    return withContext(NonCancellable) { withContext(Dispatchers.IO) { operation() } }
+    return withContext(NonCancellable) { withContext(on) { operation() } }
 }
 
 // If dispatch back to a cancelled caller loses the result, close the
 // acquired native resource after the worker exits and before propagating cancellation.
-internal suspend fun <T : AutoCloseable> openIO(operation: () -> T): T {
+internal suspend fun <T : AutoCloseable> openIO(on: CoroutineDispatcher = Workers.waiting, operation: () -> T): T {
     var acquired: T? = null
     return try {
-        withContext(Dispatchers.IO) {
+        withContext(on) {
             currentCoroutineContext().ensureActive()
             operation().also { acquired = it }
         }.also { currentCoroutineContext().ensureActive(); acquired = null }
@@ -401,7 +431,7 @@ internal suspend fun <T : AutoCloseable> openIO(operation: () -> T): T {
 
 // Wait for the native worker to exit before allowing the caller to free its handle.
 internal suspend fun <T> cancellableIO(cancel: () -> Unit, operation: () -> T): T = coroutineScope {
-    val worker = async(Dispatchers.IO) { operation() }
+    val worker = async(Workers.waiting) { operation() }
     try {
         worker.await()
     } catch (e: CancellationException) {
@@ -420,7 +450,7 @@ internal suspend fun <T> pollRead(timeoutMs: Int, read: (Int) -> T): T {
         val remaining = (budget - (System.nanoTime() - start)).coerceAtLeast(0)
         val slice = minOf(100, ((remaining + 999999) / 1000000).toInt())
         try {
-            return durableIO { read(slice) }
+            return durableIO(Workers.waiting) { read(slice) }
         } catch (failure: LeyNetException) {
             if (failure.status != Status.TIMEOUT) throw failure
             currentCoroutineContext().ensureActive()

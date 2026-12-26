@@ -15,13 +15,40 @@ impl LeyNetNetwork {
 type Pending = std::pin::Pin<Box<dyn Future<Output = leynet_host::Result<()>> + Send>>;
 /// Sends that [`leynet_messages_queue`] has not seen confirmed yet.
 const PENDING: usize = 256;
-pub struct LeyNetMessages(
-    MessageChannel,
-    tokio::sync::Mutex<std::collections::VecDeque<Pending>>,
-);
+pub struct LeyNetMessages {
+    channel: MessageChannel,
+    pending: tokio::sync::Mutex<std::collections::VecDeque<Pending>>,
+    cancel: Cancel,
+}
 impl LeyNetMessages {
     fn new(channel: MessageChannel) -> *mut Self {
-        Box::into_raw(Box::new(Self(channel, Default::default())))
+        Box::into_raw(Box::new(Self {
+            channel,
+            pending: Default::default(),
+            cancel: Cancel::new(),
+        }))
+    }
+}
+/// Ends the calls that wait on a handle, and those that begin later.
+struct Cancel(tokio::sync::watch::Sender<bool>);
+impl Cancel {
+    fn new() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+    fn set(&self) {
+        self.0.send_replace(true);
+    }
+    /// Waits for `call`, or until this is set. A dropped send withdraws its
+    /// message, unless that has begun to leave.
+    fn wait<T>(&self, call: impl Future<Output = leynet_host::Result<T>>) -> Call<T> {
+        let mut cancelled = self.0.subscribe();
+        run(async {
+            tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|stop| *stop) => Err(Error::Cancelled),
+                result = call => result,
+            }
+        })
     }
 }
 type Status = LeyNetStatus;
@@ -100,10 +127,8 @@ unsafe fn network<'a>(n: *const LeyNetNetwork) -> Call<&'a LeyNet> {
         .map(|n| &n.0)
         .ok_or(Status::InvalidArgument)
 }
-unsafe fn channel<'a>(ch: *const LeyNetMessages) -> Call<&'a MessageChannel> {
-    unsafe { ch.as_ref() }
-        .map(|ch| &ch.0)
-        .ok_or(Status::InvalidArgument)
+unsafe fn messages<'a>(ch: *const LeyNetMessages) -> Call<&'a LeyNetMessages> {
+    unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)
 }
 
 /// # Safety
@@ -381,12 +406,12 @@ pub unsafe extern "C" fn leynet_messages_send(
     timeout_ms: u32,
 ) -> Status {
     run_status(|| {
-        let ch = unsafe { channel(ch) }?;
+        let ch = unsafe { messages(ch) }?;
         let data = unsafe { payload(data, len) }?;
-        run(async {
+        ch.cancel.wait(async {
             match deadline(timeout_ms) {
-                Some(end) => ch.send_on_with_deadline(stream, data, end).await,
-                None => ch.send_on(stream, data).await,
+                Some(end) => ch.channel.send_on_with_deadline(stream, data, end).await,
+                None => ch.channel.send_on(stream, data).await,
             }
         })
     })
@@ -402,17 +427,17 @@ pub unsafe extern "C" fn leynet_messages_queue(
     len: usize,
 ) -> Status {
     run_status(|| {
-        let ch = unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)?;
+        let ch = unsafe { messages(ch) }?;
         let data = unsafe { payload(data, len) }?;
-        run(async {
-            let mut pending = ch.1.lock().await;
+        ch.cancel.wait(async {
+            let mut pending = ch.pending.lock().await;
             // Receipts complete in order, so the oldest is the first to fail.
             while pending.len() >= PENDING
                 && let Some(oldest) = pending.pop_front()
             {
                 oldest.await?;
             }
-            let receipt = ch.0.queue_on(stream, data).await?;
+            let receipt = ch.channel.queue_on(stream, data).await?;
             pending.push_back(Box::pin(receipt.delivered()));
             Ok(())
         })
@@ -427,10 +452,10 @@ pub unsafe extern "C" fn leynet_messages_flush(
     timeout_ms: u32,
 ) -> Status {
     run_status(|| {
-        let ch = unsafe { ch.as_ref() }.ok_or(Status::InvalidArgument)?;
-        run(async {
+        let ch = unsafe { messages(ch) }?;
+        let complete = ch.cancel.wait(async {
             let end = deadline(timeout_ms);
-            let mut pending = ch.1.lock().await;
+            let mut pending = ch.pending.lock().await;
             let mut first = Ok(());
             while let Some(oldest) = pending.front_mut() {
                 let result = match end {
@@ -445,9 +470,8 @@ pub unsafe extern "C" fn leynet_messages_flush(
                 first = first.and(result);
             }
             first.map(|()| true)
-        })?
-        .then_some(())
-        .ok_or(Status::Timeout)
+        })?;
+        complete.then_some(()).ok_or(Status::Timeout)
     })
 }
 
@@ -465,16 +489,18 @@ pub unsafe extern "C" fn leynet_messages_receive(
         if stream.is_null() || data.is_null() || len.is_null() {
             return Err(Status::InvalidArgument);
         }
-        let ch = unsafe { channel(ch) }?;
-        let m = run(async {
-            Ok(tokio::time::timeout(
-                Duration::from_millis(timeout_ms.into()),
-                ch.receive_message(),
-            )
-            .await
-            .ok())
-        })?
-        .ok_or(Status::Timeout)??;
+        let ch = unsafe { messages(ch) }?;
+        let m = ch
+            .cancel
+            .wait(async {
+                Ok(tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.into()),
+                    ch.channel.receive_message(),
+                )
+                .await
+                .ok())
+            })?
+            .ok_or(Status::Timeout)??;
         unsafe {
             stream.write(m.stream_id);
             len.write(m.payload.len());
@@ -498,10 +524,22 @@ pub unsafe extern "C" fn leynet_messages_stats(
     unsafe {
         output(out, || {
             into_c_string(
-                serde_json::to_string(&channel(ch)?.stats()?).map_err(|_| Status::Internal)?,
+                serde_json::to_string(&messages(ch)?.channel.stats()?)
+                    .map_err(|_| Status::Internal)?,
             )
         })
     }
+}
+
+/// # Safety
+/// Pass a live channel. May run concurrently with calls that use it. Do not free
+/// it until they return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_messages_cancel(ch: *const LeyNetMessages) -> Status {
+    run_status(|| {
+        unsafe { messages(ch) }?.cancel.set();
+        Ok(())
+    })
 }
 
 /// # Safety
@@ -511,7 +549,7 @@ pub unsafe extern "C" fn leynet_messages_free(ch: *mut LeyNetMessages) {
     if !ch.is_null() {
         let ch = unsafe { Box::from_raw(ch) };
         let _ = run(async move {
-            ch.0.close().await;
+            ch.channel.close().await;
             Ok(())
         });
     }
@@ -1010,7 +1048,10 @@ pub unsafe extern "C" fn leynet_network_revoked(
     }
 }
 
-pub struct LeyNetGroup(leynet_host::GroupChannel);
+pub struct LeyNetGroup {
+    group: leynet_host::GroupChannel,
+    cancel: Cancel,
+}
 /// # Safety
 /// Live network, comma-separated peer IDs, UTF-8 topic and writable output.
 #[unsafe(no_mangle)]
@@ -1032,7 +1073,10 @@ pub unsafe extern "C" fn leynet_group_open(
                 .map(Id::parse)
                 .collect::<leynet_host::Result<Vec<_>>>()?;
             let group = run(net.open_group(read_c_str(name)?, ids))?;
-            Ok(Box::into_raw(Box::new(LeyNetGroup(group))))
+            Ok(Box::into_raw(Box::new(LeyNetGroup {
+                group,
+                cancel: Cancel::new(),
+            })))
         })
     }
 }
@@ -1056,10 +1100,21 @@ pub unsafe extern "C" fn leynet_group_send(
             } else {
                 slice::from_raw_parts(data, len)
             };
-            let receipt = run(group.0.send(bytes))?;
+            let receipt = group.cancel.wait(group.group.send(bytes))?;
             into_c_string(serde_json::to_string(&receipt).map_err(|_| Status::Internal)?)
         })
     }
+}
+/// # Safety
+/// Pass a live group. May run concurrently with calls that use it. Do not free it
+/// until they return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_group_cancel(g: *const LeyNetGroup) -> Status {
+    run_status(|| {
+        let group = unsafe { g.as_ref() }.ok_or(Status::InvalidArgument)?;
+        group.cancel.set();
+        Ok(())
+    })
 }
 /// # Safety
 /// Free once after all group calls finish.

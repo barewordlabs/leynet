@@ -120,6 +120,14 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+Cancelling `accept()` or `review()`, for example with `asyncio.wait_for`, withdraws the invitation. Call `invite()` again afterwards. A cancelled wait for a message, an incoming channel or call, or an event loses nothing: what arrives later is for the next one.
+
+Closing a channel or a group ends the calls that still wait on it, also a `send()` to a device that is away. It does not wait for messages from `queue()`, so call `flush()` first.
+
+## Callbacks
+
+`KeyStore`, `Extensions` and `NetworkIo` hold functions that LeyNet calls on its own threads, in the middle of its work. They must not call the same network. Close a network that uses them when you are done. One that is still open when Python exits is closed then, so that its last save reaches you.
+
 ## Low-level packet `Host` API
 
 For VPN/TUN extensions or custom packet planes, `leynet.Host` and `leynet.RawChannel` wrap `leynet_host_*` and `leynet_channel_*` directly.

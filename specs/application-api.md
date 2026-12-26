@@ -102,10 +102,17 @@ let peer = owner.accept_with(|candidate| async move {
 
 Alternatively, await `owner.review()`, read `pending.enrollment()`, and
 call `pending.approve().await?` or drop the handle to decline. Decide
-within 12 seconds. The joiner waits 15 seconds for the proof, so a delayed
-poll can leave less time. Cancelling, replacing an invitation, or changing
+within 20 seconds, of which `pending.remaining()` tells the rest. A joiner that is
+declined or gets no answer fails with `Error::Declined`, and one with a wrong code
+with `Error::WrongCode`. Cancelling, replacing an invitation, or changing
 the network generation invalidates its pending approval. For a timeout,
 withdraw the invitation and issue a fresh code after checking the roster.
+`review()` and `accept()` belong to the invitation that is active when they
+start. They fail with `Cancelled` once it is withdrawn, also if another one
+follows. While `invite()` waits for the meeting point, or `pair()` for the
+owner's decision, everything else on the network goes on. Only one of them can
+run at a time. A network that was suspended meanwhile still becomes a member and
+starts with `resume()`.
 
 ## Resume and observe
 
@@ -154,10 +161,11 @@ generation. LeyNet asks an app's `valid` at most every 50 ms from C, Swift,
 Kotlin, Python and Node.js, and never again after it said no. A
 restart cancels outstanding invitations, retains the application store and
 reopens managed sockets. Failed migration leaves the network suspended.
-A local loopback station cannot migrate to an external adapter. Idle
-message channels reacquire their route. Service listeners reopen their routes and
-clients reconnect on the next call. A call that was already submitted
-can fail with `DeliveryUncertain`. The client never replays that call.
+A local loopback station cannot migrate to an external adapter. Message channels
+reacquire their route and send what has not left the device yet. A channel ends if
+a message may have arrived without an acknowledgement. Service listeners reopen
+their routes. A call that has not left is sent once more on a new channel. One that
+has can fail with `DeliveryUncertain`, and the client never replays it.
 A suspended peer may miss a lease renewal, so handle roster expiry and
 denial. A pending write may already have reached the peer.
 
@@ -202,7 +210,8 @@ and roster before starting a service. `accept()` reports an admission error prom
 `accept_when_ready()` waits through transient capacity and lifecycle changes.
 Both keep the list of allowed devices after a refusal.
 `Broadcast::run` waits for a temporary RPC pause to clear and reports a
-permanent builder policy denial. Eviction ends that member's supervision.
+permanent builder policy denial. Eviction ends that member's supervision. An
+error of one member's device only pauses that member for 250 ms.
 
 ## Deployment profiles
 
@@ -214,7 +223,7 @@ default is Desktop. Read back `network.resource_budget()`.
 | Constrained | 8 / 4 | 2 | 2 | 64 KiB | 1 MiB/s | 1 MiB/s |
 | Mobile | 32 / 8 | 8 | 8 | 512 KiB | 128 MiB/s | 8 MiB/s |
 | Desktop | 128 / 32 | 16 | 32 | 2 MiB | 1 GiB/s | 64 MiB/s |
-| Server | 128 / 32 | 16 | 32 | 4 MiB | 1 GiB/s | 128 MiB/s |
+| Server | 256 / 96 | 16 | 32 | 4 MiB | 1 GiB/s | 128 MiB/s |
 
 Each channel measures its path and follows it. The pacing cap only bounds a
 wrong estimate. In the background, on a low battery or under heat, a device
@@ -243,7 +252,9 @@ every peer's online status before selecting a destination.
 Size the deployment separately. A member keeps a coordination leg to
 the owner. A local owner in the same switch uses two connections per
 member from one source. The default switch permits 128 per source and
-1,024 total. Reserve headroom for invitations and reconnects. For larger
+1,024 total. Reserve headroom for invitations, reconnects and the rooms that
+members open for each other while the owner is away. These give way to an owner
+that returns, so a crowded meeting point connects fewer of them. For larger
 deployments configure a dedicated meeting point with appropriate
 `Limits`. Outbound meeting legs share a bounded Tokio runtime.
 An unchanged large roster needs one renewal and one ACK
@@ -326,6 +337,7 @@ backup cannot approve devices or extend that window.
 anyone. Show its `summary` and `notices`, which have a title and what to do.
 Decide by `state` and the notice codes, because the words can change.
 
+`SyncedFolder` only comes from the `leynet` program.
 `FileWaiting` means the app must supply an authorized path. Use
 `recovery().reopen_transfer` and run the job. `WorkWaiting` describes saved
 work that can resume. Call `resume_safe` or run `maintain` to drive eligible
@@ -339,6 +351,8 @@ receipt or reconciliation before you repeat an uncertain effect.
 | `WaitingForOwner` | A member that has to reach the owner once |
 | `Paused` | The app suspended the network |
 | `NotJoined` | No network yet |
+
+An owner without other devices is `Ready` and gets the notice `NoDevices`.
 
 `offline.restart` says whether a member could restart now without the owner.
 `Saved` means the unexpired copy matches the current roster and grants.
@@ -404,10 +418,11 @@ When shutdown returns, the profile writer lock is released even if stale
 peer and channel handles still exist. Those handles cannot operate on
 the reopened network. Suspending retains ownership of the store.
 
-A host admits 128 channel inboxes total and 32 per peer, including raw
+A host admits 256 channel inboxes total and 96 per peer, including raw
 inboxes, services, file transfers and independent streams. Distinct names
 never collide. Opening a name that is already open for the same peer and
-purpose returns `Error::State`. A raw inbox owns its whole scope. See the [wire binding](leynet-v1.md#named-application-channels).
+purpose returns `Error::State`, after up to one second in which an earlier
+channel can finish ending. A raw inbox owns its whole scope. See the [wire binding](leynet-v1.md#named-application-channels).
 
 * `send` uses stream 1. `send_on` and `receive_message` preserve stream IDs
   1 through 16. All streams on a channel share one ordered sequence.
@@ -417,6 +432,7 @@ purpose returns `Error::State`. A raw inbox owns its whole scope. See the [wire 
   `Error::Expired` before admission. After submission a timeout or reset
   returns `Error::DeliveryUncertain`. Check the application receipt before
   retrying any mutation. Dropping the future cannot undo a submitted write.
+  `Error::State` means that the channel ended before anything of the message left.
 * Reliable messages hold 0 through 65,536 bytes. `send` waits for the peer,
   so a loop of sends moves one message per round trip. To move many, call
   `queue`, which returns when the channel has room, and await only the last
@@ -437,6 +453,10 @@ purpose returns `Error::State`. A raw inbox owns its whole scope. See the [wire 
   Channels to the same peer also share a budget for outstanding bytes. Data
   waits its turn on one pacing clock, while control frames and
   acknowledgements continue. Waiting work gains one priority unit per 10 ms.
+  The first message in line keeps its place until it has room. Only short
+  interactive messages, 4,800 bytes together, go before it. Others go only before
+  background work, up to an eighth of the window or 16 KiB. A channel whose other
+  end is away takes nothing from the window.
   A full receiver still acknowledges what it holds, so drain both directions.
   Check `peer_window_bytes`, `delivered_bytes_per_second`, `queue_capacity`
   and `pacing_queue` in the statistics.
@@ -446,16 +466,17 @@ purpose returns `Error::State`. A raw inbox owns its whole scope. See the [wire 
   original transmissions update the smoothed round-trip estimate and
   variation. Timeouts double the interval up to three seconds. The
   minimum interval is 100 ms. Up to 40 retries are allowed per frame.
-  A stalled receiver eventually causes the channel to fail. An idle path reset can reopen the session.
-  A write crossing a path revision fails without automatic replay.
+  A stalled receiver eventually causes the channel to fail. A path reset reopens
+  the session unless a message may have arrived without an acknowledgement. Such a
+  write fails without automatic replay.
 * `stats()` exposes readiness, path revision, byte
   and message counts, retries and pressure counters.
   It also reports the congestion window, queued writes, unread messages,
   estimated round-trip time in microseconds and retry timeout in milliseconds.
   Check `ChannelState::DeliveryUncertain` if a pending send fails. Data
   from a previous path or a removed peer is rejected at receive time.
-  Close with `channel.close().await` before reopening the same name.
-  Dropping a handle signals cancellation. On normal close the channel
+  `channel.close().await` returns once the name is free. Dropping a handle signals
+  cancellation, and the next one with that name waits up to one second for its end. On normal close the channel
   task gives the peer's relay leg up to two seconds to flush the last
   acknowledgement and close frame. A task holding the
   last network handle can also wait up to two seconds for a matching
@@ -531,7 +552,8 @@ while let Some(page) = pages.next().await? {
 Clone the client for concurrent calls. Desktop admits up to 32 active
 calls with 65,527 bytes per request or chunk. Each call has
 16 initial response credits. Reading more replenishes eight at a time.
-A stalled reader blocks only that handler when its credits run out.
+A stalled reader blocks only that handler when its credits run out, at most until
+the time limit of the call.
 Completion and failure have a reserved slot. Run producers and consumers
 concurrently for longer streams.
 
@@ -609,9 +631,9 @@ Use a regular source that stays unchanged. Choose a destination in a private
 directory controlled exclusively by the application. The receiver checks the
 byte limit before creating a file. It stages the content in a hidden
 `.leynet-*.part` file and publishes by hard link after verifying the size
-and SHA-256 digest and syncing the file. The target filesystem must support
-hard links. Directory sync is performed on Unix. A conflicting destination
-is never replaced. The sender waits for a publication receipt. After
+and SHA-256 digest and syncing the file. On a drive without hard links, such as
+one with exFAT, it looks for the name and then renames the file. Directory sync is
+performed on Unix. A conflicting destination is never replaced. The sender waits for a publication receipt. After
 checking the digest it allows up to two seconds for the receiver to close
 so an application that immediately shuts down can still acknowledge a
 retransmitted receipt. This wait ends early on channel termination.
@@ -620,6 +642,8 @@ After interruption, retry both operations with the same peer, contents and
 destination. The receiver verifies the existing prefix before appending.
 A complete identical destination returns a receipt without retransmitting
 the contents. Each receipt contains `bytes`, `resumed_from` and `sha256`.
+If only the path changed, the receiver goes on when the sender offers the same
+file again.
 The transfer reads in 64 KiB chunks and uses bounded channel queues. It
 reads the source once to compute the offer and again to verify and send.
 The transfer stops after 120 seconds waiting for an incoming record, in
@@ -663,8 +687,9 @@ supplies the path each time. The trusted card must be in the stored roster.
 `run` resumes outstanding work or returns a historical receipt.
 `receipt()` reads the recorded result without contacting a peer. If just
 one side saved its receipt, call `reconcile` on both sides to verify the
-published file again. Use 1 through 10 total attempts. Only unavailability,
-no route and uncertain delivery trigger bounded backoff. Cancellation
+published file again. Use 1 through 10 total attempts. Unavailability, no route,
+uncertain delivery, a changed path and a damaged partial file trigger bounded
+backoff. A suspended network uses up no attempts. Cancellation
 leaves the job resumable with a fresh control. The embedding app schedules
 startup and decides when a device may run background work.
 
@@ -837,10 +862,21 @@ drops the file 30 days after the last offer.
 
 The CLI dispatches sends to up to eight recipients at once, respecting the host
 budget. A command and a running `leynet up` share the list, and only one of them
-sends a file. Each batch preserves file order within a destination. Sending a
-folder walks regular files recursively (up to 8 levels and 256 files, refusing
-symlinks and hidden/unsafe names), sends an optional validated relative `folder`
-on each offer and recreates subdirectories strictly inside the canonical inbox.
+sends a file. Files of up to 32 KiB travel with their contents, several in one
+message of up to 60 KiB. Files of up to 4 MiB are sent up to four at a time, larger
+ones one after the other. Files can therefore arrive in another order than they were
+named. Sending a folder walks regular files recursively (up to 32 folders inside each
+other, paths of up to 800 bytes, and 50,000 files). It leaves out hidden files,
+symlinks, names that do not work on every system and folders without files, and says
+how many and why. Something that was named itself and cannot be sent is an error. Each
+offer carries the time of the last change, whether the owner can run the file, and an
+optional validated relative `folder`. The receiver creates that folder strictly inside
+the canonical inbox, and only once the sender begins. Received files are readable only
+by their owner.
+
+A file is refused with the reason if the disk of the inbox has no room for it beside
+what was promised to others. The sender tries again every minute. If the disk fills up
+all the same, the partial is removed.
 
 The receiver records the sender, offer, destination and digest before writing
 the partial. Use `leynet transfers` to find its incoming ID. An idle
@@ -1137,7 +1173,8 @@ Replacing a queued record with another under the same key requires a
 fresh pass. The host opens up to eight destinations concurrently, marks
 those destinations uncertain in a single durable update before sending
 and settles the resulting individual receipts together. A crash between
-those updates can leave several recipients requiring verification. It skips
+those updates can leave several recipients requiring verification. An error while
+opening one destination does not affect the others. It skips
 acknowledged destinations, blocked jobs and jobs with uncertain delivery.
 It never submits commands or topic writes, opens files, retires work
 or clears writer reservations. Use `book.reopen_transfer(key, path).await?`
@@ -1229,7 +1266,11 @@ The application may veto this transition through `Policy::approve_replacement`.
 This is an owner decision and does not prove possession of the previous key.
 
 Use `revoke(id)` for persistent removal, or `forget(id)` to remove only the
-current grant. The owner stores up to 4,096 blocked IDs. Inspect `revoked()`
+current grant. The owner stores up to 4,096 blocked IDs. At that limit `revoke`
+returns `Capacity` and changes nothing, while `forget` still works. The profile
+also keeps the cards of up to 4,096 devices that left. When that list is full, it
+drops one that no stored job needs, and a topic with that device can no longer be
+reopened. Inspect `revoked()`
 and use `allow_reenrollment(id)` to permit another invitation. This does
 not restore access by itself. Other members learn changes through directory
 updates and lose stale grants on lease expiry. This cannot erase past data
@@ -1289,7 +1330,9 @@ reopening. Test backups and access to both stores before retirement.
 1. Save the current owner's ID and the successor's full
    `successor.contact_card()?`. On the original device call
    `owner.retire_owner(successor_id).await?`. This permanently fences that
-   profile and stops the host. Discard the old handles.
+   profile and stops the host. Discard the old handles. After
+   `DeliveryUncertain` the network does not start again until its store is
+   reopened.
 2. Transfer the **retired profile directory** over an authenticated, private
    administrator channel. The record contains sensitive roster information.
    The administrator is responsible for its authenticity and freshness.

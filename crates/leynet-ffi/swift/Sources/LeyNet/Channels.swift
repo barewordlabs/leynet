@@ -136,13 +136,18 @@ public final class LeyNetMessagesHandle: @unchecked Sendable {
 
     deinit { leynet_messages_free(raw) }
 
+    /// Ends the channel for good. Calls that wait on it throw `cancelled`, and so
+    /// do later ones. A message that was queued or had begun to leave can still
+    /// arrive.
+    public func cancel() { _ = leynet_messages_cancel(raw) }
+
     public var peerID: String {
         get throws { try resultString { leynet_messages_peer(raw, $0) } }
     }
 
     /// Returns once the peer has the message. A timeout of 0 waits without a limit.
     public func send(_ data: Data, stream: UInt32 = 1, timeoutMilliseconds: UInt32 = 0) async throws {
-        try await offload {
+        try await offload(.waiting) {
             try data.withUnsafeBytes { buf in
                 try checked(leynet_messages_send(
                     self.raw,
@@ -158,7 +163,7 @@ public final class LeyNetMessagesHandle: @unchecked Sendable {
     /// Send many messages without waiting a round trip for each. Call `flush`
     /// to learn that the peer has them, and before releasing the channel.
     public func queue(_ data: Data, stream: UInt32 = 1) async throws {
-        try await offload {
+        try await offload(.waiting) {
             try data.withUnsafeBytes { buf in
                 try checked(leynet_messages_queue(
                     self.raw,
@@ -171,7 +176,7 @@ public final class LeyNetMessagesHandle: @unchecked Sendable {
     }
 
     public func flush(timeoutMilliseconds: UInt32 = 0) async throws {
-        try await offload { try checked(leynet_messages_flush(self.raw, timeoutMilliseconds)) }
+        try await offload(.waiting) { try checked(leynet_messages_flush(self.raw, timeoutMilliseconds)) }
     }
 
     public func receive(timeoutMilliseconds: UInt32 = 30_000) async throws -> (stream: UInt32, data: Data) {
@@ -214,8 +219,13 @@ public final class LeyNetGroupHandle: @unchecked Sendable {
 
     deinit { leynet_group_free(raw) }
 
+    /// Ends the group for good. Calls that wait on it throw `cancelled`, and so do
+    /// later ones. There is no receipt then, although some members can have the
+    /// message already. Check with each before you send it again.
+    public func cancel() { _ = leynet_group_cancel(raw) }
+
     public func send(_ bytes: Data) async throws -> GroupReceipt {
-        try await offload {
+        try await offload(.waiting) {
             try bytes.withUnsafeBytes { buffer in
                 try decode(resultString {
                     leynet_group_send(self.raw, buffer.bindMemory(to: UInt8.self).baseAddress, bytes.count, $0)
@@ -226,7 +236,7 @@ public final class LeyNetGroupHandle: @unchecked Sendable {
 
     public func deliver(key: String) async throws -> GroupReceipt {
         guard !key.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             try decode(resultString { leynet_recovery_deliver(self.network.raw, key, self.raw, $0) })
         }
     }
@@ -284,7 +294,7 @@ extension LeyNetNetworkHandle {
         guard !name.utf8.contains(0), peers.allSatisfy({ !$0.utf8.contains(0) && !$0.contains(",") }) else {
             throw LeyNetError.invalidArgument
         }
-        return try await offload {
+        return try await offload(.waiting) {
             var handle: OpaquePointer?
             try checked(leynet_group_open(self.raw, peers.joined(separator: ","), name, &handle))
             guard let handle else { throw LeyNetError.internalError }
@@ -311,7 +321,7 @@ extension LeyNetNetworkHandle {
         _ peer: String,
         configure: @escaping @Sendable (inout LeyNetChannelOptions) -> Void
     ) async throws -> LeyNetMessagesHandle {
-        try await offload {
+        try await offload(.waiting) {
             try withCStrings([peer, name]) { strings in
                 var options = LeyNetChannelOptions()
                 options.size = MemoryLayout<LeyNetChannelOptions>.size

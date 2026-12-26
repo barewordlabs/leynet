@@ -3,7 +3,7 @@
 //! peer traffic.
 
 use std::future::Future;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use leynet_core::stun::{
 
 use super::channels::{Arrivals, Channels, Event};
 use super::portmap::{Lease, PortMapper};
+use crate::network::Trouble;
 
 /// A question to the router, which holds the mapper until it is answered.
 type Mapping = Pin<Box<dyn Future<Output = (PortMapper, Option<Lease>)> + Send>>;
@@ -29,6 +30,35 @@ async fn finished<F: Future + Unpin>(slot: &mut Option<F>) -> F::Output {
     };
     *slot = None;
     result
+}
+
+/// Whether peers in other networks can use this address. They ignore all others.
+fn reachable(address: SocketAddrV4) -> bool {
+    let ip = address.ip();
+    let [a, b, c, _] = ip.octets();
+    let shared = a == 100 && (64..128).contains(&b);
+    let special = a == 0
+        || a >= 224
+        || (a == 198 && (b == 18 || b == 19))
+        || [a, b, c] == [192, 0, 0]
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation();
+    address.port() >= 1024 && !ip.is_private() && !shared && !special
+}
+
+/// The address for peers in other networks. A port that the router keeps open
+/// is best. But its address means nothing if another router comes after it, as
+/// with many mobile and fiber providers. Only the STUN server sees the last one.
+fn public(lease: Option<Lease>, seen: Option<[u8; 6]>) -> [u8; 6] {
+    let open = lease
+        .map(|lease| lease.external)
+        .filter(|address| reachable(*address))
+        .map(|address| encode_ipv4_hint(*address.ip(), address.port()));
+    match (open, seen) {
+        (Some(open), Some(seen)) if open[..4] != seen[..4] => seen,
+        (open, seen) => open.or(seen).unwrap_or_default(),
+    }
 }
 
 impl Channels {
@@ -52,6 +82,7 @@ impl Channels {
         let switch_marker = self.switch_marker;
         let network = self.network.clone();
         let ip_provider = self.local_ip_provider.clone();
+        let moved = self.moved.clone();
         let (tx, stop, stopped, stun) = (
             self.tx.clone(),
             self.stop.clone(),
@@ -73,9 +104,13 @@ impl Channels {
             let mut resolve = next;
             let mut pending = None;
             let mut hints = [0u8; 12];
+            // What the router and the STUN server say, for as long as it lasts.
+            let mut lease: Option<Lease> = None;
+            let mut seen: Option<([u8; 6], Instant)> = None;
             let mut global = None;
             let mut reported = ([0u8; 12], None);
-            let mut expire = next;
+            let mut home = None;
+            let mut trouble = Trouble::default();
             // DNS and routers can take seconds to answer. Peers' packets must
             // not wait for that, so look-ups only ever run beside this loop.
             let mut located = false;
@@ -88,6 +123,9 @@ impl Channels {
             const DIRECT_BATCH: usize = 16;
             while !stop.load(Ordering::Acquire) && fence.valid() && network.valid() {
                 let now = Instant::now();
+                lease = lease.filter(|lease| now < lease.expires_at);
+                seen = seen.filter(|(_, until)| now < *until);
+                hints[6..].copy_from_slice(&public(lease, seen.map(|(hint, _)| hint)));
                 if now >= next && locating.is_none() {
                     next = now + Duration::from_secs(3);
                     let local = network.clone();
@@ -131,9 +169,6 @@ impl Channels {
                         }
                     }
                 }
-                if now >= expire {
-                    hints[6..].fill(0);
-                }
                 if (hints, global) != reported
                     && tx.try_send(Event::Addresses(hints, global)).is_ok()
                 {
@@ -156,9 +191,15 @@ impl Channels {
                         global = address;
                         if hints[..6] != lan {
                             hints[..6].copy_from_slice(&lan);
-                            hints[6..].fill(0);
-                            pending = None;
+                            (lease, seen, pending) = (None, None, None);
                             refresh = Instant::now();
+                        }
+                        // Connections from the last address can look alive for
+                        // long. Without any address there is nothing to try.
+                        if let Some(ip) = local_v4
+                            && home.replace(ip).is_some_and(|last| last != ip)
+                        {
+                            let _ = moved.send(());
                         }
                         if let Some(mut asking) = mapper.take() {
                             mapping = Some(Box::pin(async move {
@@ -176,16 +217,10 @@ impl Channels {
                         }
                         continue;
                     }
-                    (answered, lease) = finished(&mut mapping) => {
+                    (answered, open) = finished(&mut mapping) => {
                         mapper = Some(answered);
                         // An answer for an address this device has left is stale.
-                        if let Some(lease) = lease.filter(|_| hints[..6] == mapped) {
-                            hints[6..].copy_from_slice(&encode_ipv4_hint(
-                                *lease.external.ip(),
-                                lease.external.port(),
-                            ));
-                            expire = lease.expires_at;
-                        }
+                        lease = open.filter(|_| hints[..6] == mapped);
                         continue;
                     }
                     () = stopped.notified() => continue,
@@ -206,13 +241,13 @@ impl Channels {
                                 && let Some(observed) = stun_mapped(bytes, nonce)
                             {
                                 pending = None;
-                                hints[6..].copy_from_slice(&observed);
-                                expire = Instant::now() + Duration::from_secs(50);
+                                seen = Some((observed, Instant::now() + Duration::from_secs(50)));
                             }
                         }
                     };
                 match result {
                     Ok((n, source)) => {
+                        trouble.over();
                         let bytes = if over_ipv6 {
                             &buffer_ipv6[..n]
                         } else {
@@ -243,17 +278,11 @@ impl Channels {
                             }
                         }
                     }
-                    Err(e)
-                        if !matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    Err(e) => {
+                        if trouble.pause(&e) {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
                     }
-                    _ => {}
                 }
             }
             drop((socket, ipv6, tx));
@@ -354,9 +383,14 @@ mod tests {
     }
 
     /// A router that speaks PCP and reports each lifetime that it is asked for.
-    async fn router(asked: tokio::sync::mpsc::UnboundedSender<u32>) -> Result<SocketAddr> {
+    async fn router(
+        external: Ipv4Addr,
+        asked: tokio::sync::mpsc::UnboundedSender<u32>,
+    ) -> Result<SocketAddrV4> {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let address = socket.local_addr()?;
+        let SocketAddr::V4(address) = socket.local_addr()? else {
+            return Err(leynet_core::Error::Configuration);
+        };
         tokio::spawn(async move {
             let mut request = [0; 1200];
             while let Ok((60, from)) = socket.recv_from(&mut request).await {
@@ -369,7 +403,7 @@ mod tests {
                 reply[4..8].copy_from_slice(&lifetime.min(180).to_be_bytes());
                 reply[8..24].fill(0);
                 reply[42..44].copy_from_slice(&40_000u16.to_be_bytes());
-                reply[44..60].copy_from_slice(&Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped().octets());
+                reply[44..60].copy_from_slice(&external.to_ipv6_mapped().octets());
                 let _ = socket.send_to(&reply, from).await;
             }
         });
@@ -379,9 +413,7 @@ mod tests {
     #[tokio::test]
     async fn stopping_closes_the_port_on_the_router() -> Result<()> {
         let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let SocketAddr::V4(address) = router(asked).await? else {
-            return Err(leynet_core::Error::Configuration);
-        };
+        let address = router(Ipv4Addr::new(8, 8, 8, 8), asked).await?;
         let config = HostConfig {
             stun: Some(String::new()),
             ..Default::default()
@@ -406,6 +438,122 @@ mod tests {
         drop(channels);
         let last = tokio::time::timeout(wait, requests.recv()).await;
         assert_eq!(last, Ok(Some(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn peers_get_an_address_that_works_for_them() {
+        let lease = |ip: [u8; 4], port| {
+            Some(Lease {
+                external: SocketAddrV4::new(ip.into(), port),
+                protocol: super::super::portmap::Protocol::Pcp,
+                gateway: Ipv4Addr::new(192, 168, 7, 1),
+                expires_at: Instant::now(),
+                lifetime: Duration::ZERO,
+            })
+        };
+        let hint = |ip: [u8; 4], port| encode_ipv4_hint(ip.into(), port);
+        let seen = hint([8, 8, 4, 4], 40_001);
+        assert_eq!(public(None, None), [0; 6]);
+        assert_eq!(public(None, Some(seen)), seen);
+        // The router's own port is open for everybody.
+        let open = hint([8, 8, 4, 4], 40_000);
+        assert_eq!(public(lease([8, 8, 4, 4], 40_000), None), open);
+        assert_eq!(public(lease([8, 8, 4, 4], 40_000), Some(seen)), open);
+        // Another router comes after this one, and nobody reaches it.
+        assert_eq!(public(lease([9, 9, 9, 9], 40_000), Some(seen)), seen);
+        for inner in [
+            [100, 64, 1, 1],
+            [100, 127, 255, 1],
+            [10, 0, 0, 2],
+            [192, 168, 1, 2],
+            [172, 16, 0, 2],
+            [192, 0, 0, 2],
+            [198, 18, 0, 1],
+        ] {
+            assert_eq!(public(lease(inner, 40_000), Some(seen)), seen);
+            assert_eq!(public(lease(inner, 40_000), None), [0; 6]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_router_behind_another_one_does_not_hide_the_public_address() -> Result<()> {
+        let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let address = router(Ipv4Addr::new(100, 64, 1, 1), asked).await?;
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let config = HostConfig {
+            stun: Some(format!("127.0.0.1:{}", stun.local_addr()?.port())),
+            ..Default::default()
+        };
+        let outside = SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 40_001);
+        tokio::spawn(async move {
+            // The router answers first, as it does in reality.
+            let first = requests.recv().await;
+            let mut request = [0; 64];
+            while let (Some(_), Ok((n, from))) = (first, stun.recv_from(&mut request).await) {
+                if let Some(answer) = leynet_core::stun::binding_response(&request[..n], outside) {
+                    let _ = stun.send_to(&answer, from).await;
+                }
+            }
+        });
+        let fence = Fence::leased(LeaseStart::now(), Duration::from_secs(60));
+        let id = Identity::generate()?.into();
+        let (mut channels, mut inbox) = Channels::start(&id, &[], "meet.example", &config, fence)?;
+        channels.router = Some(address);
+        channels.direct(UdpSocket::bind("127.0.0.1:0")?, None)?;
+        let expected = encode_ipv4_hint(*outside.ip(), outside.port());
+        let told = async {
+            while let Some(event) = inbox.recv().await {
+                if let Event::Addresses(hints, _) = event {
+                    assert!(hints[6..] == [0; 6] || hints[6..] == expected, "{hints:?}");
+                    if hints[6..] == expected {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), told).await,
+            Ok(true)
+        );
+        Ok(())
+    }
+
+    /// Finds another address each time, and none at all in between.
+    #[derive(Default)]
+    struct Moving(std::sync::atomic::AtomicU8);
+
+    impl crate::LocalIpProvider for Moving {
+        fn local_ipv4(&self) -> Option<Ipv4Addr> {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            n.is_multiple_of(2)
+                .then(|| Ipv4Addr::new(192, 168, 7, 100 + n))
+        }
+    }
+
+    #[tokio::test]
+    async fn another_address_wakes_the_relay_connections() -> Result<()> {
+        let config = HostConfig {
+            stun: Some(String::new()),
+            local_ip_provider: Arc::new(Moving::default()),
+            ..Default::default()
+        };
+        let fence = Fence::leased(LeaseStart::now(), Duration::from_secs(60));
+        let id = Identity::generate()?.into();
+        let (mut channels, mut inbox) = Channels::start(&id, &[], "meet.example", &config, fence)?;
+        let mut moved = channels.moved.subscribe();
+        channels.direct(UdpSocket::bind("127.0.0.1:0")?, None)?;
+        // The first address is no change, and neither is losing it.
+        for last in [100, 0] {
+            let Some(Event::Addresses(hints, _)) = inbox.recv().await else {
+                return Err(leynet_core::Error::State);
+            };
+            assert_eq!(hints[3], last);
+            assert!(moved.has_changed().is_ok_and(|changed| !changed));
+        }
+        let changed = tokio::time::timeout(Duration::from_secs(30), moved.changed()).await;
+        assert!(matches!(changed, Ok(Ok(()))));
         Ok(())
     }
 }

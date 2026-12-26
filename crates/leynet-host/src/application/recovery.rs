@@ -70,7 +70,7 @@ impl Problem {
                 Retry::Never,
                 "Choose a new deadline for a fresh request.",
             ),
-            CodeExpired | CodeUnavailable | WrongCode => (
+            CodeExpired | CodeUnavailable | WrongCode | Declined => (
                 "invitation",
                 Retry::Never,
                 "Request a fresh invitation from the owner.",
@@ -296,12 +296,33 @@ impl Lifecycle {
     pub(super) fn stream_count(&self) -> usize {
         self.streams.len()
     }
+    /// Keep the card of a device that leaves, for the stored work and the topics
+    /// that name it. A full list drops another card, so that nobody has to stay
+    /// because of it. Cards that a job here needs go last.
+    pub(super) fn retire(&mut self, id: Id, card: String, jobs: &Entries) {
+        let id = id.text();
+        if self.retired.len() >= storage::MAX_REVOKED && !self.retired.contains_key(&id) {
+            let mut needed = std::collections::BTreeSet::new();
+            for details in jobs.values().filter_map(|job| job.details().ok()) {
+                needed.extend(details.peer);
+                needed.extend(details.recipients.into_keys());
+            }
+            // Their age is unknown. IDs are random, and so is the place of this one.
+            let mut others = self.retired.range(id.clone()..).chain(&self.retired);
+            let any = others.clone().next();
+            let spare = others.find(|(id, _)| !needed.contains(*id)).or(any);
+            if let Some(spare) = spare.map(|(id, _)| id.clone()) {
+                self.retired.remove(&spare);
+            }
+        }
+        self.retired.insert(id, card);
+    }
 
     pub(super) fn validate(&self, jobs: &Entries) -> Result<()> {
         self.check_archive(jobs)?;
         let mut keys = std::collections::BTreeSet::new();
         if self.streams.len() > STREAM_LIMIT
-            || self.retired.len() > 4096
+            || self.retired.len() > storage::MAX_REVOKED
             || self.blocked.iter().any(|k| !jobs.contains_key(k))
             || self.streams.iter().any(|(k, c)| {
                 k.len() != 64
@@ -546,6 +567,10 @@ impl RecoveryBook {
         let mut s = self.0.lock()?;
         if s.store.poisoned {
             return Err(Error::DeliveryUncertain);
+        }
+        // Nothing can be saved in a resident network, and a failed save stops it.
+        if s.store.storage.is_none() {
+            return Err(Error::Denied);
         }
         if !trust::valid_account(key)
             || (s.host.profiles().group().is_none() && s.carrier.is_none())

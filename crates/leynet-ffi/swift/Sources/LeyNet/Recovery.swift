@@ -239,7 +239,7 @@ private final class RecoveryWatch: @unchecked Sendable {
     deinit { leynet_recovery_watch_free(raw) }
     func wait(_ milliseconds: UInt32) async throws -> Bool {
         try await withTaskCancellationHandler {
-            let ready = try await offload { () throws -> Bool in
+            let ready = try await offload(.waiting) { () throws -> Bool in
                 let status = leynet_recovery_wait(self.raw, milliseconds)
                 if status == LEYNET_EMPTY || status == LEYNET_CANCELLED { return false }
                 try checked(status)
@@ -337,7 +337,7 @@ extension LeyNetNetworkHandle {
     }
 
     public func resumeSafe(timeoutMilliseconds: UInt32 = 5000) async throws -> [RecoveryResult] {
-        try await offload { try decode(resultString { leynet_network_resume_safe(self.raw, timeoutMilliseconds, $0) }) }
+        try await offload(.waiting) { try decode(resultString { leynet_network_resume_safe(self.raw, timeoutMilliseconds, $0) }) }
     }
 
     /// Runs only in the caller's task. Cancellation leaves submitted work in the journal.

@@ -19,7 +19,7 @@ pub struct SavedDirectory {
     records: Vec<u8>,
     // Time since the owner last confirmed the roster, as of `taken`.
     age: Duration,
-    taken: Instant,
+    taken: (Instant, SystemTime),
 }
 
 impl SavedDirectory {
@@ -34,7 +34,7 @@ impl SavedDirectory {
             owner,
             records,
             age,
-            taken: Instant::now(),
+            taken: (Instant::now(), SystemTime::now()),
         })
     }
 
@@ -48,7 +48,11 @@ impl SavedDirectory {
 
     /// Time since the owner last confirmed this roster.
     pub fn age(&self) -> Duration {
-        self.age.saturating_add(self.taken.elapsed())
+        // The first clock stops while the system sleeps, and anybody can set the
+        // second one back.
+        let (steady, wall) = self.taken;
+        let elapsed = steady.elapsed().max(wall.elapsed().unwrap_or_default());
+        self.age.saturating_add(elapsed)
     }
 
     /// Encode with the wall-clock time of the last confirmation.
@@ -88,7 +92,7 @@ impl SavedDirectory {
             owner: Id::from_bytes(*owner),
             records: records.to_vec(),
             age,
-            taken: Instant::now(),
+            taken: (Instant::now(), SystemTime::now()),
         })
     }
 
@@ -128,6 +132,25 @@ mod tests {
             SavedDirectory::decode(&future),
             Err(Error::Expired)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_grows_older_while_the_system_sleeps() -> Result<()> {
+        let records = [&3600u32.to_be_bytes()[..], &[1; 34]].concat();
+        let hour = Duration::from_secs(3600);
+        let mut saved =
+            SavedDirectory::capture(Id::from_bytes([7; 8]), DirectoryState::Current, records)
+                .ok_or(Error::State)?;
+        let (steady, wall) = saved.taken;
+        // Three hours have passed, and the steady clock has not noticed.
+        saved.taken.1 = wall - 3 * hour;
+        assert!(saved.age() >= 3 * hour);
+        assert!(SavedDirectory::decode(&saved.encode()?)?.age() >= 3 * hour);
+        // One that was set back since then does not make the copy younger.
+        saved.age = hour;
+        saved.taken = (steady, wall + hour);
+        assert!((hour..2 * hour).contains(&saved.age()));
         Ok(())
     }
 }

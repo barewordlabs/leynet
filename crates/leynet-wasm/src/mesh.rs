@@ -323,8 +323,9 @@ pub enum MeshEvent {
         scope: u8,
         channel_id: u32,
     },
-    /// A named channel ended for this reason, a machine-readable error code.
-    /// `delivery_uncertain` means that sent messages may not have arrived.
+    /// A channel ended here for this reason, a machine-readable error code.
+    /// `delivery_uncertain` means that sent messages may not have arrived, and
+    /// `packet` that the peer sent a message over the limit of this side.
     ChannelFailed {
         peer_id: String,
         scope: u8,
@@ -1307,9 +1308,39 @@ impl WasmMesh {
         if kind == FrameKind::Data && !ch.session.can_receive(&frame, room) {
             return Err(WasmError::capacity("inbound channel message queue is full"));
         }
-        let step =
+        let received =
             ch.session
-                .receive_frame_step(frame, path_revision, now, &mut self.ready_seqs)?;
+                .receive_frame_step(frame, path_revision, now, &mut self.ready_seqs);
+        let step = match received {
+            Ok(step) => step,
+            Err(error) if ch.session.is_active() => return Err(error.into()),
+            Err(error) => {
+                // What came cannot be taken, like a message over the limit. The
+                // session has ended, so both sides need to hear of it.
+                let (code, detail) = match error {
+                    leynet_core::Error::Capacity => (2, "too many unfinished messages"),
+                    _ => (1, "a message is longer than the receiver allows"),
+                };
+                if let Ok(frame) = ch.session.error_frame(code, detail) {
+                    queue_frame(
+                        &mut self.mesh,
+                        &mut self.wire_buf,
+                        &mut self.pending_outbound,
+                        (from, scope),
+                        &frame,
+                        now,
+                    );
+                }
+                self.channels.remove(&key);
+                events.push(MeshEvent::ChannelFailed {
+                    peer_id: from.text(),
+                    scope: scope.wire_tag(),
+                    channel_id,
+                    error: error.code(),
+                });
+                return Ok(());
+            }
+        };
 
         match step {
             ChannelStepEvent::Opened => {

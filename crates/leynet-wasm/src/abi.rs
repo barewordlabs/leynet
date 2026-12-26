@@ -579,6 +579,20 @@ pub extern "C" fn leynet_wasm_offerer_confirm(handle: i32) -> i32 {
     })
 }
 
+/// Refuse a verified joiner; stores the 32 raw bytes to send to it instead of the proof.
+#[unsafe(no_mangle)]
+pub extern "C" fn leynet_wasm_offerer_refuse(handle: i32) -> i32 {
+    run_abi(|| {
+        let refusal = {
+            let mut table = OFFERERS
+                .lock()
+                .map_err(|_| WasmError::internal("offerer table lock poisoned"))?;
+            table.get_mut(handle)?.refuse()?
+        };
+        store_result_bytes(refusal.to_vec())
+    })
+}
+
 /// Reset an offerer for a retry attempt (max 3 total); stores 48-byte `ROLE_OFFERER` frame.
 #[unsafe(no_mangle)]
 pub extern "C" fn leynet_wasm_offerer_reset_for_retry(handle: i32) -> i32 {

@@ -232,3 +232,125 @@ test("A meeting point that falls silent is given up after 15 seconds", () => {
   time.runUntil(time.now + 1500);
   assert.ok(connection.givenUp > 0);
 });
+
+test("A connection that ends asks for nothing any more", () => {
+  const time = new Time();
+  const sent = [];
+  const pacer = new RelayPacer(4096 * KIB, (message) => sent.push(message.byteLength), () => {});
+  const send = (count) => {
+    for (let n = 0; n < count; n++) pacer.send(new Uint8Array(1000));
+    time.runUntil(time.now + 5000);
+  };
+  send(1000);
+  assert.ok(sent.includes(ECHO_BYTES));
+  // A goodbye goes at once, and nobody is left to take an answer.
+  for (let n = 0; n < 1000; n++) pacer.send(new Uint8Array(1000));
+  pacer.finish();
+  sent.length = 0;
+  for (let n = 0; n < 5; n++) pacer.send(new Uint8Array(100));
+  assert.deepEqual(sent, [100, 100, 100, 100, 100]);
+  time.runUntil(time.now + 5000);
+  assert.equal(sent.length, 5);
+});
+
+test("The question whether somebody is there gets its answer at once", () => {
+  const time = new Time();
+  const sent = [];
+  const pacer = new RelayPacer(64 * KIB, (message) => sent.push(message), () => {});
+  for (let n = 0; n < 1000; n++) pacer.send(new Uint8Array(1000));
+  const before = sent.length;
+  assert.ok(before < 100, "the rest waits");
+  const question = new Uint8Array([...new TextEncoder().encode("LNQ1"), 0, 0, 0, 0]);
+  pacer.echoed(question);
+  assert.deepEqual(sent.slice(before), [question]);
+  // It counts like any other message.
+  time.runUntil(time.now + 999);
+  const cost = sent.reduce((sum, { byteLength }) => sum + Math.max(byteLength, 256), 0);
+  assert.ok(cost > 32 * KIB && cost <= 64 * KIB, `${cost}`);
+});
+
+/** Looks after a connection every 100 ms. Returns when it was given up. */
+function silence({ answers, arrives = () => false, looks = 100, until = 60_000 }) {
+  const time = new Time();
+  const start = time.now;
+  let [asked, over] = [[], null];
+  const pacer = new RelayPacer(
+    4096 * KIB,
+    (message) => {
+      if (message.byteLength !== ECHO_BYTES) return;
+      asked.push(time.now - start);
+      if (answers) time.at(time.now + 50, () => (pacer.heard(), pacer.echoed(message)));
+    },
+    () => (over ??= time.now - start),
+  );
+  pacer.heard();
+  const look = () => {
+    if (over !== null || time.now - start >= until) return;
+    if (arrives(time.now - start)) pacer.heard();
+    pacer.look();
+    time.at(time.now + looks, look);
+  };
+  look();
+  time.runUntil(start + until);
+  return { over, asked };
+}
+
+test("A connection that dies without a word is found out after 15 seconds", () => {
+  const dead = silence({ answers: false });
+  assert.deepEqual(dead.asked, [10_000]);
+  assert.equal(dead.over, 15_000);
+  // One where nobody has anything to say goes on.
+  const idle = silence({ answers: true });
+  assert.equal(idle.over, null);
+  assert.ok(idle.asked.length >= 5 && idle.asked.length <= 6);
+  // Whoever hears something need not ask, and an older question is forgotten.
+  const busy = silence({ answers: false, arrives: (now) => now < 30_000 });
+  assert.deepEqual([busy.asked[0], busy.over], [39_900, 44_900]);
+  const late = silence({ answers: false, arrives: (now) => now === 14_000 });
+  assert.deepEqual(late.asked, [10_000, 24_000]);
+  assert.equal(late.over, 29_000);
+});
+
+test("A page that hardly runs takes no connection for dead before it has read", () => {
+  // Some browsers let the timers of a hidden page run once a minute.
+  const rare = silence({ answers: false, looks: 60_000, until: 600_000 });
+  assert.deepEqual([rare.asked[0], rare.over], [60_000, 240_000]);
+
+  // After the computer has slept, a timer can come before the answer is read.
+  const time = new Time();
+  let [over, asked] = [false, 0];
+  const pacer = new RelayPacer(4096 * KIB, () => (asked += 1), () => (over = true));
+  pacer.heard();
+  time.now += 9_990;
+  pacer.look();
+  assert.equal(asked, 0);
+  time.now += 10;
+  pacer.look();
+  assert.equal(asked, 1);
+  time.now += 3_600_000;
+  pacer.look();
+  assert.equal(over, false);
+  pacer.heard();
+  for (let n = 0; n < 5; n++) pacer.look();
+  assert.equal(over, false);
+  assert.equal(asked, 1);
+});
+
+test("An older meeting point that does not know the question is not asked", () => {
+  const time = new Time();
+  let asked = 0;
+  const pacer = new RelayPacer(4096 * KIB, () => (asked += 1), () => {});
+  for (let n = 0; n < 2; n++) {
+    pacer.heard();
+    time.now += 10_000;
+    pacer.look();
+    assert.equal(asked, n + 1);
+    // It ends the connection because of that.
+    pacer.clear();
+  }
+  for (let n = 0; n < 5; n++) {
+    time.now += 20_000;
+    pacer.look();
+  }
+  assert.equal(asked, 2);
+});

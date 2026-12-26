@@ -12,9 +12,11 @@ import kotlinx.coroutines.flow.flow
 import org.json.JSONObject
 
 class GroupChannel internal constructor(raw: Pointer) : AutoCloseable {
-    private val handle = Handle(raw, api::leynet_group_free)
-    suspend fun deliverAsync(network: Network, key: String) = durableIO { groupReceipt(deliver(network, key)) }
-    suspend fun sendAsync(bytes: ByteArray) = durableIO { groupReceipt(send(bytes)) }
+    private val handle = Handle(raw, api::leynet_group_free, api::leynet_group_cancel)
+    suspend fun deliverAsync(network: Network, key: String) =
+        durableIO(Workers.waiting) { groupReceipt(deliver(network, key)) }
+
+    suspend fun sendAsync(bytes: ByteArray) = durableIO(Workers.waiting) { groupReceipt(send(bytes)) }
 
     fun deliver(network: Network, key: String) = network.access { n ->
         handle.access { g -> string { api.leynet_recovery_deliver(n, key.valid(), g, it) } }
@@ -24,6 +26,9 @@ class GroupChannel internal constructor(raw: Pointer) : AutoCloseable {
         string { api.leynet_group_send(g, bytes, bytes.size.toLong(), it) }
     }
 
+    /** A [send] or [deliver] that still waits fails with [Status.CANCELLED] and without
+     * a receipt. Some members can have the message by then, so check with each before
+     * you send it again. */
     override fun close() = handle.close()
 }
 
@@ -63,7 +68,7 @@ class Listener internal constructor(raw: Pointer) : AutoCloseable {
 
 class Channel internal constructor(raw: Pointer) : AutoCloseable {
     val peerId: String get() = handle.access { c -> string { api.leynet_messages_peer(c, it) } }
-    private val handle = Handle(raw, api::leynet_messages_free)
+    private val handle = Handle(raw, api::leynet_messages_free, api::leynet_messages_cancel)
 
     /** Returns once the peer has the message. A timeout of 0 waits without a limit. */
     fun send(bytes: ByteArray, stream: Int = 1, timeoutMs: Int = 0) = handle.access {
@@ -77,8 +82,8 @@ class Channel internal constructor(raw: Pointer) : AutoCloseable {
     }
 
     fun flush(timeoutMs: Int = 0) = handle.access { checked(api.leynet_messages_flush(it, timeoutMs.duration())) }
-    suspend fun queueAsync(bytes: ByteArray, stream: Int = 1) = durableIO { queue(bytes, stream) }
-    suspend fun flushAsync(timeoutMs: Int = 0) = durableIO { flush(timeoutMs) }
+    suspend fun queueAsync(bytes: ByteArray, stream: Int = 1) = durableIO(Workers.waiting) { queue(bytes, stream) }
+    suspend fun flushAsync(timeoutMs: Int = 0) = durableIO(Workers.waiting) { flush(timeoutMs) }
 
     fun receive(timeoutMs: Int = 30000): Pair<Int, ByteArray> = handle.access {
         val stream = IntByReference()
@@ -93,7 +98,9 @@ class Channel internal constructor(raw: Pointer) : AutoCloseable {
         }
     }
 
-    suspend fun sendAsync(bytes: ByteArray, timeoutMs: Int = 30000) = durableIO { send(bytes, timeoutMs = timeoutMs) }
+    suspend fun sendAsync(bytes: ByteArray, timeoutMs: Int = 30000) =
+        durableIO(Workers.waiting) { send(bytes, timeoutMs = timeoutMs) }
+
     suspend fun receiveAsync(timeoutMs: Int = 30000) = pollRead(timeoutMs, ::receive)
 
     fun messages(): Flow<Pair<Int, ByteArray>> = flow {
@@ -126,6 +133,9 @@ class Channel internal constructor(raw: Pointer) : AutoCloseable {
     }
 
     fun statistics() = handle.access { n -> string { api.leynet_messages_stats(n, it) } }
+
+    /** Calls that still wait on this channel fail with [Status.CANCELLED]. Messages from
+     * [queue] can get lost, so call [flush] first. */
     override fun close() = handle.close()
 }
 

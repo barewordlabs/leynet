@@ -5,6 +5,9 @@ use super::{Access, Action, Contact, DirectCheck, Layer, Mesh};
 use crate::config::{AddressPlan, Ipv4Cidr, MeshConfig, PortPlan};
 use crate::identity::{Id, Identity, card_id};
 
+#[cfg(feature = "channel")]
+mod roaming;
+
 #[test]
 fn delayed_packets_deliver_once_without_rewinding_address_or_service_permission() {
     let left = Identity::from_secret([91; 32]).unwrap();
@@ -1305,6 +1308,8 @@ struct Direct {
     now: Instant,
     owner_up: bool,
     relay: bool,
+    /// Key renewals over the direct path.
+    renewals: usize,
 }
 
 impl Direct {
@@ -1338,6 +1343,7 @@ impl Direct {
             now: Instant::now(),
             owner_up: true,
             relay: true,
+            renewals: 0,
         })
     }
 
@@ -1366,6 +1372,7 @@ impl Direct {
         if !self.owner_up || (to == marker && !self.relay) {
             return;
         }
+        self.renewals += usize::from(to != marker && bytes[36] == 0);
         let (node, source) = if from_owner {
             (&mut self.member, Self::OWNER)
         } else {
@@ -1631,5 +1638,497 @@ fn buffered_fresh_hello_burst_connects_without_extra_retry_and_still_caps_flood(
     assert!(right2.peers[&a2].link.selection(burst_at).is_some());
     assert!(left2.peers[&b2].link.selection(burst_at).is_some());
     let _ = (a, b, r3);
+    Ok(())
+}
+
+/// Keys are renewed after 270 seconds. The path stays the same, so nobody may
+/// take it for lost, with or without a relay beside it.
+#[test]
+fn a_renewed_key_never_interrupts_the_direct_path() -> crate::Result<()> {
+    for relay in [true, false] {
+        let mut link = Direct::new()?;
+        link.run(12);
+        let (owner, member) = (link.owner.id(), link.member.id());
+        let ends = |link: &Direct| {
+            [
+                link.owner.uses_shortcut(member, link.now),
+                link.member.uses_shortcut(owner, link.now),
+            ]
+        };
+        assert_eq!(ends(&link), [true; 2]);
+        link.relay = relay;
+        if !relay {
+            link.member.reset_meeting_leg(owner, link.now);
+            link.owner.reset_meeting_leg(member, link.now);
+        }
+        link.run(2);
+        let revision = link.member.peer_path_revision(owner);
+        let opened = link.renewals;
+        for tick in 0..5 * 900 {
+            link.run_ticks(1);
+            assert_eq!(ends(&link), [true; 2], "relay {relay}, tick {tick}");
+        }
+        assert!(link.renewals >= opened + 6, "{}", link.renewals - opened);
+        assert_eq!(link.member.peer_path_revision(owner), revision);
+    }
+    Ok(())
+}
+
+/// Traffic can be the first thing on a renewed session, before any heartbeat.
+#[test]
+fn data_on_a_renewed_session_keeps_the_direct_path() -> crate::Result<()> {
+    let mut link = Direct::new()?;
+    link.run(12);
+    let (owner, member) = (link.owner.id(), link.member.id());
+    let plan = link.owner.config().address_plan.clone();
+    let mut packet = vec![0u8; 64];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&64u16.to_be_bytes());
+    packet[12..16].copy_from_slice(&plan.ipv4_of(member).octets());
+    packet[16..20].copy_from_slice(&plan.ipv4_of(owner).octets());
+    for tick in 0..5 * 300 {
+        link.now += Duration::from_millis(200);
+        // The owner is silent until the member has sent data on its new keys.
+        for datagram in link.member.tick(link.now) {
+            link.deliver(false, datagram);
+        }
+        for datagram in link.member.transmit(Layer::Ip, &packet, link.now) {
+            link.deliver(false, datagram);
+        }
+        for datagram in link.owner.tick(link.now) {
+            link.deliver(true, datagram);
+        }
+        assert!(link.owner.uses_shortcut(member, link.now), "tick {tick}");
+        assert!(link.member.uses_shortcut(owner, link.now), "tick {tick}");
+    }
+    Ok(())
+}
+
+/// A peer that restarted knows no session of ours. The direct path then has to
+/// prove itself again, and traffic takes the relay until it has.
+#[test]
+fn a_restarted_peer_does_not_inherit_the_proof_of_the_direct_path() -> crate::Result<()> {
+    let marker = MeshConfig::default().port_plan.switch_marker();
+    let key = || Identity::from_secret([207; 32]);
+    let owner_key = Identity::from_secret([208; 32])?;
+    let (card, contact) = (pinned(&owner_key, marker), pinned(&key()?, marker));
+    let config = MeshConfig {
+        offline_window: Duration::from_secs(600),
+        ..Default::default()
+    };
+    let hints = |(ip, port): ([u8; 4], u16)| {
+        let mut hints = [0; 12];
+        hints[6..10].copy_from_slice(&ip);
+        hints[10..].copy_from_slice(&port.to_be_bytes());
+        hints
+    };
+    let start = |card: &Contact| -> crate::Result<Mesh> {
+        let mut member = Mesh::new(key()?, vec![card.clone()], MeshConfig::default())?;
+        member.set_managed_member(card_id(&card.card).unwrap())?;
+        member.set_udp_hints(hints(Direct::MEMBER));
+        Ok(member)
+    };
+    let mut owner = Mesh::new(owner_key, vec![contact], config)?;
+    owner.set_managed_owner()?;
+    owner.set_udp_hints(hints(Direct::OWNER));
+    let mut link = Direct {
+        owner,
+        member: start(&card)?,
+        now: Instant::now(),
+        owner_up: true,
+        relay: true,
+        renewals: 0,
+    };
+    link.run(12);
+    let member = link.member.id();
+    assert!(link.owner.uses_shortcut(member, link.now));
+    link.member = start(&card)?;
+    let mut doubted = false;
+    for _ in 0..5 * 12 {
+        link.run_ticks(1);
+        doubted |= !link.owner.uses_shortcut(member, link.now);
+        assert!(link.owner.is_peer_live(member, link.now));
+    }
+    assert!(doubted);
+    assert!(link.owner.uses_shortcut(member, link.now));
+    Ok(())
+}
+
+/// A provider renews its key, and a reply is the first thing on the new session.
+#[test]
+fn a_service_stays_reachable_while_its_key_is_renewed() -> crate::Result<()> {
+    let (mut host, mut client) = pair()?;
+    let start = Instant::now();
+    let at = |t| start + Duration::from_secs(t);
+    connect(&mut host, &mut client, start)?;
+    let (from, to) = (host.id(), client.id());
+    let addresses = (
+        host.status(start)[0].endpoint.unwrap(),
+        client.status(start)[0].endpoint.unwrap(),
+    );
+    host.share_service_with(Some(to), None)?;
+    // Both sides keep each other alive until the renewal is due.
+    for t in (1..=265).step_by(8).chain([265]) {
+        for packet in host.tick(at(t)) {
+            if let Action::Send(reply) = client.receive(addresses.1, &packet.1, at(t))? {
+                host.receive(addresses.0, &reply.1, at(t))?;
+            }
+        }
+        for packet in client.tick(at(t)) {
+            let _ = host.receive(addresses.0, &packet.1, at(t));
+        }
+    }
+    assert!(client.can_reach_service(from, at(270)));
+    let hello = host.tick(at(271)).remove(0);
+    assert_eq!(hello.1[36], 0);
+    let Action::Send(answer) = client.receive(addresses.1, &hello.1, at(271))? else {
+        panic!("missing answer")
+    };
+    host.receive(addresses.0, &answer.1, at(271))?;
+    let reply = host.seal_service_reply(to, b"reply", at(271))?;
+    client.receive(addresses.1, &reply.1, at(271))?;
+    assert!(client.can_reach_service(from, at(271)));
+    // The next heartbeat decides again.
+    host.share_service_with(None, None)?;
+    for packet in host.tick(at(272)) {
+        client.receive(addresses.1, &packet.1, at(272))?;
+    }
+    assert!(!client.can_reach_service(from, at(272)));
+    Ok(())
+}
+
+/// The list of 66 devices takes three pages. On a slow connection the member
+/// has a tick or many between them.
+#[test]
+fn a_slow_connection_receives_the_whole_directory() -> crate::Result<()> {
+    use super::packet_destination;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    let config = MeshConfig::default();
+    let marker = config.port_plan.switch_marker();
+    let root = Identity::from_secret([99; 32])?;
+    let mut used = BTreeSet::from([config.address_plan.ipv4_of(root.id)]);
+    let mut nodes = BTreeMap::new();
+    let mut contacts = Vec::new();
+    for n in 1..=98 {
+        let key = Identity::from_secret([n; 32])?;
+        if nodes.len() == 66 || !used.insert(config.address_plan.ipv4_of(key.id)) {
+            continue;
+        }
+        contacts.push(pinned(&key, marker));
+        let mut node = Mesh::new(key, vec![pinned(&root, marker)], config.clone())?;
+        node.set_managed_member(root.id)?;
+        nodes.insert(node.id(), node);
+    }
+    assert_eq!(nodes.len(), 66);
+    let mut owner = Mesh::new(root, contacts, config)?;
+    owner.set_managed_owner()?;
+    let target = *nodes.keys().next().unwrap();
+    let mut wire = VecDeque::new();
+    let mut now = Instant::now();
+    // One packet per second reaches the target. The others get theirs at once.
+    for tick in 0..5 * 60 {
+        now += Duration::from_millis(200);
+        let mut queue: VecDeque<_> = owner.tick(now).into_iter().map(|p| (true, p.1)).collect();
+        for node in nodes.values_mut() {
+            queue.extend(node.tick(now).into_iter().map(|p| (false, p.1)));
+        }
+        while let Some((from_owner, bytes)) = queue.pop_front() {
+            let to = packet_destination(&bytes)?;
+            if to == target {
+                wire.push_back(bytes);
+                continue;
+            }
+            let node = if from_owner {
+                nodes.get_mut(&to).unwrap()
+            } else {
+                &mut owner
+            };
+            if let Ok(Action::Send(reply)) = node.receive(marker, &bytes, now) {
+                queue.push_back((!from_owner, reply.1));
+            }
+        }
+        if tick % 5 == 0
+            && let Some(bytes) = wire.pop_front()
+            && let Ok(Action::Send(reply)) =
+                nodes.get_mut(&target).unwrap().receive(marker, &bytes, now)
+            && let Ok(Action::Send(more)) = owner.receive(marker, &reply.1, now)
+        {
+            wire.push_back(more.1);
+        }
+        if nodes[&target].status(now).len() == 66 {
+            return Ok(());
+        }
+    }
+    panic!(
+        "the list never arrived: {:?}",
+        nodes[&target].directory_state(now)
+    );
+}
+
+/// The owner forgets a member with its goodbye. What it relays has to come first.
+#[test]
+fn everybody_hears_the_goodbye_of_a_member() -> crate::Result<()> {
+    for leaver in [0, 1] {
+        let mut office = Office::new(Duration::from_secs(600))?;
+        office.run(20);
+        assert!(office.connected());
+        let (a, b) = (office.a.id(), office.b.id());
+        let (node, gone) = if leaver == 0 {
+            (&mut office.a, a)
+        } else {
+            (&mut office.b, b)
+        };
+        let marker = MeshConfig::default().port_plan.switch_marker();
+        for packet in node.farewell(office.now) {
+            if let Action::Send(relayed) = office.owner.receive(marker, &packet.1, office.now)? {
+                let other = if leaver == 0 {
+                    &mut office.b
+                } else {
+                    &mut office.a
+                };
+                other.receive(marker, &relayed.1, office.now)?;
+            }
+        }
+        let other = if leaver == 0 { &office.b } else { &office.a };
+        assert!(!other.is_peer_live(gone, office.now));
+        assert!(!office.owner.is_peer_live(gone, office.now));
+    }
+    Ok(())
+}
+
+/// A meeting point has room for a limited number of connections, and an owner
+/// that returns needs some. A direct path needs none.
+#[test]
+fn members_open_rooms_only_without_a_direct_path() -> crate::Result<()> {
+    let office = Office::new(Duration::from_secs(600))?;
+    let marker = office.a.config().port_plan.switch_marker();
+    let mut now = office.now;
+    let mut nodes = [office.owner, office.a, office.b];
+    let ids = [0, 1, 2].map(|n: usize| nodes[n].id());
+    let address = |n: usize| -> SocketAddr { ([8, 8, 8, n as u8 + 1], 4001).into() };
+    for (n, node) in nodes.iter_mut().enumerate() {
+        let mut hints = [0; 12];
+        hints[6..10].copy_from_slice(&[8, 8, 8, n as u8 + 1]);
+        hints[10..].copy_from_slice(&4001u16.to_be_bytes());
+        node.set_udp_hints(hints);
+    }
+    let mut run = |nodes: &mut [Mesh; 3], seconds: u64, up: usize, direct: bool| {
+        for _ in 0..seconds * 5 {
+            now += Duration::from_millis(200);
+            let mut queue = Vec::new();
+            for (n, node) in nodes.iter_mut().enumerate().skip(up) {
+                queue.extend(node.tick(now).into_iter().map(|packet| (n, packet)));
+            }
+            while let Some((from, super::Datagram(to, bytes))) = queue.pop() {
+                let target = super::packet_destination(&bytes).unwrap();
+                let n = ids.iter().position(|id| *id == target).unwrap();
+                let relayed = to == marker;
+                // Members share no leg here, and the owner may be away.
+                if n < up || (relayed && from != 0 && n != 0) || (!relayed && !direct) {
+                    continue;
+                }
+                let source = if relayed { marker } else { address(from) };
+                match nodes[n].receive(source, &bytes, now) {
+                    Ok(Action::Send(reply)) => queue.push((n, reply)),
+                    Ok(Action::Introduce(x, y)) => queue.extend([(n, x), (n, y)]),
+                    _ => {}
+                }
+            }
+        }
+        now
+    };
+    let now = run(&mut nodes, 30, 0, true);
+    assert!(nodes[1].uses_shortcut(ids[2], now) && nodes[2].uses_shortcut(ids[1], now));
+    let now = run(&mut nodes, 40, 1, true);
+    for (n, other) in [(1, 2), (2, 1)] {
+        assert!(nodes[n].owner_offline(now));
+        assert!(nodes[n].is_peer_live(ids[other], now));
+        assert!(nodes[n].meeting_peers(now).is_empty());
+    }
+    let now = run(&mut nodes, 10, 1, false);
+    for (n, other) in [(1, 2), (2, 1)] {
+        assert_eq!(nodes[n].meeting_peers(now), [ids[other]]);
+    }
+    Ok(())
+}
+
+/// Channels that are open belong to the access that the owner gave.
+#[cfg(feature = "channel")]
+#[test]
+fn a_member_that_loses_service_access_loses_its_channels() -> crate::Result<()> {
+    use crate::channel::AppScope;
+    let scope = AppScope::from_wire_tag(9)?;
+    for (access, kept) in [
+        (Access::Full, true),
+        (Access::Services, true),
+        (Access::Packets, false),
+    ] {
+        let mut office = Office::new(Duration::from_secs(600))?;
+        office.run(20);
+        let marker = MeshConfig::default().port_plan.switch_marker();
+        let (a, b) = (office.a.id(), office.b.id());
+        for id in [a, b] {
+            office.owner.grant_app_scope(id, scope)?;
+        }
+        let revision = |office: &Office, id| office.owner.peer_path_revision(id);
+        let before = [a, b].map(|id| revision(&office, id));
+        let keys = [201u8, 202, 203].map(|n| Identity::from_secret([n; 32]));
+        let [owner, first, second] = keys;
+        let mut roster = vec![pinned(&first?, marker), pinned(&second?, marker)];
+        roster[0].access = access;
+        let config = office.owner.config().clone();
+        office
+            .owner
+            .replace_members(Mesh::new(owner?, roster, config)?)?;
+        assert_eq!(office.owner.has_app_scope(a, scope), kept, "{access:?}");
+        assert_eq!(revision(&office, a) == before[0], kept, "{access:?}");
+        // Nothing changes for the others, and everybody stays connected.
+        assert!(office.owner.has_app_scope(b, scope));
+        assert_eq!(revision(&office, b), before[1]);
+        assert!(office.owner.is_peer_live(a, office.now));
+    }
+    Ok(())
+}
+
+/// An attempt that nobody answered must not keep a peer from renewing its path
+/// once the other one is back and has forgotten the session.
+#[test]
+fn an_unanswered_attempt_does_not_leave_a_returning_peer_deaf() -> crate::Result<()> {
+    let (mut left, mut right) = pair()?;
+    let start = Instant::now();
+    connect(&mut left, &mut right, start)?;
+    // The left one is away. What the right one sends meanwhile is lost.
+    let back = start + Duration::from_secs(31);
+    assert!(right.tick(back).iter().any(|packet| packet.1[36] == 0));
+    left.reset_peer_path_at(right.id(), back);
+    for step in 1..=50 {
+        let now = back + Duration::from_millis(step * 200);
+        for packet in left.tick(now) {
+            if let Ok(Action::Send(reply)) = right.receive(SRC, &packet.1, now) {
+                left.receive(DST, &reply.1, now)?;
+            }
+        }
+        for packet in right.tick(now) {
+            if let Ok(Action::Send(reply)) = left.receive(DST, &packet.1, now) {
+                right.receive(SRC, &reply.1, now)?;
+            }
+        }
+    }
+    let now = back + Duration::from_secs(10);
+    assert!(right.is_peer_live(left.id(), now));
+    assert!(left.is_peer_live(right.id(), now));
+    Ok(())
+}
+
+/// Two devices whose IDs lead to the same virtual IPv4 address.
+fn twins() -> crate::Result<[Identity; 2]> {
+    let plan = AddressPlan::default();
+    let mut seen = std::collections::HashMap::new();
+    for seed in 0u32.. {
+        let mut secret = [77; 32];
+        secret[..4].copy_from_slice(&seed.to_be_bytes());
+        let device = Identity::from_secret(secret)?;
+        if let Some(other) = seen.insert(plan.ipv4_of(device.id), secret) {
+            return Ok([Identity::from_secret(other)?, device]);
+        }
+    }
+    unreachable!("there are only 65,024 addresses")
+}
+
+/// In a network of a few hundred devices some share an address. That only matters
+/// if both can send packets.
+#[test]
+fn devices_with_the_same_address_can_all_use_services() -> crate::Result<()> {
+    use Access::{Full, Packets, Services};
+    let plan = AddressPlan::default();
+    let [first, second] = twins()?;
+    let (a, b, owner) = (first.id, second.id, Identity::from_secret([78; 32])?);
+    let cards = [&first, &second].map(|device| pinned(device, DST));
+    let roster = |access: [Access; 2]| -> Vec<Contact> {
+        let both = cards.iter().cloned().zip(access);
+        both.map(|(card, access)| Contact { access, ..card })
+            .collect()
+    };
+    let secret = [78; 32];
+    let mesh = |access| {
+        let owner = Identity::from_secret(secret)?;
+        Mesh::new(owner, roster(access), MeshConfig::default())
+    };
+    for (access, works) in [
+        ([Services, Services], true),
+        ([Full, Services], true),
+        ([Services, Packets], true),
+        ([Full, Packets], false),
+    ] {
+        assert_eq!(mesh(access).is_ok(), works, "{access:?}");
+    }
+    // A device has its own address, unless the other one only uses services.
+    for (access, works) in [(Services, true), (Full, false)] {
+        let [own, other] = twins()?;
+        let contact = Contact {
+            access,
+            ..pinned(&other, DST)
+        };
+        let alone = Mesh::new(own, vec![contact], MeshConfig::default());
+        assert_eq!(alone.is_ok(), works, "{access:?}");
+    }
+
+    // Who gets the address of whom, whatever happens to the other one.
+    let address = plan.ipv4_of(a);
+    let mut node = mesh([Full, Services])?;
+    // Nobody takes the address of one for that of the other.
+    let shown = |id| node.peer_status(id, Instant::now()).unwrap().address;
+    assert_eq!((shown(a), shown(b)), (Some(address.to_string()), None));
+    assert_eq!(node.addresses.ipv4.get(&address), Some(&a));
+    let [_, services] = roster([Full, Services]).try_into().unwrap();
+    let packets = Contact {
+        access: Full,
+        ..services.clone()
+    };
+    assert!(node.upsert_contact(packets.clone()).is_err());
+    assert_eq!(node.peers[&b].peer.contact, services, "nothing has changed");
+    assert!(node.remove_contact(b)?);
+    assert_eq!(node.addresses.ipv4.get(&address), Some(&a));
+    assert!(node.upsert_contact(packets.clone()).is_err());
+    node.upsert_contact(services)?;
+    assert!(node.remove_contact(a)?);
+    assert!(!node.addresses.ipv4.contains_key(&address));
+    node.upsert_contact(packets)?;
+    assert_eq!(node.addresses.ipv4.get(&address), Some(&b));
+    node.rebuild_address_indexes();
+    assert_eq!(node.addresses.ipv4.get(&address), Some(&b));
+    assert_eq!(
+        node.addresses.ipv4.get(&plan.ipv4_of(owner.id)),
+        Some(&owner.id)
+    );
+    Ok(())
+}
+
+/// A member learns from the owner of two others that share an address, or that one
+/// shares its own.
+#[test]
+fn a_list_with_the_same_address_twice_is_fine_for_services() -> crate::Result<()> {
+    for (own, others) in [(3usize, [1usize, 2]), (1, [2, 3])] {
+        for (access, works) in [(Access::Services, true), (Access::Full, false)] {
+            let [first, second] = twins()?;
+            let third = Identity::from_secret([79; 32])?;
+            let devices = [Identity::from_secret([78; 32])?, first, second, third];
+            let marker = MeshConfig::default().port_plan.switch_marker();
+            // Zero stands for full access, and one for services only.
+            let code = u8::from(access == Access::Services);
+            let mut list = vec![code];
+            for n in others {
+                list.push(code);
+                list.extend(devices[n].public_key());
+            }
+            let owner = pinned(&devices[0], marker);
+            let id = devices[0].id;
+            let member = devices.into_iter().nth(own).unwrap();
+            let mut node = Mesh::new(member, vec![owner], MeshConfig::default())?;
+            node.set_managed_member(id)?;
+            let done = node.roster(id, &list, Duration::from_secs(60), Instant::now());
+            assert_eq!(done.is_ok(), works, "{own} {access:?}: {done:?}");
+        }
+    }
     Ok(())
 }

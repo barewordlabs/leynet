@@ -136,10 +136,12 @@ impl TransferControl {
 }
 
 const IDLE: Duration = Duration::from_secs(120);
+/// How long to wait for an answer that may have got lost with the old path.
+const SETTLE: Duration = Duration::from_secs(5);
 
-/// How long to wait for a peer that first has to read this much of a file.
+/// The time that a peer needs to read this much of a file.
 fn reading(bytes: u64) -> Duration {
-    IDLE + Duration::from_secs((bytes >> 24).min(86_400))
+    Duration::from_secs((bytes >> 24).min(86_400))
 }
 
 /// Both endpoints return the same receipt. Only the suffix after
@@ -152,18 +154,33 @@ pub struct TransferReceipt {
     pub sha256: [u8; 32],
 }
 
-async fn next(ch: &MessageChannel) -> Result<Vec<u8>> {
-    next_within(ch, IDLE).await
+/// Another path can end the channel with [`Error::State`]. The files are as they
+/// were, so another attempt can go on from there.
+fn interrupted(error: Error) -> Error {
+    match error {
+        Error::State | Error::ServiceUnavailable => Error::Unavailable,
+        error => error,
+    }
 }
 
-async fn next_within(ch: &MessageChannel, limit: Duration) -> Result<Vec<u8>> {
-    let m = tokio::time::timeout(limit, ch.receive_message())
-        .await
-        .map_err(|_| Error::Unavailable)??;
-    if m.stream_id != 1 {
-        return Err(Error::Packet);
+async fn put(ch: &MessageChannel, record: impl AsRef<[u8]>) -> Result<()> {
+    ch.send(record).await.map_err(interrupted)
+}
+
+/// The next message, and whether others got lost before it. What this end has
+/// confirmed but not read is gone when the path changes.
+async fn next_within(ch: &MessageChannel, limit: Duration) -> Result<(Vec<u8>, bool)> {
+    let end = tokio::time::Instant::now() + limit;
+    let mut lost = false;
+    loop {
+        let message = tokio::time::timeout_at(end, ch.receive_message()).await;
+        match message.map_err(|_| Error::Unavailable)? {
+            Ok(m) if m.stream_id == 1 => return Ok((m.payload, lost)),
+            Ok(_) => return Err(Error::Packet),
+            Err(Error::State) => lost = true,
+            Err(e) => return Err(e),
+        }
     }
-    Ok(m.payload)
 }
 
 fn number(bytes: &[u8]) -> Result<u64> {
@@ -232,23 +249,120 @@ fn record(op: &[u8; 4], value: &[u8]) -> Vec<u8> {
     [op.as_slice(), value].concat()
 }
 
-async fn expect(ch: &MessageChannel, op: &[u8; 4], size: usize) -> Result<Vec<u8>> {
-    expect_within(ch, op, size, IDLE).await
-}
-
-async fn expect_within(
-    ch: &MessageChannel,
-    op: &[u8; 4],
-    size: usize,
-    limit: Duration,
-) -> Result<Vec<u8>> {
-    let mut msg = next_within(ch, limit).await?;
+/// What a record of this kind carries.
+fn body(mut msg: Vec<u8>, op: &[u8; 4], size: usize) -> Result<Vec<u8>> {
     if msg.len() != size + 4 || !msg.starts_with(op) {
         return Err(Error::Packet);
     }
     msg.copy_within(4.., 0);
     msg.truncate(size);
     Ok(msg)
+}
+
+/// Whether nobody else can have seen or changed an unfinished file.
+#[cfg(unix)]
+async fn is_private(stage: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let others = meta.mode() & 0o077;
+    meta.nlink() == 1 && (others == 0 || others & 0o022 == 0 && new_files_show(stage, others).await)
+}
+
+/// FAT and exFAT store no rights and show the same ones for every file. Then a new
+/// private file has them as well, and they say nothing about this one.
+#[cfg(unix)]
+async fn new_files_show(stage: &Path, others: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let probe = stage.with_extension("probe");
+    let _ = fs::remove_file(&probe).await;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let shown = match options.open(&probe).await {
+        Ok(file) => file.metadata().await.map(|meta| meta.mode() & 0o077),
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_file(&probe).await;
+    shown.is_ok_and(|shown| shown == others)
+}
+
+/// Gives a complete file its name on a drive without hard links, such as one with
+/// FAT or exFAT. All that is left there is to look first. An empty file that holds the
+/// name would have to go as well, and a crash in between would leave it for good.
+async fn take_name(stage: &Path, destination: &Path) -> Result<()> {
+    match fs::symlink_metadata(destination).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::rename(stage, destination).await?),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(Error::State),
+    }
+}
+
+/// What the receiver says to a record of the sender.
+enum Answer {
+    Body(Vec<u8>),
+    /// It has the whole file in its place.
+    Published,
+    /// The record or its answer got lost with the old path, or the receiver has
+    /// started over and waits for an offer.
+    Lost,
+}
+
+/// Send a record and wait for an answer of this kind, or for the `receipt`. The
+/// receiver reads or writes `bytes` of a file before.
+async fn ask(
+    ch: &MessageChannel,
+    question: Vec<u8>,
+    (op, size): (&[u8; 4], usize),
+    bytes: u64,
+    receipt: &[u8],
+) -> Result<Answer> {
+    // The path can also change right after the record has arrived.
+    let start = ch.stats()?.reconnects;
+    put(ch, question).await?;
+    let answer = async {
+        loop {
+            let msg = match ch.receive_message().await {
+                Err(Error::State) => return Ok(Answer::Lost),
+                msg => msg?,
+            };
+            if msg.stream_id == 1 && msg.payload == receipt {
+                return Ok(Answer::Published);
+            }
+            if msg.payload.starts_with(op) {
+                return body(msg.payload, op, size).map(Answer::Body);
+            }
+            // Only the answers to an earlier offer can still be on their way.
+            if ![b"LFO1", b"LFA1"]
+                .iter()
+                .any(|op| msg.payload.starts_with(*op))
+            {
+                return Err(Error::Packet);
+            }
+        }
+    };
+    let forgotten = async {
+        while ch.stats().is_ok_and(|s| s.reconnects == start) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(SETTLE + reading(bytes)).await;
+    };
+    tokio::select! {
+        biased;
+        answer = tokio::time::timeout(IDLE + reading(bytes), answer) => {
+            answer.map_err(|_| Error::Unavailable)?
+        }
+        () = forgotten => Ok(Answer::Lost),
+    }
+}
+
+/// The sender's next record. `None` means that it has started over, after the path
+/// changed. It repeats its offer then. That contains the digest of the file, so
+/// no part of the file looks the same.
+async fn follow(ch: &MessageChannel, offer: &[u8], limit: Duration) -> Result<Option<Vec<u8>>> {
+    match next_within(ch, limit).await? {
+        (msg, _) if msg == offer => Ok(None),
+        (msg, false) => Ok(Some(msg)),
+        // The sender does not know that. It starts over when this channel closes.
+        (_, true) => Err(Error::Unavailable),
+    }
 }
 
 impl Peer {
@@ -268,6 +382,26 @@ impl Peer {
             .drive(self.send_inner(name, source.as_ref(), control, None))
             .await
     }
+    /// The channel for one attempt.
+    async fn file_channel(&self, name: &str) -> Result<MessageChannel> {
+        // An earlier transfer can keep the name for a moment after it has ended.
+        let end = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let settings = crate::application::Settings {
+                priority: crate::Priority::Background,
+                ..Default::default()
+            };
+            let kind = crate::ChannelKind::File;
+            match MessageChannel::configured(self.clone(), kind, name, None, settings).await {
+                Err(Error::State) if tokio::time::Instant::now() < end => {
+                    // Fails if the network is closed.
+                    self.network.roster_unknown()?;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
     async fn send_inner(
         &self,
         name: &str,
@@ -280,33 +414,68 @@ impl Peer {
         }
         let source = path.to_owned();
         let file = blocking(move || Ok(File::open(source)?)).await?;
+        let ch = self.file_channel(name).await?;
+        let result = Self::offer_file(&ch, file, control, job).await;
+        // The next attempt needs the name and the room of this channel.
+        ch.close().await;
+        result
+    }
+    async fn offer_file(
+        ch: &MessageChannel,
+        file: File,
+        control: &TransferControl,
+        job: Option<&TransferJob>,
+    ) -> Result<TransferReceipt> {
+        if let Some(job) = job {
+            job.check_peer()?;
+        }
         let bytes = file.metadata()?.len();
-        let ch = MessageChannel::configured(
-            self.clone(),
-            crate::ChannelKind::File,
-            name,
-            None,
-            crate::application::Settings {
-                priority: crate::Priority::Background,
-                ..Default::default()
-            },
-        )
-        .await?;
         let whole = Hashed::prefix(file, bytes).await?;
         let sha256 = whole.digest()?;
         if let Some(job) = job {
             job.bind(bytes, sha256).await?;
         }
+        let source = whole.file;
+        let mut receipt = TransferReceipt {
+            bytes,
+            resumed_from: 0,
+            sha256,
+        };
+        while !Self::give_file(ch, source.try_clone()?, &mut receipt, control).await? {}
+        // The receiver closes after its receipt is acknowledged. Keep our
+        // pump alive for that ACK and possible receipt retransmissions,
+        // even when the caller will shut down immediately on return. Only
+        // the verified LFR1 establishes publication, never CLOSE.
+        let _ = tokio::time::timeout(Duration::from_secs(2), ch.termination()).await;
+        Ok(receipt)
+    }
+    /// Offer a file and send what is missing. False if that got stuck because the
+    /// path changed. Then the same offer starts over from what has arrived.
+    async fn give_file(
+        ch: &MessageChannel,
+        file: File,
+        receipt: &mut TransferReceipt,
+        control: &TransferControl,
+    ) -> Result<bool> {
+        let TransferReceipt { bytes, sha256, .. } = *receipt;
+        let published = record(b"LFR1", &sha256);
         let mut offer = record(b"LFT1", &bytes.to_be_bytes());
         offer.extend(sha256);
-        ch.send(offer).await?;
-        let resumed_from = number(&expect(&ch, b"LFO1", 8).await?)?;
+        let offset = match ask(ch, offer, (b"LFO1", 8), 0, &published).await? {
+            Answer::Body(offset) => offset,
+            other => return Ok(matches!(other, Answer::Published)),
+        };
+        let resumed_from = number(&offset)?;
         if resumed_from > bytes {
             return Err(Error::Packet);
         }
-        let known = Hashed::prefix(whole.file, resumed_from).await?;
-        ch.send(record(b"LFP1", &known.digest()?)).await?;
-        expect_within(&ch, b"LFA1", 0, reading(resumed_from)).await?;
+        receipt.resumed_from = resumed_from;
+        let known = Hashed::prefix(file, resumed_from).await?;
+        let prefix = record(b"LFP1", &known.digest()?);
+        match ask(ch, prefix, (b"LFA1", 0), resumed_from, &published).await? {
+            Answer::Body(_) => {}
+            other => return Ok(matches!(other, Answer::Published)),
+        }
         // Fill the path instead of waiting a round trip per chunk. Report only
         // acknowledged bytes, and finish what is in flight before a pause.
         let (mut unread, mut left) = (bytes - resumed_from, bytes - resumed_from);
@@ -326,12 +495,13 @@ impl Peer {
                     at = 0;
                 }
                 let chunk = &block[at..block.len().min(at + MAX_MESSAGE)];
-                sent.push_back((chunk.len() as u64, ch.queue(chunk).await?));
+                let arrival = ch.queue(chunk).await.map_err(interrupted)?;
+                sent.push_back((chunk.len() as u64, arrival));
                 at += chunk.len();
                 unread -= chunk.len() as u64;
             }
-            if let Some((n, receipt)) = sent.pop_front() {
-                receipt.delivered().await?;
+            if let Some((n, arrival)) = sent.pop_front() {
+                arrival.delivered().await.map_err(interrupted)?;
                 left -= n;
             }
             if sent.is_empty() {
@@ -343,21 +513,11 @@ impl Peer {
         if file.metadata()?.len() != bytes {
             return Err(Error::State);
         }
-        ch.send(record(b"LFE1", &sha256)).await?;
-        if expect(&ch, b"LFR1", 32).await? != sha256 {
-            return Err(Error::Packet);
+        let end = record(b"LFE1", &sha256);
+        match ask(ch, end, (b"LFR1", 32), bytes - resumed_from, &published).await? {
+            Answer::Body(_) => Err(Error::Packet),
+            other => Ok(matches!(other, Answer::Published)),
         }
-        // The receiver closes after its receipt is acknowledged. Keep our
-        // pump alive for that ACK and possible receipt retransmissions,
-        // even when the caller will shut down immediately on return. Only
-        // the verified LFR1 above establishes publication, never CLOSE.
-        let _ = tokio::time::timeout(Duration::from_secs(2), ch.termination()).await;
-        ch.close().await;
-        Ok(TransferReceipt {
-            bytes,
-            resumed_from,
-            sha256,
-        })
     }
 
     /// Receive into an application-controlled directory. The limit is
@@ -391,24 +551,44 @@ impl Peer {
         control: &TransferControl,
         job: Option<&TransferJob>,
     ) -> Result<TransferReceipt> {
-        let ch = MessageChannel::configured(
-            self.clone(),
-            crate::ChannelKind::File,
-            name,
-            None,
-            crate::application::Settings {
-                priority: crate::Priority::Background,
-                ..Default::default()
-            },
-        )
-        .await?;
+        // The sender may not know that an earlier attempt has ended here, and go on
+        // with that. It starts over when it finds its channel closed.
+        for _ in 0..2 {
+            let ch = self.file_channel(name).await?;
+            let result = self
+                .accept_file(&ch, destination, limit, control, job)
+                .await;
+            // The next attempt needs the name and the room of this channel.
+            ch.close().await;
+            if let Some(receipt) = result? {
+                return Ok(receipt);
+            }
+        }
+        Err(Error::Unavailable)
+    }
+    /// Take part in one or more exchanges about the same file. `None` if the other
+    /// device sends something else than an offer.
+    async fn accept_file(
+        &self,
+        ch: &MessageChannel,
+        destination: &Path,
+        limit: u64,
+        control: &TransferControl,
+        job: Option<&TransferJob>,
+    ) -> Result<Option<TransferReceipt>> {
+        if let Some(job) = job {
+            job.check_peer()?;
+        }
         // The sender computes the digest of the whole file first.
-        let offer = expect_within(&ch, b"LFT1", 40, reading(limit)).await?;
-        let bytes = number(&offer[..8])?;
+        let (offer, _) = next_within(ch, IDLE + reading(limit)).await?;
+        let Ok(content) = body(offer.clone(), b"LFT1", 40) else {
+            return Ok(None);
+        };
+        let bytes = number(&content[..8])?;
         if bytes > limit {
             return Err(Error::Capacity);
         }
-        let sha256: [u8; 32] = offer[8..].try_into().map_err(|_| Error::Packet)?;
+        let sha256: [u8; 32] = content[8..].try_into().map_err(|_| Error::Packet)?;
         if let Some(job) = job {
             job.bind(bytes, sha256).await?;
         }
@@ -417,51 +597,85 @@ impl Peer {
                 .await
                 .map_err(|_| Error::State)??;
         }
+        loop {
+            let exchange = self.take_file(ch, &offer, (bytes, sha256), destination, control, job);
+            if let Some(receipt) = exchange.await? {
+                return Ok(Some(receipt));
+            }
+        }
+    }
+    /// Receive what is missing of an offered file. `None` if the sender has started
+    /// over with the same offer.
+    async fn take_file(
+        &self,
+        ch: &MessageChannel,
+        offer: &[u8],
+        (bytes, sha256): (u64, [u8; 32]),
+        destination: &Path,
+        control: &TransferControl,
+        job: Option<&TransferJob>,
+    ) -> Result<Option<TransferReceipt>> {
         let (file, stage) = self.destination(destination, &sha256, bytes).await?;
         let resumed_from = file.metadata()?.len();
         if resumed_from > bytes {
             return Err(Error::State);
         }
-        ch.send(record(b"LFO1", &resumed_from.to_be_bytes()))
-            .await?;
+        put(ch, record(b"LFO1", &resumed_from.to_be_bytes())).await?;
         let mut partial = Hashed::prefix(file, resumed_from).await?;
-        let prefix = expect_within(&ch, b"LFP1", 32, reading(resumed_from)).await?;
-        if prefix != partial.digest()? {
+        let Some(prefix) = follow(ch, offer, IDLE + reading(resumed_from)).await? else {
+            return Ok(None);
+        };
+        if body(prefix, b"LFP1", 32)? != partial.digest()? {
             // A crash can damage the partial file. Let the next attempt start over.
             if stage.is_some() {
                 partial.file.set_len(0)?;
+                if job.is_some() {
+                    return Err(Error::Unavailable);
+                }
             }
             return Err(Error::State);
         }
-        ch.send(b"LFA1").await?;
+        put(ch, b"LFA1").await?;
         let (mut unread, mut left) = (bytes - resumed_from, bytes - resumed_from);
         control.checkpoint(bytes, left, resumed_from).await?;
         // Write one chunk while the next one arrives.
-        let mut arrived = None;
+        let mut arrived = Vec::new();
         while left > 0 {
-            let size = arrived.as_ref().map_or(0, Vec::len) as u64;
-            let write = async {
-                match arrived.take() {
-                    Some(data) => partial.append(data).await,
-                    None => Ok(partial),
+            let size = arrived.len() as u64;
+            let write = async move {
+                match arrived.is_empty() {
+                    true => Ok(partial),
+                    false => partial.append(arrived).await,
                 }
             };
             let receive = async {
                 if unread == 0 {
-                    return Ok(None);
+                    return Ok(Some(Vec::new()));
                 }
-                let data = next(&ch).await?;
-                if data.len() != unread.min(MAX_MESSAGE as u64) as usize {
+                let chunk = follow(ch, offer, IDLE).await?;
+                if chunk
+                    .as_ref()
+                    .is_some_and(|c| c.len() as u64 != unread.min(MAX_MESSAGE as u64))
+                {
                     return Err(Error::Packet);
                 }
-                Ok(Some(data))
+                Ok(chunk)
             };
-            let (written, received) = tokio::try_join!(write, receive)?;
-            unread -= received.as_ref().map_or(0, Vec::len) as u64;
-            (partial, arrived, left) = (written, received, left - size);
+            // Wait for both. Until the write is over, nobody else can go on with
+            // this file.
+            let (written, received) = tokio::join!(write, receive);
+            partial = written?;
+            let Some(received) = received? else {
+                return Ok(None);
+            };
+            unread -= received.len() as u64;
+            (arrived, left) = (received, left - size);
             control.checkpoint(bytes, left, resumed_from).await?;
         }
-        if expect(&ch, b"LFE1", 32).await? != sha256 || partial.digest()? != sha256 {
+        let Some(end) = follow(ch, offer, IDLE).await? else {
+            return Ok(None);
+        };
+        if body(end, b"LFE1", 32)? != sha256 || partial.digest()? != sha256 {
             // The source changed on the way, so none of this can be used.
             if stage.is_some() {
                 partial.file.set_len(0)?;
@@ -479,21 +693,27 @@ impl Peer {
                 return Err(Error::State);
             }
             // Creating a hard link is atomic and cannot clobber a raced target.
-            fs::hard_link(&stage, destination).await?;
-            fs::remove_file(&stage).await?;
+            match fs::hard_link(&stage, destination).await {
+                Ok(()) => fs::remove_file(&stage).await?,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e.into()),
+                Err(_) => take_name(&stage, destination).await?,
+            }
             #[cfg(unix)]
             fs::File::open(stage.parent().ok_or(Error::Configuration)?)
                 .await?
                 .sync_all()
                 .await?;
         }
-        ch.send(record(b"LFR1", &sha256)).await?;
-        ch.close().await;
-        Ok(TransferReceipt {
+        let receipt = TransferReceipt {
             bytes,
             resumed_from,
             sha256,
-        })
+        };
+        if let Some(job) = job {
+            job.publish(receipt)?;
+        }
+        put(ch, record(b"LFR1", &sha256)).await?;
+        Ok(Some(receipt))
     }
 
     async fn destination(
@@ -523,11 +743,8 @@ impl Peer {
                     return Err(Error::State);
                 }
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-                        return Err(Error::Denied);
-                    }
+                if !is_private(&stage, &meta).await {
+                    return Err(Error::Denied);
                 }
                 let opened = OpenOptions::new()
                     .read(true)
@@ -543,8 +760,7 @@ impl Peer {
                     use std::os::unix::fs::MetadataExt;
                     if opened_meta.ino() != meta.ino()
                         || opened_meta.dev() != meta.dev()
-                        || opened_meta.nlink() != 1
-                        || opened_meta.mode() & 0o077 != 0
+                        || !is_private(&stage, &opened_meta).await
                     {
                         return Err(Error::Denied);
                     }
@@ -554,8 +770,11 @@ impl Peer {
             Err(e) => return Err(e.into()),
         };
         let file = file.into_std().await;
-        file.try_lock().map_err(|_| Error::State)?;
-        Ok((file, Some(stage)))
+        let file = blocking(move || {
+            crate::profiles::lock_now(|| file.try_lock())?;
+            Ok(file)
+        });
+        Ok((file.await?, Some(stage)))
     }
 }
 
@@ -563,6 +782,23 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::{ChannelKind, LeyNet, MemoryStorage, identity::Identity};
+
+    #[tokio::test]
+    async fn a_file_on_a_drive_without_hard_links_replaces_no_other_one() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let [stage, free, used, missing] =
+            ["stage", "free", "used", "missing"].map(|name| folder.path().join(name));
+        std::fs::write(&stage, b"received")?;
+        std::fs::write(&used, b"mine")?;
+        assert!(take_name(&stage, &used).await.is_err());
+        assert_eq!(std::fs::read(&used)?, b"mine");
+        take_name(&stage, &free).await?;
+        assert_eq!(std::fs::read(&free)?, b"received");
+        // Without a file to move, the name stays free.
+        assert!(!stage.exists());
+        assert!(take_name(&stage, &missing).await.is_err() && !missing.exists());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sender_keeps_receipt_route_live_until_receiver_finishes() -> Result<()> {
@@ -590,13 +826,14 @@ mod tests {
                 Default::default(),
             )
             .await?;
-            let offer = expect(&channel, b"LFT1", 40).await?;
+            let expect = async |op, size| body(channel.receive().await?, op, size);
+            let offer = expect(b"LFT1", 40).await?;
             assert_eq!(number(&offer[..8])?, 0);
             assert_eq!(offer[8..], digest);
             channel.send(record(b"LFO1", &0u64.to_be_bytes())).await?;
-            assert_eq!(expect(&channel, b"LFP1", 32).await?, digest);
+            assert_eq!(expect(b"LFP1", 32).await?, digest);
             channel.send(b"LFA1").await?;
-            assert_eq!(expect(&channel, b"LFE1", 32).await?, digest);
+            assert_eq!(expect(b"LFE1", 32).await?, digest);
             channel.send(record(b"LFR1", &digest)).await?;
             Ok::<_, Error>(channel)
         };

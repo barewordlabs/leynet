@@ -95,9 +95,12 @@ impl RelayPacer {
 
     /// The content of the ping to send now, if it is time for one. Counts it, too.
     pub(super) fn ping(&mut self, now: Instant) -> Option<[u8; 8]> {
-        if self.asked > 0 && self.sent - self.asked < self.interval {
-            return None;
-        }
+        let due = self.asked == 0 || self.sent - self.asked >= self.interval;
+        due.then(|| self.ask(now))
+    }
+
+    /// The content of a ping that goes out now in any case. Later ones are larger.
+    pub(super) fn ask(&mut self, now: Instant) -> [u8; 8] {
         self.charge(now, 0);
         self.asked = self.sent;
         if self.pings.len() == PINGS {
@@ -109,7 +112,7 @@ impl RelayPacer {
             });
         }
         self.pings.push_back(self.sent);
-        Some(self.sent.to_be_bytes())
+        self.sent.to_be_bytes()
     }
 
     /// The switch has answered a ping. Any other content proves nothing.

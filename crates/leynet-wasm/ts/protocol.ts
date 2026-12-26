@@ -124,9 +124,11 @@ export interface DataRegistration {
 export interface PeerStatus {
   readonly id: string;
   readonly name: string;
-  readonly address: string;
+  /** Null for a peer that only uses services. */
+  readonly address: string | null;
   readonly ipv6: string;
-  readonly mac: string;
+  /** Null for a peer that only uses services. */
+  readonly mac: string | null;
   readonly online: boolean;
   readonly state: "connecting" | "incompatible" | "awaiting_directory" | "online";
   readonly gateway: boolean;
@@ -219,7 +221,10 @@ export type MeshEvent =
       readonly channel_id: number;
     }
   | {
-      /** A named channel ended. `error` is a code like `delivery_uncertain`. */
+      /**
+       * A channel ended here. `error` is a code like `delivery_uncertain`, or
+       * `packet` after a message that was longer than this side allows.
+       */
       readonly type: "channel_failed";
       readonly peer_id: string;
       readonly scope: number;
@@ -471,6 +476,16 @@ export class PairingOfferer {
   confirm(): Uint8Array {
     this.ensureOpen();
     this.wasm.checkStatus(this.wasm.exports.leynet_wasm_offerer_confirm(this.handle));
+    return this.wasm.takeResultBytes();
+  }
+
+  /**
+   * Produce the 32 bytes for a verified joiner that is not wanted. It would take its
+   * code for a wrong one otherwise.
+   */
+  refuse(): Uint8Array {
+    this.ensureOpen();
+    this.wasm.checkStatus(this.wasm.exports.leynet_wasm_offerer_refuse(this.handle));
     return this.wasm.takeResultBytes();
   }
 

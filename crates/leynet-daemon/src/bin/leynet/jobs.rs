@@ -5,7 +5,9 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::pin::Pin;
 use std::time::Duration;
 
-use leynet_host::{Error, FileStorage, Health, HealthState, Notice, PairCode, RestartReadiness};
+use leynet_host::{
+    Error, FileStorage, Health, HealthState, Notice, NoticeCode, PairCode, RestartReadiness,
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
@@ -14,8 +16,9 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::home::{Home, Settings};
-use crate::node::{ACCESS, Node};
+use crate::node::{NAMES, Node, OUTSIDE};
 use crate::serve;
+use crate::sync::LeftOut;
 use crate::transfers::{self, SendItem, Sending};
 use crate::{Failure, Result};
 
@@ -169,11 +172,7 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
             only,
         } => {
             let _ = node.grants.sweep_expired(&node.net).await;
-            let result = invite(node, name, yes, qr, link, ttl, only, console).await;
-            if result.is_err() {
-                let _ = node.net.cancel_invite().await;
-            }
-            result
+            invite(node, name, yes, qr, link, ttl, only, console).await
         }
         Job::Grants { json } => {
             owner(node)?;
@@ -193,9 +192,14 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
             let _ = node.grants.sweep_expired(&node.net).await;
             node.settle(Duration::from_secs(wait)).await?;
             let text = if json {
-                let mut value = serde_json::to_value(node.snapshot()?)?;
-                value["health"] = serde_json::to_value(client_health(node).await?)?;
+                let report = node.report()?;
+                let mut value = serde_json::to_value(&report)?;
+                value["name"] = serde_json::to_value(node.grants.own_name(&report.id))?;
+                let informed = node.grants.knows_soon(&node.net).await;
+                value["health"] = serde_json::to_value(client_health(node, informed).await?)?;
                 value["grants"] = serde_json::to_value(node.grants.list()?)?;
+                let syncs = node.syncs.lock().map_err(|_| Error::State)?.clone();
+                value["sync"] = serde_json::to_value(syncs)?;
                 serde_json::to_string_pretty(&value)?
             } else {
                 status(node).await?
@@ -204,11 +208,21 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
         }
         Job::Rename { peer, name } => {
             owner(node)?;
-            let (peer, status) = node.find(&peer)?;
+            let name = crate::discovery::validate_device_display_name(&name)?;
+            let found = node.find(&peer);
+            if found.is_err() && node.is_this(&peer)? {
+                node.is_free(&name, None)?;
+                node.grants.call_this(&name)?;
+                let note = format!("The other devices now call this one {name}.");
+                return console.emit(Event::Note(note)).await;
+            }
+            let (peer, status) = found?;
+            node.is_free(&name, Some(&status.id))?;
             node.net
                 .set_member(peer.id(), name.as_str(), status.access)
                 .await?;
             let _ = node.grants.rename(peer.id(), &name);
+            node.grants.invalidate();
             console
                 .emit(Event::Note(format!("{} is now {name}.", status.name)))
                 .await
@@ -220,19 +234,14 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
             if !yes && !console.confirm(question).await? {
                 return Err("Nothing changed.".into());
             }
-            node.net.revoke(peer.id()).await?;
-            let _ = node.grants.remove(peer.id());
+            node.grants.dismiss(&node.net, peer.id()).await?;
             console
                 .emit(Event::Note(format!("{} was removed.", status.name)))
                 .await
         }
         Job::Send { peer, items } => {
-            let (_, status) = node.find(&peer)?;
-            let plan = |item: &SendItem| {
-                node.transfers
-                    .plan(&status, &item.path, item.folder.as_deref())
-            };
-            let entries = items.iter().map(plan).collect::<Result<_>>()?;
+            let (_, status) = node.find_soon(&peer, NAMES).await?;
+            let entries = node.transfers.plan_all(&status, items).await?;
             deliver(node, entries, console).await
         }
         Job::Transfers => console.emit(Event::Output(waiting(node)?)).await,
@@ -289,10 +298,13 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
 }
 
 fn owner(node: &Node) -> Result<()> {
-    if node.snapshot()?.owner == Some(false) {
-        return Err("Only the device that owns this network can do that.".into());
+    match node.owns(&node.snapshot()?) {
+        Some(true) => Ok(()),
+        Some(false) => Err("Only the device that owns this network can do that.".into()),
+        None => Err(Failure::Message(format!(
+            "This device is not in a network. {OUTSIDE}"
+        ))),
     }
-    Ok(())
 }
 
 fn parse_invitation(input: &str) -> Result<PairCode> {
@@ -321,7 +333,9 @@ async fn invite(
         .as_deref()
         .map(crate::discovery::validate_device_display_name)
         .transpose()?;
-    let code = node.net.invite_with_access(ACCESS).await?;
+    name.as_deref()
+        .map_or(Ok(()), |name| node.is_free(name, Some("")))?;
+    let (invitation, code) = node.invite().await?;
     console
         .emit(Event::Note(
             "On the other device run leynet join and enter this one-time code:".into(),
@@ -338,28 +352,38 @@ async fn invite(
         code.expose().to_owned()
     };
     console.emit(Event::Output(presented)).await?;
-    let review = node.net.review();
-    tokio::pin!(review);
-    let pending = tokio::select! {
-        pending = &mut review => pending?,
-        Some(problem) = node.blocked() => {
-            console.emit(Event::Note(problem)).await?;
-            review.await?
+    let pending = {
+        let review = invitation.review();
+        tokio::pin!(review);
+        tokio::select! {
+            pending = &mut review => pending?,
+            Some(problem) = node.blocked() => {
+                console.emit(Event::Note(problem)).await?;
+                review.await?
+            }
         }
     };
     let id = pending.enrollment().peer;
-    // The other device gives up after 15 seconds, so an answer must come soon.
-    if !yes
-        && !console
-            .confirm(format!(
-                "A device entered the code. Add it as {}?",
-                id.text()
-            ))
-            .await?
-    {
-        return Err("The device was not added.".into());
+    if !yes {
+        let left = pending.remaining();
+        let question = format!(
+            "A device entered the code. Add {}? It waits for {} seconds.",
+            id.text(),
+            left.as_secs()
+        );
+        // Dropping the approval tells the other device about both of these.
+        let answer = tokio::time::timeout(left, console.confirm(question)).await;
+        let answer = answer.map_err(|_| {
+            Failure::from(
+                "Nobody answered in time, so the device was not added. Create a new invitation.",
+            )
+        })?;
+        if !answer? {
+            return Err("The device was not added.".into());
+        }
     }
     let (peer, name) = crate::grants::admit(node, pending, name, limits).await?;
+    drop(invitation);
     console.emit(Event::Note(format!("Added {name}."))).await?;
     // Without leynet up this process is the owner's whole network. Stay until
     // the new device has its confirmation and leaves.
@@ -459,9 +483,16 @@ pub async fn join(
     let result = tokio::select! {
         result = pair(&node, &normalized) => match result {
             Ok(_) => {
-                // The owner needs a moment to see this device too.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                Ok("Run leynet up to stay connected, or leynet status to look around.")
+                // The owner needs a moment to see this device too, and this one
+                // needs its list to know the other devices.
+                let seen = tokio::time::sleep(Duration::from_secs(1));
+                let list = node.grants.wait_informed(Duration::from_secs(10));
+                match tokio::join!(seen, list) {
+                    ((), true) => Ok(
+                        "Run leynet up to stay connected, or leynet status to look around.",
+                    ),
+                    ((), false) => Ok(crate::grants::UNINFORMED),
+                }
             }
             // The network is saved. The next command finishes the exchange.
             Err(Failure::Network(Error::DeliveryUncertain)) => {
@@ -508,19 +539,64 @@ async fn pair(node: &Node, code: &str) -> Result<()> {
     }
 }
 
-async fn client_health(node: &Node) -> Result<Health> {
-    let mut health = node.net.health().await?;
-    let n = node.transfers.sending()?.len();
-    if n > 0 {
-        health
-            .notices
-            .retain(|n| n.code != leynet_host::NoticeCode::FileWaiting);
+/// How the network is doing, with everything that this program knows about it.
+/// `informed` says whether the owner has told this device who may use it.
+pub async fn client_health(node: &Node, informed: bool) -> Result<Health> {
+    let mut health = node.health().await?;
+    match node.transfers.sending() {
+        Ok(list) if !list.is_empty() => {
+            let n = list.len();
+            health.notices.retain(|n| n.code != NoticeCode::FileWaiting);
+            health.notices.push(Notice {
+                code: NoticeCode::FileWaiting,
+                title: "Files waiting".into(),
+                detail: format!(
+                    "{n} pending. Run leynet resume or keep leynet up running with the original files available."
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(e) => {
+            health.notices.retain(|n| n.code != NoticeCode::FileWaiting);
+            health.notices.push(Notice {
+                code: NoticeCode::FileWaiting,
+                title: "Transfer journal damaged".into(),
+                detail: e.to_string(),
+            });
+        }
+    }
+    let folders = node.syncs.lock().map_err(|_| Error::State)?.clone();
+    for (name, folder) in folders {
+        let mut notice = |title: String, detail: String| {
+            let code = NoticeCode::SyncedFolder;
+            health.notices.push(Notice {
+                code,
+                title,
+                detail,
+            });
+        };
+        if let Some(problem) = folder.problem {
+            notice(format!("{name} is not synced"), problem);
+        } else if let Some(conflict) = folder.conflict {
+            let detail = match folder.conflicts {
+                1 => format!(
+                    "A file in {name} changed on two devices at once. The other version is {conflict}."
+                ),
+                n => format!(
+                    "{n} files in {name} changed on two devices at once. The other versions have names such as {conflict}."
+                ),
+            };
+            let advice = "Keep what you need, and delete or rename the rest.";
+            notice("Conflicting changes".into(), format!("{detail} {advice}"));
+        }
+    }
+    let code = NoticeCode::WaitingForOwner;
+    let member = node.net.snapshot()?.owner == Some(false);
+    if member && !informed && health.notices.iter().all(|n| n.code != code) {
         health.notices.push(Notice {
-            code: leynet_host::NoticeCode::FileWaiting,
-            title: "Files waiting".into(),
-            detail: format!(
-                "{n} pending. Run leynet resume or keep leynet up running with the original files available."
-            ),
+            code,
+            title: "Waiting for the owner".into(),
+            detail: crate::grants::UNINFORMED.into(),
         });
     }
     Ok(health)
@@ -531,23 +607,61 @@ fn notices(health: &Health) -> String {
 }
 
 async fn status(node: &Node) -> Result<String> {
-    let snapshot = node.snapshot()?;
-    let health = client_health(node).await?;
+    let informed = node.grants.knows_soon(&node.net).await;
+    let health = client_health(node, informed).await?;
+    let snapshot = node.report()?;
     let role = match snapshot.owner {
         None => return Ok(notices(&health)),
+        // It was in one, but not any more.
+        _ if health.state == HealthState::NotJoined => {
+            return Ok(format!("{}\n{}", health.summary, notices(&health)));
+        }
         Some(true) => "owns",
         Some(false) => "joined",
     };
+    let this = match node.net.snapshot()?.owner {
+        // It only gets its ID in this network with the first invitation.
+        None => "This device".into(),
+        Some(_) => match node.grants.own_name(&snapshot.id) {
+            Some(name) => format!("This device is {name} ({}) and", snapshot.id),
+            None => format!("This device is {} and", snapshot.id),
+        },
+    };
     let mut text = format!(
-        "{}\nThis device is {} and {role} the network at {}.\n{}",
+        "{}\n{this} {role} the network at {}.\n{}",
         health.summary,
-        snapshot.id,
         snapshot
             .meeting
             .as_deref()
             .unwrap_or("an unknown meeting point"),
         notices(&health)
     );
+    for (name, folder) in node.syncs.lock().map_err(|_| Error::State)?.iter() {
+        if folder.problem.is_some() {
+            continue;
+        }
+        let files = if folder.files == 1 { "file" } else { "files" };
+        text.push_str(&format!(
+            "\nSyncing {name} ({}), {} {files}.",
+            folder.folder, folder.files
+        ));
+        for LeftOut {
+            why,
+            count,
+            example,
+        } in &folder.left_out
+        {
+            let more = match count {
+                1 => String::new(),
+                _ => format!(" and {} more", count - 1),
+            };
+            text.push_str(&format!("\n  Not synced: {example}{more} ({why})."));
+        }
+        text.push('\n');
+    }
+    if node.devices()?.is_empty() {
+        return Ok(text);
+    }
     text.push_str(&format!(
         "\n{:<24}{:<18}{:<10}{:<8}LATENCY",
         "NAME", "ID", "STATE", "PATH"
@@ -613,7 +727,7 @@ async fn deliver(node: &Node, entries: Vec<Sending>, console: &mut Console) -> R
         }
         if failed {
             Err(Failure::from(
-                "Unfinished files are kept. Run leynet resume to continue them.",
+                "These files wait. Run leynet resume to try again, or leynet transfers and leynet cancel to drop them.",
             ))
         } else {
             Ok(())
@@ -634,18 +748,24 @@ fn waiting(node: &Node) -> Result<String> {
     if sending.is_empty() && incoming.is_empty() {
         return Ok("No unfinished transfers.".into());
     }
+    let names: std::collections::BTreeMap<_, _> = node
+        .devices()?
+        .into_iter()
+        .map(|d| (d.id, d.name))
+        .collect();
     let mut text = format!("{:<17}{:<12}{:<24}FILE", "ID", "SIZE", "DEVICE");
     for s in sending {
+        let name = names.get(&s.peer).unwrap_or(&s.device);
         text.push_str(&format!(
             "\n{:<17}{:<12}{:<24}{}",
             s.short(),
             size(s.size),
-            format!("to {}", s.device),
+            format!("to {name}"),
             s.path.display()
         ));
     }
     for r in incoming {
-        let from = "incoming";
+        let from = format!("from {}", names.get(r.peer()).map_or(r.peer(), |n| n));
         text.push_str(&format!(
             "\n{:<17}{:<12}{from:<24}{}",
             r.id(),
@@ -825,6 +945,17 @@ pub async fn config_set(
     Ok(())
 }
 
+fn others_ok(joined: bool, online: usize, devices: usize) -> bool {
+    joined && (devices == 0 || online > 0)
+}
+fn others(joined: bool, online: usize, devices: usize) -> String {
+    match devices {
+        _ if !joined => "This device is not in a network.".into(),
+        0 => "This network has no other devices yet.".into(),
+        _ => format!("{online} of {devices} other devices are connected."),
+    }
+}
+
 pub async fn doctor(home: &Home, json: bool) -> Result<()> {
     #[derive(Serialize)]
     struct DoctorCheck {
@@ -908,48 +1039,42 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
     } else {
         note("LAN gateway port mapping is off. Enable with `leynet config set --port-map true` if behind strict NAT.".into());
     }
-    match crate::grants::GrantStore::open(home) {
-        Ok(store) => {
-            if settings.meeting.is_some() {
-                match store.list() {
-                    Ok(list) => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs());
-                        let expired = list
-                            .iter()
-                            .filter(|g| g.expires_at.is_some_and(|exp| now >= exp))
-                            .count();
-                        report(
-                            "grants",
-                            expired == 0,
-                            if expired > 0 {
-                                format!(
-                                    "{} guest grant(s) active; {expired} expired grant(s) awaiting revocation (run leynet up or leynet grants).",
-                                    list.len() - expired
-                                )
-                            } else {
-                                format!("{} active guest grant(s).", list.len())
-                            },
-                        );
-                    }
-                    Err(e) => report("grants", false, e.to_string()),
-                }
-            } else {
-                match store.synced_list() {
-                    Ok(synced) => report(
-                        "grants",
-                        true,
+    let store = crate::grants::GrantStore::open(home);
+    match &store {
+        Ok(store) if settings.meeting.is_some() => match store.list() {
+            Ok(list) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let expired = list
+                    .iter()
+                    .filter(|g| g.expires_at.is_some_and(|exp| now >= exp))
+                    .count();
+                report(
+                    "grants",
+                    expired == 0,
+                    if expired > 0 {
                         format!(
-                            "{} owner-authoritative guest grant policy rule(s) cached locally.",
-                            synced.len()
-                        ),
-                    ),
-                    Err(e) => report("grants", false, e.to_string()),
-                }
+                            "{} guest grant(s) active; {expired} expired grant(s) awaiting revocation (run leynet up or leynet grants).",
+                            list.len() - expired
+                        )
+                    } else {
+                        format!("{} active guest grant(s).", list.len())
+                    },
+                );
             }
-        }
+            Err(e) => report("grants", false, e.to_string()),
+        },
+        // A member gets them from the owner, which can still happen below.
+        Ok(_) => {}
         Err(e) => report("grants", false, e.to_string()),
+    }
+    match crate::transfers::Transfers::open(home) {
+        Ok(transfers) => match transfers.damage() {
+            Some(msg) => report("transfers", false, msg),
+            None => report("transfers", true, "Transfer journal is intact.".into()),
+        },
+        Err(e) => report("transfers", false, e.to_string()),
     }
     match crate::service::installed_path(home) {
         Some(path) => note(format!(
@@ -960,6 +1085,8 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
     }
 
     let mut meeting = settings.meeting.clone();
+    // Whatever else is wrong, a device without a network has nobody to ask.
+    let mut joined = true;
     if let Some(snapshot) = running {
         report("daemon", true, "leynet up is running.".into());
         meeting = meeting.or_else(|| snapshot["meeting"].as_str().map(str::to_owned));
@@ -967,12 +1094,13 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
         let online = snapshot["peers"].as_array().map_or(0, |list| {
             list.iter().filter(|p| p["online"] == true).count()
         });
+        let health = &snapshot["health"];
+        joined = health["state"] != "not_joined";
         report(
             "peers",
-            devices == 0 || online > 0,
-            format!("{online} of {devices} other devices are connected."),
+            others_ok(joined, online, devices),
+            others(joined, online, devices),
         );
-        let health = &snapshot["health"];
         report(
             "directory",
             health["state"] != "waiting_for_owner",
@@ -998,19 +1126,21 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                 let _ = node.settle(Duration::from_secs(8)).await;
                 let snapshot = node.snapshot()?;
                 meeting = meeting.or(snapshot.meeting);
+                let informed = node.grants.knows_soon(&node.net).await;
+                let health = client_health(&node, informed).await?;
                 let devices = node.devices()?;
                 let online = devices.iter().filter(|d| d.online).count();
+                joined = health.state != HealthState::NotJoined;
                 report(
                     "peers",
-                    devices.is_empty() || online > 0,
-                    format!("{online} of {} other devices are connected.", devices.len()),
+                    others_ok(joined, online, devices.len()),
+                    others(joined, online, devices.len()),
                 );
                 if let Some(address) = node.hosts() {
                     let problem = node.blocked().await;
                     let answer = format!("This device answers at {address}.");
                     report("lan_station", problem.is_none(), problem.unwrap_or(answer));
                 }
-                let health = client_health(&node).await?;
                 report(
                     "directory",
                     health.state != HealthState::WaitingForOwner,
@@ -1024,9 +1154,27 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                 for item in &health.notices {
                     note(format!("{}. {}", item.title, item.detail));
                 }
+                let _ = crate::grants::before_leaving(&node).await;
                 node.close().await;
             }
             Err(e) => report("node", false, e.to_string()),
+        }
+    }
+    if settings.meeting.is_none()
+        && joined
+        && let Ok(store) = &store
+    {
+        match store.synced_list() {
+            Ok(Some(limits)) => report(
+                "grants",
+                true,
+                format!(
+                    "The owner has told this device who may use it, with limits for {} guest(s).",
+                    limits.len()
+                ),
+            ),
+            Ok(None) => report("grants", false, crate::grants::UNINFORMED.into()),
+            Err(e) => report("grants", false, e.to_string()),
         }
     }
     if let Some(meeting) = meeting.filter(|_| !settings.lan) {

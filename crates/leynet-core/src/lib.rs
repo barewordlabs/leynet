@@ -70,6 +70,8 @@ pub enum Error {
     CodeExpired,
     #[error("The code did not match.")]
     WrongCode,
+    #[error("The code was right, but nobody approved this device in time.")]
+    Declined,
     #[error("Could not reach or validate the meeting point.")]
     Meeting,
     #[error("Invalid network configuration or peer address.")]
@@ -115,6 +117,7 @@ impl Error {
             Self::CodeUnavailable => "code_unavailable",
             Self::CodeExpired => "code_expired",
             Self::WrongCode => "wrong_code",
+            Self::Declined => "declined",
             Self::Meeting => "meeting",
             Self::Configuration => "configuration",
             Self::Entropy => "entropy",
@@ -169,6 +172,7 @@ impl Error {
             }
             Self::CodeExpired => "Ask the owner to issue a new one-time code.",
             Self::WrongCode => "Check all eight digits and retry with the exact code.",
+            Self::Declined => "Ask for a new code, and for an approval as soon as you use it.",
             Self::Meeting => {
                 "Verify network connectivity, TLS trust roots, and the meeting point address."
             }

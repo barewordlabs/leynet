@@ -331,6 +331,95 @@ func verifyAdversarialCallbacks() async throws {
     precondition(e1.event == .shutdown && e2.event == .shutdown)
 }
 
+/// Ends the program if `body` hangs. Nothing here takes more than a moment.
+func within<T: Sendable>(_ what: String, _ body: @escaping @Sendable () async throws -> T) async rethrows -> T {
+    let limit = Task {
+        try await Task.sleep(nanoseconds: 25_000_000_000)
+        fatalError("\(what) did not get through")
+    }
+    defer { limit.cancel() }
+    return try await body()
+}
+
+/// More calls wait here than the client once had threads for all of them. They
+/// must not hold up a call that answers at once, or one that ends them.
+func verifyWaitingCalls() async throws {
+    func open(_ byte: UInt8) throws -> LeyNetNetworkHandle {
+        try LeyNetNetworkHandle(secret32: Data(repeating: byte, count: 32), namespace: "com.example.swift.waiting",
+                                configJSON: #"{"local_discovery":false}"#)
+    }
+    let owner = try open(91)
+    let guest = try open(92)
+    let code = try await owner.invite(access: .full)
+    async let accepted = owner.accept()
+    let first = try await guest.pair(code)
+    let second = try await accepted
+    func connect(_ name: String) async throws -> [LeyNetMessagesHandle] {
+        async let far = guest.open(name, peer: first)
+        return [try await owner.open(name, peer: second), try await far]
+    }
+    let later = try await connect("later")
+    let never = try await connect("never")
+    let channel = later[0]
+    async let far = guest.open("news", peer: first)
+    let group = try await owner.openGroup("news", peers: [second])
+    let member = try await far
+    try await owner.stagePublication("news", peers: [second], data: Data([1]), key: "later")
+    let alone = try open(93)
+    _ = try await alone.invite()
+
+    // The other device goes away, and nobody uses the last invitation.
+    await guest.shutdown()
+    // Until the channel has noticed, a message can still set out.
+    while try never[0].statistics().ready { try await Task.sleep(nanoseconds: 5_000_000) }
+    let doomed = Task { try await never[0].send(Data([1])) }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    never[0].cancel()
+    do {
+        try await within("a send on a cancelled channel") { try await doomed.value }
+        fatalError("a message reached a device that is away")
+    } catch LeyNetError.cancelled {}
+    let news = [Task { try await group.send(Data([1])) }, Task { try await group.deliver(key: "later") }]
+    try await Task.sleep(nanoseconds: 50_000_000)
+    group.cancel()
+    for call in news {
+        do {
+            _ = try await within("a call on a cancelled group") { try await call.value }
+            fatalError("a message reached a device that is away")
+        } catch LeyNetError.cancelled {}
+    }
+    let sends = (0..<80).map { n in Task { try await channel.send(Data([UInt8(n)])) } }
+    let accepts = (0..<80).map { _ in Task { try await alone.accept() } }
+    try await Task.sleep(nanoseconds: 200_000_000)
+    _ = try await within("health()") { try await owner.health() }
+    try await within("cancelInvite()") { try await alone.cancelInvite() }
+    for accept in accepts {
+        let end = await within("a withdrawn invitation") { await accept.result }
+        guard case .failure = end else { fatalError("a device joined that was never invited") }
+    }
+    await within("shutdown()") { await owner.shutdown() }
+    for send in sends {
+        let end = await within("a send after shutdown()") { await send.result }
+        guard case .failure = end else { fatalError("a message reached a device that is away") }
+    }
+    withExtendedLifetime((later, never, member)) {}
+
+    // Without votes nobody joins where votes are asked for.
+    do {
+        _ = try await alone.delegated(threshold: 0)
+        fatalError("approved a device without any vote")
+    } catch LeyNetError.invalidArgument {}
+    // A cancelled wait withdraws the invitation, and does not go on by itself.
+    _ = try await alone.invite()
+    let votes = Task { try await alone.delegated(threshold: 1) }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    votes.cancel()
+    let end = await within("a cancelled vote") { await votes.result }
+    guard case .failure = end else { fatalError("a device joined after its invitation was withdrawn") }
+    let inviting = try await alone.snapshot().inviting
+    precondition(!inviting)
+}
+
 func verifyEvents() async throws {
     precondition(LeyNetNetworkHandle.version == "leynet/v1")
     do {
@@ -373,6 +462,7 @@ func verifyEvents() async throws {
 func verifyMessages() async throws {
     try await verifyEvents()
     try await verifyAdversarialCallbacks()
+    try await verifyWaitingCalls()
     let store = AppStore()
     let a = try LeyNetNetworkHandle(secret32: Data(repeating: 11, count: 32), namespace: "com.example.swift", configJSON: #"{"local_discovery":false}"#, profile: .mobile,
         extensions: NetworkExtensions(storage: store, allow: { _, name, _ in name != "forbidden" }))

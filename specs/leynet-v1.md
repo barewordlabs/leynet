@@ -148,9 +148,12 @@ pub struct AddressPlan {
 - Reject if `ipv6_prefix[0] & 0xfe != 0xfc` (must be ULA `fc00::/7`).
 - Reject if `mac_prefix[0] & 0x03 != 0x02` (must be locally administered,
   unicast).
-- Reject adding any peer whose derived IPv4 or MAC collides with `self.id` or
-  any existing peer under the active `AddressPlan`. There is no dynamic IP
-  leasing registry; a collision requires generating a new identity.
+- Only devices that can send packets (`Full` or `Packets`) have an IPv4 and a MAC
+  address. Reject a peer with packet access whose derived address belongs to
+  `self.id` or to another peer with packet access. There is no dynamic IP leasing
+  registry, so such a peer needs a new identity. Peers that only use services have
+  no such address and are never rejected for one: with 65,024 possible IPv4
+  addresses, two of 256 devices share one in about 39 % of networks.
 - All peers participating in L2/L3 packet exchange on the same network MUST
   agree on the same `AddressPlan` (enforced naturally by source/destination
   address verification on ingress).
@@ -233,6 +236,12 @@ Minimum valid `LNM1` record length is `37 + 16 = 53` bytes.
     `2 s` on managed direct UDP links (`6 s` liveness timeout).
   - A direct session that is not confirmed gets `5 s` before another handshake.
     The time starts again when the peer replaces its own session.
+  - A renewal interrupts nothing. The new receive session takes over what the
+    peer last announced, its service grant included, until its next heartbeat.
+    The new sending session takes over the proof of a direct path. Drop that
+    proof only if the first packet of the peer's new session is a heartbeat that
+    echoes neither the current nor the previous sending session. Such a peer has
+    restarted.
 
 ### 4.3 Access Model & App Scopes
 
@@ -272,7 +281,7 @@ Every decrypted `LNM1` transport payload starts with a 1-byte tag:
 | `16` | `INTEREST` | From the owner, the 8-byte ID of an authorized contact that wants to connect. |
 | `17` | `PROBE` | 16 random bytes, then zero padding to the requested encrypted packet size (96 through 1,690 bytes). |
 | `18` | `SAMPLE` | The 16 bytes of a probe, sent back on an authenticated route. |
-| `19` | `BYE` | Empty. The sender is leaving. End its session at once instead of waiting for a timeout. |
+| `19` | `BYE` | Empty. The sender is leaving. End its session at once instead of waiting for a timeout. A node says goodbye to a peer that relays for it after all the others, since that peer then forgets it. |
 
 Tags 12 and 13 are unassigned.
 
@@ -303,8 +312,9 @@ Only the pinned owner can publish, on a path it authenticated. Generations are
 stamps like those of a handshake, so within one owner session a newer directory
 always has a larger one. Refuse a page whose generation is not newer than the
 last complete one in the same session. Check the count, index, access and
-length before allocating. Hold one incomplete directory at a time, for 4 s, or
-24 s above 1,023 records. Pages may arrive in any order. Replace the previous
+length before allocating. Hold one incomplete directory at a time, for 4 s after
+its last new page, or 24 s above 1,023 records, so that a slow connection can
+finish it. Pages may arrive in any order. Replace the previous
 directory only when every page has arrived and every key, access and derived
 address is valid. Then send its generation as `APPLIED`.
 
@@ -328,15 +338,28 @@ full directory.
 A directory is valid for 24 s after its last renewal, or for the owner's
 offline window if that is longer. The window is between zero and 30 days.
 Without the owner a member keeps its contacts, its direct paths and its
-channel grants until then. It also opens a meeting room for up to 64 contacts.
+channel grants until then. It also opens a meeting room for up to 64 contacts
+that it has no live direct path to.
 The room's label is derived from the static agreement of the two members and
 the application domain, as for a paired channel, and the pair's own Noise link
 authenticates everything in it. When the directory expires, only the owner
 remains reachable. Time that the system spent asleep counts.
 
+A meeting point accepts a limited number of connections, and an owner that
+returns needs one for each member. So a member opens at most four rooms at a
+time. 5 s after the last one it registers for its owner again over a second
+connection, and gives up the first one only for that. When any connection is
+refused, the member leaves half of its rooms, those with open channels last, and
+opens no more for about 15 s. That time doubles, up to 4 minutes, when the next
+try is refused as well. While there is too little room, one where nobody comes
+for 12 s makes way for another. Once the owner is back, empty rooms end at once
+and the others after 5 s, or all at once after a refusal.
+
 A removed member that reaches the owner loses its access immediately, as does
 every member that receives the new directory. Members that cannot reach the
-owner may still accept it until the window ends.
+owner may still accept it until the window ends. A contact that only loses its
+service access keeps its session, but its scope grants go and its
+`path_revision` moves, which ends every open channel.
 
 #### Saved directory
 
@@ -388,9 +411,10 @@ begin. It cannot grant access or authenticate anyone.
     (`via.unwrap_or(peer_id)`).
   - Normal Noise transport rekeying on an uninterrupted path leaves
     `path_revision` unchanged. After an authenticated inbound session
-    replacement, renew the return direction if it has no renewal in
-    progress. Suppress a reciprocal renewal within `9 s` after completing a
-    locally initiated renewal, or two slow peers renew each other forever.
+    replacement, renew the return direction. If a renewal is in progress
+    already, do so only once that one has gone unanswered. Suppress a reciprocal
+    renewal within `9 s` after completing a locally initiated renewal, or two slow
+    peers renew each other forever.
     Keep the old outbound session until the replacement handshake succeeds.
 
 ---
@@ -451,8 +475,10 @@ record):
   the first word represents `ack_seq + 2`, and each following bit and word the
   next frames. Reject acknowledgments beyond the highest transmitted sequence,
   including set bits beyond that limit.
-  A sender may transmit frames up to `ack_seq + credit`. The first ACK before
-  any data sets this limit, and later ones only extend it. A receiver may count
+  A sender may transmit frames up to `ack_seq + credit`. The first ACK that
+  arrives sets this limit, even if an earlier one got lost and data is already
+  on its way, and so does every ACK before any data. Later ones only extend it.
+  Until then the sender's own initial credit applies. A receiver may count
   messages that its application has not read yet against `credit`. When it then
   offers more again, the peer may have nothing left that would be acknowledged,
   so it repeats this ACK until data arrives. The browser client sends it up to
@@ -467,7 +493,9 @@ record):
   up to two seconds for the matching response to keep the relay available
   for preceding frames. The response is optional for compatibility and
   never resolves an unacknowledged write.
-- **`Error` (`>= 2` B):** `error_code_be (2B) || UTF-8 detail`.
+- **`Error` (`>= 2` B):** `error_code_be (2B) || UTF-8 detail`. It ends the
+  session. Code 1 says that a message is longer than the receiver allows, and
+  code 2 that more messages are unfinished than it allows.
 
 ### 5.3 Memory Bounds & `path_revision` Reset Fencing
 
@@ -475,6 +503,9 @@ record):
   `MAX_CONCURRENT_STREAMS = 16`, total buffered inbound bytes strictly bounded
   by profile caps, and out-of-window frames (`seq >= expected + initial_credit`)
   rejected with `Error::Capacity`.
+- A fragment that is next in order but breaks one of these limits ends the
+  session, as does one that makes its message too long. The next acknowledgement
+  would cover it, and the rest of the message would then pass for a whole one.
 - Each `ChannelSession` is bound to `(peer_id, scope, path_revision, channel_nonce)`.
 - Whenever `path_revision` changes, `on_path_revision` immediately transitions
   the session to `Reset`, discards all queued/in-flight/reassembly buffers, and
@@ -593,6 +624,10 @@ after twice as long each time, up to 30 s. A device that lost the channel, for
 example by restarting, answers that it is unknown. The client then reports its
 calls as uncertain instead of waiting until they expire.
 
+A client also sends CANCEL when the time limit of a call is up, even if the
+application never reads the reply. The server does not know that limit and would
+hold back the rest of the reply.
+
 ##### Optional sequential command service
 
 On a service explicitly dedicated to durable commands, request bodies
@@ -636,6 +671,13 @@ prefix.
 The receiver verifies the accumulated digest including the retained
 prefix. No path, platform metadata or remote overwrite instruction is
 transmitted. An empty or already complete file skips the data rows.
+
+After a change of the path the sender may repeat the same `LFT1` on the channel.
+A receiver that gets it in place of a later record starts over with `LFO1`. The
+sender ignores `LFO1` and `LFA1` for an earlier offer, and an `LFR1` with the
+digest of the file always completes the transfer. A receiver that gets something
+else than an offer first closes the channel.
+
 Retry is a new transfer exchange with the same content and local target.
 After validating `LFR1`, the sender keeps the channel available for receipt
 retransmission until the receiver closes or a two-second grace period
@@ -675,9 +717,14 @@ private keys.
   2. Offerer → Joiner: `offerer_hello` (66 B)
   3. Joiner → Offerer: `joiner_hello || joiner_proof` (98 B)
   4. Offerer verifies `joiner_proof` first; only on success sends
-     `offerer_proof` (32 B).
+     `offerer_proof` (32 B). If it does not want this joiner, or nobody decided in
+     time, it SHOULD send `HMAC-SHA256(offerer_mac_key, offerer_hello ||
+     joiner_hello || b"declined")` instead. Then the joiner knows that its code was
+     right. An offerer sends one of the two at most, and after a wrong proof
+     neither.
 - **Budgets:** Max 3 attempts per issued code, `180 s` total offer lifetime,
-  `9..15 s` per exchange step. An offerer that loses its connection while it
+  `9 s` per exchange step. The offerer's user has `20 s` to decide, and the joiner
+  waits `24 s` for the last message. An offerer that loses its connection while it
   waits registers the same selector again. That costs no attempt.
 
 ---
@@ -738,7 +785,13 @@ First binary WebSocket message after upgrade:
   Any invalid frame closes the pair.
 - **Echo:** Once matched, a binary message of exactly 8 bytes goes back to its
   sender unchanged, in order with everything that the switch reads from that leg.
-  The other leg does not get it. It does not extend the idle deadline.
+  The other leg does not get it. It does not extend the idle deadline. If it
+  cannot be sent, that alone does not end the pair: the leg may be closing, and
+  what it sent before still goes on.
+- **Question:** On a matched leg the switch can send a binary message of exactly 8
+  bytes, ASCII `LNQ1` and four zeros, to ask whether the device is still there. The
+  client MUST send the same message back at once, before anything that waits. The
+  switch never sends it back. It counts like an echo.
 
 #### Mode 1: Short-Code Rendezvous (`kind = 1`)
 
@@ -763,7 +816,8 @@ First binary WebSocket message after upgrade:
 - **Exchange forwarding:** Once matched, switch forwards strictly four binary
   messages in order with exact lengths `[4, 66, 98, 32]` (Joiner → Offerer →
   Joiner → Offerer, checking `b"LNJ1"` on the 4-byte message), then closes
-  cleanly.
+  cleanly. It closes both legs at once when the side that is not next leaves or
+  sends a binary message.
 
 ### 7.3 Bounded Limits & Deadlines (Rust & Cloudflare Parity)
 
@@ -776,6 +830,7 @@ First binary WebSocket message after upgrade:
 | Paired `Data` idle deadline | `60 s` |
 | WebSocket ping interval / pong timeout | `5 s` / `15 s` |
 | Per-send write deadline | `4 s` |
+| Answer to a question | `3 s` |
 | Source admission bucketing | IPv4 `/32`, IPv6 `/64` |
 | Default limits (`Limits::default()`) | `1024` connections, `128` handshakes, `128` per source, `480/min` attempts, `100` offers/source, `4 MiB/s` per leg |
 
@@ -783,6 +838,20 @@ First binary WebSocket message after upgrade:
   waits, and the switch closes the older leg. Only the pair can derive the
   label, and a device that changed networks cannot close its old leg itself.
   A same-side registration for an occupied `Rendezvous` room is refused.
+- The device may also have been half of a matched pair. Its peer still uses the
+  other half and does not know that nothing arrives any more. So with every
+  registration for a `Data` room, the switch sends the question to each matched leg
+  with the same label on the same side. If such a leg sends no binary message
+  within `3 s`, the switch closes its pair, which brings the peer back as well. The
+  new registration waits or matches like any other meanwhile. A device that runs
+  twice, for example in two tabs of a browser, thus keeps its first connection, and
+  the second one waits until that ends.
+- A switch MUST limit what waits in memory for a leg that does not read. The Rust
+  switch stops reading from the other leg and ends the pair at the write deadline.
+  A Worker cannot stop reading, so it drops frames, and channels send them again.
+  All queues together hold at most `48 MiB`, also those of legs that are closing,
+  and one of them an eighth of what the others leave. A message counts with its
+  length and 256 bytes.
 - The switch counts every message of a leg when it reads it, with its length but at
   least 256 bytes. WebSocket pings and pongs can count as well. It closes the pair
   when a leg goes over its bytes per second within a window of one second.
@@ -792,13 +861,19 @@ First binary WebSocket message after upgrade:
   The answer to a WebSocket ping proves that the switch has read everything before
   the ping. Browsers cannot send pings and use an echo. A switch may be older than
   the echo and close the pair, so a client MUST then be able to go on without it.
+- A connection can die without a word. So a client that hears nothing for `10 s`
+  SHOULD send a ping, or ask for an echo, and close the connection after 5 more
+  silent seconds. When its local address changes, it SHOULD ping at once and close
+  every connection that does not answer within about 3 s. Other data proves nothing
+  then, because it can be older.
 - Switch application logs MUST omit room labels, app domains, peer IDs, source
   addresses, join codes and payloads. No historical room or address database is kept.
 - Source buckets (IPv4 /32 or IPv6 /64) are needed for admission. An inactive
   bucket is eligible for eviction after 60 seconds without a new attempt, on
   a subsequent sweep. Cloudflare WebSocket attachments preserve the source
-  bucket and pending room key across hibernation. The key contains the app
-  domain and room label or public selector. Matching clears it on both legs.
+  bucket and room key across hibernation. The key contains the app domain and
+  room label or public selector. Matching clears a selector on both legs. A data
+  pair keeps its label, so that a device that comes back can end the old pair.
   The attachment expires with the socket.
 
 ---
@@ -809,7 +884,8 @@ A meeting point can answer STUN Binding requests (RFC 8489) over IPv4 UDP, on
 port 3478 by default. A managed device asks from the socket that carries its
 peer traffic, every 6 s until it has an answer and every 18 s after. It sends
 the address to its peers as the public candidate in `PATHS`, never to the
-meeting point. The default server is port 3478 of the meeting point's host
+meeting point. With port mapping, the address that the router opens takes its
+place, if peers would accept it and STUN did not see another IP. The default server is port 3478 of the meeting point's host
 name. A meeting point with an IP address serves one local network and is not
 asked.
 
@@ -1004,7 +1080,7 @@ after replacing durable voter files.
 
 `leynet-core` exposes one typed, application-neutral `Error` enum:
 
-- `CodeUnavailable`, `CodeExpired`, `WrongCode`, `Meeting`
+- `CodeUnavailable`, `CodeExpired`, `WrongCode`, `Declined`, `Meeting`
 - `Configuration`, `Entropy`, `Authentication`, `Packet`
 - `Unavailable`, `ServiceHandshake`, `ServiceReply`, `ServiceUnavailable`
 - `NoRoute`, `Capacity`, `Denied`, `State`, `Interface`, `Io` *(when `std::io` enabled)*

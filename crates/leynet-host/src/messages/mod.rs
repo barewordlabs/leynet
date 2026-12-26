@@ -18,7 +18,7 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     sync::{Arc, mpsc::RecvTimeoutError},
     time::{Duration, Instant},
 };
@@ -31,6 +31,9 @@ pub use crate::channel::named::{MAX_MESSAGE, Message};
 /// Largest burst of paced frames before the pump looks at its other work.
 const BURST: usize = 32;
 const OPEN_LIMIT: Duration = Duration::from_secs(30);
+/// How long a new channel waits for an earlier one with its name to end. Dropping
+/// that one does not wait for it.
+const ENDING: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,8 +91,10 @@ struct Delivery {
 /// A message that the channel has not reported as delivered yet.
 struct Pending {
     len: u64,
-    done: oneshot::Sender<Result<()>>,
-    _permit: Permit,
+    /// Its first frame, until that has left this device. Before that the peer
+    /// cannot have the whole message, so it can take another path.
+    first: Option<u32>,
+    write: Write,
 }
 struct Write {
     // A dropped send() withdraws a message that has not left. A queued one stays.
@@ -148,6 +153,8 @@ pub struct MessageChannel {
     kind: ChannelKind,
     settings: Settings,
     flow: Arc<Flow>,
+    /// Whether messages can leave now. The pump keeps this up to date.
+    open: Arc<AtomicBool>,
     latest: Arc<AtomicU64>,
     replacement: Arc<StdMutex<Option<Delivery>>>,
     spare_payloads: Arc<StdMutex<Vec<Vec<u8>>>>,
@@ -236,6 +243,7 @@ impl MessageChannel {
         let (delivery, incoming) = mpsc::channel(queue);
         let (stop, quit) = oneshot::channel();
         let (ready, opened) = oneshot::channel();
+        let open = Arc::new(AtomicBool::new(false));
         let observation_id = peer
             .network
             .runtime
@@ -250,12 +258,14 @@ impl MessageChannel {
             kind,
             settings,
             flow: flow.clone(),
+            open: open.clone(),
             latest: latest.clone(),
             replacement: replacement.clone(),
             spare_payloads: spare_payloads.clone(),
             epoch: 0,
             binding,
             peer: peer.clone(),
+            held: VecDeque::new(),
             writes,
             delivery,
             stats: stats.clone(),
@@ -274,7 +284,7 @@ impl MessageChannel {
             if let Ok(mut stats) = pump.stats.lock() {
                 stats.ready = false;
                 stats.state = match &result {
-                    _ if !pump.pending.is_empty() => ChannelState::DeliveryUncertain,
+                    _ if pump.uncertain() => ChannelState::DeliveryUncertain,
                     Ok(()) => ChannelState::Closed,
                     Err(Error::Denied | Error::NoRoute) => ChannelState::Denied,
                     Err(_) => ChannelState::Unavailable,
@@ -290,14 +300,22 @@ impl MessageChannel {
                 let _ = ready.send(Err(reason));
             }
             for pending in pump.pending.drain(..) {
-                let _ = pending.done.send(Err(Error::DeliveryUncertain));
+                let _ = pending.write.done.send(Err(match pending.first {
+                    None => Error::DeliveryUncertain,
+                    Some(_) => Error::State,
+                }));
             }
+            // A send that waited for room can still have its place in the queue.
+            // Nobody would look at what it puts there, nor free the room for it.
+            let mut writes = pump.into_writes();
+            while writes.recv().await.is_some() {}
         });
         opened.await.map_err(|_| Error::State)??;
         Ok(Self {
             kind,
             settings,
             flow,
+            open,
             latest,
             replacement,
             spare_payloads,
@@ -418,10 +436,14 @@ impl MessageChannel {
             + 1;
         let send = async {
             let slot = self.outgoing.reserve().await.map_err(|_| Error::State)?;
-            let permit = self
+            let room = self
                 .flow
-                .acquire(self.settings.priority, data.len())
-                .await?;
+                .acquire(self.settings.priority, data.len(), &self.open);
+            let permit = tokio::select! {
+                biased;
+                permit = room => permit?,
+                () = self.outgoing.closed() => return Err(Error::State),
+            };
             drop(admission);
             let (done, rx) = oneshot::channel();
             let mut payload = self
@@ -492,7 +514,7 @@ impl MessageChannel {
     pub fn stats(&self) -> Result<ChannelStats> {
         let mut stats = *self.stats.lock().map_err(|_| Error::State)?;
         stats.queue_capacity = self.outgoing.max_capacity();
-        stats.waiting_writes = stats.queue_capacity - self.outgoing.capacity();
+        stats.waiting_writes += stats.queue_capacity - self.outgoing.capacity();
         Ok(stats)
     }
     pub(crate) fn terminated(&self) -> bool {

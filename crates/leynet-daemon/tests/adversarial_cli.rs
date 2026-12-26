@@ -3,7 +3,7 @@
 //! blocking, burst sync + abrupt crash recovery, SOCKS5 abuse + concurrent
 //! tunnels, encrypted key tampering, and output redaction.
 
-use std::io::{BufRead, BufReader, Error, Read, Result, Write};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -479,6 +479,382 @@ fn socks5_malformed_requests_and_concurrent_tunnels() -> Result<()> {
     Ok(())
 }
 
+/// The first byte of a connection, and what ended it if it did not end by itself.
+type Report = (Option<u8>, Option<ErrorKind>);
+
+/// An echo service that reports how its connections ended, and one that breaks
+/// off in the middle of its answer.
+fn start_services() -> Result<(u16, u16, std::sync::mpsc::Receiver<Report>)> {
+    let echo = TcpListener::bind("127.0.0.1:0")?;
+    let broken = TcpListener::bind("127.0.0.1:0")?;
+    let ports = (echo.local_addr()?.port(), broken.local_addr()?.port());
+    let (report, reports) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for mut socket in echo.incoming().flatten() {
+            let report = report.clone();
+            thread::spawn(move || {
+                let (mut first, mut buffer) = (None, vec![0; 65536]);
+                let end = loop {
+                    match socket.read(&mut buffer) {
+                        Ok(0) => break None,
+                        Err(e) => break Some(e.kind()),
+                        Ok(n) => {
+                            first.get_or_insert(buffer[0]);
+                            if let Err(e) = socket.write_all(&buffer[..n]) {
+                                break Some(e.kind());
+                            }
+                        }
+                    }
+                };
+                let _ = socket.shutdown(Shutdown::Write);
+                let _ = report.send((first, end));
+            });
+        }
+    });
+    thread::spawn(move || {
+        for mut socket in broken.incoming().flatten() {
+            // The connections of a test can arrive in another order than it uses them.
+            thread::spawn(move || {
+                let _ = socket.read_exact(&mut [0]);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart");
+                // The system resets a connection that is closed with bytes unread.
+                let _ = socket.peek(&mut [0]);
+            });
+        }
+    });
+    Ok((ports.0, ports.1, reports))
+}
+
+fn socks5_connect(proxy: u16, target: u16) -> Result<(TcpStream, u8)> {
+    let mut socket = TcpStream::connect(("127.0.0.1", proxy))?;
+    socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+    socket.write_all(&[0x05, 0x01, 0x00])?;
+    socket.read_exact(&mut [0; 2])?;
+    let [high, low] = target.to_be_bytes();
+    socket.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, high, low])?;
+    let mut reply = [0; 10];
+    socket.read_exact(&mut reply)?;
+    Ok((socket, reply[1]))
+}
+
+/// A program that uses a forwarded port, the proxy or the page's address can
+/// tell half an answer from a whole one. So can the service at the other end.
+#[test]
+fn programs_on_both_ends_hear_that_a_connection_broke_off() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |n: &str| root.path().join(n);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &laptop, "laptop")?;
+    let (echo, broken, reports) = start_services()?;
+    let _owner_up = owner.up(&[
+        "--share",
+        &format!("echo=127.0.0.1:{echo}"),
+        "--share",
+        &format!("broken=127.0.0.1:{broken}"),
+        "--share-proxy",
+        "--proxy-egress",
+        "any",
+    ])?;
+    let [to_echo, to_broken, http] = [port()?, port()?, port()?];
+    let [socks, other_socks] = [port()?, port()?];
+    let laptop_up = laptop.up(&[
+        "--forward",
+        &format!("{to_echo}=owner/echo"),
+        "--forward",
+        &format!("{to_broken}=owner/broken"),
+        "--socks",
+        &format!("{socks}=owner"),
+        "--socks",
+        &format!("{other_socks}=owner"),
+        "--http",
+        &http.to_string(),
+    ])?;
+    let forward = |port: u16| -> Result<TcpStream> {
+        let socket = TcpStream::connect(("127.0.0.1", port))?;
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        Ok(socket)
+    };
+    let through_socks = |target: u16| -> Result<TcpStream> {
+        let (socket, reply) = socks5_connect(socks, target)?;
+        assert_eq!(reply, 0);
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        Ok(socket)
+    };
+    wait("the other device", || {
+        let Ok(mut socket) = forward(to_echo) else {
+            return Ok(false);
+        };
+        Ok(socket.write_all(b"a").is_ok() && socket.read_exact(&mut [0]).is_ok())
+    })?;
+
+    // Two ports can lead to the proxy of the same device.
+    for proxy in [socks, other_socks] {
+        assert_eq!(socks5_connect(proxy, echo)?.1, 0);
+    }
+
+    let request = format!("GET / HTTP/1.1\r\nHost: broken.owner.localhost:{http}\r\n\r\n");
+    for (way, mut socket) in [
+        ("forward", forward(to_broken)?),
+        ("socks", through_socks(broken)?),
+        ("http", forward(http)?),
+    ] {
+        socket.write_all(request.as_bytes())?;
+        let mut got = Vec::new();
+        let end = socket.read_to_end(&mut got).map_err(|e| e.kind());
+        assert_eq!(end, Err(ErrorKind::ConnectionReset), "{way}: {got:?}");
+    }
+
+    // How the service saw the end of a connection that began with this byte.
+    let ended = |first: u8| -> Result<Option<ErrorKind>> {
+        loop {
+            let (found, end) = reports
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(Error::other)?;
+            if found == Some(first) {
+                return Ok(end);
+            }
+        }
+    };
+    // A connection that ends by itself still does so, with all of its bytes.
+    let mut data = pattern_bytes(3 << 20, 7);
+    data[0] = b'd';
+    for (way, mut socket) in [
+        ("forward", forward(to_echo)?),
+        ("socks", through_socks(echo)?),
+    ] {
+        let (mut writer, copy) = (socket.try_clone()?, data.clone());
+        let sending = thread::spawn(move || {
+            writer.write_all(&copy)?;
+            writer.shutdown(Shutdown::Write)
+        });
+        let mut got = Vec::new();
+        socket.read_to_end(&mut got)?;
+        assert!(got == data, "{way}: {} bytes", got.len());
+        sending.join().map_err(|_| Error::other("writer"))??;
+        assert_eq!(ended(b'd')?, None, "{way}");
+    }
+
+    // The program here gives up with a part of the answer unread.
+    for (way, mut socket) in [
+        ("forward", forward(to_echo)?),
+        ("socks", through_socks(echo)?),
+    ] {
+        socket.write_all(b"half of it")?;
+        socket.peek(&mut [0])?;
+        drop(socket);
+        assert_eq!(ended(b'h')?, Some(ErrorKind::ConnectionReset), "{way}");
+    }
+
+    // Nobody can say goodbye if leynet up is killed.
+    let mut held = [forward(to_echo)?, through_socks(echo)?];
+    for socket in &mut held {
+        socket.write_all(b"a")?;
+        socket.read_exact(&mut [0])?;
+    }
+    drop(laptop_up);
+    for socket in &mut held {
+        let end = socket.read(&mut [0]).map_err(|e| e.kind());
+        assert_eq!(end, Err(ErrorKind::ConnectionReset));
+    }
+    Ok(())
+}
+
+/// How the service below ends after its answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    Complete,
+    Broken,
+}
+
+/// A service that sends an answer without waiting for the whole question, and closes
+/// the connection when it is told to.
+fn start_hasty_service(
+    answer: Arc<Vec<u8>>,
+    ending: Ending,
+) -> Result<(
+    u16,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (sent, all_sent) = std::sync::mpsc::channel();
+    let (close, closing) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.read(&mut [0; 4096]);
+            let _ = socket.write_all(&answer);
+            if ending == Ending::Complete {
+                let _ = socket.shutdown(Shutdown::Write);
+            }
+            let _ = sent.send(());
+            // What the client sends in the meantime is unread, and then the system
+            // does not end the connection in the ordinary way.
+            let _ = closing.recv();
+        }
+    });
+    Ok((port, all_sent, close))
+}
+
+/// A service can answer and leave while its client is still sending. The client gets
+/// the whole answer on every way, and then the end that the connection really had.
+#[test]
+fn a_client_that_still_sends_gets_the_whole_answer() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |n: &str| root.path().join(n);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &laptop, "laptop")?;
+    // Larger than what the systems on the way take. The broken one has to leave the
+    // service before that breaks off, so it fits into what one device reads ahead.
+    let whole = Arc::new(pattern_bytes(3_000_000, 9));
+    let part = Arc::new(pattern_bytes(1_500_000, 10));
+    let complete = start_hasty_service(whole.clone(), Ending::Complete)?;
+    let broken = start_hasty_service(part.clone(), Ending::Broken)?;
+    let _owner_up = owner.up(&[
+        "--share",
+        &format!("complete=127.0.0.1:{}", complete.0),
+        "--share",
+        &format!("broken=127.0.0.1:{}", broken.0),
+        "--share-proxy",
+        "--proxy-egress",
+        "any",
+    ])?;
+    let [to_complete, to_broken, http, socks] = [port()?, port()?, port()?, port()?];
+    let _laptop_up = laptop.up(&[
+        "--forward",
+        &format!("{to_complete}=owner/complete"),
+        "--forward",
+        &format!("{to_broken}=owner/broken"),
+        "--socks",
+        &format!("{socks}=owner"),
+        "--http",
+        &http.to_string(),
+    ])?;
+    wait("the other device", || {
+        let status = laptop.ok(&["status"])?;
+        Ok(status.lines().any(|l| l.contains("online")))
+    })?;
+
+    for (ending, answer, local, (target, all_sent, close)) in [
+        (Ending::Complete, whole, to_complete, complete),
+        (Ending::Broken, part, to_broken, broken),
+    ] {
+        let name = format!("{ending:?}").to_lowercase();
+        for way in ["forward", "socks", "http"] {
+            let mut socket = match way {
+                "forward" => TcpStream::connect(("127.0.0.1", local))?,
+                "socks" => socks5_connect(socks, target)?.0,
+                _ => TcpStream::connect(("127.0.0.1", http))?,
+            };
+            let limit = Some(Duration::from_secs(60));
+            socket.set_read_timeout(limit)?;
+            socket.set_write_timeout(limit)?;
+            let head = format!("POST / HTTP/1.1\r\nHost: {name}.owner.localhost\r\n\r\n");
+            socket.write_all(head.as_bytes())?;
+            // The answer is on its way, but the client does not look at it yet.
+            all_sent
+                .recv_timeout(Duration::from_secs(60))
+                .map_err(Error::other)?;
+            thread::sleep(Duration::from_millis(300));
+            socket.write_all(&[1; 1000])?;
+            thread::sleep(Duration::from_millis(100));
+            close.send(()).map_err(Error::other)?;
+            for _ in 0..30 {
+                socket.write_all(&[2; 1000])?;
+                thread::sleep(Duration::from_millis(10));
+            }
+            let mut got = Vec::new();
+            let end = socket.read_to_end(&mut got).map_err(|e| e.kind());
+            assert!(got == *answer, "{way}: {} bytes, then {end:?}", got.len());
+            match ending {
+                Ending::Complete => assert_eq!(end, Ok(answer.len()), "{way}"),
+                Ending::Broken => assert_eq!(end, Err(ErrorKind::ConnectionReset), "{way}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// There is a limit for the connections with one device. Beyond it a program is
+/// told so at once instead of waiting for something that never comes.
+#[test]
+fn connections_beyond_the_limit_are_refused_instead_of_hanging() -> Result<()> {
+    const MANY: usize = 90;
+    let root = tempfile::tempdir()?;
+    let path = |n: &str| root.path().join(n);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &laptop, "laptop")?;
+    let (echo, _, _reports) = start_services()?;
+    let share = format!("echo=127.0.0.1:{echo}");
+    let _owner_up = owner.up(&["--share", &share, "--share-proxy", "--proxy-egress", "any"])?;
+    let [local, socks, http] = [port()?, port()?, port()?];
+    let _laptop_up = laptop.up(&[
+        "--forward",
+        &format!("{local}=owner/echo"),
+        "--socks",
+        &format!("{socks}=owner"),
+        "--http",
+        &http.to_string(),
+    ])?;
+    // Less than what a connection without a channel waits for the other device.
+    let open = move || -> Result<TcpStream> {
+        let mut socket = TcpStream::connect(("127.0.0.1", local))?;
+        socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+        socket.write_all(b"a")?;
+        socket.read_exact(&mut [0])?;
+        Ok(socket)
+    };
+    wait("the other device", || Ok(open().is_ok()))?;
+
+    let attempts: Vec<_> = (0..MANY).map(|_| thread::spawn(open)).collect();
+    let mut held = Vec::new();
+    for attempt in attempts {
+        match attempt.join().map_err(|_| Error::other("client"))? {
+            Ok(socket) => held.push(socket),
+            Err(e) => assert!(
+                !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                "it hangs with {} others",
+                held.len()
+            ),
+        }
+    }
+    // The other ways to the same device say it in their own words. An earlier
+    // connection can still make room while it ends, so fill that up again.
+    wait("a refusal on every way", || {
+        while let Ok(socket) = open() {
+            held.push(socket);
+        }
+        if socks5_connect(socks, echo)?.1 != 0x01 {
+            return Ok(false);
+        }
+        let mut page = TcpStream::connect(("127.0.0.1", http))?;
+        page.set_read_timeout(Some(Duration::from_secs(20)))?;
+        page.write_all(b"GET / HTTP/1.1\r\nHost: echo.owner.localhost\r\n\r\n")?;
+        let mut status = [0; 12];
+        page.read_exact(&mut status)?;
+        if &status != b"HTTP/1.1 503" {
+            return Ok(false);
+        }
+        let mut answer = String::new();
+        page.read_to_string(&mut answer)?;
+        assert!(answer.contains("Too many connections are open"), "{answer}");
+        Ok(true)
+    })?;
+    assert!((20..MANY).contains(&held.len()), "{} work", held.len());
+    // Those that are open go on, and make room when they end.
+    for socket in &mut held {
+        socket.write_all(b"b")?;
+        socket.read_exact(&mut [0])?;
+    }
+    drop(held);
+    wait("room for the next one", || {
+        Ok(open().is_ok() && socks5_connect(socks, echo)?.1 == 0)
+    })
+}
+
 #[test]
 fn adversarial_socks5_default_egress_blocks_loopback_and_cloud_metadata() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -538,6 +914,11 @@ fn adversarial_socks5_default_egress_blocks_loopback_and_cloud_metadata() -> Res
     let mut r = vec![0x05, 0x01, 0x00, 0x01, 169, 254, 169, 254];
     r.extend_from_slice(&80u16.to_be_bytes());
     assert_eq!(send_connect(&r)?, 0x02, "169.254.169.254 must be blocked");
+
+    // The metadata of Alibaba Cloud, in a range that is otherwise private.
+    let mut r = vec![0x05, 0x01, 0x00, 0x01, 100, 100, 100, 200];
+    r.extend_from_slice(&80u16.to_be_bytes());
+    assert_eq!(send_connect(&r)?, 0x02, "100.100.100.200 must be blocked");
 
     // 4) IPv4-mapped IPv6 loopback (::ffff:127.0.0.1) blocked with 0x02.
     let mut r = vec![0x05, 0x01, 0x00, 0x04];
@@ -620,5 +1001,34 @@ fn protected_key_tamper_rejection_and_output_redaction() -> Result<()> {
         "tampered identity.enc must be rejected fail-closed"
     );
 
+    Ok(())
+}
+
+/// Nobody is there to type a passphrase for a background service. Whoever only
+/// prints its definition has to know that as well.
+#[test]
+fn a_printed_service_says_that_it_needs_the_passphrase() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let device = Device(root.path().join("device"));
+    device.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let print = |target: &str| device.run(&["service", "print", "--target", target]);
+    let needed = "LEYNET_KEY_PASSPHRASE";
+    assert!(!String::from_utf8_lossy(&print("systemd")?.stderr).contains(needed));
+
+    let protected = device
+        .command(&["key", "protect"])
+        .env(needed, "correct horse battery")
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(protected.status.success());
+    for target in ["launchd", "systemd", "windows"] {
+        let output = print(target)?;
+        let (definition, note) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(output.status.success() && note.contains(needed), "{note}");
+        assert!(!definition.contains(needed), "{definition}");
+    }
     Ok(())
 }

@@ -549,6 +549,7 @@ function loadAddon(): NativeAddon {
 /**
  * Delegated or hardware-backed X25519 static key store (`LeyNetKeyStore`).
  * LeyNet waits for each answer: no promises, and no calls on the same network.
+ * Can be an instance of a class. Its functions are called as its methods.
  */
 export interface KeyStoreOptions {
   /** Return the 32-byte X25519 public key for root (`salt16 === null`) or a 16-byte salt. */
@@ -562,6 +563,7 @@ export interface KeyStoreOptions {
 /**
  * Custom application storage and channel-policy callbacks (`LeyNetExtensions`).
  * LeyNet waits for each answer: no promises, and no calls on the same network.
+ * Can be an instance of a class. Its functions are called as its methods.
  */
 export interface ExtensionsOptions {
   /** Load the stored profile record, or `null` when absent. Must be paired with `commit`. */
@@ -579,6 +581,7 @@ export interface ExtensionsOptions {
 /**
  * Interface-scoped socket & DNS provider callbacks (`LeyNetNetworkIo`).
  * LeyNet waits for each answer: no promises, and no calls on the same network.
+ * Can be an instance of a class. Its functions are called as its methods.
  */
 export interface NetworkIoOptions {
   /** Return `true` while this network generation remains valid. */
@@ -885,7 +888,11 @@ export class Channel {
     return JSON.parse(raw) as ChannelStats;
   }
 
-  /** Idempotently close and release this channel handle. */
+  /**
+   * Idempotently close and release this channel handle. Calls that still run on it
+   * end with `Status.CANCELLED`, so await what must finish. Messages from
+   * {@link queue} can get lost, so await {@link flush} first.
+   */
   close(): void {
     syncCall(() => this._addon.channelFree(this._handle));
   }
@@ -995,7 +1002,10 @@ export class Call {
     }
   }
 
-  /** Idempotently close and release this call handle. */
+  /**
+   * Idempotently close and release this call handle. A {@link next} or
+   * {@link reply} that still runs ends with `Status.CANCELLED`.
+   */
   close(): void {
     syncCall(() => this._addon.callFree(this._handle));
   }
@@ -1107,7 +1117,12 @@ export class Group {
     return JSON.parse(raw) as Record<string, unknown>;
   }
 
-  /** Idempotently close and release this group handle. */
+  /**
+   * Idempotently close and release this group handle. A {@link send} or
+   * {@link Network.deliverRecovery} that still waits ends with `Status.CANCELLED`
+   * and without a receipt. Some members can have the message by then, so check
+   * with each before you send it again.
+   */
   close(): void {
     syncCall(() => this._addon.groupFree(this._handle));
   }
@@ -1255,7 +1270,7 @@ export class RecoveryWatch {
     syncCall(() => this._addon.recoveryWatchCancel(this._handle));
   }
 
-  /** Idempotently close and release this watch handle. */
+  /** Idempotently close and release this watch handle. A {@link wait} ends with `Status.CANCELLED`. */
   close(): void {
     syncCall(() => this._addon.recoveryWatchFree(this._handle));
   }
@@ -1645,10 +1660,10 @@ export class Network {
     return new Approval(this._addon, res.handle, res.card, res.access, this);
   }
 
-  /** Return pending enrollments awaiting confirmation or reconciliation. */
-  pending(): Array<Record<string, unknown>> {
+  /** Return the peer IDs of enrollments awaiting confirmation or reconciliation. */
+  pending(): string[] {
     const raw = syncCall(() => this._addon.networkPending(this._handle));
-    return JSON.parse(raw) as Array<Record<string, unknown>>;
+    return JSON.parse(raw) as string[];
   }
 
   /** Reconcile a pending enrollment result for `peerId`. */
@@ -1959,7 +1974,10 @@ export class Network {
     await asyncCall(() => this._addon.networkShutdown(this._handle));
   }
 
-  /** Idempotently free this network handle. Safe after {@link shutdown} or multiple calls. */
+  /**
+   * Idempotently free this network handle. Safe after {@link shutdown} or multiple calls.
+   * Calls that still run on this network end with an error, so await what must finish.
+   */
   close(): void {
     syncCall(() => this._addon.networkFree(this._handle));
   }

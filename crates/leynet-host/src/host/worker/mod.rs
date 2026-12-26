@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::task::Poll;
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,7 +27,7 @@ use zeroize::Zeroizing;
 
 use super::channels::{Arrivals, Channels, Event, Inbox, Traffic};
 use super::{CarrierBytes, HostConfig, HostPolicy, Options};
-use crate::network::Network;
+use crate::network::{Network, Trouble};
 use crate::platform::PacketDevice;
 #[cfg(feature = "psk-gateway")]
 use crate::platform::ServiceTransport;
@@ -35,8 +36,9 @@ use crate::waiting::Mutex;
 const INTERVAL: Duration = Duration::from_millis(200);
 const BATCH: usize = 64;
 const MAX_QUEUE: usize = 64;
-const MAX_CHANNEL_INBOXES: usize = 128;
-const MAX_PEER_INBOXES: usize = 32;
+const MAX_CHANNEL_INBOXES: usize = 256;
+/// A browser behind a proxy opens dozens of connections to one device.
+const MAX_PEER_INBOXES: usize = 96;
 type InboxKey = (Id, AppScope, Option<Route>);
 const CHANNEL_INBOX_CAP: usize = 64;
 
@@ -56,8 +58,41 @@ use core::{Core, Paths, Port};
 #[cfg(feature = "psk-gateway")]
 use gateway::{Gateway, PendingPsk};
 
+/// The receiving side of the port, where the task has no inbox. It is shared with
+/// the worker, which closes it at once, while an aborted task only ends later.
+struct Inlet(Mutex<Option<tokio::net::UdpSocket>>);
+
+impl Inlet {
+    async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        std::future::poll_fn(|cx| {
+            self.with(|socket| {
+                let mut read = tokio::io::ReadBuf::new(buffer);
+                let from = std::task::ready!(socket.poll_recv_from(cx, &mut read));
+                Poll::Ready(from.map(|from| (read.filled().len(), from)))
+            })
+            .unwrap_or_else(|| Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())))
+        })
+        .await
+    }
+
+    fn try_recv_from(&self, buffer: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        self.with(|socket| socket.try_recv_from(buffer).ok())?
+    }
+
+    fn with<T>(&self, run: impl FnOnce(&tokio::net::UdpSocket) -> T) -> Option<T> {
+        self.0.lock().ok()?.as_ref().map(run)
+    }
+
+    fn close(&self) {
+        if let Ok(mut socket) = self.0.lock() {
+            *socket = None;
+        }
+    }
+}
+
 pub(super) struct Worker {
     core: Arc<Mutex<Core>>,
+    inlet: Arc<Inlet>,
     stop: Arc<AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
     switched: bool,
@@ -81,6 +116,7 @@ impl Worker {
         )));
         Self {
             core,
+            inlet: Arc::new(Inlet(Mutex::new(None))),
             stop,
             task: None,
             switched: false,
@@ -115,7 +151,10 @@ impl Worker {
             }
         } else {
             for datagram in core.node.tick(now) {
-                core.send(datagram)?;
+                // A device that cannot be reached must not hold up the others.
+                if core.send(datagram).is_err() {
+                    core.errors = core.errors.saturating_add(1);
+                }
             }
             if let Port::External(port) = &core.socket {
                 let port = port.clone();
@@ -189,7 +228,7 @@ impl Worker {
         let has_gateway = false;
         node.set_gateway(has_gateway);
 
-        let mut device: Option<Box<dyn PacketDevice>> = match (custom_device, options.layer) {
+        let device: Option<Box<dyn PacketDevice>> = match (custom_device, options.layer) {
             (Some(_), Some(_)) => return Err(Error::Configuration),
             (Some(dev), None) => Some(dev),
             (None, Some(layer)) => {
@@ -211,11 +250,11 @@ impl Worker {
         };
         let interface = device.as_ref().map(|d| d.name().to_owned());
 
-        let io = socket.try_clone()?;
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let runtime = crate::meeting::data::runtime()?;
-        io.set_nonblocking(true)?;
+        // This also applies to every copy of the socket.
+        socket.set_nonblocking(true)?;
         let interval = Duration::from_millis(if interface.is_some() {
             5
         } else if has_gateway {
@@ -238,19 +277,22 @@ impl Worker {
             let receiver = ipv6.as_ref().map(UdpSocket::try_clone).transpose()?;
             channels.direct(socket.try_clone()?, receiver)?;
         }
-
-        let mut core = Core::new(node, Port::Udp(Arc::new(socket)), channels, config, &stop);
-        core.ipv6 = ipv6.map(Arc::new);
-        let core = Arc::new(Mutex::new(core));
-
-        let thread_core = Arc::clone(&core);
-        let interface_enabled = interface.is_some();
         let io = if switched {
             None
         } else {
             let _enter = runtime.enter();
-            Some(tokio::net::UdpSocket::from_std(io)?)
+            Some(tokio::net::UdpSocket::from_std(socket.try_clone()?)?)
         };
+        let inlet = Arc::new(Inlet(Mutex::new(io)));
+
+        let mut core = Core::new(node, Port::Udp(Arc::new(socket)), channels, config, &stop);
+        core.ipv6 = ipv6.map(Arc::new);
+        core.device = device;
+        let core = Arc::new(Mutex::new(core));
+
+        let thread_core = Arc::clone(&core);
+        let interface_enabled = interface.is_some();
+        let io = Arc::clone(&inlet);
         let handle = runtime.spawn(async move {
             let mut due = Instant::now();
             let mut buffer = [0u8; DATAGRAM + 1];
@@ -258,6 +300,7 @@ impl Worker {
             // ordered with the packets around them.
             let mut batch: Vec<(SocketAddr, bytes::Bytes)> = Vec::with_capacity(BATCH);
             let mut arrivals = Arrivals::default();
+            let mut trouble = Trouble::default();
             let mut held = None;
             let mut alone = false;
             let (mut ticked, mut wall) = (Instant::now(), SystemTime::now());
@@ -327,36 +370,27 @@ impl Worker {
                         }
                         Err(()) => {}
                     }
-                } else if let Some(io) = &io {
+                } else {
                     match tokio::time::timeout(interval, io.recv_from(&mut buffer)).await {
                         Ok(Ok((n, from))) => {
+                            trouble.over();
                             batch.push((from, arrivals.keep(&buffer[..n])));
                             while batch.len() < BATCH
-                                && let Ok((n, from)) = io.try_recv_from(&mut buffer)
+                                && let Some((n, from)) = io.try_recv_from(&mut buffer)
                             {
                                 batch.push((from, arrivals.keep(&buffer[..n])));
                             }
                         }
-                        Ok(Err(e))
-                            if !matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock
-                                    | std::io::ErrorKind::Interrupted
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::ConnectionRefused
-                                    | std::io::ErrorKind::ConnectionReset
-                                    | std::io::ErrorKind::InvalidInput
-                            ) =>
-                        {
-                            // Interface transitions can surface transient socket errors
-                            // (e.g. ENETUNREACH/EHOSTUNREACH); back off instead of killing
-                            // the worker permanently.
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        // Interface transitions can surface transient socket errors
+                        // (e.g. ENETUNREACH/EHOSTUNREACH); back off instead of killing
+                        // the worker permanently.
+                        Ok(Err(e)) => {
+                            if trouble.pause(&e) {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
                         }
-                        _ => {}
+                        Err(_) => {}
                     }
-                } else {
-                    break;
                 }
                 let Ok(mut core) = thread_core.lock() else {
                     break;
@@ -414,9 +448,15 @@ impl Worker {
                     if slept > Duration::from_secs(5) {
                         core.node.age_directory(slept, now);
                     }
-                    let Core { node, channels, .. } = &mut *core;
+                    let Core {
+                        node,
+                        channels,
+                        channel_inboxes,
+                        ..
+                    } = &mut *core;
                     if let Some(channels) = channels {
-                        let _ = channels.meet(node, now);
+                        let used = |peer| channel_inboxes.keys().any(|(id, ..)| *id == peer);
+                        let _ = channels.meet(node, now, used);
                     }
                     for datagram in core.node.tick(now) {
                         let _ = core.send(datagram);
@@ -431,7 +471,7 @@ impl Worker {
                     }
                     due = now + INTERVAL;
                 }
-                if let Some(dev) = device.as_mut() {
+                if let Some(mut dev) = core.device.take() {
                     for _ in 0..32 {
                         match dev.read(&mut buffer) {
                             Ok(Some(n)) => {
@@ -446,12 +486,14 @@ impl Worker {
                             core.errors = core.errors.saturating_add(1);
                         }
                     }
+                    core.device = Some(dev);
                 }
             }
         });
 
         Ok(Self {
             core,
+            inlet,
             switched,
             task: Some(handle),
             stop,
@@ -955,6 +997,10 @@ impl Drop for Worker {
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
+        // The port and the interface are free for the next worker once this
+        // returns, on whatever thread, and without waiting for the task.
+        self.inlet.close();
+        let mut released = None;
         if let Ok(mut core) = self.core.lock() {
             core.channel_inboxes.clear();
             for listening in std::mem::take(&mut core.listeners).into_values() {
@@ -963,6 +1009,19 @@ impl Drop for Worker {
             core.channels = None;
             core.ip_sink = None;
             core.inbound.clear();
+            core.ipv6 = None;
+            let socket = std::mem::replace(&mut core.socket, Port::Closed);
+            released = Some((socket, core.device.take()));
+        }
+        if let Some((Port::Udp(socket), _)) = &released {
+            // Another thread can be in the middle of sending a packet. That takes
+            // microseconds, and nothing in it waits for this thread.
+            for _ in 0..10_000 {
+                if Arc::strong_count(socket) == 1 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
         }
     }
 }

@@ -21,6 +21,11 @@ use zeroize::Zeroizing;
 use crate::meeting::Wire;
 
 const STEP: Duration = Duration::from_secs(9);
+/// How long a joiner waits for the answer. A person may have to give it. The
+/// meeting point ends the whole exchange after 26 s.
+const ANSWER: Duration = Duration::from_secs(24);
+/// How long that person has.
+pub(crate) const APPROVAL: Duration = Duration::from_secs(20);
 pub const DEFAULT_INVITE_TTL: Duration = Duration::from_secs(180);
 
 /// Parameters describing one short-code invitation offer.
@@ -62,17 +67,34 @@ impl InviteSpec {
 pub struct Pairing {
     pub peer: [u8; 32],
     pub app_secret: Zeroizing<[u8; 16]>,
-    pending: Option<(Wire, [u8; 32])>,
+    pending: Option<Answer>,
+}
+
+/// The two last messages that an offerer can send. It sends one of them.
+struct Answer {
+    wire: Wire,
+    proof: [u8; 32],
+    refusal: [u8; 32],
 }
 
 impl Pairing {
     /// Transmit the final 32-byte offerer confirmation proof. Call only after
     /// durable persistence or session setup has succeeded.
     pub fn confirm(&mut self) -> Result<()> {
-        if let Some((mut wire, proof)) = self.pending.take() {
-            wire.send(proof.to_vec())?;
+        if let Some(mut answer) = self.pending.take() {
+            answer.wire.send(answer.proof.to_vec())?;
         }
         Ok(())
+    }
+}
+
+/// Whoever drops it without a confirmation does not want the other device. That one
+/// has to hear so, or it would take its code for a wrong one.
+impl Drop for Pairing {
+    fn drop(&mut self) {
+        if let Some(mut answer) = self.pending.take() {
+            let _ = answer.wire.send(answer.refusal.to_vec());
+        }
     }
 }
 
@@ -129,12 +151,17 @@ fn receive_offerer(
     let response = wire.next::<98>(STEP)?;
     let (confirmation, proof) =
         exchange.finish(response[..66].try_into().map_err(|_| Error::Packet)?)?;
+    let refusal = confirmation.refusal();
     let (peer, app_secret) =
         confirmation.verify(response[66..].try_into().map_err(|_| Error::Packet)?)?;
     Ok(Pairing {
         peer,
         app_secret,
-        pending: Some((wire, proof)),
+        pending: Some(Answer {
+            wire,
+            proof,
+            refusal,
+        }),
     })
 }
 
@@ -177,13 +204,19 @@ pub(crate) fn claim_invite_on(
     let (exchange, hello) = Exchange::start(Role::Joiner, code, &local_public_key, purpose)?;
     let (confirmation, proof) = exchange.finish(&input)?;
     wire.send([hello.as_slice(), &proof].concat())?;
-    let (peer, app_secret) = confirmation
-        .verify(
-            &wire
-                .next::<32>(Duration::from_secs(15))
-                .map_err(|_| Error::WrongCode)?,
-        )
-        .map_err(|_| Error::WrongCode)?;
+    // With a wrong code the other device leaves at once.
+    let asked = Instant::now();
+    let answer = wire.next::<32>(ANSWER).map_err(|_| {
+        if asked.elapsed() < ANSWER {
+            Error::WrongCode
+        } else {
+            Error::Declined
+        }
+    })?;
+    let (peer, app_secret) = confirmation.verify(&answer).map_err(|e| match e {
+        Error::Declined => e,
+        _ => Error::WrongCode,
+    })?;
     Ok(Pairing {
         peer,
         app_secret,

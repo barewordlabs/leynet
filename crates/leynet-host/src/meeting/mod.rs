@@ -7,6 +7,7 @@
 use crate::network::Network;
 mod limits;
 mod reflect;
+mod stream;
 mod switch;
 
 use std::io::{ErrorKind, Read, Write};
@@ -31,7 +32,13 @@ use tungstenite::{Message, WebSocket};
 
 pub use limits::{Limits, Traffic};
 pub use reflect::Reflector;
+#[cfg(test)]
+pub(crate) use stream::Stream;
 pub use switch::Switch;
+
+/// `LNQ1`. With this a switch asks a matched data leg whether its device is still
+/// there. The device sends it back.
+pub(crate) const QUESTION: [u8; 8] = *b"LNQ1\0\0\0\0";
 
 pub const DEFAULT_PORT: u16 = DEFAULT_SWITCH_WS_PORT;
 pub const MEET_PATH: &str = PATH;

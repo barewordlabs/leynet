@@ -227,7 +227,9 @@ async fn echo(channel: MessageChannel) -> Result<String> {
             Err(_) => return Ok(count.to_string()),
         };
         count += 1;
-        channel.send_on(message.stream_id, message.payload).await?;
+        // The other side does not wait for the answer to its last updates. If the
+        // channel has ended, the next receive says so.
+        let _ = channel.send_on(message.stream_id, message.payload).await;
     }
 }
 

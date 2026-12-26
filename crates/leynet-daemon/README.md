@@ -6,8 +6,8 @@ The programs of [LeyNet](https://github.com/barewordlabs/leynet):
   files, shares TCP services and forwards ports.
 - **`leynetd`** — Standalone or highly available `owner` and `relay`
   daemon with monotonic lease fencing, zero-downtime `SIGHUP` TLS certificate
-  reload (Unix), Prometheus `/metrics`, and private control channel. Never
-  pulls `tun`.
+  reload (Unix, and on every takeover), Prometheus `/metrics`, and private
+  control channel. Never pulls `tun`.
 - **`leynet-meet`** — Standalone self-hosted `/v1/meet`
   WebSocket switch with native TLS termination, configurable rate/connection
   limits, and graceful `SIGTERM` drain. With `--stun-listen` it also tells

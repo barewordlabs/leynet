@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use leynet_host::Result;
 use leynet_host::config::app_domain_from_namespace;
@@ -36,6 +36,10 @@ enum Op {
     Close {
         client: &'static str,
     },
+    /// Both clocks go on by this much, one of them in reality.
+    Wait {
+        ms: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +62,7 @@ fn run_cloudflare(limits: Limits, ops: &[Op]) -> Vec<Option<DrainOutcome>> {
             }
             Op::Drain { client } => json!({ "type": "drain", "client": client }),
             Op::Close { client } => json!({ "type": "close", "client": client }),
+            Op::Wait { ms } => json!({ "type": "wait", "ms": ms }),
         })
         .collect();
 
@@ -114,68 +119,103 @@ fn run_cloudflare(limits: Limits, ops: &[Op]) -> Vec<Option<DrainOutcome>> {
         .collect()
 }
 
-fn run_rust(limits: Limits, ops: &[Op]) -> Result<Vec<Option<DrainOutcome>>> {
-    let server = Server::bind_with_limits(([127, 0, 0, 1], 0).into(), limits)?;
-    let ep = server.address().to_string();
-    let mut wires: BTreeMap<&'static str, Option<Wire>> = BTreeMap::new();
-    let mut outcomes = Vec::with_capacity(ops.len());
+#[derive(Default)]
+struct Client {
+    wire: Option<Wire>,
+    seen: Vec<Vec<u8>>,
+    closed: bool,
+}
 
-    for op in ops {
-        match op {
-            Op::Connect { client } => {
-                wires.insert(client, None);
-                outcomes.push(None);
-            }
-            Op::Send { client, bytes } => {
-                let slot = wires.get_mut(client).expect("connected client");
-                if let Some(wire) = slot.as_mut() {
-                    let _ = wire.send(bytes.clone());
-                } else {
-                    match Wire::open_raw(&ep, bytes) {
-                        Ok(w) => *slot = Some(w),
-                        Err(_) => *slot = None,
-                    }
-                }
-                // Give async server a brief tick to process frame and update peer.
-                std::thread::sleep(Duration::from_millis(15));
-                outcomes.push(None);
-            }
-            Op::Close { client } => {
-                wires.remove(client);
-                std::thread::sleep(Duration::from_millis(15));
-                outcomes.push(None);
-            }
-            Op::Drain { client } => {
-                let mut frames = Vec::new();
-                let mut closed = false;
-                if let Some(Some(wire)) = wires.get_mut(client) {
-                    loop {
-                        match wire.next_vec(Duration::from_millis(60)) {
-                            Ok(msg) => frames.push(msg),
-                            Err(leynet_host::Error::CodeUnavailable) => {
-                                // Distinguish idle timeout vs peer close by probing read_data once.
-                                let _ = wire.fast();
-                                match wire.read_data() {
-                                    Ok(Some(msg)) => frames.push(msg),
-                                    Ok(None) => break,
-                                    Err(_) => {
-                                        closed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    closed = true;
-                }
-                outcomes.push(Some(DrainOutcome { frames, closed }));
+impl Client {
+    /// Takes what has arrived. This also answers the pings of the switch.
+    fn read(&mut self) {
+        while let Some(wire) = &mut self.wire {
+            let _ = wire.fast();
+            match wire.read_data() {
+                Ok(Some(message)) => self.seen.push(message),
+                Ok(None) => break,
+                Err(_) => (self.wire, self.closed) = (None, true),
             }
         }
+    }
+}
+
+/// Lets nobody look dead. That takes a while with many clients.
+fn read_all(clients: &mut BTreeMap<&'static str, Client>, last: &mut Instant) {
+    if last.elapsed() > Duration::from_secs(1) {
+        clients.values_mut().for_each(Client::read);
+        *last = Instant::now();
+    }
+}
+
+/// The Worker answers at once, and this switch when the system lets it. So each
+/// drain goes on until it has seen what is expected, or for 10 s at most.
+fn run_rust(
+    limits: Limits,
+    ops: &[Op],
+    expected: Option<&[Option<DrainOutcome>]>,
+) -> Result<Vec<Option<DrainOutcome>>> {
+    let server = Server::bind_with_limits(([127, 0, 0, 1], 0).into(), limits)?;
+    let ep = server.address().to_string();
+    let mut clients: BTreeMap<&'static str, Client> = BTreeMap::new();
+    let mut outcomes = Vec::with_capacity(ops.len());
+    let step = Duration::from_millis(15);
+    let mut read = Instant::now();
+
+    for (i, op) in ops.iter().enumerate() {
+        read_all(&mut clients, &mut read);
+        let mut outcome = None;
+        match op {
+            Op::Connect { client } => {
+                clients.insert(client, Client::default());
+            }
+            Op::Send { client, bytes } => {
+                let client = clients.get_mut(client).expect("connected client");
+                if let Some(wire) = &mut client.wire {
+                    let _ = wire.send(bytes.clone());
+                } else if !client.closed {
+                    client.wire = Wire::open_raw(&ep, bytes).ok();
+                    client.closed = client.wire.is_none();
+                }
+                // Give async server a brief tick to process frame and update peer.
+                std::thread::sleep(step);
+            }
+            Op::Close { client } => {
+                clients.remove(client);
+                std::thread::sleep(step);
+            }
+            Op::Wait { ms } => {
+                let end = Instant::now() + Duration::from_millis(*ms);
+                while Instant::now() < end {
+                    read_all(&mut clients, &mut read);
+                    std::thread::sleep(step);
+                }
+            }
+            Op::Drain { client } => {
+                let expected = expected.and_then(|all| all[i].as_ref());
+                let end = Instant::now() + Duration::from_secs(10);
+                // Then look once more for anything that should not be there.
+                let mut last = false;
+                let name = client;
+                let client = loop {
+                    let client = clients.get_mut(name).expect("connected client");
+                    client.read();
+                    if last {
+                        break client;
+                    }
+                    last = expected.is_none_or(|e| {
+                        client.closed == e.closed && client.seen.len() >= e.frames.len()
+                    }) || Instant::now() >= end;
+                    std::thread::sleep(step);
+                    read_all(&mut clients, &mut read);
+                };
+                outcome = Some(DrainOutcome {
+                    frames: std::mem::take(&mut client.seen),
+                    closed: client.closed,
+                });
+            }
+        }
+        outcomes.push(outcome);
     }
     Ok(outcomes)
 }
@@ -193,11 +233,11 @@ fn assert_parity(name: &str, limits: Limits, ops: &[Op]) -> Result<()> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let runner = manifest_dir.join("../../infra/cloudflare/test/differential_runner.mjs");
     if !runner.exists() && !manifest_dir.join("../../Cargo.toml").exists() {
-        let _ = run_rust(limits, ops)?;
+        let _ = run_rust(limits, ops, None)?;
         return Ok(());
     }
     let cf = run_cloudflare(limits, ops);
-    let rs = run_rust(limits, ops)?;
+    let rs = run_rust(limits, ops, Some(&cf))?;
     assert_eq!(cf.len(), rs.len(), "{name}: outcome count mismatch");
     for (i, (c, r)) in cf.iter().zip(rs.iter()).enumerate() {
         assert_eq!(
@@ -579,4 +619,120 @@ fn differential_rejects_malformed_registrations_and_wrong_purpose_step1() -> Res
     ];
 
     assert_parity("malformed_and_wrong_purpose", Limits::default(), &ops)
+}
+
+/// A device that registers again has lost its connection or runs twice. So the switch
+/// asks the older one whether it is still there.
+#[test]
+fn differential_a_device_that_registers_again_is_asked_about_its_pair() -> Result<()> {
+    let app = app_domain_from_namespace("diff-again.example/v1");
+    let question = b"LNQ1\0\0\0\0".to_vec();
+    let send = |client, bytes: Vec<u8>| Op::Send { client, bytes };
+    let drain = |client| Op::Drain { client };
+    let register = |client, role, room| {
+        let registration = Registration {
+            kind: KIND_DATA,
+            role,
+            purpose: 0,
+            app_domain: app,
+            room: [room; 32],
+        };
+        let bytes = registration.encode().unwrap().to_vec();
+        [Op::Connect { client }, send(client, bytes), drain(client)]
+    };
+    let frame = |n: usize| lnm1_dummy(0x11, 0x22, 2, 100 + n);
+    let mut ops: Vec<Op> = vec![];
+
+    // The older one sends the question back, or anything else, or nothing.
+    let rooms = [
+        (["a1", "b1", "c1"], Some(question.clone())),
+        (["a2", "b2", "c2"], Some(frame(2))),
+        (["a3", "b3", "c3"], Some(vec![9; 8])),
+        (["a4", "b4", "c4"], None),
+    ];
+    for (room, ([host, guest, again], answer)) in (1..).zip(rooms.clone()) {
+        ops.extend(register(host, ROLE_OFFERER, room));
+        ops.extend(register(guest, ROLE_JOINER, room));
+        ops.extend([drain(host), send(host, frame(1)), drain(guest)]);
+        ops.extend(register(again, ROLE_OFFERER, room));
+        ops.push(drain(host));
+        ops.extend(answer.map(|answer| send(host, answer)));
+        ops.extend([drain(host), drain(guest)]);
+    }
+    // Both devices run twice, and then three times.
+    let pairs = [["a5", "b5"], ["c5", "d5"], ["e5", "f5"]];
+    for (n, new) in pairs.into_iter().enumerate() {
+        for (side, role) in [ROLE_OFFERER, ROLE_JOINER].into_iter().enumerate() {
+            ops.extend(register(new[side], role, 5));
+            for older in &pairs[..n] {
+                ops.extend([drain(older[side]), send(older[side], question.clone())]);
+            }
+        }
+        ops.push(drain(new[0]));
+    }
+
+    ops.push(Op::Wait { ms: 3_001 });
+    for (clients, answer) in rooms {
+        ops.extend(clients.map(drain));
+        let [host, guest, _] = clients;
+        if answer.is_some() {
+            ops.extend([send(host, frame(3)), drain(guest)]);
+            ops.extend([send(guest, frame(4)), drain(host)]);
+        }
+    }
+    for [host, guest] in pairs {
+        ops.extend([send(host, frame(5)), drain(guest)]);
+        ops.extend([send(guest, frame(6)), drain(host)]);
+    }
+    // The peer of the one that is gone returns to the new one.
+    ops.extend(register("d4", ROLE_JOINER, 4));
+    ops.extend([drain("c4"), send("c4", frame(7)), drain("d4")]);
+    assert_parity("registers_again", Limits::default(), &ops)
+}
+
+/// Whoever is not to speak next ends the exchange by leaving or by speaking.
+#[test]
+fn differential_an_exchange_ends_when_the_side_that_waits_leaves_or_speaks() -> Result<()> {
+    let app = app_domain_from_namespace("diff-leaves.example/v1");
+    let send = |client, bytes: Vec<u8>| Op::Send { client, bytes };
+    let drain = |client| Op::Drain { client };
+    let steps = [JOIN_MAGIC.to_vec(), vec![0; 66], vec![4; 98], vec![5; 32]];
+    let mut ops = vec![];
+    let names = [
+        ["h0", "g0"],
+        ["h1", "g1"],
+        ["h2", "g2"],
+        ["h3", "g3"],
+        ["h4", "g4"],
+        ["h5", "g5"],
+        ["h6", "g6"],
+        ["h7", "g7"],
+    ];
+    for (n, [host, guest]) in names.into_iter().enumerate() {
+        let (done, leaves) = (n / 2, n % 2 == 0);
+        let code = format!("{}0000000", n + 1);
+        for (client, role) in [(host, ROLE_OFFERER), (guest, ROLE_JOINER)] {
+            let registration = Registration {
+                kind: KIND_RENDEZVOUS,
+                role,
+                purpose: 0,
+                app_domain: app,
+                room: join_room(code.as_bytes().try_into().unwrap())?,
+            };
+            let bytes = registration.encode()?.to_vec();
+            ops.extend([Op::Connect { client }, send(client, bytes), drain(client)]);
+        }
+        ops.push(drain(host));
+        let (mut speaks, mut waits) = (guest, host);
+        for step in &steps[..done] {
+            ops.extend([send(speaks, step.clone()), drain(waits)]);
+            (speaks, waits) = (waits, speaks);
+        }
+        ops.push(match leaves {
+            true => Op::Close { client: waits },
+            false => send(waits, steps[done].clone()),
+        });
+        ops.push(drain(speaks));
+    }
+    assert_parity("leaves_or_speaks", Limits::default(), &ops)
 }

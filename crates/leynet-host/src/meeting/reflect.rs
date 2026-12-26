@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use leynet_core::{Result, stun};
 
+use crate::network::Trouble;
+
 const WINDOW: Duration = Duration::from_secs(10);
 /// Answers for one address in each window. Many peers can share a router.
 const ANSWERS: u16 = 128;
@@ -30,6 +32,7 @@ impl Reflector {
     pub async fn serve(self, fence: crate::Fence) -> Result<()> {
         let socket = tokio::net::UdpSocket::from_std(self.0)?;
         let mut quota = Quota::default();
+        let mut trouble = Trouble::default();
         let mut buffer = [0; 549];
         while fence.valid() {
             let Ok(result) =
@@ -38,24 +41,15 @@ impl Reflector {
             else {
                 continue;
             };
-            // An unreachable client reports its error here on some systems;
-            // back off on persistent socket errors to avoid spinning CPU.
             let (n, address) = match result {
-                Ok(v) => v,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::Interrupted
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    continue;
+                Ok(v) => {
+                    trouble.over();
+                    v
                 }
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(e) => {
+                    if trouble.pause(&e) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                     continue;
                 }
             };

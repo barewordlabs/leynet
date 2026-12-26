@@ -193,11 +193,10 @@ pub fn private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
 
 /// Reloadable TLS certificate resolver enabling zero-downtime `SIGHUP`
 /// certificate rotation on active relay listeners without dropping live pairs.
+/// A standby reloads it when it takes over.
 #[derive(Debug)]
 pub struct ReloadableCertResolver {
-    #[cfg(unix)]
     certificate: PathBuf,
-    #[cfg(unix)]
     private_key: PathBuf,
     active: RwLock<Arc<CertifiedKey>>,
 }
@@ -223,12 +222,18 @@ impl ReloadableCertResolver {
         Ok(Arc::new(certified))
     }
 
-    #[cfg(unix)]
     pub fn reload(&self) -> Result<()> {
         let next = Self::load_key(&self.certificate, &self.private_key)?;
         let mut guard = self.active.write().map_err(|_| Failure::Tls)?;
         *guard = next;
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ReloadableCertResolver {
+    pub fn certificate(&self) -> Vec<u8> {
+        self.active.read().unwrap().cert[0].to_vec()
     }
 }
 
@@ -242,9 +247,7 @@ impl Tls {
     pub fn build(&self) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>)> {
         let certified = ReloadableCertResolver::load_key(&self.certificate, &self.private_key)?;
         let resolver = Arc::new(ReloadableCertResolver {
-            #[cfg(unix)]
             certificate: self.certificate.clone(),
-            #[cfg(unix)]
             private_key: self.private_key.clone(),
             active: RwLock::new(certified),
         });

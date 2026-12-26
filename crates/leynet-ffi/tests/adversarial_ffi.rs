@@ -9,18 +9,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use leynet_ffi::{
-    LeyNetChannel, LeyNetChannelOptions, LeyNetEvents, LeyNetExtensions, LeyNetHost,
+    LeyNetChannel, LeyNetChannelOptions, LeyNetEvents, LeyNetExtensions, LeyNetGroup, LeyNetHost,
     LeyNetKeyStore, LeyNetListener, LeyNetMessages, LeyNetNetwork, LeyNetOptions, LeyNetService,
-    LeyNetStatus, leynet_bytes_free, leynet_channel_free, leynet_channel_send, leynet_code_free,
-    leynet_contact_validate, leynet_events_free, leynet_events_next, leynet_events_open,
-    leynet_host_create, leynet_host_free, leynet_host_snapshot_json, leynet_key_store_check,
-    leynet_last_error, leynet_listener_accept, leynet_listener_free, leynet_listener_open,
-    leynet_messages_free, leynet_messages_open, leynet_messages_receive, leynet_messages_send,
-    leynet_network_accept, leynet_network_archive_limit, leynet_network_cancel_invite,
-    leynet_network_create, leynet_network_free, leynet_network_health, leynet_network_inventory,
-    leynet_network_invite, leynet_network_pair, leynet_network_resources, leynet_network_revoke,
-    leynet_network_set_member, leynet_network_shutdown, leynet_network_snapshot,
-    leynet_service_free, leynet_service_open, leynet_string_free,
+    LeyNetStatus, LeyNetTopic, leynet_bytes_free, leynet_channel_free, leynet_channel_send,
+    leynet_code_free, leynet_contact_validate, leynet_events_free, leynet_events_next,
+    leynet_events_open, leynet_group_cancel, leynet_group_free, leynet_group_open,
+    leynet_group_send, leynet_host_create, leynet_host_free, leynet_host_snapshot_json,
+    leynet_key_store_check, leynet_last_error, leynet_listener_accept, leynet_listener_free,
+    leynet_listener_open, leynet_messages_cancel, leynet_messages_flush, leynet_messages_free,
+    leynet_messages_open, leynet_messages_queue, leynet_messages_receive, leynet_messages_send,
+    leynet_messages_stats, leynet_network_accept, leynet_network_archive_limit,
+    leynet_network_cancel_invite, leynet_network_create, leynet_network_free,
+    leynet_network_health, leynet_network_inventory, leynet_network_invite, leynet_network_pair,
+    leynet_network_resources, leynet_network_revoke, leynet_network_set_member,
+    leynet_network_shutdown, leynet_network_snapshot, leynet_recovery_deliver,
+    leynet_recovery_stage, leynet_service_free, leynet_service_open, leynet_string_free,
+    leynet_thread_serve, leynet_topic_advance, leynet_topic_free, leynet_topic_lag,
+    leynet_topic_start,
 };
 
 struct CallbackAccounting {
@@ -200,6 +205,14 @@ fn c_abi_null_pointers_wrong_sizes_and_invalid_utf8_fail_closed() {
         let mut ch_out: *mut LeyNetMessages = ptr::null_mut();
         assert_eq!(
             leynet_messages_open(ptr::null(), ptr::null(), &mut ch_out),
+            LeyNetStatus::InvalidArgument
+        );
+        assert_eq!(
+            leynet_messages_cancel(ptr::null()),
+            LeyNetStatus::InvalidArgument
+        );
+        assert_eq!(
+            leynet_group_cancel(ptr::null()),
             LeyNetStatus::InvalidArgument
         );
         let mut ev_out: *mut LeyNetEvents = ptr::null_mut();
@@ -432,17 +445,85 @@ fn c_abi_fault_injecting_callbacks_fail_closed_and_balance_refcounts() {
     }
 }
 
+struct SendPtr<T>(*mut T);
+impl<T> SendPtr<T> {
+    fn ptr(&self) -> *mut T {
+        self.0
+    }
+}
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+/// Pairs two networks across two threads. Returns the IDs of owner and guest.
+unsafe fn pair(owner: *mut LeyNetNetwork, guest: *mut LeyNetNetwork) -> (CString, CString) {
+    unsafe {
+        let mut code: *mut c_char = ptr::null_mut();
+        assert_eq!(leynet_network_invite(owner, 0, &mut code), LeyNetStatus::Ok);
+        let owner = SendPtr(owner);
+        let accept = thread::spawn(move || {
+            let mut id: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                leynet_network_accept(owner.ptr(), &mut id),
+                LeyNetStatus::Ok
+            );
+            let text = CStr::from_ptr(id).to_owned();
+            leynet_string_free(id);
+            text
+        });
+        let mut id: *mut c_char = ptr::null_mut();
+        assert_eq!(leynet_network_pair(guest, code, &mut id), LeyNetStatus::Ok);
+        let owner_id = CStr::from_ptr(id).to_owned();
+        leynet_string_free(id);
+        leynet_code_free(code);
+        (owner_id, accept.join().unwrap())
+    }
+}
+
+/// Opens one end of a channel on another thread.
+fn open_end(
+    network: *mut LeyNetNetwork,
+    peer: &CStr,
+    name: &str,
+) -> thread::JoinHandle<SendPtr<LeyNetMessages>> {
+    let (network, peer) = (SendPtr(network), peer.to_owned());
+    let name = CString::new(name).unwrap();
+    thread::spawn(move || {
+        let options = LeyNetChannelOptions {
+            size: std::mem::size_of::<LeyNetChannelOptions>(),
+            peer: peer.as_ptr(),
+            name: name.as_ptr(),
+            stream: 0,
+            ttl_ms: 0,
+            timeout_ms: 15_000,
+            mode: 0,
+            priority: 0,
+            service: 0,
+            passive: 0,
+        };
+        let mut out: *mut LeyNetMessages = ptr::null_mut();
+        let status = unsafe { leynet_messages_open(network.ptr(), &options, &mut out) };
+        assert_eq!(status, LeyNetStatus::Ok);
+        SendPtr(out)
+    })
+}
+
+/// Opens a channel between networks that `pair` has paired. Returns both ends.
+fn connect(
+    owner: *mut LeyNetNetwork,
+    guest: *mut LeyNetNetwork,
+    (owner_id, guest_id): &(CString, CString),
+    name: &str,
+) -> (*mut LeyNetMessages, *mut LeyNetMessages) {
+    let ends = [
+        open_end(owner, guest_id, name),
+        open_end(guest, owner_id, name),
+    ];
+    let [owner, guest] = ends.map(|end| end.join().unwrap().0);
+    (owner, guest)
+}
+
 #[test]
 fn c_abi_multithreaded_concurrency_and_shutdown_unblocks_waiters() {
-    struct SendPtr<T>(*mut T);
-    impl<T> SendPtr<T> {
-        fn ptr(&self) -> *mut T {
-            self.0
-        }
-    }
-    unsafe impl<T> Send for SendPtr<T> {}
-    unsafe impl<T> Sync for SendPtr<T> {}
-
     let ns = CString::new("com.example.ffi.mt").unwrap();
     let s1 = [0x51u8; 32];
     let s2 = [0x52u8; 32];
@@ -455,80 +536,8 @@ fn c_abi_multithreaded_concurrency_and_shutdown_unblocks_waiters() {
         assert_eq!(leynet_network_create(&opts1, &mut owner), LeyNetStatus::Ok);
         assert_eq!(leynet_network_create(&opts2, &mut guest), LeyNetStatus::Ok);
 
-        // Pair owner and guest across two threads.
-        let mut code_ptr: *mut c_char = ptr::null_mut();
-        assert_eq!(
-            leynet_network_invite(owner, 0, &mut code_ptr),
-            LeyNetStatus::Ok
-        );
-        let code_str = CStr::from_ptr(code_ptr).to_str().unwrap().to_owned();
-        leynet_code_free(code_ptr);
-
-        let owner_sp = SendPtr(owner);
-        let accept_t = thread::spawn(move || {
-            let mut peer_ptr: *mut c_char = ptr::null_mut();
-            let st = leynet_network_accept(owner_sp.ptr(), &mut peer_ptr);
-            assert_eq!(st, LeyNetStatus::Ok);
-            let id = CStr::from_ptr(peer_ptr).to_str().unwrap().to_owned();
-            leynet_string_free(peer_ptr);
-            id
-        });
-        let code_c = CString::new(code_str).unwrap();
-        let mut owner_id_ptr: *mut c_char = ptr::null_mut();
-        assert_eq!(
-            leynet_network_pair(guest, code_c.as_ptr(), &mut owner_id_ptr),
-            LeyNetStatus::Ok
-        );
-        let owner_id = CStr::from_ptr(owner_id_ptr).to_str().unwrap().to_owned();
-        leynet_string_free(owner_id_ptr);
-        let guest_id = accept_t.join().unwrap();
-
-        // Open bidirectional reliable channel + events observer + listener.
-        let ch_name = CString::new("mt-chan").unwrap();
-        let guest_id_c = CString::new(guest_id.clone()).unwrap();
-        let owner_id_c = CString::new(owner_id.clone()).unwrap();
-
-        let owner_ch_sp = SendPtr(owner);
-        let guest_id_c2 = guest_id_c.clone();
-        let ch_name2 = ch_name.clone();
-        let open_owner = thread::spawn(move || {
-            let ch_opts = LeyNetChannelOptions {
-                size: std::mem::size_of::<LeyNetChannelOptions>(),
-                peer: guest_id_c2.as_ptr(),
-                name: ch_name2.as_ptr(),
-                stream: 0,
-                ttl_ms: 0,
-                timeout_ms: 15_000,
-                mode: 0,
-                priority: 0,
-                service: 0,
-                passive: 0,
-            };
-            let mut out: *mut LeyNetMessages = ptr::null_mut();
-            assert_eq!(
-                leynet_messages_open(owner_ch_sp.ptr(), &ch_opts, &mut out),
-                LeyNetStatus::Ok
-            );
-            SendPtr(out)
-        });
-        let ch_opts_g = LeyNetChannelOptions {
-            size: std::mem::size_of::<LeyNetChannelOptions>(),
-            peer: owner_id_c.as_ptr(),
-            name: ch_name.as_ptr(),
-            stream: 0,
-            ttl_ms: 0,
-            timeout_ms: 15_000,
-            mode: 0,
-            priority: 0,
-            service: 0,
-            passive: 0,
-        };
-        let mut ch_guest: *mut LeyNetMessages = ptr::null_mut();
-        assert_eq!(
-            leynet_messages_open(guest, &ch_opts_g, &mut ch_guest),
-            LeyNetStatus::Ok
-        );
-        let ch_owner = open_owner.join().unwrap().0;
+        let ids = pair(owner, guest);
+        let (ch_owner, ch_guest) = connect(owner, guest, &ids, "mt-chan");
 
         // 1) Hammer shared owner handle concurrently from 6 threads while exchanging data!
         let done = Arc::new(AtomicUsize::new(0));
@@ -705,5 +714,324 @@ fn c_abi_multithreaded_concurrency_and_shutdown_unblocks_waiters() {
         assert_eq!(leynet_network_shutdown(guest), LeyNetStatus::Ok);
         leynet_network_free(owner);
         leynet_network_free(guest);
+    }
+}
+
+/// Callbacks of a runtime like JavaScript: one thread answers them, and only
+/// between its calls or while one of them waits.
+struct OneThread {
+    /// Until this is set, any thread may answer.
+    alone: AtomicBool,
+    asked: AtomicBool,
+    answered: AtomicBool,
+}
+
+unsafe extern "C" fn keep(_ctx: *mut c_void) {}
+
+unsafe extern "C" fn nothing_saved(_ctx: *mut c_void, _out: *mut u8, _cap: usize) -> i64 {
+    0
+}
+
+unsafe extern "C" fn commit_there(ctx: *mut c_void, _data: *const u8, _len: usize) -> bool {
+    let thread = unsafe { &*(ctx as *const OneThread) };
+    if thread.alone.load(Ordering::SeqCst) {
+        thread.asked.store(true, Ordering::SeqCst);
+        while !thread.answered.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn answer(ctx: *mut c_void) -> bool {
+    let thread = unsafe { &*(ctx as *const OneThread) };
+    if thread.asked.load(Ordering::SeqCst) {
+        thread.answered.store(true, Ordering::SeqCst);
+    }
+    thread::sleep(Duration::from_millis(1));
+    true
+}
+
+#[test]
+fn c_abi_topic_calls_answer_callbacks_while_they_wait() {
+    // Lives as long as the threads that a failure leaves behind.
+    let one: &'static OneThread = Box::leak(Box::new(OneThread {
+        alone: AtomicBool::new(false),
+        asked: AtomicBool::new(false),
+        answered: AtomicBool::new(false),
+    }));
+    let context = (&raw const *one).cast_mut().cast::<c_void>();
+    let extensions = TestExtensions {
+        size: std::mem::size_of::<TestExtensions>(),
+        context,
+        retain: Some(keep),
+        release: Some(keep),
+        load: Some(nothing_saved),
+        commit: Some(commit_there),
+        allow: None,
+        load_directory: None,
+        commit_directory: None,
+    };
+    let ns = CString::new("com.example.ffi.topic").unwrap();
+    let (s1, s2) = ([0x61u8; 32], [0x62u8; 32]);
+    let mut opts = default_opts(&s1, &ns);
+    opts.extensions = (&raw const extensions).cast::<LeyNetExtensions>();
+    let folder = std::env::temp_dir().join(format!("leynet-ffi-topic-{}", std::process::id()));
+    let folder_c = CString::new(folder.to_str().unwrap()).unwrap();
+    let name = CString::new("log").unwrap();
+
+    let mut owner: *mut LeyNetNetwork = ptr::null_mut();
+    let mut guest: *mut LeyNetNetwork = ptr::null_mut();
+    let mut topic: *mut LeyNetTopic = ptr::null_mut();
+    unsafe {
+        assert_eq!(leynet_network_create(&opts, &mut owner), LeyNetStatus::Ok);
+        assert_eq!(
+            leynet_network_create(&default_opts(&s2, &ns), &mut guest),
+            LeyNetStatus::Ok
+        );
+        let (_, reader) = pair(owner, guest);
+        assert_eq!(
+            leynet_topic_start(
+                owner,
+                reader.as_ptr(),
+                name.as_ptr(),
+                1,
+                folder_c.as_ptr(),
+                &mut topic
+            ),
+            LeyNetStatus::Ok
+        );
+
+        // This change holds LeyNet's lock until commit() has its answer.
+        one.alone.store(true, Ordering::SeqCst);
+        let (net, id) = (SendPtr(owner), reader.clone());
+        let change = thread::spawn(move || {
+            let name = CString::new("Laptop").unwrap();
+            leynet_network_set_member(net.ptr(), id.as_ptr(), name.as_ptr(), 0)
+        });
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !one.asked.load(Ordering::SeqCst) {
+            assert!(Instant::now() < limit, "the change was never saved");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // This one gets the topic, and then waits for that lock.
+        let (log, id) = (SendPtr(topic), reader.clone());
+        let advance = thread::spawn(move || {
+            let mut epoch = 0;
+            let status = leynet_topic_advance(log.ptr(), id.as_ptr(), 0, &mut epoch);
+            (status, epoch)
+        });
+        // Only this thread can answer, and it asks for the topic all the time.
+        let (log, context) = (SendPtr(topic), SendPtr(context));
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            leynet_thread_serve(Some(answer), context.ptr());
+            while !one.answered.load(Ordering::SeqCst) {
+                let mut lag: *mut c_char = ptr::null_mut();
+                leynet_topic_lag(log.ptr(), &mut lag);
+                leynet_string_free(lag);
+            }
+            leynet_thread_serve(None, ptr::null_mut());
+            done.send(()).unwrap();
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(60)).is_ok(),
+            "the only thread that can answer went silent"
+        );
+        assert_eq!(change.join().unwrap(), LeyNetStatus::Ok);
+        assert_eq!(advance.join().unwrap(), (LeyNetStatus::Ok, 2));
+
+        leynet_topic_free(topic);
+        leynet_network_free(guest);
+        leynet_network_free(owner);
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Takes the text that a call returns.
+unsafe fn text(
+    call: impl FnOnce(*mut *mut c_char) -> LeyNetStatus,
+) -> Result<String, LeyNetStatus> {
+    let mut out: *mut c_char = ptr::null_mut();
+    match call(&mut out) {
+        LeyNetStatus::Ok => unsafe {
+            let text = CStr::from_ptr(out).to_str().unwrap().to_owned();
+            leynet_string_free(out);
+            Ok(text)
+        },
+        status => Err(status),
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < limit, "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The device behind a channel goes away, and its end of the channel stays open.
+/// Until this end has noticed, a message can still set out.
+unsafe fn leave(guest: *mut LeyNetNetwork, channel: *const LeyNetMessages) {
+    unsafe {
+        assert_eq!(leynet_network_shutdown(guest), LeyNetStatus::Ok);
+        wait_until("the device never went away", || {
+            text(|out| leynet_messages_stats(channel, out))
+                .unwrap()
+                .contains(r#""ready":false"#)
+        });
+    }
+}
+
+/// Every call that waits on a channel, with a limit that no test reaches.
+const WAITS: [unsafe fn(*const LeyNetMessages) -> LeyNetStatus; 4] = [
+    |ch| unsafe { leynet_messages_send(ch, 1, b"x".as_ptr(), 1, 0) },
+    |ch| unsafe { leynet_messages_flush(ch, 0) },
+    |ch| loop {
+        // There is room for some at first.
+        let status = unsafe { leynet_messages_queue(ch, 1, b"x".as_ptr(), 1) };
+        if status != LeyNetStatus::Ok {
+            return status;
+        }
+    },
+    |ch| unsafe {
+        let (mut stream, mut data, mut len) = (0, ptr::null_mut(), 0);
+        leynet_messages_receive(ch, u32::MAX, &mut stream, &mut data, &mut len)
+    },
+];
+
+#[test]
+fn c_abi_cancel_ends_every_call_on_a_channel_for_good() {
+    let ns = CString::new("com.example.ffi.cancel").unwrap();
+    let (s1, s2) = ([0x71u8; 32], [0x72u8; 32]);
+    let mut owner: *mut LeyNetNetwork = ptr::null_mut();
+    let mut guest: *mut LeyNetNetwork = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            leynet_network_create(&default_opts(&s1, &ns), &mut owner),
+            LeyNetStatus::Ok
+        );
+        assert_eq!(
+            leynet_network_create(&default_opts(&s2, &ns), &mut guest),
+            LeyNetStatus::Ok
+        );
+        let ids = pair(owner, guest);
+        let (channel, far) = connect(owner, guest, &ids, "cancel");
+
+        leave(guest, channel);
+        assert_eq!(
+            leynet_messages_queue(channel, 1, b"x".as_ptr(), 1),
+            LeyNetStatus::Ok
+        );
+        let (done, ended) = std::sync::mpsc::channel();
+        for wait in WAITS {
+            let (channel, done) = (SendPtr(channel), done.clone());
+            thread::spawn(move || done.send(wait(channel.ptr())));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(ended.try_recv().is_err(), "a call did not wait");
+
+        let again = SendPtr(channel);
+        let again = thread::spawn(move || leynet_messages_cancel(again.ptr()));
+        assert_eq!(leynet_messages_cancel(channel), LeyNetStatus::Ok);
+        assert_eq!(again.join().unwrap(), LeyNetStatus::Ok);
+        for _ in WAITS {
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(60)),
+                Ok(LeyNetStatus::Cancelled)
+            );
+        }
+        // One that begins now does not wait at all.
+        for wait in WAITS {
+            assert_eq!(wait(channel), LeyNetStatus::Cancelled);
+        }
+
+        leynet_messages_free(channel);
+        leynet_messages_free(far);
+        leynet_network_free(guest);
+        leynet_network_free(owner);
+    }
+}
+
+#[test]
+fn c_abi_cancel_ends_every_call_on_a_group_for_good() {
+    let ns = CString::new("com.example.ffi.group").unwrap();
+    let (s1, s2) = ([0x81u8; 32], [0x82u8; 32]);
+    let (news, begun, later) = (c"news", c"begun", c"later");
+    let mut owner: *mut LeyNetNetwork = ptr::null_mut();
+    let mut guest: *mut LeyNetNetwork = ptr::null_mut();
+    let mut group: *mut LeyNetGroup = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            leynet_network_create(&default_opts(&s1, &ns), &mut owner),
+            LeyNetStatus::Ok
+        );
+        assert_eq!(
+            leynet_network_create(&default_opts(&s2, &ns), &mut guest),
+            LeyNetStatus::Ok
+        );
+        let ids = pair(owner, guest);
+        let (channel, far) = connect(owner, guest, &ids, "notice");
+        let member = open_end(guest, &ids.0, "news");
+        assert_eq!(
+            leynet_group_open(owner, ids.1.as_ptr(), news.as_ptr(), &mut group),
+            LeyNetStatus::Ok
+        );
+        let member = member.join().unwrap().0;
+        for key in [begun, later] {
+            assert_eq!(
+                leynet_recovery_stage(
+                    owner,
+                    key.as_ptr(),
+                    ids.1.as_ptr(),
+                    news.as_ptr(),
+                    b"x".as_ptr(),
+                    1
+                ),
+                LeyNetStatus::Ok
+            );
+        }
+        leave(guest, channel);
+
+        let send = |group| text(|out| leynet_group_send(group, b"x".as_ptr(), 1, out));
+        let deliver = |network, key: &CStr, group| {
+            text(|out| leynet_recovery_deliver(network, key.as_ptr(), group, out))
+        };
+        let (done, ended) = std::sync::mpsc::channel();
+        let (network, members, sent) = (SendPtr(owner), SendPtr(group), done.clone());
+        thread::spawn(move || sent.send(deliver(network.ptr(), begun, members.ptr())));
+        let members = SendPtr(group);
+        thread::spawn(move || done.send(send(members.ptr())));
+        wait_until("the delivery never began", || {
+            text(|out| leynet_network_inventory(owner, out))
+                .unwrap()
+                .contains(r#""uncertain""#)
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(ended.try_recv().is_err(), "a call did not wait");
+
+        assert_eq!(leynet_group_cancel(group), LeyNetStatus::Ok);
+        assert_eq!(leynet_group_cancel(group), LeyNetStatus::Ok);
+        for _ in 0..2 {
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(60)),
+                Ok(Err(LeyNetStatus::Cancelled))
+            );
+        }
+        // Calls that begin now do not wait, and leave a publication as it was.
+        assert_eq!(send(group), Err(LeyNetStatus::Cancelled));
+        assert_eq!(deliver(owner, later, group), Err(LeyNetStatus::Cancelled));
+        for (key, state) in [(begun, "uncertain"), (later, "pending")] {
+            let receipt = deliver(owner, key, ptr::null_mut()).unwrap();
+            assert!(receipt.contains(state), "{key:?}: {receipt}");
+        }
+
+        leynet_group_free(group);
+        leynet_messages_free(member);
+        leynet_messages_free(channel);
+        leynet_messages_free(far);
+        leynet_network_free(guest);
+        leynet_network_free(owner);
     }
 }

@@ -174,7 +174,7 @@ test("A browser client and a native application exchange everything", async (t) 
     assert.equal(await Promise.race([waiting.next(), pause(100)]), undefined);
     waiting.cancel();
     assert.equal(await app.run("cancelled", 1), "1");
-    await assert.rejects(pages("wait-here", 100), /timed out/);
+    await assert.rejects(pages("wait-here", 1000), /timed out/);
     assert.equal(await app.run("cancelled", 2), "2");
   });
 
@@ -228,9 +228,10 @@ test("A browser client and a native application exchange everything", async (t) 
     const waiting = app.run("say", "messages", "question", "are-you-there");
     const question = await peer.channel("question");
     assert.equal(text(await question.receive()), "are-you-there");
+    const unanswered = assert.rejects(waiting);
     client.close();
     assert.equal(await echo, "1");
-    await assert.rejects(waiting);
+    await unanswered;
     await assert.rejects(channel.send("late"), /closed/);
   });
   assert.deepEqual(overheard, []);

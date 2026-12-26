@@ -135,10 +135,11 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
     }
 
     /// Gracefully flushes relays, closes sockets, and releases profile storage off
-    /// the calling thread. Idempotent; subsequent deallocation returns immediately.
+    /// the calling thread. Calls that still wait on this network end with an error.
+    /// Idempotent; subsequent deallocation returns immediately.
     public func shutdown() async {
         await withCheckedContinuation { continuation in
-            LeyNetWorker.enqueue {
+            LeyNetWorker.ending.enqueue {
                 _ = leynet_network_shutdown(self.raw)
                 continuation.resume()
             }
@@ -177,11 +178,11 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
         try await offload { try resultString(secret: true) { leynet_network_invite(self.raw, access.rawValue, $0) } }
     }
 
+    /// Waits until the invited device has joined. Cancelling the task withdraws
+    /// the invitation.
     public func accept() async throws -> String {
-        try await withTaskCancellationHandler {
-            try await offload { try resultString { leynet_network_accept(self.raw, $0) } }
-        } onCancel: {
-            LeyNetWorker.enqueue { _ = leynet_network_cancel_invite(self.raw) }
+        try await whileInvited {
+            try await offload(.waiting) { try resultString { leynet_network_accept(self.raw, $0) } }
         }
     }
 
@@ -199,23 +200,52 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
 
     private func approve(
         previous: String?,
+        threshold: UInt8 = 0,
         decide: @escaping @Sendable (Enrollment) async throws -> Bool
     ) async throws -> String {
-        try await withTaskCancellationHandler {
-            let pending = try await offload { try Approval(network: self) }
+        try await whileInvited {
+            let pending = try await offload(.waiting) { try Approval(network: self) }
             guard try await decide(pending.enrollment) else { throw LeyNetError.denied }
-            return try await offload { try resultString { leynet_approval_confirm(pending.raw, 0, previous, $0) } }
-        } onCancel: {
-            LeyNetWorker.enqueue { _ = leynet_network_cancel_invite(self.raw) }
+            return try await offload(.waiting) {
+                try resultString { leynet_approval_confirm(pending.raw, threshold, previous, $0) }
+            }
         }
     }
 
-    public func delegated(threshold: UInt8, replacing: String? = nil) async throws -> String {
-        guard replacing?.utf8.contains(0) != true else { throw LeyNetError.invalidArgument }
-        return try await offload {
-            let approval = try Approval(network: self)
-            return try resultString { leynet_approval_confirm(approval.raw, threshold, replacing, $0) }
+    /// Withdraws the invitation if the task is cancelled. Returns after that, so
+    /// that it cannot hit the next invitation.
+    private func whileInvited<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+        let withdrawal = DispatchGroup()
+        let result: Result<T, any Error>
+        do {
+            result = .success(try await withTaskCancellationHandler(operation: body, onCancel: {
+                withdrawal.enter()
+                LeyNetWorker.ending.enqueue {
+                    _ = leynet_network_cancel_invite(self.raw)
+                    withdrawal.leave()
+                }
+            }))
+        } catch {
+            result = .failure(error)
         }
+        if Task.isCancelled {
+            await withCheckedContinuation { withdrawn in
+                withdrawal.notify(queue: Self.withdrawals) { withdrawn.resume() }
+            }
+        }
+        return try result.get()
+    }
+
+    private static let withdrawals = DispatchQueue(label: "dev.bareword.leynet.withdrawals")
+
+    /// Lets the invited device in once `threshold` (1 to 16) of the delegated
+    /// devices have voted for it. Cancelling the task withdraws the invitation.
+    public func delegated(threshold: UInt8, replacing: String? = nil) async throws -> String {
+        // The C function takes 0 for an approval without any vote.
+        guard (1...16).contains(threshold), replacing?.utf8.contains(0) != true else {
+            throw LeyNetError.invalidArgument
+        }
+        return try await approve(previous: replacing, threshold: threshold) { _ in true }
     }
 
     public func vote(
@@ -228,18 +258,18 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
         guard !owner.utf8.contains(0), !verifiedCard.utf8.contains(0), replacing?.utf8.contains(0) != true else {
             throw LeyNetError.invalidArgument
         }
-        try await offload {
+        try await offload(.waiting) {
             try checked(leynet_network_vote(self.raw, owner, verifiedCard, access.rawValue, replacing, timeoutMilliseconds))
         }
     }
 
     public func cancelInvite() async throws {
-        try await offload { try checked(leynet_network_cancel_invite(self.raw)) }
+        try await offload(.ending) { try checked(leynet_network_cancel_invite(self.raw)) }
     }
 
     public func pair(_ code: String) async throws -> String {
         guard !code.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload { try resultString { leynet_network_pair(self.raw, code, $0) } }
+        return try await offload(.waiting) { try resultString { leynet_network_pair(self.raw, code, $0) } }
     }
 
     public func pairPeer(_ code: String) async throws -> LeyNetPeer {
@@ -249,7 +279,7 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
     public func pair(_ code: String, verified device: NearbyDevice) async throws -> String {
         guard !code.utf8.contains(0) else { throw LeyNetError.invalidArgument }
         let json = String(decoding: try JSONEncoder().encode(device), as: UTF8.self)
-        return try await offload { try resultString { leynet_network_pair_verified(self.raw, code, json, $0) } }
+        return try await offload(.waiting) { try resultString { leynet_network_pair_verified(self.raw, code, json, $0) } }
     }
 
     public func peer(_ id: String) -> LeyNetPeer { LeyNetPeer(network: self, id: id) }
@@ -271,7 +301,7 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
 
     public func reconcile(_ peer: String, timeoutMilliseconds: UInt32 = 15000) async throws {
         guard !peer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        try await offload { try checked(leynet_network_reconcile(self.raw, peer, timeoutMilliseconds)) }
+        try await offload(.waiting) { try checked(leynet_network_reconcile(self.raw, peer, timeoutMilliseconds)) }
     }
 
     public func setMember(_ peer: String, name: String, access: Access) async throws {
@@ -396,7 +426,7 @@ public final class LeyNetNetworkHandle: @unchecked Sendable {
 
     public func discover(bind: String, timeoutMilliseconds: UInt32 = 1000) async throws -> [NearbyDevice] {
         guard !bind.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             try decode(resultString { leynet_network_discover(self.raw, bind, timeoutMilliseconds, $0) })
         }
     }

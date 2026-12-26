@@ -1,7 +1,7 @@
 /*
  * Internal shared types and declarations for LeyNet's modular Node-API addon:
  *   - addon_runtime.c   : worker thread pool, callback mailbox, HandleBox, JS arg helpers
- *   - addon_callbacks.c : JsKeyStoreBridge, JsExtensionsBridge, JsNetworkIoBridge
+ *   - addon_callbacks.c : CallbackBridge for KeyStore, Extensions & NetworkIo objects
  *   - addon_sync.c      : synchronous lightweight N-API ops + leynet_host_* / leynet_channel_*
  *   - addon_async.c     : async worker execution & Promise completion engine
  *   - addon.c           : async N-API entrypoints and NAPI_MODULE registration
@@ -117,12 +117,33 @@ typedef struct {
     int pending; /* Accessed strictly on the JS thread. */
 } Mailbox;
 
+/*
+ * What all callback bridges have in common. LeyNet can need one for longer than
+ * its environment lives: a worker thread ends while its network is still open.
+ * So `tsfn` is only used under `mu` and while `open` is set, and the memory stays
+ * until both LeyNet and Node.js are done with it.
+ */
+#define BRIDGE_FUNCTIONS 6
+
+typedef struct {
+    Mailbox *mailbox;
+    LnMutex mu;
+    int64_t holders; /* LeyNet, and the call that created the bridge. */
+    bool open;
+    bool finalized; /* Node.js will not use the bridge again. */
+    napi_threadsafe_function tsfn;
+    napi_ref object; /* `this` for its functions. */
+    napi_ref functions[BRIDGE_FUNCTIONS]; /* NULL if the object has none. */
+    void (*wipe)(void *bridge); /* Can be NULL. */
+} CallbackBridge;
+
 typedef struct Job {
     struct Job *next;
     Mailbox *mailbox; /* NULL for a job that nobody waits for. */
     void (*run)(struct Job *job);
     void (*done)(napi_env env, struct Job *job);
     void (*abort)(struct Job *job);
+    bool ends_others; /* Must not wait behind the calls that it ends. */
 } Job;
 
 typedef enum {
@@ -296,7 +317,7 @@ napi_value throw_last_leynet_error(napi_env env, LeyNetStatus status);
 void mailbox_unref(Mailbox *m);
 Mailbox *mailbox_of(napi_env env);
 void deliver_callbacks(napi_env env, napi_value cb, void *context, void *data);
-bool ask_javascript(Mailbox *m, napi_threadsafe_function tsfn, CallbackAsk *ask);
+bool ask_javascript(CallbackBridge *b, CallbackAsk *ask);
 bool submit_job(napi_env env, Job *job);
 bool open_mailbox(napi_env env);
 
@@ -367,13 +388,11 @@ bool get_prop(napi_env env, napi_value obj, const char *key, napi_value *out);
 /* ------------------------------------------------------------------------- */
 
 napi_value fn_active_callback_count(napi_env env, napi_callback_info info);
-void ks_release(void *ctx);
+void bridge_release(void *ctx);
 bool create_js_key_store_bridge(napi_env env, napi_value obj, JsKeyStoreBridge **out_bridge);
 void fill_key_store_table(JsKeyStoreBridge *b, LeyNetKeyStore *table);
-void ext_release(void *ctx);
 bool create_js_extensions_bridge(napi_env env, napi_value obj, JsExtensionsBridge **out_bridge);
 void fill_extensions_table(JsExtensionsBridge *b, LeyNetExtensions *table);
-void netio_release(void *ctx);
 bool create_js_network_io_bridge(napi_env env, napi_value obj, JsNetworkIoBridge **out_bridge);
 void fill_network_io_table(JsNetworkIoBridge *b, LeyNetNetworkIo *table);
 

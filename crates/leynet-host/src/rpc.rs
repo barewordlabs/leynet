@@ -4,7 +4,7 @@ use crate::{ChannelKind, Error, MAX_MESSAGE, MessageChannel, Peer, Result, appli
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -65,9 +65,41 @@ impl Drop for Worker {
         self.0.abort();
     }
 }
-type Calls = Arc<Mutex<BTreeMap<u64, mpsc::Sender<Result<Option<Vec<u8>>>>>>>;
+/// Send a record without a body. Returns whether the channel still works.
+async fn notify(channel: &MessageChannel, op: u8, id: u64) -> bool {
+    let Ok(frame) = encode(op, id, &[]) else {
+        return false;
+    };
+    loop {
+        match channel.send(&frame).await {
+            Ok(()) => return true,
+            // Too many other messages wait for this device. That passes, and
+            // without this record a call would hang or never end.
+            Err(Error::Capacity) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(_) => return false,
+        }
+    }
+}
+struct Waiting {
+    reply: mpsc::Sender<Result<Option<Vec<u8>>>>,
+    end: Instant,
+}
+type Calls = Arc<Mutex<BTreeMap<u64, Waiting>>>;
+/// End the calls whose time is up, also those whose replies nobody reads. The
+/// server would hold back the rest of such a reply for as long as this device is
+/// there. Returns when to look again.
+fn expire(calls: &Calls, control: &mpsc::Sender<(u8, u64)>) -> Option<Instant> {
+    let mut calls = calls.lock().ok()?;
+    let now = Instant::now();
+    // Without room for the message to the server, try again.
+    calls.retain(|id, call| call.end > now || control.try_send((CANCEL, *id)).is_err());
+    let next = calls.values().map(|call| call.end).min()?;
+    Some(next.max(now + Duration::from_millis(100)))
+}
 struct Client {
-    channel: Arc<MessageChannel>,
+    // The two workers below own it. It closes with them, which frees the name
+    // for the next client.
+    channel: Weak<MessageChannel>,
     next: AtomicU64,
     calls: Calls,
     called: Arc<tokio::sync::Notify>,
@@ -95,12 +127,25 @@ impl ServiceClient {
         let end = Instant::now()
             .checked_add(timeout)
             .ok_or(Error::Configuration)?;
-        let client = tokio::time::timeout_at(end, async {
+        let input = input.as_ref();
+        match self.start(input, end).await {
+            // The path ended before anything of the call had left this device.
+            Err(Error::State) => self.start(input, end).await,
+            result => result,
+        }
+    }
+    async fn start(&self, input: &[u8], end: Instant) -> Result<Responses> {
+        let (client, channel) = tokio::time::timeout_at(end, async {
             let mut session = self.session.lock().await;
-            if session.control.is_closed() || session.channel.terminated() {
-                *session = self.peer.connect_service(&self.name).await?;
+            if let Some(channel) = session.channel.upgrade()
+                && !session.control.is_closed()
+                && !channel.terminated()
+            {
+                return Ok((session.clone(), channel));
             }
-            Ok::<_, Error>(session.clone())
+            let (client, channel) = self.peer.connect_service(&self.name).await?;
+            *session = client.clone();
+            Ok::<_, Error>((client, channel))
         })
         .await
         .map_err(|_| Error::Expired)??;
@@ -108,7 +153,7 @@ impl ServiceClient {
             .next
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
             .map_err(|_| Error::Capacity)?;
-        let bytes = encode(REQUEST, id, input.as_ref())?;
+        let bytes = encode(REQUEST, id, input)?;
         let (tx, rx) = mpsc::channel(WINDOW + 1);
         // Reserve cancellation capacity before a request can become visible.
         let cancel = client
@@ -121,7 +166,7 @@ impl ServiceClient {
             if calls.len() >= self.peer.network.resource_budget().calls_per_service {
                 return Err(Error::Capacity);
             }
-            calls.insert(id, tx);
+            calls.insert(id, Waiting { reply: tx, end });
         }
         client.called.notify_one();
         let responses = Responses {
@@ -133,11 +178,7 @@ impl ServiceClient {
             cancel: Some(cancel),
             consumed: 0,
         };
-        responses
-            .client
-            .channel
-            .send_with_deadline(bytes, end)
-            .await?;
+        channel.send_with_deadline(bytes, end).await?;
         Ok(responses)
     }
 }
@@ -284,10 +325,11 @@ impl Drop for Request {
 impl Peer {
     /// Call a service that this peer serves under the same name.
     pub async fn service_client(&self, name: &str) -> Result<ServiceClient> {
+        let (client, _) = self.connect_service(name).await?;
         Ok(ServiceClient {
             peer: self.clone(),
             name: name.into(),
-            session: Arc::new(tokio::sync::Mutex::new(self.connect_service(name).await?)),
+            session: Arc::new(tokio::sync::Mutex::new(client)),
         })
     }
     async fn rpc_channel(
@@ -312,7 +354,7 @@ impl Peer {
             .await?,
         ))
     }
-    async fn connect_service(&self, name: &str) -> Result<Arc<Client>> {
+    async fn connect_service(&self, name: &str) -> Result<(Arc<Client>, Arc<MessageChannel>)> {
         let channel = self.rpc_channel(name, false, false).await?;
         let calls = Calls::default();
         let budget_calls = self.network.resource_budget().calls_per_service.max(1);
@@ -321,10 +363,7 @@ impl Peer {
         let ch = channel.clone();
         let writer = tokio::spawn(async move {
             while let Some((op, id)) = commands.recv().await {
-                let Ok(frame) = encode(op, id, &[]) else {
-                    break;
-                };
-                if ch.send(frame).await.is_err() {
+                if !notify(&ch, op, id).await {
                     break;
                 }
             }
@@ -335,23 +374,37 @@ impl Peer {
         let (new_call, probe) = (called.clone(), control.clone());
         let worker = tokio::spawn(async move {
             let mut silence = SILENCE;
+            let mut probe_at = Instant::now() + silence;
+            let mut end = None;
             loop {
                 let waiting = routes.lock().is_ok_and(|calls| !calls.is_empty());
                 let message = tokio::select! {
                     message = read(&ch) => message,
-                    () = new_call.notified(), if !waiting => {
-                        silence = SILENCE;
+                    () = new_call.notified() => {
+                        if !waiting {
+                            silence = SILENCE;
+                            probe_at = Instant::now() + silence;
+                        }
+                        end = expire(&routes, &probe);
                         continue;
                     }
-                    () = tokio::time::sleep(silence), if waiting => {
+                    () = tokio::time::sleep_until(end.unwrap_or(probe_at)),
+                        if waiting && end.is_some() =>
+                    {
+                        end = expire(&routes, &probe);
+                        continue;
+                    }
+                    () = tokio::time::sleep_until(probe_at), if waiting => {
                         // A lost channel ends here, and every call with it.
                         let _ = probe.try_send((CANCEL, NO_CALL));
                         silence = (silence * 2).min(LONGEST_SILENCE);
+                        probe_at = Instant::now() + silence;
                         continue;
                     }
                 };
                 let Ok((op, id, data)) = message else { break };
                 silence = SILENCE;
+                probe_at = Instant::now() + silence;
                 let response = match op {
                     CHUNK => Ok(Some(data)),
                     END => Ok(None),
@@ -361,9 +414,9 @@ impl Peer {
                 let tx = {
                     let Ok(mut map) = routes.lock() else { break };
                     if op == CHUNK {
-                        map.get(&id).cloned()
+                        map.get(&id).map(|call| call.reply.clone())
                     } else {
-                        map.remove(&id)
+                        map.remove(&id).map(|call| call.reply)
                     }
                 };
                 if let Some(tx) = tx
@@ -377,15 +430,16 @@ impl Peer {
                 map.clear()
             }
         });
-        Ok(Arc::new(Client {
-            channel,
+        let client = Client {
+            channel: Arc::downgrade(&channel),
             next: AtomicU64::new(1),
             calls,
             called,
             control,
             _worker: Worker(worker),
             _writer: Worker(writer),
-        }))
+        };
+        Ok((Arc::new(client), channel))
     }
     /// Serve calls from this peer. One side of a pair serves a given name and
     /// the other calls it. When both sides offer the same service, give each
@@ -423,7 +477,7 @@ impl Peer {
                             | Error::Unavailable
                             | Error::ServiceUnavailable
                             | Error::Capacity,
-                        ) if peer.status().is_ok() => {
+                        ) if peer.network.check_service(peer.id).is_ok() => {
                             tokio::time::sleep(delay).await;
                             delay = (delay * 2).min(Duration::from_secs(1));
                         }
@@ -512,10 +566,7 @@ async fn serve(channel: Arc<MessageChannel>, tx: &mpsc::Sender<Request>, name: &
     let fail_channel = channel.clone();
     let fail_writer = tokio::spawn(async move {
         while let Some(id) = failures.recv().await {
-            let Ok(frame) = encode(FAIL, id, &[]) else {
-                break;
-            };
-            if fail_channel.send(frame).await.is_err() {
+            if !notify(&fail_channel, FAIL, id).await {
                 break;
             }
         }

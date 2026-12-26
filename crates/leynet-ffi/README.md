@@ -61,6 +61,11 @@ pass nil or `NULL`, to accept every member. Waiting devices use no channel.
 trip per message. In C these are `leynet_messages_queue` and
 `leynet_messages_flush`.
 
+Closing a channel ends the calls that still wait on it, also a `send` to a device
+that is away. It does not wait for queued messages, so call `flush` first. Swift
+has `cancel()` for this and C `leynet_messages_cancel`. Groups work the same way,
+in C with `leynet_group_cancel`.
+
 Complete programs: [Swift](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/main.swift),
 [Kotlin](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/Consumer.kt),
 [C](https://github.com/barewordlabs/leynet/blob/main/infra/scripts/fixtures/messages.c) and an
@@ -71,7 +76,9 @@ Complete programs: [Swift](https://github.com/barewordlabs/leynet/blob/main/infr
 - Set every options structure's `size` to its `sizeof` and leave unused fields
   zero. The library refuses a size it does not know.
 - Calls block. Do not make them from a Tokio runtime thread, and do not free a
-  handle that is in use.
+  handle that is in use. To end the calls that wait on a channel, a group, a call
+  or a recovery watch, use `leynet_messages_cancel`, `leynet_group_cancel`,
+  `leynet_call_cancel` or `leynet_recovery_cancel`.
 - Free returned strings, bytes and codes with the function that the header
   names. Never log a code.
 - Call `leynet_last_error()` immediately after a non-`LEYNET_OK` return on the
@@ -94,7 +101,9 @@ Complete programs: [Swift](https://github.com/barewordlabs/leynet/blob/main/infr
   for a lock, so a callback and a call can never block each other. A callback that
   calls LeyNet can still wait for itself, so that function can also give up. The
   Node.js client does all this for you.
-- A timeout of zero means no limit unless the header says otherwise.
+- A timeout of zero means no limit when you open a channel, send or flush.
+  Everywhere else it means no time: a function that waits for something to
+  arrive looks once, and a request to another device fails.
 - A failed send that had started may still have arrived. Check before you
   repeat something with an effect.
 
@@ -129,6 +138,10 @@ Open an ordinary passive channel on each subscriber. On the publisher,
 use `openGroup` with a list of peer IDs. C callers pass a comma-separated
 list to `leynet_group_open`. Each send returns one delivery state per ID.
 Inspect `acknowledged`, `pending` and `uncertain` even on a successful call.
+A send waits for members that are away. If you close or cancel the group
+meanwhile, there is no receipt. Some members can have the message by then, so
+check with each before you send it again. For a stored publication they are all
+`uncertain`.
 Swift and Kotlin's `sendAsync` and `deliverAsync` return a typed `GroupReceipt`.
 C returns JSON.
 
@@ -184,6 +197,7 @@ let receipt = try await network.receiveFile(
 | Durable file | `leynet_transfer_run` with a key | `transferJob(..., key:)` | `Transfer.job` |
 | Sequential command | `leynet_service_commit` | `commit` | `commit` |
 | Call cancellation | `leynet_call_cancel` | `cancel()` | `cancel()` |
+| Channel and group cancellation | `leynet_messages_cancel`, `leynet_group_cancel` | `cancel()` | `close()` |
 | Discovery and approval | `leynet_network_discover`, `leynet_network_pair_verified` | `discover`, `pair(_:verified:)` | `discover`, `pairVerified` |
 | Delivery mode | `LeyNetChannelOptions` | `connect` | `channel` |
 | Many messages | `leynet_messages_queue`, `leynet_messages_flush` | `queue`, `flush` | `queueAsync`, `flushAsync` |
@@ -216,11 +230,15 @@ a read or reply requests native cancellation. On an early loop exit call
 call on exit. End native operations before freeing their handles. Kotlin
 `pairAsync`, `acceptAsync`, `sendAsync`, `messages()` and `events()` move
 blocking work off the caller's dispatcher. The existing blocking API is
-available for worker threads.
+available for worker threads. In Swift and Kotlin, calls that wait for another
+device have threads of their own, up to 1,024 in a process. They hold up neither
+short calls nor `shutdown()`.
 
 Confirm only a verified enrollment card within the 12-second decision
-window. Free an undecided C approval to decline. On uncertain completion
-check pending IDs. Reconciliation waits for an authenticated peer.
+window. Free an undecided C approval to decline. Cancelling a Swift task, a
+Kotlin coroutine or a Python `asyncio` task that waits for the invited device
+withdraws the invitation. On uncertain completion check pending IDs.
+Reconciliation waits for an authenticated peer.
 Kotlin exposes typed `pendingDevices`, `submitReceipt` and `commitReceipt`
 alongside the original JSON methods. Swift decodes
 them into typed values.

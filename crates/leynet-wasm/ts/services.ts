@@ -55,6 +55,27 @@ const NAMED_STEP_MS = 100;
 /** The longest time that a timer can wait. */
 export const MAX_TIMER_MS = 0x7fff_ffff;
 
+/**
+ * @internal Like `setTimeout`, but a time that no timer can wait means never. With
+ * one like that, `setTimeout` calls back at once.
+ */
+export function startTimer(
+  callback: () => void,
+  ms: number,
+): ReturnType<typeof setTimeout> | undefined {
+  return ms > MAX_TIMER_MS ? undefined : setTimeout(callback, ms);
+}
+
+/** @internal Show an application handler's error without stopping the other handlers. */
+export function reportHandlerError(err: unknown): void {
+  const report = (globalThis as { reportError?: (err: unknown) => void }).reportError;
+  if (typeof report === "function") {
+    report.call(globalThis, err);
+  } else {
+    console.error("A LeyNet handler failed:", err);
+  }
+}
+
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
@@ -238,11 +259,11 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
   private readonly waiters: Array<{
     resolve: (val: Uint8Array | null) => void;
     reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout> | null;
   }> = [];
   private consumed = 0;
   private finished = false;
   private readonly deadlineMs: number;
+  private readonly timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private readonly callId: bigint,
@@ -251,6 +272,14 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
     private readonly onDone: (callId: bigint) => void,
   ) {
     this.deadlineMs = Date.now() + timeoutMs;
+    // Also for a reply that nobody reads. The server holds back the rest of it.
+    this.timer = startTimer(() => this.abort(new Error("RPC call timed out")), timeoutMs);
+  }
+
+  private finish(): void {
+    this.finished = true;
+    clearTimeout(this.timer);
+    this.onDone(this.callId);
   }
 
   /** @internal */
@@ -262,7 +291,6 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
     }
     const waiter = this.waiters.shift();
     if (waiter) {
-      if (waiter.timer !== null) clearTimeout(waiter.timer);
       waiter.resolve(data);
     } else {
       this.queue.push({ chunk: data });
@@ -272,43 +300,17 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
   /** @internal */
   pushEnd(): void {
     if (this.finished) return;
-    this.finished = true;
-    this.onDone(this.callId);
-    const waiter = this.waiters.shift();
-    if (waiter) {
-      if (waiter.timer !== null) clearTimeout(waiter.timer);
-      waiter.resolve(null);
-      this.drainWaitersWithNull();
-    } else {
-      this.queue.push({ chunk: null });
-    }
+    this.finish();
+    if (this.waiters.length === 0) this.queue.push({ chunk: null });
+    for (const waiter of this.waiters.splice(0)) waiter.resolve(null);
   }
 
   /** @internal */
   pushFailure(err: Error): void {
     if (this.finished) return;
-    this.finished = true;
-    this.onDone(this.callId);
-    const waiter = this.waiters.shift();
-    if (waiter) {
-      if (waiter.timer !== null) clearTimeout(waiter.timer);
-      waiter.reject(err);
-      while (this.waiters.length > 0) {
-        const w = this.waiters.shift()!;
-        if (w.timer !== null) clearTimeout(w.timer);
-        w.reject(err);
-      }
-    } else {
-      this.queue.push({ chunk: null, error: err });
-    }
-  }
-
-  private drainWaitersWithNull(): void {
-    while (this.waiters.length > 0) {
-      const w = this.waiters.shift()!;
-      if (w.timer !== null) clearTimeout(w.timer);
-      w.resolve(null);
-    }
+    this.finish();
+    if (this.waiters.length === 0) this.queue.push({ chunk: null, error: err });
+    for (const waiter of this.waiters.splice(0)) waiter.reject(err);
   }
 
   /** Read the next reply chunk, or `null` at clean end-of-stream. */
@@ -326,19 +328,12 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
     if (this.finished) {
       return null;
     }
-    const remaining = this.deadlineMs - Date.now();
-    if (remaining <= 0) {
+    if (Date.now() >= this.deadlineMs) {
       this.cancel();
       throw new Error("RPC call timed out");
     }
     const chunk = await new Promise<Uint8Array | null>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.waiters.findIndex((w) => w.timer === timer);
-        if (idx >= 0) this.waiters.splice(idx, 1);
-        this.cancel();
-        reject(new Error("RPC call timed out"));
-      }, Math.min(remaining, MAX_TIMER_MS));
-      this.waiters.push({ resolve, reject, timer });
+      this.waiters.push({ resolve, reject });
     });
     if (chunk !== null) {
       this.consumed += 1;
@@ -349,19 +344,29 @@ export class RpcResponseStream implements AsyncIterable<Uint8Array> {
   /** Cancel this in-flight RPC call and send `CANCEL` to the server. */
   cancel(): void {
     if (this.finished) return;
-    this.finished = true;
-    this.onDone(this.callId);
+    this.finish();
+    this.tellServer();
+    const err = new Error("RPC call cancelled");
+    for (const waiter of this.waiters.splice(0)) waiter.reject(err);
+  }
+
+  private tellServer(): void {
     try {
       this.sendControl(RpcOpcode.CANCEL, this.callId);
     } catch {
       // Ignore send errors on closed channels.
     }
-    const err = new Error("RPC call cancelled");
-    while (this.waiters.length > 0) {
-      const w = this.waiters.shift()!;
-      if (w.timer !== null) clearTimeout(w.timer);
-      w.reject(err);
-    }
+  }
+
+  /**
+   * @internal Nobody reads the rest, and the server has to hear that, or it would hold
+   * it back forever. After {@link cancel} the stream just ends. After this, reading on
+   * fails, so that nobody takes the part that arrived for everything.
+   */
+  abort(err: Error): void {
+    if (this.finished) return;
+    this.tellServer();
+    this.pushFailure(err);
   }
 
   /** Collect every reply chunk until end-of-stream. */
@@ -396,10 +401,19 @@ const LONGEST_SILENCE_MS = 30_000;
 const NO_CALL = 0xffff_ffff_ffff_ffffn;
 
 /**
+ * Where a client begins to count its calls. Replies to an earlier client on the same
+ * channel may still be on their way, so no two may use the same numbers.
+ */
+function firstCallId(): bigint {
+  const [high, low] = crypto.getRandomValues(new Uint32Array(2));
+  return ((BigInt(high! >>> 1) << 32n) | BigInt(low!)) + 1n;
+}
+
+/**
  * Multiplexed streaming RPC client over an open `LNC1` channel on {@link LeyNetWebClient}.
  */
 export class RpcClient {
-  private nextCallId = 1n;
+  private nextCallId = firstCallId();
   private silence = SILENCE_MS;
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly active = new Map<bigint, RpcResponseStream>();
@@ -504,19 +518,20 @@ export class RpcClient {
       const waiting = this.sender.send(frame, RPC_STREAM_ID, deadlineMs);
       waiting?.catch((err: Error) => stream.pushFailure(err));
     } catch (err) {
-      this.active.delete(callId);
-      this.watchSilence();
+      stream.pushFailure(err as Error);
       throw err;
     }
     return stream;
   }
 
+  /** End all calls that are still running, and tell the peer. */
   close(): void {
     if (this.closed) return;
+    const err = new Error("RpcClient closed");
+    for (const stream of [...this.active.values()]) stream.abort(err);
     this.closed = true;
     this.unsub();
     this.unsubEvents();
-    this.failActive(new Error("RpcClient closed"));
   }
 }
 
@@ -696,12 +711,17 @@ export class RpcServer {
     this.sender.abandon(new Error("RPC call cancelled by client"));
   }
 
+  /** Stop answering. Calls that are still running fail for the client. */
   close(): void {
     if (this.closed) return;
     this.closed = true;
     this.unsub();
     this.unsubEvents();
-    this.cancelActive();
+    for (const call of [...this.active.values()]) {
+      call.fail();
+      // A handler that still works on it finds out as well.
+      call.markCancelled();
+    }
   }
 }
 
@@ -1399,15 +1419,20 @@ async function* iterateStream(
 ): AsyncIterableIterator<Uint8Array> {
   if (typeof (source as ReadableStream<Uint8Array>).getReader === "function") {
     const reader = (source as ReadableStream<Uint8Array>).getReader();
+    let ended = false;
     try {
       for (;;) {
         const { done, value } = await reader.read();
+        ended = done;
         if (done) return;
         if (value && value.byteLength > 0) {
           yield value instanceof Uint8Array ? value : new Uint8Array(value);
         }
       }
     } finally {
+      // Whoever stops early does not need the rest. This closes the file or the
+      // connection behind it.
+      if (!ended) reader.cancel().catch(() => {});
       reader.releaseLock();
     }
   } else {
@@ -1935,7 +1960,7 @@ export class DatagramChannel {
   private readonly waiters: Array<{
     resolve: (d: DecodedDatagram) => void;
     reject: (e: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
+    timer: ReturnType<typeof setTimeout> | undefined;
   }> = [];
   private readonly unsubMsg: () => void;
   private readonly unsubEvents: () => void;
@@ -1972,7 +1997,11 @@ export class DatagramChannel {
         this.highestSeq = decoded.seq;
       }
       for (const listener of this.listeners) {
-        listener(decoded);
+        try {
+          listener(decoded);
+        } catch (err) {
+          reportHandlerError(err);
+        }
       }
       const waiter = this.waiters.shift();
       if (waiter) {
@@ -2040,7 +2069,7 @@ export class DatagramChannel {
       return Promise.reject(new Error("DatagramChannel is closed"));
     }
     return new Promise<DecodedDatagram>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = startTimer(() => {
         const idx = this.waiters.findIndex((w) => w.timer === timer);
         if (idx >= 0) this.waiters.splice(idx, 1);
         reject(new Error("timed out waiting for LND1 datagram"));
@@ -2108,7 +2137,10 @@ export interface WebRTCSignalingOptions {
   peerConnection: RtcPeerConnectionLike;
   /** Carrier to automatically attach the negotiated `"leynet"` `RTCDataChannel` to. */
   carrier: WebRTCDataChannelCarrier;
-  /** DataChannel label (default `"leynet"`). */
+  /**
+   * DataChannel label (default `"leynet"`), the same on both sides. Channels with
+   * another label on this connection stay yours.
+   */
   channelLabel?: string;
   /** Whether to create an unordered, zero-retransmit channel matching UDP (default `false`). */
   ordered?: boolean;
@@ -2185,7 +2217,8 @@ export class WebRTCSignaling {
 
     this.onDataChannelBound = (ev: unknown) => {
       const ch = (ev as { channel?: RtcDataChannelLike })?.channel;
-      if (ch) this.bindDataChannel(ch);
+      // The application can have channels of its own on this connection.
+      if (ch && (ch.label ?? this.label) === this.label) this.bindDataChannel(ch);
     };
 
     this.pc.addEventListener("icecandidate", this.onIceCandidateBound);
@@ -2240,7 +2273,7 @@ export class WebRTCSignaling {
   waitReady(timeoutMs = 15_000): Promise<RtcDataChannelLike> {
     if (this.readyChannel) return Promise.resolve(this.readyChannel);
     return new Promise<RtcDataChannelLike>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = startTimer(() => {
         reject(new Error("timed out waiting for direct WebRTC data channel"));
       }, Math.max(1, timeoutMs));
       this.readyPromise.then(

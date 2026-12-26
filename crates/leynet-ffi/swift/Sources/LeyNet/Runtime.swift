@@ -154,19 +154,66 @@ private final class LastErrorStore: @unchecked Sendable {
     }
 }
 
-/// Dedicated bounded worker pool so blocking FFI calls do not starve Swift's
-/// cooperative pool or libdispatch's shared global QoS pools.
-internal enum LeyNetWorker {
-    private static let queue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "dev.bareword.leynet.worker"
-        q.qualityOfService = .userInitiated
-        q.maxConcurrentOperationCount = 64
-        return q
-    }()
+/// Threads for calls into LeyNet, which block. Swift's cooperative pool and
+/// libdispatch have too few threads to lend some out for minutes.
+///
+/// Each kind of call has its own, so that the kinds never hold each other up. A
+/// thread starts when a call would otherwise wait for another one. It serves
+/// later calls too, and ends after ten seconds without one.
+internal final class LeyNetWorker: @unchecked Sendable {
+    /// Calls that answer in a moment. 64 run at the same time.
+    static let short = LeyNetWorker("short", limit: 64)
+    /// Calls that wait for another device, some of them without a limit. Each
+    /// has a thread to itself, up to 1,024 in the whole process. Any more begin
+    /// when others end.
+    static let waiting = LeyNetWorker("waiting", limit: 1024)
+    /// Calls that end those: shutting down, and withdrawing an invitation. They
+    /// get through however many calls wait.
+    static let ending = LeyNetWorker("ending", limit: 8)
 
-    static func enqueue(_ work: @escaping @Sendable () -> Void) {
-        queue.addOperation(work)
+    private let name: String
+    private let limit: Int
+    private let condition = NSCondition()
+    private var jobs: [@Sendable () -> Void] = []
+    private var threads = 0
+    private var idle = 0
+
+    private init(_ name: String, limit: Int) {
+        self.name = "dev.bareword.leynet.\(name)"
+        self.limit = limit
+    }
+
+    func enqueue(_ job: @escaping @Sendable () -> Void) {
+        condition.lock()
+        defer { condition.unlock() }
+        jobs.append(job)
+        guard jobs.count > idle, threads < limit else { return condition.signal() }
+        threads += 1
+        let thread = Thread { self.work() }
+        thread.name = name
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    private func work() {
+        condition.lock()
+        while true {
+            if jobs.isEmpty {
+                idle += 1
+                let called = condition.wait(until: Date(timeIntervalSinceNow: 10))
+                idle -= 1
+                if jobs.isEmpty {
+                    if called { continue }
+                    break
+                }
+            }
+            let job = jobs.removeFirst()
+            condition.unlock()
+            autoreleasepool(invoking: job)
+            condition.lock()
+        }
+        threads -= 1
+        condition.unlock()
     }
 }
 
@@ -222,16 +269,20 @@ internal func decode<T: Decodable>(_ text: String) throws -> T {
     return try decoder.decode(T.self, from: Data(text.utf8))
 }
 
-internal func offload<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+// Never block Swift's cooperative executor. Name `.waiting` for a call that
+// needs another device, or it can hold up those that answer at once.
+internal func offload<T: Sendable>(
+    _ worker: LeyNetWorker = .short,
+    _ body: @escaping @Sendable () throws -> T
+) async throws -> T {
     try Task.checkCancellation()
     return try await withCheckedThrowingContinuation { continuation in
-        LeyNetWorker.enqueue {
+        worker.enqueue {
             continuation.resume(with: Result(catching: body))
         }
     }
 }
 
-// Never block Swift's cooperative executor while waiting on peer I/O.
 // Bound cancellation latency for idle reads and never discard a successful dequeue.
 internal func pollRead<T: Sendable>(
     _ timeout: UInt32,
@@ -243,7 +294,7 @@ internal func pollRead<T: Sendable>(
         let now = DispatchTime.now().uptimeNanoseconds
         let slice = now >= end ? 0 : UInt32(min(100, (end - now + 999_999) / 1_000_000))
         do {
-            return try await offload { try read(slice) }
+            return try await offload(.waiting) { try read(slice) }
         } catch LeyNetError.timeout {
             try Task.checkCancellation()
             if DispatchTime.now().uptimeNanoseconds >= end { throw LeyNetError.timeout }

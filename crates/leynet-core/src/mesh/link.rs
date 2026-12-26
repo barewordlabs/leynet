@@ -174,7 +174,8 @@ struct Session {
     high: u64,
     seen: u128,
     service_grant: Option<Zeroizing<[u8; 16]>>,
-    advertisement: Option<(u64, bool, Instant)>,
+    /// Without a sequence it comes from the session before this one.
+    advertisement: Option<(Option<u64>, bool, Instant)>,
     next_echo: u64,
     confirmed: Option<Instant>,
     // Since when a confirmation is due.
@@ -252,9 +253,9 @@ impl Session {
         if (grant || matches!(&scratch.buf[..len], [0, 0..=1]))
             && self
                 .advertisement
-                .is_none_or(|(seq, _, _)| p.sequence > seq)
+                .is_none_or(|(seq, _, _)| seq.is_none_or(|seq| p.sequence > seq))
         {
-            self.advertisement = Some((p.sequence, scratch.buf[1] != 0, now));
+            self.advertisement = Some((Some(p.sequence), scratch.buf[1] != 0, now));
             self.service_grant = if grant {
                 let key = scratch.buf[2..len].try_into().map_err(|_| Error::Packet)?;
                 scratch.buf[2..len].zeroize();
@@ -279,6 +280,9 @@ pub(super) struct Link {
     replaced: Option<Session>,
     inbound: Option<Session>,
     outbound: Option<Session>,
+    /// The outbound session before the current one. The peer may not have seen
+    /// the new one yet.
+    former: Option<Token>,
     last_seen: Option<Instant>,
     last_ping: Option<Instant>,
     // Initiation stamps survive a path reset. The highest accepted remote
@@ -295,6 +299,9 @@ pub(super) struct Link {
     // A confirmed inbound replacement can mean the peer lost both directions.
     // Renew the return path without discarding the still-usable outbound key.
     return_refresh: bool,
+    // The same, but an attempt of ours was on its way and may renew that path.
+    // It counts only if nobody answers the attempt.
+    return_owed: bool,
     awaiting_return: Option<Instant>,
 }
 
@@ -535,6 +542,7 @@ impl Link {
         plain_scratch: &mut [u8; MAX],
     ) -> Result<Option<Vec<u8>>> {
         let refresh = self.return_refresh
+            || self.return_owed
             || self.outbound.as_ref().is_none_or(|s| {
                 now.duration_since(s.created) >= LIFE - PING * 3
                     || (!self.live(now) && now.duration_since(s.unproven) > self.patience())
@@ -746,9 +754,16 @@ impl Link {
                     } else {
                         None
                     };
-                self.return_refresh = false;
+                (self.return_refresh, self.return_owed) = (false, false);
                 self.incompatible = None;
-                self.outbound = Some(opening.established(selection, now)?);
+                let mut session = opening.established(selection, now)?;
+                if let Some(before) = &self.outbound {
+                    self.former = Some(before.token);
+                    // The answer took the same path. What proved it lately
+                    // still counts until the next proof is due.
+                    session.confirmed = before.confirmed;
+                }
+                self.outbound = Some(session);
                 self.last_ping = None;
                 Ok(Event::Established(requested_at))
             }
@@ -771,13 +786,13 @@ impl Link {
                         scratch,
                     )?;
                     let reciprocal = self.awaiting_return.take().is_some_and(|until| now < until);
-                    if self.inbound.is_some()
-                        && self.outbound.is_some()
-                        && self.opening.is_none()
-                        && !reciprocal
-                    {
-                        self.return_refresh = true;
+                    if self.inbound.is_some() && self.outbound.is_some() && !reciprocal {
+                        match self.opening {
+                            Some(_) => self.return_owed = true,
+                            None => self.return_refresh = true,
+                        }
                     }
+                    let before = self.inbound.take();
                     if early {
                         self.inbound = self.replaced.take();
                     } else {
@@ -789,10 +804,26 @@ impl Link {
                             self.heard = session.stamp;
                         }
                     }
+                    // What the peer announced holds until its next heartbeat.
+                    if let (Some(before), Some(session)) = (before, &mut self.inbound)
+                        && session.advertisement.is_none()
+                    {
+                        session.advertisement =
+                            before.advertisement.map(|(_, on, at)| (None, on, at));
+                        session.service_grant = before.service_grant;
+                    }
                     self.incompatible = None;
                     if self.private_direct {
                         self.last_ping = None;
-                        if let Some(outbound) = &mut self.outbound {
+                        // A peer that renews its key still knows a session of
+                        // ours. It names it in a heartbeat, or sends data, which
+                        // takes a proven path. After a restart it knows none.
+                        let renewal = match &body.1 {
+                            Some(echo) => [self.outbound.as_ref().map(|s| s.token), self.former]
+                                .contains(&Some(echo.token)),
+                            None => scratch.as_slice(body.0).first() != Some(&0),
+                        };
+                        if !renewal && let Some(outbound) = &mut self.outbound {
                             outbound.confirmed = None;
                             outbound.unproven = now;
                         }

@@ -115,6 +115,17 @@ async def _run(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return await _start(call, *args, **kwargs)
 
 
+async def _settle(*futures: asyncio.Future[Any]) -> None:
+    """Wait for all of them, however often the task is cancelled meanwhile."""
+    while waiting := {future for future in futures if not future.done()}:
+        try:
+            await asyncio.wait(waiting)
+        except asyncio.CancelledError:
+            pass  # The caller raises the first one.
+    for future in futures:
+        future.exception()  # Nobody else asks for it.
+
+
 class _Waiter:
     """Waits for the next message, call or event, and never loses one.
 
@@ -647,6 +658,7 @@ class AsyncNetwork:
 
     def __init__(self, inner: Network) -> None:
         self._inner = inner
+        self._unclaimed: collections.deque[str] = collections.deque()
 
     @classmethod
     async def open(
@@ -718,11 +730,38 @@ class AsyncNetwork:
     async def cancel_invite(self) -> None:
         await _run(self._inner.cancel_invite)
 
+    async def _invited(self, call: Callable[[], Any], unclaimed: Callable[[Any], Any]) -> Any:
+        """Wait for the invited device, or withdraw the invitation.
+
+        The thread that waits cannot be stopped otherwise. It would let in the
+        next device, and nobody would hear of it.
+        """
+        joining = _start(call)
+        try:
+            await asyncio.wait({joining})
+        except asyncio.CancelledError:
+            await _settle(joining, _start(self._inner.cancel_invite))
+            if joining.exception() is None:
+                await _settle(_start(unclaimed, joining.result()))
+            raise
+        return joining.result()
+
     async def accept(self) -> AsyncPeer:
-        return self.peer(await _run(self._inner.accept))
+        """Wait until the invited device has joined.
+
+        Cancelling this, for example with :func:`asyncio.wait_for`, withdraws the
+        invitation. A device that joins in that very moment is for the next call.
+        """
+        if self._unclaimed:
+            return self.peer(self._unclaimed.popleft())
+        return self.peer(await self._invited(self._inner.accept, self._unclaimed.append))
 
     async def review(self) -> AsyncApproval:
-        return AsyncApproval(await _run(self._inner.review))
+        """Wait until the invited device asks to join, and decide about it.
+
+        Cancelling this withdraws the invitation, as with :meth:`accept`.
+        """
+        return AsyncApproval(await self._invited(self._inner.review, Approval.close))
 
     async def pair(self, code: str) -> AsyncPeer:
         return self.peer(await _run(self._inner.pair, code))

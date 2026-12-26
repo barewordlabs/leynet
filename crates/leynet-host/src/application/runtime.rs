@@ -161,7 +161,7 @@ impl DeploymentProfile {
                 Self::Constrained => (8, 4, 2, 64, 64, 2),
                 Self::Mobile => (32, 8, 8, 256, 512, 8),
                 Self::Desktop => (128, 32, 16, 1024, 2048, 32),
-                Self::Server => (128, 32, 16, 1024, 4096, 32),
+                Self::Server => (256, 96, 16, 1024, 4096, 32),
             };
         // The path sets the pace. The ceiling only bounds a wrong estimate.
         let (ceiling, sustained) = match self {
@@ -410,6 +410,10 @@ impl Runtime {
                 next: Instant::now(),
                 expedited_until: Instant::now(),
                 serial: 0,
+                urgent: 0,
+                foreground: 0,
+                parked: 0,
+                maximum: self.budget.bytes_per_peer,
                 waiting: BTreeMap::new(),
             }),
         });
@@ -518,16 +522,189 @@ impl Pace {
     }
 }
 
+/// Short interactive messages do not wait for room in the window. They share this
+/// much beside it.
+const URGENT: usize = 4800;
+/// How often a waiting message looks whether its turn has come.
+const LOOK: Duration = Duration::from_millis(10);
+/// After so long without a look, a message no longer holds up the ones behind it.
+/// Its future may be kept somewhere without being polled.
+const UNSEEN: Duration = Duration::from_millis(100);
+
+/// A message that waits for room.
+struct Waiting {
+    since: Instant,
+    seen: Instant,
+    /// Whether its channel can send now.
+    open: bool,
+    weight: u8,
+    bytes: usize,
+    priority: Priority,
+}
+impl Waiting {
+    fn urgent(&self) -> bool {
+        self.priority == Priority::Interactive && self.bytes <= URGENT
+    }
+    fn foreground(&self) -> bool {
+        self.priority != Priority::Background
+    }
+}
+
+/// Which room a message takes.
+#[derive(Clone, Copy)]
+enum Room {
+    /// The window, in turn.
+    Window,
+    /// Short interactive messages get past everything. The one at the head does
+    /// not wait for what got past it, so it cannot wait forever.
+    Urgent,
+    /// All others only get past background work.
+    Foreground,
+    /// The channel waits for its peer. It must not take the window from others.
+    Parked,
+}
+
+enum Turn {
+    Wait,
+    At(Instant),
+    Now(Room),
+}
+
 struct Budget {
     cap: u32,
     pacing: u32,
+    /// All that counts for the window, and the two parts of it that got past the
+    /// head.
     active: usize,
+    urgent: usize,
+    foreground: usize,
+    parked: usize,
+    maximum: usize,
     window: SendWindow,
     paced: Pace,
     next: Instant,
     serial: u64,
-    waiting: BTreeMap<u64, (Instant, u8, usize, Priority)>,
+    waiting: BTreeMap<u64, Waiting>,
     expedited_until: Instant,
+}
+impl Budget {
+    /// Whose turn it is. Waiting work gains one unit of weight per 10 ms, up to
+    /// the highest class. After that the oldest goes first.
+    fn head(&self, now: Instant, among: impl Fn(&Waiting) -> bool) -> Option<(u64, &Waiting)> {
+        self.waiting
+            .iter()
+            .filter(|(_, w)| w.open && now.duration_since(w.seen) < UNSEEN && among(w))
+            .max_by_key(|(id, w)| {
+                let age = now.duration_since(w.since).as_millis() / 10;
+                let rank = (age + u128::from(w.weight)).min(16);
+                (rank, std::cmp::Reverse(**id))
+            })
+            .map(|(id, w)| (*id, w))
+    }
+
+    /// Whether message `id` may go now. The one at the head keeps its place while
+    /// it waits for room. If all that fit went first, a large one would wait for
+    /// as long as small ones keep coming.
+    fn turn(&self, id: u64, now: Instant) -> Turn {
+        let Some(mine) = self.waiting.get(&id) else {
+            return Turn::Wait;
+        };
+        if !mine.open {
+            return match self.active + self.parked + mine.bytes <= self.maximum {
+                true => Turn::Now(Room::Parked),
+                false => Turn::Wait,
+            };
+        }
+        let Some((head, first)) = self.head(now, |_| true) else {
+            return Turn::Wait;
+        };
+        let window = self.window.limit();
+        // Background work leaves this much of the window to everything else.
+        let margin = (window / 8).min(16384);
+        let used = self.active - self.urgent;
+        let fits = if first.foreground() {
+            used + first.bytes <= window
+        } else {
+            // One full legal message must always fit on an idle flow.
+            let limit = window.saturating_sub(margin).max(crate::MAX_MESSAGE);
+            used - self.foreground + first.bytes <= limit
+        };
+        let expedite = self.expedites(mine, now);
+        if head == id && fits {
+            return match self.next <= now || expedite {
+                true => Turn::Now(Room::Window),
+                false => Turn::At(self.next),
+            };
+        }
+        let leads = |among: fn(&Waiting) -> bool| {
+            among(mine) && self.head(now, among).is_some_and(|(first, _)| first == id)
+        };
+        let room = if leads(Waiting::urgent) && self.urgent + mine.bytes <= URGENT {
+            Room::Urgent
+        } else if !first.foreground()
+            && leads(Waiting::foreground)
+            && self.foreground + mine.bytes <= margin
+            && used + mine.bytes <= window
+        {
+            Room::Foreground
+        } else {
+            return Turn::Wait;
+        };
+        match (fits, self.next <= now) {
+            (false, true) => Turn::Now(room),
+            (_, false) if expedite => Turn::Now(room),
+            (false, false) => Turn::At(self.next),
+            // The head only waits for the clock, so the next slot is its own.
+            (true, _) => Turn::Wait,
+        }
+    }
+
+    /// One interactive packet burst may borrow time from the next admission.
+    fn expedites(&self, message: &Waiting, now: Instant) -> bool {
+        message.urgent() && now >= self.expedited_until
+    }
+
+    /// Give a message its room, and charge all its bytes to the same pacing clock.
+    fn enter(&mut self, id: u64, room: Room, now: Instant) -> usize {
+        let Some(message) = self.waiting.remove(&id) else {
+            return 0;
+        };
+        self.take(room, message.bytes);
+        if !matches!(room, Room::Parked) {
+            // Allow a short burst after a late timer.
+            let earliest = now.checked_sub(TIMER).unwrap_or(now);
+            let interval = message.bytes as f64 / f64::from(self.pacing);
+            self.next = self.next.max(earliest) + Duration::from_secs_f64(interval);
+            if self.expedites(&message, now) {
+                self.expedited_until = self.next;
+            }
+        }
+        message.bytes
+    }
+    fn take(&mut self, room: Room, bytes: usize) {
+        match room {
+            Room::Window => {}
+            Room::Urgent => self.urgent += bytes,
+            Room::Foreground => self.foreground += bytes,
+            Room::Parked => {
+                self.parked += bytes;
+                return;
+            }
+        }
+        self.active += bytes;
+    }
+    fn give_back(&mut self, room: Room, bytes: usize) {
+        match room {
+            Room::Window => {}
+            Room::Urgent => self.urgent -= bytes,
+            Room::Foreground => self.foreground -= bytes,
+            Room::Parked => {
+                self.parked -= bytes;
+                return;
+            }
+        }
+        self.active -= bytes;
+    }
 }
 pub(crate) struct Flow {
     tuning: Arc<std::sync::atomic::AtomicU32>,
@@ -545,12 +722,25 @@ pub(crate) struct Permit {
     flow: Arc<Flow>,
     ticket: u64,
     bytes: usize,
+    room: Room,
+}
+impl Permit {
+    /// The channel cannot send now, and nobody knows for how long. So leave the
+    /// window to others.
+    pub(crate) fn park(&mut self) {
+        if let Ok(mut s) = self.flow.state.lock() {
+            s.give_back(self.room, self.bytes);
+            self.room = Room::Parked;
+            s.take(self.room, self.bytes);
+        }
+        self.flow.notify.notify_waiters();
+    }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Ok(mut s) = self.flow.state.lock() {
             s.waiting.remove(&self.ticket);
-            s.active -= self.bytes;
+            s.give_back(self.room, self.bytes);
         }
         self.flow.notify.notify_waiters();
     }
@@ -635,10 +825,13 @@ impl Flow {
         }
         self.notify.notify_waiters();
     }
+    /// Wait for room to send a message. While the channel is not `open`, other
+    /// channels do not wait for it.
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         priority: Priority,
         bytes: usize,
+        open: &AtomicBool,
     ) -> Result<Permit> {
         let weight = match self.tuning.load(Ordering::Acquire).to_le_bytes()[priority as usize] {
             0 => self.scheduler.weight(priority).clamp(1, 16),
@@ -657,73 +850,47 @@ impl Flow {
             }
             s.serial = s.serial.checked_add(1).ok_or(Error::Capacity)?;
             let ticket = s.serial;
-            s.waiting
-                .insert(ticket, (Instant::now(), weight, bytes, priority));
+            let now = Instant::now();
+            s.waiting.insert(
+                ticket,
+                Waiting {
+                    since: now,
+                    seen: now,
+                    open: open.load(Ordering::Acquire),
+                    weight,
+                    bytes,
+                    priority,
+                },
+            );
             ticket
         };
         let mut permit = Permit {
             flow: self.clone(),
             ticket,
             bytes: 0,
+            room: Room::Window,
         };
         loop {
             let wake = self.notify.notified();
-            let delay = {
+            let look = {
                 let mut s = self.state.lock().map_err(|_| Error::State)?;
                 let now = Instant::now();
-                let window = s.window.limit();
-                let winner = s
-                    .waiting
-                    .iter()
-                    .filter(|(_, (_, _, cost, class))| {
-                        // Keep a bounded window for interactive messages. One
-                        // full legal message must always fit on an idle flow.
-                        let limit = match class {
-                            Priority::Interactive => window + 4800,
-                            Priority::Normal => window,
-                            Priority::Background => window
-                                .saturating_sub((window / 8).min(16384))
-                                .max(crate::MAX_MESSAGE),
-                        };
-                        s.active + cost <= limit
-                    })
-                    .max_by_key(|(id, (start, weight, _, _))| {
-                        (
-                            (now.duration_since(*start).as_millis() / 10 + u128::from(*weight))
-                                .min(16),
-                            std::cmp::Reverse(**id),
-                        )
-                    })
-                    .map(|(id, _)| *id);
-                // One interactive packet burst may borrow time from the next
-                // admission. Charge all bytes to the same pacing clock.
-                let expedite =
-                    priority == Priority::Interactive && bytes <= 4800 && now >= s.expedited_until;
-                if winner != Some(ticket) {
-                    None
-                } else if s.next > now && !expedite {
-                    Some(s.next)
-                } else {
-                    // Allow a short burst after a late timer, then charge each admitted message to the shared clock.
-                    let interval = Duration::from_secs_f64(bytes as f64 / f64::from(s.pacing));
-                    s.next = s
-                        .next
-                        .max(now.checked_sub(Duration::from_millis(2)).unwrap_or(now))
-                        + interval;
-                    if expedite {
-                        s.expedited_until = s.next;
+                if let Some(mine) = s.waiting.get_mut(&ticket) {
+                    (mine.seen, mine.open) = (now, open.load(Ordering::Acquire));
+                }
+                match s.turn(ticket, now) {
+                    Turn::Wait => now + LOOK,
+                    Turn::At(at) => at.min(now + LOOK),
+                    Turn::Now(room) => {
+                        (permit.bytes, permit.room) = (s.enter(ticket, room, now), room);
+                        self.notify.notify_waiters();
+                        return Ok(permit);
                     }
-                    s.waiting.remove(&ticket);
-                    s.active += bytes;
-                    permit.bytes = bytes;
-                    self.notify.notify_waiters();
-                    return Ok(permit);
                 }
             };
-            if let Some(at) = delay {
-                tokio::select! {_=wake=>(),_=tokio::time::sleep_until(at)=>()}
-            } else {
-                tokio::select! {_=wake=>(),_=tokio::time::sleep(Duration::from_millis(10))=>()}
+            tokio::select! {
+                () = wake => {}
+                () = tokio::time::sleep_until(look) => {}
             }
         }
     }
@@ -768,7 +935,7 @@ impl LeyNet {
         for flow in flows.values().filter_map(Weak::upgrade) {
             let state = flow.state.lock().map_err(|_| Error::State)?;
             queued_writes += flow.admissions.load(Ordering::Acquire);
-            in_flight_bytes += state.active;
+            in_flight_bytes += state.active + state.parked;
         }
         Ok(Pressure {
             base_preferences,
@@ -794,6 +961,135 @@ impl LeyNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "simulation")]
+    use futures_util::poll;
+    static OPEN: AtomicBool = AtomicBool::new(true);
+
+    #[cfg(feature = "simulation")]
+    fn flow(profile: DeploymentProfile) -> Result<Arc<Flow>> {
+        Runtime::new(None, None, profile).flow(Id::from_bytes([1; 8]))
+    }
+
+    /// Every small message would fit at once, and another one is always waiting.
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_large_message_gets_its_turn_beside_smaller_ones() -> Result<()> {
+        use DeploymentProfile::*;
+        for (profile, small) in [(Constrained, 2048), (Desktop, 16384)] {
+            let flow = flow(profile)?;
+            let mut streams = Vec::new();
+            for priority in [Priority::Normal, Priority::Interactive] {
+                let flow = flow.clone();
+                streams.push(tokio::spawn(async move {
+                    while let Ok(permit) = flow.acquire(priority, small, &OPEN).await {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            drop(permit);
+                        });
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for priority in [Priority::Background, Priority::Normal] {
+                let large = flow.acquire(priority, crate::MAX_MESSAGE, &OPEN);
+                let large = tokio::time::timeout(Duration::from_secs(1), large).await;
+                large.map_err(|_| Error::Expired)??;
+            }
+            for stream in streams {
+                assert!(!stream.is_finished());
+                stream.abort();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn who_may_go_before_a_message_that_waits_for_room() -> Result<()> {
+        use Priority::*;
+        let flow = flow(DeploymentProfile::Desktop)?;
+        let window = flow.metrics()?.0;
+        let margin = 16384;
+        // Room for everything here except for a large message.
+        let busy = flow.acquire(Normal, window - 40000, &OPEN).await?;
+        let mut large = Box::pin(flow.acquire(Normal, crate::MAX_MESSAGE, &OPEN));
+        assert!(poll!(&mut large).is_pending());
+        // It becomes the first when it has waited for a while.
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(poll!(&mut large).is_pending());
+        let mut normal = Box::pin(flow.acquire(Normal, 100, &OPEN));
+        assert!(poll!(&mut normal).is_pending());
+        drop(normal);
+        // Short interactive messages have room of their own, and no more than that.
+        let urgent = flow.acquire(Interactive, 4000, &OPEN).await?;
+        let mut more = Box::pin(flow.acquire(Interactive, 4000, &OPEN));
+        assert!(poll!(&mut more).is_pending());
+        drop(more);
+        // The large one does not wait for them.
+        drop(busy);
+        let large = large.await?;
+        drop((urgent, large));
+
+        // A file leaves some room, which other messages can use before it.
+        let file = flow.acquire(Background, window - margin, &OPEN).await?;
+        let mut next = Box::pin(flow.acquire(Background, crate::MAX_MESSAGE, &OPEN));
+        assert!(poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert!(poll!(&mut next).is_pending());
+        let normal = flow.acquire(Normal, margin, &OPEN).await?;
+        let mut more = Box::pin(flow.acquire(Normal, 100, &OPEN));
+        assert!(poll!(&mut more).is_pending());
+        drop(more);
+        // It does not wait for them either.
+        drop(file);
+        drop((next.await?, normal));
+        let state = flow.state.lock().map_err(|_| Error::State)?;
+        assert_eq!((state.active, state.urgent, state.foreground), (0, 0, 0));
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_for_a_message_that_cannot_go() -> Result<()> {
+        let flow = flow(DeploymentProfile::Constrained)?;
+        let whole = flow.maximum;
+        let wait = Duration::from_secs(1);
+        let busy = flow.acquire(Priority::Normal, whole, &OPEN).await?;
+        // A future that nobody polls, for example in a loop that is busy with
+        // something else. It is the first, and would have room.
+        let mut parked = Box::pin(flow.acquire(Priority::Normal, whole, &OPEN));
+        assert!(poll!(&mut parked).is_pending());
+        drop(busy);
+        let next = tokio::time::timeout(wait, flow.acquire(Priority::Normal, 100, &OPEN)).await;
+        drop(next.map_err(|_| Error::Expired)??);
+        // It still has its turn when somebody asks again.
+        let busy = parked.await?;
+
+        // The next one is on a channel that lost its peer. It has to wait too, as
+        // all of them together may not use more memory than before.
+        let open = AtomicBool::new(true);
+        let mut own = Box::pin(flow.acquire(Priority::Normal, whole, &open));
+        assert!(poll!(&mut own).is_pending());
+        open.store(false, Ordering::Release);
+        assert!(tokio::time::timeout(wait, &mut own).await.is_err());
+        drop(busy);
+        let own = tokio::time::timeout(wait, own).await;
+        let own = own.map_err(|_| Error::Expired)??;
+        let mut more = Box::pin(flow.acquire(Priority::Normal, 100, &open));
+        assert!(poll!(&mut more).is_pending());
+        // It takes nothing from the others.
+        let next = tokio::time::timeout(wait, flow.acquire(Priority::Normal, whole, &OPEN)).await;
+        let mut next = next.map_err(|_| Error::Expired)??;
+        next.park();
+        drop(flow.acquire(Priority::Normal, whole, &OPEN).await?);
+        drop((own, next));
+        drop(more.await?);
+        let state = flow.state.lock().map_err(|_| Error::State)?;
+        assert_eq!((state.active, state.parked), (0, 0));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lifecycle_writer_admission_reserves_interactive_capacity_and_reclaims_cancelled_tickets()
     -> Result<()> {
@@ -806,19 +1102,19 @@ mod tests {
         drop(flow.admit(Priority::Interactive)?);
         drop(tickets);
         assert_eq!(flow.admissions.load(Ordering::Acquire), 0);
-        let occupied = flow.acquire(Priority::Normal, flow.maximum).await?;
+        let occupied = flow.acquire(Priority::Normal, flow.maximum, &OPEN).await?;
         let mut waits = vec![];
         for _ in 0..6 {
-            let mut request = Box::pin(flow.acquire(Priority::Background, 4096));
+            let mut request = Box::pin(flow.acquire(Priority::Background, 4096, &OPEN));
             assert!(futures_util::poll!(&mut request).is_pending());
             waits.push(request);
         }
         assert!(matches!(
-            flow.acquire(Priority::Normal, 4096).await,
+            flow.acquire(Priority::Normal, 4096, &OPEN).await,
             Err(Error::Capacity)
         ));
-        let expedited = flow.acquire(Priority::Interactive, 4096).await?;
-        let mut interactive = Box::pin(flow.acquire(Priority::Interactive, 4096));
+        let expedited = flow.acquire(Priority::Interactive, 4096, &OPEN).await?;
+        let mut interactive = Box::pin(flow.acquire(Priority::Interactive, 4096, &OPEN));
         assert!(futures_util::poll!(&mut interactive).is_pending());
         drop(expedited);
         drop(waits);

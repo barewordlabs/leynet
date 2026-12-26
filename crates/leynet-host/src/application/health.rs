@@ -29,6 +29,8 @@ pub struct Notice {
 #[serde(rename_all = "snake_case")]
 pub enum NoticeCode {
     NotJoined,
+    /// This device owns a network that nobody else is in.
+    NoDevices,
     Paused,
     WaitingForOwner,
     WorkingOffline,
@@ -41,6 +43,8 @@ pub enum NoticeCode {
     /// Work is stored. The application controls when to resume it.
     WorkWaiting,
     FileWaiting,
+    /// A synced folder needs somebody to look at it.
+    SyncedFolder,
     /// It is unknown whether something arrived. The app or person decides.
     ConfirmDelivery,
     EnrollmentUnconfirmed,
@@ -241,12 +245,22 @@ impl LeyNet {
                     NoticeCode::WorkingOffline,
                     "Working without the owner",
                     format!(
-                        "The owner is unavailable. Devices can reach each other for another {left}.{saved}"
+                        "The owner is unavailable. Devices can reach each other for another {left}.{saved} \
+                         If the owner's device is online, it may have removed this one."
                     ),
                 );
                 format!("Working without the owner for another {left}.")
             }
-            HealthState::Ready if devices == 0 => "Ready. No other devices yet.".into(),
+            HealthState::Ready if devices == 0 => {
+                if snapshot.owner == Some(true) {
+                    say(
+                        NoticeCode::NoDevices,
+                        "Add a device",
+                        "Nobody else is in this network. Invite a device to it.".into(),
+                    );
+                }
+                "Ready. No other devices yet.".into()
+            }
             HealthState::Ready if online == 0 => {
                 format!("Ready. None of {} is connected.", count(devices, "device"))
             }
@@ -324,10 +338,10 @@ impl LeyNet {
                 say(
                     NoticeCode::EnrollmentUnconfirmed,
                     "Pairing is not confirmed",
-                    format!(
-                        "{} was approved but has not connected since.",
-                        count(pending, "device")
-                    ),
+                    match pending {
+                        1 => "1 device was approved but has not connected since.".into(),
+                        n => format!("{n} devices were approved but have not connected since."),
+                    },
                 );
             }
         }
@@ -359,5 +373,42 @@ impl LeyNet {
             key_protection,
             notices,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+
+    /// An owner without other devices is told to add one. A device without a
+    /// network is told something else, and a member needs neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_network_is_told_from_none() -> Result<()> {
+        let node = || async {
+            LeyNet::builder()
+                .identity(Identity::generate()?)
+                .namespace("com.example.health")
+                .storage(MemoryStorage::default())
+                .build()
+                .await
+        };
+        let codes = |health: &Health| health.notices.iter().map(|n| n.code).collect::<Vec<_>>();
+        let (owner, member) = (node().await?, node().await?);
+        let none = owner.health().await?;
+        assert_eq!(none.state, HealthState::NotJoined);
+        assert_eq!(codes(&none), [NoticeCode::NotJoined]);
+
+        let code = owner.invite().await?;
+        let empty = owner.health().await?;
+        assert_eq!(empty.state, HealthState::Ready);
+        assert_eq!(codes(&empty), [NoticeCode::NoDevices]);
+        tokio::try_join!(owner.accept(), member.pair(code))?;
+        for device in [&owner, &member] {
+            let health = device.health().await?;
+            assert!(health.devices == 1 && !codes(&health).contains(&NoticeCode::NoDevices));
+        }
+        tokio::try_join!(owner.shutdown(), member.shutdown())?;
+        Ok(())
     }
 }

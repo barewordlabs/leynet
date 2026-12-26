@@ -125,7 +125,8 @@ enum Command {
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u64).range(..=60))]
         wait: u64,
     },
-    /// Rename a device. Only the owner can.
+    /// Rename a device for everybody in the network. Only the owner can, and
+    /// `owner` is the owner itself.
     Rename { peer: String, name: String },
     /// Remove a device and refuse it from now on. Only the owner can.
     Remove {
@@ -487,6 +488,16 @@ async fn run(cli: Cli) -> Result<()> {
             _ => "Stopped.".into(),
         }),
     };
+    if result.is_ok() {
+        tokio::select! {
+            missed = grants::before_leaving(&node) => {
+                if let Some(note) = missed.ok().and_then(|names| grants::missed_note(&names)) {
+                    eprintln!("{note}");
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
     node.close().await;
     result
 }

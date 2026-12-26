@@ -28,7 +28,7 @@ use members::{DIRECTORY, Directory};
 pub use members::{DirectoryState, Interests};
 use paths::PATHS;
 
-use crate::config::MeshConfig;
+use crate::config::{AddressPlan, MeshConfig};
 use crate::identity::{Id, KeyHandle, card_id, parse_contact_card, validate_contributory_peer_key};
 use crate::{Error, Result};
 
@@ -321,9 +321,12 @@ pub enum PeerState {
 pub struct Status {
     pub id: String,
     pub name: String,
-    pub address: String,
+    /// None for a peer that only uses services. Another one can have the address
+    /// that its ID leads to.
+    pub address: Option<String>,
     pub ipv6: String,
-    pub mac: String,
+    /// The same as for `address`.
+    pub mac: Option<String>,
     pub endpoint: Option<SocketAddr>,
     pub via: Option<String>,
     pub meet: Option<String>,
@@ -484,14 +487,11 @@ pub struct Mesh {
     // Entries learned later never reuse a revision an earlier admission had.
     admissions: u64,
     identity: KeyHandle,
-    local_ipv4: Ipv4Addr,
-    local_mac: [u8; 6],
     peers: BTreeMap<Id, Box<Entry>>,
     /// Non-dormant peer IDs so `tick()`, `announce_hints()`, and `meeting_peers()`
     /// run in O(active) instead of scanning up to 65,023 dormant entries.
     active_peers: std::collections::BTreeSet<Id>,
-    ipv4_peers: HashMap<Ipv4Addr, Id>,
-    mac_peers: HashMap<[u8; 6], Id>,
+    addresses: Addresses,
     scratch: Scratch,
     gateway: bool,
     shared: Option<Id>,
@@ -510,6 +510,55 @@ pub struct Mesh {
     listening: std::collections::BTreeSet<crate::channel::AppScope>,
 }
 
+/// Who has which virtual address. Only devices that can send packets need one: an
+/// IPv4 address comes from 16 bits of the ID, so in a large network two devices
+/// easily have the same. That must not keep anybody from using services.
+#[derive(Default)]
+pub(super) struct Addresses {
+    ipv4: HashMap<Ipv4Addr, Id>,
+    mac: HashMap<[u8; 6], Id>,
+}
+
+impl Addresses {
+    fn with_capacity(devices: usize) -> Self {
+        Self {
+            ipv4: HashMap::with_capacity(devices),
+            mac: HashMap::with_capacity(devices),
+        }
+    }
+
+    /// Gives a device its addresses, or changes nothing if another one has them.
+    pub(super) fn claim(&mut self, plan: &AddressPlan, id: Id, access: Access) -> Result<()> {
+        if !access.packets() {
+            return Ok(());
+        }
+        let (ip, mac) = (plan.ipv4_of(id), plan.mac_of(id));
+        let taken = |other: Option<&Id>| other.is_some_and(|other| *other != id);
+        if taken(self.ipv4.get(&ip)) || taken(self.mac.get(&mac)) {
+            return Err(Error::Configuration);
+        }
+        self.ipv4.insert(ip, id);
+        self.mac.insert(mac, id);
+        Ok(())
+    }
+
+    /// Takes back what a device has, which can be nothing.
+    fn release(&mut self, plan: &AddressPlan, id: Id) {
+        let (ip, mac) = (plan.ipv4_of(id), plan.mac_of(id));
+        if self.ipv4.get(&ip) == Some(&id) {
+            self.ipv4.remove(&ip);
+        }
+        if self.mac.get(&mac) == Some(&id) {
+            self.mac.remove(&mac);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ipv4.clear();
+        self.mac.clear();
+    }
+}
+
 impl Mesh {
     pub fn new(
         identity: impl Into<KeyHandle>,
@@ -525,25 +574,16 @@ impl Mesh {
             return Err(Error::Capacity);
         }
         let plan = &config.address_plan;
-        let local_ipv4 = plan.ipv4_of(identity.id);
-        let local_mac = plan.mac_of(identity.id);
+        let mut addresses = Addresses::with_capacity(contacts.len() + 1);
+        addresses.claim(plan, identity.id, Access::Full)?;
         let mut peers = BTreeMap::<Id, Box<Entry>>::new();
         let mut active_peers = std::collections::BTreeSet::<Id>::new();
-        let mut ipv4_peers = HashMap::with_capacity(contacts.len());
-        let mut mac_peers = HashMap::with_capacity(contacts.len());
         for contact in contacts {
             let peer = Peer::parse(contact)?;
-            let ip = plan.ipv4_of(peer.id);
-            let mac = plan.mac_of(peer.id);
-            if ip == local_ipv4
-                || mac == local_mac
-                || ipv4_peers.contains_key(&ip)
-                || mac_peers.contains_key(&mac)
-            {
+            if peer.id == identity.id || peers.contains_key(&peer.id) {
                 return Err(Error::Configuration);
             }
-            ipv4_peers.insert(ip, peer.id);
-            mac_peers.insert(mac, peer.id);
+            addresses.claim(plan, peer.id, peer.contact.access)?;
             active_peers.insert(peer.id);
             peers.insert(peer.id, Box::new(Entry::new(peer)));
         }
@@ -559,8 +599,6 @@ impl Mesh {
         Ok(Self {
             config,
             identity,
-            local_ipv4,
-            local_mac,
             interests: None,
             on_demand: false,
             policy: HostPolicy::Standard,
@@ -572,8 +610,7 @@ impl Mesh {
             admissions: 0,
             peers,
             active_peers,
-            ipv4_peers,
-            mac_peers,
+            addresses,
             scratch: Scratch::default(),
             gateway: false,
             shared: None,
@@ -846,20 +883,13 @@ impl Mesh {
             if self.peers.len() >= LIMIT {
                 return Err(Error::Capacity);
             }
-            let ip = plan.ipv4_of(id);
-            let mac = plan.mac_of(id);
-            if ip == self.local_ipv4
-                || mac == self.local_mac
-                || self.ipv4_peers.contains_key(&ip)
-                || self.mac_peers.contains_key(&mac)
-            {
+            if id == self.identity.id {
                 return Err(Error::Configuration);
             }
+            self.addresses.claim(plan, id, peer.contact.access)?;
             self.admissions = self.admissions.saturating_add(1);
             let mut entry = Entry::new(peer);
             entry.path_revision = self.admissions;
-            self.ipv4_peers.insert(ip, id);
-            self.mac_peers.insert(mac, id);
             self.active_peers.insert(id);
             self.peers.insert(id, Box::new(entry));
         }
@@ -913,6 +943,12 @@ impl Mesh {
                 existing.peer.contact.name = peer.contact.name;
                 return Ok(id);
             }
+            // This fails before anything has changed.
+            let plan = &self.config.address_plan;
+            self.addresses.claim(plan, id, peer.contact.access)?;
+            if !peer.contact.access.packets() {
+                self.addresses.release(plan, id);
+            }
             let next_rev = existing
                 .path_revision
                 .max(self.admissions)
@@ -943,20 +979,10 @@ impl Mesh {
             return Err(Error::Capacity);
         }
         let plan = &self.config.address_plan;
-        let ip = plan.ipv4_of(id);
-        let mac = plan.mac_of(id);
-        if ip == self.local_ipv4
-            || mac == self.local_mac
-            || self.ipv4_peers.contains_key(&ip)
-            || self.mac_peers.contains_key(&mac)
-        {
-            return Err(Error::Configuration);
-        }
+        self.addresses.claim(plan, id, peer.contact.access)?;
         self.admissions = self.admissions.saturating_add(1);
         let mut entry = Entry::new(peer);
         entry.path_revision = self.admissions;
-        self.ipv4_peers.insert(ip, id);
-        self.mac_peers.insert(mac, id);
         self.active_peers.insert(id);
         self.peers.insert(id, Box::new(entry));
         Ok(id)
@@ -964,14 +990,13 @@ impl Mesh {
 
     pub(super) fn rebuild_address_indexes(&mut self) {
         let plan = &self.config.address_plan;
-        self.ipv4_peers.clear();
-        self.mac_peers.clear();
+        self.addresses.clear();
         self.active_peers.clear();
-        self.ipv4_peers.reserve(self.peers.len());
-        self.mac_peers.reserve(self.peers.len());
+        // The owner has made sure that nobody clashes who can send packets. A
+        // device that only uses services can have the address of another one.
+        let _ = self.addresses.claim(plan, self.identity.id, Access::Full);
         for (&id, entry) in &self.peers {
-            self.ipv4_peers.insert(plan.ipv4_of(id), id);
-            self.mac_peers.insert(plan.mac_of(id), id);
+            let _ = self.addresses.claim(plan, id, entry.peer.contact.access);
             if !entry.dormant {
                 self.active_peers.insert(id);
             }
@@ -997,9 +1022,7 @@ impl Mesh {
         }
         let removed = self.peers.remove(&id);
         if removed.is_some() {
-            let plan = &self.config.address_plan;
-            self.ipv4_peers.remove(&plan.ipv4_of(id));
-            self.mac_peers.remove(&plan.mac_of(id));
+            self.addresses.release(&self.config.address_plan, id);
             self.active_peers.remove(&id);
         }
         let prior_rev = removed.as_ref().map_or(0, |e| e.path_revision);
@@ -1217,13 +1240,14 @@ impl Mesh {
         let authorized = self.directory.authorized(now);
         let managed = self.is_managed();
         let plan = &self.config.address_plan;
+        let packets = peer.peer.contact.access.packets();
         let state = self.readiness(peer, now);
         Status {
             id: id.text(),
             name: peer.peer.contact.name.clone(),
-            address: plan.ipv4_of(id).to_string(),
+            address: packets.then(|| plan.ipv4_of(id).to_string()),
             ipv6: plan.ipv6_of(id).to_string(),
-            mac: plan.hardware_of(id),
+            mac: packets.then(|| plan.hardware_of(id)),
             online: state == PeerState::Online,
             state,
             negotiated: peer.selected(now).selection(now),
@@ -1408,7 +1432,13 @@ impl Mesh {
     /// waits for a timeout. Send these last: no session survives the call.
     pub fn farewell(&mut self, now: Instant) -> Vec<Datagram> {
         let mut result = Vec::new();
-        for id in self.peers.keys().copied().collect::<Vec<_>>() {
+        // A peer that relays for others forgets this node with its own goodbye.
+        let (relayed, others): (Vec<_>, Vec<_>) = self
+            .peers
+            .iter()
+            .map(|(&id, entry)| (id, entry.peer.via.is_some()))
+            .partition(|&(_, via)| via);
+        for (id, _) in relayed.into_iter().chain(others) {
             let Some(entry) = self.peers.get_mut(&id) else {
                 continue;
             };
@@ -1671,7 +1701,7 @@ impl Mesh {
                         {
                             None
                         } else {
-                            let Some(&id) = self.ipv4_peers.get(&dst) else {
+                            let Some(&id) = self.addresses.ipv4.get(&dst) else {
                                 return Vec::new();
                             };
                             Some(id)
@@ -1702,7 +1732,7 @@ impl Mesh {
                     let Ok(dst_mac): std::result::Result<[u8; 6], _> = data[..6].try_into() else {
                         return Vec::new();
                     };
-                    let Some(&id) = self.mac_peers.get(&dst_mac) else {
+                    let Some(&id) = self.addresses.mac.get(&dst_mac) else {
                         return Vec::new();
                     };
                     Some(id)

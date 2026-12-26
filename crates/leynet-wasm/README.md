@@ -135,16 +135,19 @@ What to expect when something goes wrong:
 - **The other side is not there.** Opening a name waits for it, for 30 seconds by default, and then fails with `unavailable`. With `passive: true` a channel waits for as long as it takes.
 - **The connection breaks.** An idle channel goes on when the connection is back, and new messages wait until then. If a message was on its way, the channel can end, and `send` fails with `delivery_uncertain`: the message may have arrived or not. Open the channel again and ask the other side. Calls that are running fail, and the next one works again.
 - **A file transfer stops.** Both sides call it again. The native side goes on where it stopped. In the browser, pass the part that you kept as `existingPrefix`.
+- **The same identity is open twice,** for example in two tabs. The first one keeps its connections, and the second one gets them once the first one has left.
 - **You leave.** `client.close()` ends the channels on the other side as well. If a page just disappears, they wait for it to come back, so call it on `pagehide`.
 - **Somebody reads too slowly.** The sender waits instead of filling the memory. After 30 seconds without progress it gives up, and the channel ends.
 
 A `LeyNetWasmError` says in its `machineCode` what happened: `unavailable`, `delivery_uncertain`, or `state` if the channel has ended.
 
+When you pair, `onApprove` can take its time, but the meeting point ends the exchange 26 seconds after the other device has entered the code. After that `waitForJoiner()` fails and adds no contact, whatever the answer is, and you need a new code.
+
 The client sends at most three quarters of what a meeting point accepts from one connection, which is 4 MiB per second by default. It also keeps track of what has arrived there, so that nothing piles up beyond the limit when the network stands still for a moment. If yours has another limit (`leynet-meet --bytes-per-second`), pass it as `relayBytesPerSecond`.
 
 ## Direct WebRTC `RTCDataChannel` Carrier & Signaling
 
-`WebRTCDataChannelCarrier` lets peers deliver encrypted `LNM1` datagrams directly over WebRTC while keeping all authentication, replay protection, and `LNC1` ordering/retransmission inside `leynet-wasm`. Pair it with `WebRTCSignaling` to negotiate SDP offers/answers and ICE candidates over an already-authenticated `LNC1` channel with built-in polite/impolite glare resolution. When attached and open, `LeyNetWebClient` prefers the direct carrier and falls back automatically to `/v1/meet` if the data channel closes.
+`WebRTCDataChannelCarrier` lets peers deliver encrypted `LNM1` datagrams directly over WebRTC while keeping all authentication, replay protection, and `LNC1` ordering/retransmission inside `leynet-wasm`. Pair it with `WebRTCSignaling` to negotiate SDP offers/answers and ICE candidates over an already-authenticated `LNC1` channel with built-in polite/impolite glare resolution. `LeyNetWebClient` prefers the direct carrier while it works and falls back to `/v1/meet` by itself. A data channel can stay open although nothing arrives any more, for example after a change of network, so both ends ask each other for a sign of life while they send. After five seconds of silence everything goes over the meeting point, until the path works again.
 
 ```ts
 import { WebRTCDataChannelCarrier, WebRTCSignaling } from "@barewordlabs/leynet-wasm";
@@ -167,7 +170,7 @@ await signaling.start();
 await signaling.waitReady();
 ```
 
-Create `WebRTCSignaling` before you wait for the other device, as shown, so that it does not miss the offer. If you negotiate the connection yourself, pass your `RTCDataChannel` to `webrtc.attachPeer(peerId, channel)` instead.
+Create `WebRTCSignaling` before you wait for the other device, as shown, so that it does not miss the offer. It uses the data channel with the label `leynet`, or the one that you set as `channelLabel` on both sides. Other data channels of the same connection stay yours. If you negotiate the connection yourself, pass your `RTCDataChannel` to `webrtc.attachPeer(peerId, channel)` instead.
 
 ## Files
 
@@ -186,7 +189,8 @@ client.sendMessage(peerId, 7, 1, "hello over Noise KK + LNC1");
 ```
 
 - Use `nextMessage()` instead of `onMessage()` to read messages one at a time. It returns them in order, including those that arrived since the last call, unless an `onMessage()` subscriber already took them. Neither of them gets the messages of your named channels, services and transfers.
-- `RpcClient`, `RpcServer`, `client.sendFile` and `client.receiveFile` take the scope and the ID of the channel.
+- `RpcClient`, `RpcServer`, `client.sendFile` and `client.receiveFile` take the scope and the ID of the channel. Closing either end of the calls fails those that are still running.
+- A message that is longer than the receiver allows (`maxMessageBytes`, 256 KiB by default) ends the channel. The receiver gets the event `channel_failed` with the error `packet`, and the sender `channel_remote_error`.
 - `DatagramChannel` sends `LND1` records of up to 1,200 bytes. `sequenced`, `latest` and a time limit drop what is out of date on arrival. The channel below stays reliable, so a lost packet still delays the ones behind it. The updates of a named channel do not have that problem.
 - If your own `onMessage()` handler falls behind, call `client.setChannelUnread(peerId, scope, channelId, bytes)` with the amount that is waiting, and with 0 once it has caught up. The other side then slows down instead of filling the memory here.
 - A named channel uses one of the 255 scopes too, which follows from its name. If a raw channel to the same peer already has that scope, opening the name fails with `state`.

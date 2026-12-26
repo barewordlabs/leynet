@@ -804,3 +804,74 @@ async fn local_direct_path_reliability_soak() -> Result<()> {
     }
     Ok(())
 }
+
+/// An application that carries the packets itself may have no way to one device.
+/// The others still connect, whichever comes first.
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn a_carrier_without_a_way_to_one_device_serves_the_others() -> Result<()> {
+    use leynet_host::DatagramCarrier;
+    use leynet_host::mesh::Contact;
+    use std::net::SocketAddr;
+    use tokio::sync::mpsc;
+
+    struct Port(SocketAddr, mpsc::UnboundedSender<Vec<u8>>);
+    impl DatagramCarrier for Port {
+        fn try_send(&self, to: SocketAddr, packet: Vec<u8>) -> Result<()> {
+            if to != self.0 {
+                return Err(Error::NoRoute);
+            }
+            self.1.send(packet).map_err(|_| Error::Unavailable)
+        }
+    }
+    let address = |n: usize| SocketAddr::from(([192, 0, 2, 1], 9000 + n as u16));
+    for absent in 0..3 {
+        let mut keys = (1..=3)
+            .map(|n| Identity::from_secret([80 + n; 32]))
+            .collect::<Result<Vec<_>>>()?;
+        keys.sort_by_key(|key| key.id);
+        let contact = |n: usize| Contact {
+            name: format!("Device {n}"),
+            card: keys[n].contact(),
+            endpoint: Some(address(n)),
+            via: None,
+            meet: None,
+            automatic: false,
+            access: Access::Full,
+        };
+        let (one, two) = ((absent + 1) % 3, (absent + 2) % 3);
+        let mut devices = vec![];
+        for (n, other) in [(one, two), (two, one)] {
+            let (send, sent) = mpsc::unbounded_channel();
+            let network = LeyNet::builder()
+                .namespace("com.example.adv.carrier")
+                .identity(Identity::from_secret(*keys[n].storage_key())?)
+                .carrier(
+                    vec![contact(absent), contact(other)],
+                    Arc::new(Port(address(other), send)),
+                )
+                .build()
+                .await?;
+            devices.push((network, sent));
+        }
+        let mut online = false;
+        for _ in 0..300 {
+            for (network, _) in &devices {
+                network.drive(None)?;
+            }
+            for (from, to, sender) in [(0, 1, one), (1, 0, two)] {
+                while let Ok(packet) = devices[from].1.try_recv() {
+                    let _ = devices[to].0.drive(Some((address(sender), packet)));
+                }
+            }
+            online = devices[0].0.peer(keys[two].id)?.status()?.online
+                && devices[1].0.peer(keys[one].id)?.status()?.online;
+            if online {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(200)).await;
+        }
+        assert!(online, "device {absent} is absent");
+    }
+    Ok(())
+}

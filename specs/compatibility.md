@@ -1,7 +1,9 @@
 # Compatibility
 
-LeyNet has not been released. The wire uses version 1. The CLI transfer list has a
-second version. Formats can still change until 0.1.0 is published. After that the rules below apply.
+LeyNet has not been released. The wire uses version 1. The CLI transfer list
+uses version 3 (`transfers.json`, reading v1 and v2) and the folder sync state
+file uses version 2 (`.leynet-sync.json`, reading v1). Formats can still change
+until 0.1.0 is published. After that the rules below apply.
 The byte layouts are in the [protocol specification](leynet-v1.md).
 
 Programs and saved networks from commits before this contract used other
@@ -72,7 +74,9 @@ upgrade, and treat profile JSON as opaque in C and Swift.
 
 | Data | Format |
 |---|---|
-| CLI | `settings.json` v1 (with an optional backup relay), `transfers.json` v2 (reads v1 and upgrades atomically on the next successful mutation; adds incoming digests, discarded offers and optional relative `folder` paths; old clients refuse v2), and optional passphrase-encrypted `identity.enc` (`LNK2`, big-endian u32 PBKDF2-HMAC-SHA256 iterations in `100_000..=5_000_000`, 16-byte salt, 24-byte nonce and 48-byte XChaCha20-Poly1305 ciphertext with the 48-byte header as AAD) |
+| CLI | `settings.json` v1 (with an optional backup relay), `transfers.json` v3 (a header line, then one line of JSON for each change; carries optional `sha256` content binding on queued sends, durably flushes cancellations, reads v1 and v2 and upgrades atomically on the next successful mutation, drops only an uncommitted incomplete trailing line without a newline, and fails closed without modifying the file if committed history is damaged; old clients refuse v3), `.leynet-home`, an empty file that marks the folder of a device's key for both folder sync and file transfers, and optional passphrase-encrypted `identity.enc` (`LNK2`, big-endian u32 PBKDF2-HMAC-SHA256 iterations in `100_000..=5_000_000`, 16-byte salt, 24-byte nonce and 48-byte XChaCha20-Poly1305 ciphertext with the 48-byte header as AAD) |
+| Folder sync | `.leynet-sync.json` v2 (header line + append-only JSONL updates with file content digests, vector clocks, and optional OS file stamps; reads v1 and upgrades on rewrite) |
+| Guest limits | `grants.json` with the owner's own list and optionally its `name`, and `owner-grants.json` with the latest one that a member got from its owner. Each has `format_version` 1 |
 | App network | `network.json`, `format_version` 1. Holds the roster, pending and revoked devices, device accounts, discovery interests and recovery work. Hardware keys add one public card for each profile, in order |
 | Directory copy | `LNH1`, 8-byte owner ID, u64 time of the owner's last confirmation in Unix milliseconds, the [directory records](leynet-v1.md#saved-directory) and a SHA-256 digest. Losing it only means that the device cannot restart while the owner is away |
 | Large recovery messages | `network.payload.<sha256>`. `LNP1`, then the bytes that the name is the digest of |
@@ -96,6 +100,26 @@ Integers are big-endian.
 8-byte ID being replaced. The reply is one decision byte, where 1 approves, and
 the SHA-256 digest of the exact request. Count distinct authenticated reviewers
 for that request only.
+
+`leynet.grants.v1.<owner ID>` tells the members of a network who else belongs to
+it. A request is a JSON object with `have`, the SHA-256 digest of the caller's list
+in hex. The reply is empty if that list is current. Otherwise it is a JSON object,
+in parts of up to 60 KiB, with `format_version` 1, `members`, the sorted IDs of all
+enrolled devices, optionally `names`, what the owner calls each of them in the same
+order, optionally `owner_name`, what it calls itself, and `grants`, each with a
+`peer_id` and optionally `allowed_services` and `expires_at` in Unix seconds. The
+digest covers the exact bytes of the list.
+
+A name has 1 to 64 bytes of UTF-8 without space around it, control characters or
+invisible ones (U+00AD, U+061C, U+180E, U+200B, U+200E, U+200F, U+2028 to U+202E,
+U+2060 to U+206F and U+FEFF). A list with any other name, or with another number of
+names, is refused. Names are for people. Rights belong to IDs.
+
+Ignore fields of the list that you do not know, and refuse a list with an unknown
+field in `grants`, because it may restrict that guest. A device that is not on the
+list itself has been removed. Before the owner removes a device that is connected, it
+sends it such a list, and waits up to four seconds until the device asks with its
+digest.
 
 `leynet.broadcast.v1.<topic>` serves epoch zero of a topic, and
 `leynet.broadcast.v2.<epoch>.<topic>` later epochs. A request is a one-byte

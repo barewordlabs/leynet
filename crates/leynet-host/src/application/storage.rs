@@ -141,7 +141,10 @@ impl FileStorage {
         {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o077 != 0 {
-                return Err(Error::Denied);
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "others can open the storage folder. Allow only its owner to (mode 0700).",
+                )));
             }
         }
         let directory = fs::canonicalize(dir)?;
@@ -525,6 +528,14 @@ impl Store {
         }
         result
     }
+    /// Whether one more device can be blocked. Ask before the roster changes: a
+    /// removal that cannot be saved stops the network.
+    pub(super) fn check_block(&self) -> Result<()> {
+        if self.revoked.len() >= MAX_REVOKED {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
     pub(super) fn retire(
         &mut self,
         profiles: &Profiles,
@@ -533,18 +544,15 @@ impl Store {
         new: Option<crate::identity::Id>,
         deny_reentry: bool,
     ) -> Result<()> {
-        if deny_reentry && self.revoked.len() >= MAX_REVOKED {
-            return Err(Error::Capacity);
+        if deny_reentry {
+            self.check_block()?;
         }
         if self.revoked.contains(&old) || crate::identity::card_id(&card) != Some(old) {
             return Err(Error::Denied);
         }
         let mut jobs = self.jobs.clone();
         let mut lifecycle = self.lifecycle.clone();
-        lifecycle.retired.insert(old.text(), card);
-        if lifecycle.retired.len() > MAX_REVOKED {
-            return Err(Error::Capacity);
-        }
+        lifecycle.retire(old, card, &jobs);
         let removed = BTreeSet::from([old]);
         for (key, entry) in &mut jobs {
             if entry.apply_revocations(&removed)? {
@@ -781,6 +789,7 @@ impl LeyNet {
                     // An ambiguous commit must not leave an active second owner.
                     if s.store.poisoned || !matches!(e, Error::Capacity) {
                         s.store.poisoned = true;
+                        s.resigned = true;
                         s.host.stop();
                         return Err(Error::DeliveryUncertain);
                     }
@@ -935,10 +944,7 @@ impl LeyNet {
             // Only dormant jobs pass quiescent. Uncertainty survives retirement.
             let mut jobs = s.store.jobs.clone();
             let mut lifecycle = s.store.lifecycle.clone();
-            lifecycle.retired.insert(previous.text(), previous_card);
-            if lifecycle.retired.len() > MAX_REVOKED {
-                return Err(Error::Capacity);
-            }
+            lifecycle.retire(previous, previous_card, &jobs);
             let mut withdrawn = revoked.clone();
             withdrawn.insert(previous);
             for (key, entry) in &mut jobs {

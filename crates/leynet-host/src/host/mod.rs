@@ -8,6 +8,7 @@ mod directory;
 mod pacer;
 mod paths;
 pub mod portmap;
+mod rooms;
 mod worker;
 pub use directory::{DIRECTORY_BYTES, SavedDirectory};
 pub use worker::DatagramCarrier;
@@ -52,7 +53,7 @@ use crate::meeting;
 use crate::platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
 use crate::platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
-use crate::profiles::Profiles;
+use crate::profiles::{Profile, Profiles};
 use worker::Worker;
 
 /// Default maximum `LNS1` plaintext payload length (`1171` bytes).
@@ -253,6 +254,77 @@ pub struct Snapshot {
 struct ActiveMemberInvite {
     invitation: Invitation<KeyHandle>,
     access: Access,
+}
+
+/// An invitation that the meeting point does not know yet. To ask it can take
+/// seconds, so that needs no host. Whoever holds a lock for the host can let go of
+/// it meanwhile, and [`Host::install_invite`] checks again.
+pub(crate) struct Offer {
+    endpoint: String,
+    app_domain: [u8; 8],
+    purpose: u8,
+    policy: SelectorPolicy,
+    identity: KeyHandle,
+    network: Network,
+    access: Access,
+    /// The network that comes into being with this invitation.
+    created: Option<Profile>,
+}
+
+pub(crate) struct Offered {
+    invite: ActiveMemberInvite,
+    created: Option<Profile>,
+}
+
+impl Offer {
+    /// Reserve a code at the meeting point.
+    pub(crate) fn reserve(self) -> Result<(Offered, String)> {
+        let (invitation, code) = Invitation::start_on(
+            self.endpoint,
+            self.app_domain,
+            self.purpose,
+            self.policy,
+            (self.identity.public_key(), self.identity),
+            DEFAULT_INVITE_TTL,
+            self.network,
+        )?;
+        let invite = ActiveMemberInvite {
+            invitation,
+            access: self.access,
+        };
+        let created = self.created;
+        Ok((Offered { invite, created }, code))
+    }
+}
+
+/// A device on its way into a network. The owner may want to ask somebody first,
+/// so that needs no host either.
+pub(crate) struct Joining {
+    meeting: String,
+    app_domain: [u8; 8],
+    code: Zeroizing<String>,
+    purpose: u8,
+    public_key: [u8; 32],
+    network: Network,
+    access: Access,
+    profile: Profile,
+}
+
+impl Joining {
+    /// Use the code. After this the owner takes this device for a member.
+    pub(crate) fn claim(mut self) -> Result<Profile> {
+        let pair = claim_invite_on(
+            &self.meeting,
+            self.app_domain,
+            std::mem::take(&mut *self.code),
+            self.purpose,
+            self.public_key,
+            self.network,
+        )?;
+        let owner = default_contact(pair.peer, "Owner", self.access);
+        self.profile.join(owner, self.meeting);
+        Ok(self.profile)
+    }
 }
 
 pub struct Host {
@@ -993,6 +1065,20 @@ impl Host {
         policy: SelectorPolicy,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<(Snapshot, String)> {
+        let offer = self.prepare_network(name, meeting, default_access, purpose, policy)?;
+        let (offered, code) = offer.reserve()?;
+        Ok((self.install_invite(offered, persist)?, code))
+    }
+
+    /// The first part of [`Self::create_managed_network`].
+    pub(crate) fn prepare_network(
+        &mut self,
+        name: String,
+        meeting: String,
+        default_access: Access,
+        purpose: u8,
+        policy: SelectorPolicy,
+    ) -> Result<Offer> {
         if self.config.policy != HostPolicy::Standard
             && (!matches!(self.config.policy, HostPolicy::Setup { .. })
                 || !self.profiles.peers().is_empty()
@@ -1010,27 +1096,9 @@ impl Host {
         profiles.select(name, true)?;
         profiles.manage(true, meeting.clone());
         profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
-        let endpoint = self.ensure_meeting(&meeting)?;
-        let slot = profiles.handle(&self.key)?;
-        let (invitation, code) = Invitation::start_on(
-            endpoint,
-            self.config.app_domain,
-            purpose,
-            policy,
-            (slot.public_key(), slot),
-            DEFAULT_INVITE_TTL,
-            Network(self.config.network.clone()),
-        )?;
-        if let Err(err) = persist(&profiles) {
-            self.maybe_release_station();
-            return Err(err);
-        }
-        self.profiles = profiles;
-        self.invitation = Some(ActiveMemberInvite {
-            invitation,
-            access: default_access,
-        });
-        Ok((self.snapshot()?, code))
+        let identity = profiles.handle(&self.key)?;
+        let created = Some(profiles.current());
+        self.offer(&meeting, default_access, purpose, policy, identity, created)
     }
 
     /// Issue a one-use member enrollment code on the active managed owner
@@ -1041,6 +1109,18 @@ impl Host {
         purpose: u8,
         policy: SelectorPolicy,
     ) -> Result<(Snapshot, String)> {
+        let offer = self.prepare_invite(access, purpose, policy)?;
+        let (offered, code) = offer.reserve()?;
+        Ok((self.install_invite(offered, |_| Ok(()))?, code))
+    }
+
+    /// The first part of [`Self::issue_member_invite`].
+    pub(crate) fn prepare_invite(
+        &mut self,
+        access: Access,
+        purpose: u8,
+        policy: SelectorPolicy,
+    ) -> Result<Offer> {
         if self.config.policy != HostPolicy::Standard
             && (!matches!(self.config.policy, HostPolicy::Setup { .. })
                 || !self.profiles.peers().is_empty()
@@ -1057,19 +1137,68 @@ impl Host {
             return Err(Error::Denied);
         }
         let meeting = group.meeting.clone();
-        let endpoint = self.ensure_meeting(&meeting)?;
-        let slot = self.key_handle()?;
-        let (invitation, code) = Invitation::start_on(
-            endpoint,
-            self.config.app_domain,
+        let identity = self.key_handle()?;
+        self.offer(&meeting, access, purpose, policy, identity, None)
+    }
+
+    fn offer(
+        &mut self,
+        meeting: &str,
+        access: Access,
+        purpose: u8,
+        policy: SelectorPolicy,
+        identity: KeyHandle,
+        created: Option<Profile>,
+    ) -> Result<Offer> {
+        Ok(Offer {
+            endpoint: self.ensure_meeting(meeting)?,
+            app_domain: self.config.app_domain,
             purpose,
             policy,
-            (slot.public_key(), slot),
-            DEFAULT_INVITE_TTL,
-            Network(self.config.network.clone()),
-        )?;
-        self.invitation = Some(ActiveMemberInvite { invitation, access });
-        Ok((self.snapshot()?, code))
+            identity,
+            network: Network(self.config.network.clone()),
+            access,
+            created,
+        })
+    }
+
+    /// The last part of [`Self::issue_member_invite`] and
+    /// [`Self::create_managed_network`]. The host can have changed meanwhile.
+    pub(crate) fn install_invite(
+        &mut self,
+        offered: Offered,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        let result = self.accept_offer(offered, persist);
+        if result.is_err() {
+            self.maybe_release_station();
+        }
+        result?;
+        self.snapshot()
+    }
+
+    fn accept_offer(
+        &mut self,
+        Offered { invite, created }: Offered,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<()> {
+        if self.invitation.is_some() || created.is_some() && self.running.is_some() {
+            return Err(Error::State);
+        }
+        if let Some(network) = created {
+            let mut profiles = self.profiles.clone();
+            profiles.adopt(network)?;
+            profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
+            persist(&profiles)?;
+            self.profiles = profiles;
+        }
+        let owner = self.profiles.group().is_some_and(|g| g.owner);
+        if !owner || self.key_handle()?.contact() != invite.invitation.identity().contact() {
+            return Err(Error::State);
+        }
+        self.invitation = Some(invite);
+        Ok(())
     }
 
     /// Poll an active managed member enrollment invitation. Returns
@@ -1165,6 +1294,19 @@ impl Host {
         profile_name_prefix: &str,
         persist: impl FnOnce(&Profiles) -> Result<()>,
     ) -> Result<Snapshot> {
+        let joining = self.prepare_join(meeting, code, purpose, profile_name_prefix)?;
+        self.install_join(joining.claim()?, persist)
+    }
+
+    /// The first part of [`Self::join_managed_network`].
+    pub(crate) fn prepare_join(
+        &mut self,
+        meeting: String,
+        code: String,
+        purpose: u8,
+        profile_name_prefix: &str,
+    ) -> Result<Joining> {
+        let code = Zeroizing::new(code);
         if self.config.policy != HostPolicy::Standard
             && (!matches!(self.config.policy, HostPolicy::Setup { .. })
                 || !self.profiles.peers().is_empty()
@@ -1200,25 +1342,34 @@ impl Host {
             })
             .ok_or(Error::Capacity)?;
         profiles.select(name, true)?;
-        let identity = profiles.handle(&self.key)?;
-        let pair = claim_invite_on(
-            &meeting,
-            self.config.app_domain,
+        Ok(Joining {
+            meeting,
+            app_domain: self.config.app_domain,
             code,
             purpose,
-            identity.public_key(),
-            Network(self.config.network.clone()),
-        )?;
-        profiles.set_peers(vec![default_contact(
-            pair.peer,
-            "Owner",
-            if self.config.policy == HostPolicy::Standard {
-                Access::Services
-            } else {
-                Access::Packets
+            public_key: profiles.handle(&self.key)?.public_key(),
+            network: Network(self.config.network.clone()),
+            access: match self.config.policy {
+                HostPolicy::Standard => Access::Services,
+                _ => Access::Packets,
             },
-        )]);
-        profiles.manage(false, meeting);
+            profile: profiles.current(),
+        })
+    }
+
+    /// The last part of [`Self::join_managed_network`]. The host can have changed
+    /// meanwhile.
+    pub(crate) fn install_join(
+        &mut self,
+        joined: Profile,
+        persist: impl FnOnce(&Profiles) -> Result<()>,
+    ) -> Result<Snapshot> {
+        self.check_fence()?;
+        if self.running.is_some() || self.invitation.is_some() {
+            return Err(Error::State);
+        }
+        let mut profiles = self.profiles.clone();
+        profiles.adopt(joined)?;
         profiles.validate_with(&self.key, &self.config.mesh_config(false))?;
         persist(&profiles)?;
         self.profiles = profiles;

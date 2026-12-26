@@ -95,6 +95,7 @@ async fn write() -> Result<()> {
 
 /// A private copy, with the owner's meeting point on a port that is free here.
 fn copy(from: &Path, to: &Path, ports: &mut Vec<(String, String)>) -> Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut folder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);

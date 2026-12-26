@@ -7,14 +7,14 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use leynet_host::{Error, Peer, ServiceClient, identity::Id, mesh::Status};
+use leynet_host::{Error, Peer, identity::Id, mesh::Status};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use crate::node::Node;
+use crate::node::{NAMES, Node};
 use crate::{Failure, Result, tunnel};
 
 const SOCKS_VERSION: u8 = 0x05;
@@ -40,7 +40,8 @@ const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
 const STREAM_CHANNEL: &str = "leynet.socks";
 const MAX_SOCKS_RPC: usize = 1024;
-const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Local connections. Those that go on to a device have a lower limit.
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -52,7 +53,8 @@ const UNSPECIFIED_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPEC
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ProxyEgress {
     /// Allow public internet and private LAN hosts; block loopback, link-local /
-    /// cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, and multicast.
+    /// cloud metadata (`169.254.0.0/16`, `fe80::/10` and the clouds' addresses
+    /// in private ranges), unspecified, and multicast.
     #[default]
     Lan,
     /// Allow globally routable public internet hosts only (also blocks RFC 1918,
@@ -60,6 +62,36 @@ pub enum ProxyEgress {
     Internet,
     /// Allow all valid destinations, including loopback (explicit opt-in).
     Any,
+}
+
+/// Where some clouds give out the credentials and settings of a machine, outside of
+/// the link-local ranges: Alibaba Cloud, Azure, Amazon and Google.
+const CLOUD_METADATA: [IpAddr; 4] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+];
+
+/// Whether an address belongs to this device or to one in the same network. With IPv6,
+/// all of them can have public ones, and only the router keeps the internet out.
+fn is_next_door(to: SocketAddr) -> bool {
+    let IpAddr::V6(there) = to.ip().to_canonical() else {
+        return false;
+    };
+    // This sends nothing. It only asks the system from which address it would.
+    let from = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        .and_then(|socket| socket.connect(to).and(socket.local_addr()));
+    match from.map(|from| from.ip()) {
+        Ok(IpAddr::V6(here)) => in_one_network(here, there),
+        // It leads nowhere from here.
+        _ => false,
+    }
+}
+
+/// The first half of an address names the network.
+fn in_one_network(one: Ipv6Addr, other: Ipv6Addr) -> bool {
+    one.segments()[..4] == other.segments()[..4]
 }
 
 impl ProxyEgress {
@@ -71,12 +103,24 @@ impl ProxyEgress {
         }
     }
 
+    /// Those of the addresses of a name that may be dialed.
+    fn among(self, mut resolved: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        resolved.retain(|address| {
+            self.permits(address.ip()) && (self != Self::Internet || !is_next_door(*address))
+        });
+        resolved
+    }
+
     /// Fail-closed check applied to every resolved destination IP before dialing.
     pub fn permits(self, ip: IpAddr) -> bool {
         if self == Self::Any {
             return true;
         }
-        match ip.to_canonical() {
+        let ip = ip.to_canonical();
+        if CLOUD_METADATA.contains(&ip) {
+            return false;
+        }
+        match ip {
             IpAddr::V4(v4) => {
                 let [a, b, c, _] = v4.octets();
                 if a == 0
@@ -104,11 +148,18 @@ impl ProxyEgress {
                 // Fail-closed IPv6 allowlist: permit only IANA Global Unicast
                 // (2000::/3) minus special-purpose sub-blocks, plus Unique
                 // Local (fc00::/7) under `Lan`. Automatically blocks loopback,
-                // unspecified, link/site-local, multicast, NAT64 (64:ff9b::/96
-                // and 64:ff9b:1::/48), deprecated IPv4-compatible (::/96),
+                // unspecified, link/site-local, multicast, local NAT64
+                // (64:ff9b:1::/48), deprecated IPv4-compatible (::/96),
                 // IPv4-translated SIIT (::ffff:0:0:0/96), discard (100::/64),
                 // and all unallocated reserved prefixes.
                 let segs = v6.segments();
+                if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                    // The only way to an IPv4 host from a network without IPv4.
+                    // It leads to the address at its end, which is a public one
+                    // by its standard (RFC 6052).
+                    let [.., a, b, c, d] = v6.octets();
+                    return Self::Internet.permits(Ipv4Addr::new(a, b, c, d).into());
+                }
                 let is_ula = (segs[0] & 0xfe00) == 0xfc00;
                 if is_ula {
                     return self == Self::Lan;
@@ -203,8 +254,6 @@ enum RemoteConnectError {
     Reply(u8),
     PeerError(u8, Failure),
 }
-
-type ServiceSlot = Arc<Mutex<Option<(Id, ServiceClient)>>>;
 
 fn socks_service_name(peer_id: &str) -> String {
     format!("leynet.socks.v1.{peer_id}")
@@ -415,26 +464,10 @@ async fn wait_peer_online(peer: &Peer, limit: Duration) -> Result<bool> {
     Ok(true)
 }
 
-async fn find_peer_briefly(node: &Node, wanted: &str) -> Result<(Peer, Status)> {
-    let end = Instant::now() + Duration::from_secs(3);
-    loop {
-        match node.find(wanted) {
-            Ok(found) => return Ok(found),
-            Err(e) => {
-                let is_owner = node.snapshot().ok().and_then(|s| s.owner) == Some(true);
-                if is_owner || Instant::now() >= end {
-                    return Err(e);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-    }
-}
-
 async fn ask_remote_connect(
+    node: &Node,
     peer: &Peer,
     status: &Status,
-    slot: &ServiceSlot,
     req: &SocksConnect,
 ) -> std::result::Result<SocketAddr, RemoteConnectError> {
     match wait_peer_online(peer, PEER_ONLINE_TIMEOUT).await {
@@ -451,13 +484,19 @@ async fn ask_remote_connect(
     let payload = serde_json::to_vec(req)
         .map_err(|e| RemoteConnectError::PeerError(REP_GENERAL_FAILURE, e.into()))?;
     let service_name = socks_service_name(&status.id);
+    let failed = |e: Error| RemoteConnectError::PeerError(REP_GENERAL_FAILURE, e.into());
+    let caller = node
+        .caller(&service_name)
+        .map_err(|e| RemoteConnectError::PeerError(REP_GENERAL_FAILURE, e))?;
+    let _turn = tokio::time::timeout(RPC_CALL_TIMEOUT, caller.turns.acquire())
+        .await
+        .map_err(|_| failed(Error::Expired))?
+        .map_err(|_| failed(Error::State))?;
 
     for attempt in 0..2u8 {
         let (client, reused) = {
-            let mut guard = slot.lock().await;
-            if let Some((cached_id, client)) = guard.as_ref()
-                && *cached_id == peer.id()
-            {
+            let mut guard = caller.client.lock().await;
+            if let Some(client) = guard.as_ref() {
                 (client.clone(), true)
             } else {
                 let connect_end = Instant::now() + SERVICE_CONNECT_TIMEOUT;
@@ -488,7 +527,7 @@ async fn ask_remote_connect(
                         }
                     }
                 }?;
-                *guard = Some((peer.id(), fresh.clone()));
+                *guard = Some(fresh.clone());
                 (fresh, false)
             }
         };
@@ -505,19 +544,19 @@ async fn ask_remote_connect(
             Ok(SocksReply::Connected { bind_ip, bind_port }) => {
                 return Ok(SocketAddr::new(bind_ip, bind_port));
             }
-            Ok(SocksReply::Failed { code, .. }) => {
-                let rep = if code == REP_SUCCEEDED {
-                    REP_GENERAL_FAILURE
-                } else {
-                    code
-                };
-                return Err(RemoteConnectError::Reply(rep));
+            Ok(SocksReply::Failed { code, reason }) => {
+                return Err(match code {
+                    REP_SUCCEEDED => RemoteConnectError::Reply(REP_GENERAL_FAILURE),
+                    // The program only learns that it is not allowed. Say why here.
+                    REP_NOT_ALLOWED => {
+                        let reason = reason.chars().filter(|c| !c.is_control()).take(200);
+                        RemoteConnectError::PeerError(code, Failure::Message(reason.collect()))
+                    }
+                    code => RemoteConnectError::Reply(code),
+                });
             }
             Err(e) if reused && attempt == 0 && e.passing() => {
-                let mut guard = slot.lock().await;
-                if guard.as_ref().is_some_and(|(id, _)| *id == peer.id()) {
-                    *guard = None;
-                }
+                caller.client.lock().await.take();
             }
             Err(Failure::Network(Error::Denied)) => {
                 return Err(RemoteConnectError::Reply(REP_NOT_ALLOWED));
@@ -531,12 +570,7 @@ async fn ask_remote_connect(
     Err(RemoteConnectError::Reply(REP_GENERAL_FAILURE))
 }
 
-async fn handle_client(
-    node: Arc<Node>,
-    peer_name: &str,
-    slot: ServiceSlot,
-    mut socket: TcpStream,
-) -> Result<()> {
+async fn handle_client(node: Arc<Node>, peer_name: &str, mut socket: TcpStream) -> Result<()> {
     let _ = socket.set_nodelay(true);
     let target = match tokio::time::timeout(HANDSHAKE_TIMEOUT, socks5_handshake(&mut socket)).await
     {
@@ -552,10 +586,19 @@ async fn handle_client(
         }
     };
 
-    let (peer, status) = match find_peer_briefly(&node, peer_name).await {
+    let (peer, status) = match node.find_soon(peer_name, NAMES).await {
         Ok(found) => found,
         Err(e) => {
             let _ = write_reply(&mut socket, REP_HOST_UNREACHABLE, UNSPECIFIED_ADDR).await;
+            let _ = socket.shutdown().await;
+            return Err(e);
+        }
+    };
+
+    let _tunnel = match node.tunnel(&peer).await {
+        Ok(tunnel) => tunnel,
+        Err(e) => {
+            let _ = write_reply(&mut socket, REP_GENERAL_FAILURE, UNSPECIFIED_ADDR).await;
             let _ = socket.shutdown().await;
             return Err(e);
         }
@@ -576,7 +619,7 @@ async fn handle_client(
         stream,
     };
 
-    let bind_addr = match ask_remote_connect(&peer, &status, &slot, &req).await {
+    let bind_addr = match ask_remote_connect(&node, &peer, &status, &req).await {
         Ok(bind_addr) => bind_addr,
         Err(RemoteConnectError::Reply(code)) => {
             let _ = write_reply(&mut socket, code, UNSPECIFIED_ADDR).await;
@@ -597,8 +640,7 @@ async fn handle_client(
         return Ok(());
     }
 
-    let (reader, writer) = tokio::io::split(socket);
-    let _ = tunnel::run_io(peer, STREAM_CHANNEL, stream, reader, writer).await;
+    let _ = tunnel::run_tcp(peer, STREAM_CHANNEL, stream, socket, &[], node.left()).await;
     Ok(())
 }
 
@@ -618,7 +660,6 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
         services.allow(allowed.iter().copied())
     };
     let allowed = Arc::new(allowed);
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
         let request = match services.accept().await {
@@ -630,21 +671,19 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
             }
         };
         let allowed = allowed.clone();
-        let permits = permits.clone();
         let node = node.clone();
         tokio::spawn(async move {
             let peer = request.peer().clone();
-            if (!allowed.is_empty() && !allowed.contains(&peer.id()))
-                || !node.grants.permits(peer.id(), "proxy")
-            {
-                let _ = send_socks_reply(
-                    request,
-                    &SocksReply::Failed {
-                        code: REP_NOT_ALLOWED,
-                        reason: "This device is not allowed to use the proxy.".into(),
-                    },
-                )
-                .await;
+            node.grants.wait_known(&node.net, peer.id()).await;
+            let refused = if allowed.is_empty() || allowed.contains(&peer.id()) {
+                let check = node.grants.check(peer.id(), "proxy");
+                check.err().map(|e| e.to_string())
+            } else {
+                Some("This device is not allowed to use the proxy.".into())
+            };
+            if let Some(reason) = refused {
+                let code = REP_NOT_ALLOWED;
+                let _ = send_socks_reply(request, &SocksReply::Failed { code, reason }).await;
                 return;
             }
 
@@ -663,7 +702,7 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
                 }
             };
 
-            let Ok(_permit) = permits.try_acquire_owned() else {
+            let Ok(_tunnel) = node.tunnels.accept(peer.id()).await else {
                 let _ = send_socks_reply(
                     request,
                     &SocksReply::Failed {
@@ -675,8 +714,8 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
                 return;
             };
 
-            // Resolve once and dial the validated SocketAddrs directly so DNS
-            // rebinding cannot bypass egress policy between check and connect.
+            // Resolve once and dial only the SocketAddrs that passed the check, so
+            // that DNS rebinding cannot bypass the policy in between.
             let deadline = Instant::now() + CONNECT_TIMEOUT;
             let resolved: Vec<SocketAddr> = match connect.host.parse::<IpAddr>() {
                 Ok(ip) => vec![SocketAddr::new(ip, connect.port)],
@@ -722,7 +761,9 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
                 .await;
                 return;
             }
-            if resolved.iter().any(|addr| !egress.permits(addr.ip())) {
+            // Exactly these are dialed, so a blocked one next to them does no harm.
+            let permitted = egress.among(resolved);
+            if permitted.is_empty() {
                 let _ = send_socks_reply(
                     request,
                     &SocksReply::Failed {
@@ -735,7 +776,7 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
             }
 
             let tcp =
-                match tokio::time::timeout_at(deadline, TcpStream::connect(&resolved[..])).await {
+                match tokio::time::timeout_at(deadline, TcpStream::connect(&permitted[..])).await {
                     Ok(Ok(tcp)) => tcp,
                     Ok(Err(err)) => {
                         let _ = send_socks_reply(
@@ -773,15 +814,15 @@ pub async fn serve(node: Arc<Node>, allowed: BTreeSet<Id>, egress: ProxyEgress) 
                 return;
             }
 
-            let (reader, writer) = tokio::io::split(tcp);
-            let _ = tunnel::run_io(peer, STREAM_CHANNEL, connect.stream, reader, writer).await;
+            let over = node.grants.ended(peer.id(), "proxy");
+            let stream = connect.stream;
+            let _ = tunnel::run_tcp(peer.clone(), STREAM_CHANNEL, stream, tcp, &[], over).await;
         });
     }
 }
 
 pub async fn forward(node: Arc<Node>, listener: TcpListener, forward: SocksForward) -> Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
-    let slot: ServiceSlot = Arc::new(Mutex::new(None));
 
     loop {
         let socket = match listener.accept().await {
@@ -797,10 +838,9 @@ pub async fn forward(node: Arc<Node>, listener: TcpListener, forward: SocksForwa
         };
         let node = node.clone();
         let peer_name = forward.peer().to_owned();
-        let slot = slot.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_client(node, &peer_name, slot, socket).await {
+            if let Err(e) = handle_client(node, &peer_name, socket).await {
                 eprintln!("socks ({peer_name}): {e}");
             }
         });
@@ -1088,6 +1128,58 @@ mod tests {
         );
     }
 
+    /// A name can have addresses that may not be dialed next to one that may. On a
+    /// network without IPv4 that is every host without IPv6: the name server there
+    /// adds an address that leads through a gateway.
+    #[test]
+    fn only_the_permitted_addresses_of_a_name_are_dialed() {
+        let among = |egress: ProxyEgress, addresses: &[&str]| -> Vec<String> {
+            let resolved = addresses
+                .iter()
+                .map(|a| SocketAddr::new(a.parse().unwrap(), 443));
+            let left = egress.among(resolved.collect());
+            left.iter().map(|a| a.ip().to_string()).collect()
+        };
+        for egress in [ProxyEgress::Lan, ProxyEgress::Internet] {
+            // example.com with DNS64.
+            let both = ["64:ff9b::5db8:d822", "93.184.216.34"];
+            assert_eq!(
+                among(egress, &both),
+                ["64:ff9b::5db8:d822", "93.184.216.34"]
+            );
+            // The local kind of such a gateway can lead anywhere.
+            let local = ["64:ff9b:1::5db8:d822", "93.184.216.34", "127.0.0.1", "::1"];
+            assert_eq!(among(egress, &local), ["93.184.216.34"]);
+            // What may not be dialed directly may not be through the gateway either,
+            // and private addresses have no place there at all.
+            for hidden in [
+                "64:ff9b::7f00:1",
+                "64:ff9b::a9fe:a9fe",
+                "64:ff9b::a83f:8110",
+                "64:ff9b::a00:1",
+                "64:ff9b::c0a8:101",
+                "64:ff9b::6464:64c8",
+                "64:ff9b::",
+                "64:ff9b::ffff:ffff",
+                "64:ff9b::1:808:808",
+            ] {
+                assert!(among(egress, &[hidden]).is_empty(), "{hidden}");
+            }
+            assert!(among(egress, &["127.0.0.1", "::1", "169.254.169.254"]).is_empty());
+        }
+        let mixed = ["10.0.0.1", "1.1.1.1", "fd00::1"];
+        assert_eq!(among(ProxyEgress::Lan, &mixed), mixed);
+        assert_eq!(among(ProxyEgress::Internet, &mixed), ["1.1.1.1"]);
+
+        // A neighbor can have a public address. What this device has itself is one.
+        let address = |text: &str| text.parse::<Ipv6Addr>().unwrap();
+        let here = address("2a02:8106:1:2:3::4");
+        assert!(in_one_network(here, address("2a02:8106:1:2:ffff::1")));
+        assert!(!in_one_network(here, address("2a02:8106:1:3:3::4")));
+        assert!(is_next_door("[::1]:80".parse().unwrap()));
+        assert!(!is_next_door("127.0.0.1:80".parse().unwrap()));
+    }
+
     #[test]
     fn proxy_egress_blocks_loopback_metadata_mapped_and_private_ranges() {
         let parse = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -1099,6 +1191,11 @@ mod tests {
             "0.0.0.0",
             "0.1.2.3",
             "169.254.169.254",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "168.63.129.16",
+            "fd00:ec2::254",
+            "fd20:ce::254",
             "224.0.0.1",
             "255.255.255.255",
             "240.0.0.1",
@@ -1145,6 +1242,8 @@ mod tests {
             "172.16.0.1",
             "192.168.1.1",
             "100.64.0.1",
+            "100.100.100.201",
+            "fd00:ec2::253",
             "::ffff:10.0.0.1",
             "fc00::1",
             "fd4c:4559:1::1",

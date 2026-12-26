@@ -48,8 +48,12 @@ typedef struct LeyNetChannel LeyNetChannel;
  *
  * Options structures start with size. Zero the structure, set size to its
  * sizeof, then set the fields you need. Zero always selects the default. A
- * library refuses a size it does not know. A timeout of 0 waits without a
- * limit, unless a function says otherwise. */
+ * library refuses a size it does not know.
+ *
+ * Timeouts are in milliseconds. Only leynet_messages_open, leynet_messages_send
+ * and leynet_messages_flush take 0 for no limit. For all others it is no time at
+ * all: those that wait for something to arrive look once whether it is there,
+ * and those that ask another device fail. */
 typedef struct LeyNetNetwork LeyNetNetwork;
 typedef struct LeyNetMessages LeyNetMessages;
 /* Opaque static X25519 slots. The table is copied. retain/release own the
@@ -154,7 +158,8 @@ LeyNetStatus leynet_network_resume_safe(const LeyNetNetwork *, uint32_t timeout_
 /* Subscribe before the first pass. One waiter per cursor. Wait returns OK
  * for a new hint or timer expiry, EMPTY at shutdown and CANCELLED after
  * cancellation. Hints coalesce. Cancel may race wait and is permanent.
- * Join the waiter before freeing. The watch does not retain the network. */
+ * Join the waiter before freeing. The watch does not retain the network.
+ * With a timeout of 0 wait returns at once. */
 typedef struct LeyNetRecoveryWatch LeyNetRecoveryWatch;
 LeyNetStatus leynet_recovery_watch(const LeyNetNetwork *, LeyNetRecoveryWatch **out);
 LeyNetStatus leynet_recovery_wait(const LeyNetRecoveryWatch *, uint32_t timeout_ms);
@@ -181,15 +186,20 @@ LeyNetStatus leynet_network_assume_ownership(const LeyNetNetwork *, const char *
 LeyNetStatus leynet_network_follow_owner(const LeyNetNetwork *, const char *previous, const char *verified_card);
 LeyNetStatus leynet_network_unresolved(const LeyNetNetwork *, char **jobs_json);
 LeyNetStatus leynet_network_bind_device(const LeyNetNetwork *, const char *account, const char *id, bool delegate);
+/* Waits for the owner's request and answers it. Needs a timeout above 0. */
 LeyNetStatus leynet_network_vote(const LeyNetNetwork *, const char *owner, const char *card, uint8_t access, const char *previous, uint32_t timeout_ms);
 LeyNetStatus leynet_topic_start(const LeyNetNetwork *, const char *peer_ids, const char *name, uint64_t epoch, const char *directory, LeyNetTopic **out);
 /* Quiesce all publishers and drain readers before advancing membership.
  * If lag returns STATE, reopen the authoritative storage before serving. */
 LeyNetStatus leynet_topic_lag(const LeyNetTopic *, char **lag_json);
+/* Works while the reader is away. */
 LeyNetStatus leynet_topic_evict(const LeyNetTopic *, const char *reader);
 /* Retain the receipts of depth prior epochs, 1..32. 0 selects 8. */
 LeyNetStatus leynet_topic_advance(const LeyNetTopic *, const char *peer_ids, uint32_t depth, uint64_t *epoch);
 void leynet_topic_free(LeyNetTopic *);
+/* Every subscriber call asks the owner and gives up after 30 seconds. next
+ * returns EMPTY at once when there is nothing new. If publish got no answer,
+ * repeat it with the same writer and data. */
 LeyNetStatus leynet_subscriber_open(const LeyNetNetwork *, const char *owner, const char *name, uint64_t epoch, LeyNetSubscriber **out);
 LeyNetStatus leynet_subscriber_publish(const LeyNetSubscriber *, const char *writer, const uint8_t *data, size_t len, uint64_t *position);
 LeyNetStatus leynet_subscriber_next(const LeyNetSubscriber *, uint64_t *position, char **author, uint64_t *sequence, uint8_t **data, size_t *len);
@@ -212,18 +222,31 @@ LeyNetStatus leynet_network_allow_reenrollment(const LeyNetNetwork *, const char
 LeyNetStatus leynet_network_revoked(const LeyNetNetwork *, char **out_json);
 LeyNetStatus leynet_network_diagnostics(const LeyNetNetwork *, char **out_json);
 /* Fixed membership, comma-separated peer IDs. Inspect each receipt even on
- * LEYNET_OK. Release all JSON results with leynet_string_free. */
+ * LEYNET_OK. Release all JSON results with leynet_string_free. open gives up on
+ * a member after 30 seconds. send waits for members that are away without a
+ * limit. */
 LeyNetStatus leynet_group_open(const LeyNetNetwork *, const char *peer_ids, const char *name, LeyNetGroup **out);
 LeyNetStatus leynet_group_send(const LeyNetGroup *, const uint8_t *bytes, size_t len, char **receipt_json);
+/* Ends the group for good. leynet_group_send, and leynet_recovery_deliver with
+ * this group, return CANCELLED, those that wait and those that begin later. May
+ * run concurrently with them and more than once. There is no receipt then,
+ * although some members can have the message already: check with each before you
+ * send it again. A stored publication lists all members it was on the way to as
+ * uncertain, also those that have it. Settle each with leynet_recovery_reconcile.
+ * Wait for all calls before you free the group. */
+LeyNetStatus leynet_group_cancel(const LeyNetGroup *);
 void leynet_group_free(LeyNetGroup *);
 /* Alternative to accept. Review the public card, confirm within 12s or free to decline.
  * Free the approval after either decision. A pending result may be reconciled or forgotten. */
 LeyNetStatus leynet_network_review(const LeyNetNetwork *, char **card, uint8_t *access, LeyNetApproval **out);
 /* previous is NULL, or the device this one replaces. threshold 0 confirms as
- * the owner. 1..16 also waits for that many votes from leynet_network_vote. */
+ * the owner. 1..16 also waits for that many votes from leynet_network_vote, but
+ * not beyond those 12s. Then it waits up to 15s for the new device to connect,
+ * and returns DELIVERY_UNCERTAIN if it does not. See leynet_network_pending. */
 LeyNetStatus leynet_approval_confirm(const LeyNetApproval *, uint8_t threshold, const char *previous, char **peer_id);
 void leynet_approval_free(LeyNetApproval *);
 LeyNetStatus leynet_network_pending(const LeyNetNetwork *, char **out_json);
+/* Waits until a pending device has connected. A timeout of 0 checks once. */
 LeyNetStatus leynet_network_reconcile(const LeyNetNetwork *, const char *peer_id, uint32_t timeout_ms);
 /* Access values are 0 for full, 1 for services and 2 for packets. */
 LeyNetStatus leynet_network_set_member(const LeyNetNetwork *, const char *peer_id,
@@ -247,7 +270,7 @@ typedef struct LeyNetChannelOptions {
     const char *name;            /* required */
     uint32_t stream;             /* nonzero opens an independent ordered stream */
     uint32_t ttl_ms;             /* drop older messages, for unordered modes */
-    uint32_t timeout_ms;
+    uint32_t timeout_ms;         /* 0 waits without a limit for the other end */
     uint8_t mode;                /* LEYNET_ORDERED by default */
     uint8_t priority;            /* LEYNET_NORMAL by default */
     bool service;                /* allow a peer limited to services */
@@ -255,18 +278,26 @@ typedef struct LeyNetChannelOptions {
 } LeyNetChannelOptions;
 LeyNetStatus leynet_messages_open(const LeyNetNetwork *, const LeyNetChannelOptions *, LeyNetMessages **out);
 /* Returns once the peer has the message, or once an unordered one is sent.
- * stream is 1..16 and shares the channel's order. Use 1 unless you need more. */
+ * stream is 1..16 and shares the channel's order. Use 1 unless you need more.
+ * A timeout of 0 waits without a limit. */
 LeyNetStatus leynet_messages_send(const LeyNetMessages *, uint32_t stream, const uint8_t *data, size_t len, uint32_t timeout_ms);
 /* Send many messages from one thread without waiting a round trip for each.
  * queue returns once the channel has room and reports an earlier failure if
  * there was one. flush returns once the peer has every queued message. Flush
- * before freeing. After TIMEOUT flush again. */
+ * before freeing. After TIMEOUT flush again. A timeout of 0 waits without a
+ * limit. */
 LeyNetStatus leynet_messages_queue(const LeyNetMessages *, uint32_t stream, const uint8_t *data, size_t len);
 LeyNetStatus leynet_messages_flush(const LeyNetMessages *, uint32_t timeout_ms);
 /* A timeout of 0 polls. */
 LeyNetStatus leynet_messages_receive(const LeyNetMessages *, uint32_t timeout_ms,
     uint32_t *stream, uint8_t **data, size_t *len);
 LeyNetStatus leynet_messages_stats(const LeyNetMessages *, char **out_json);
+/* Ends the channel for good. send, queue, flush and receive return CANCELLED,
+ * those that wait and those that begin later. May run concurrently with them and
+ * more than once. A message that was queued or had begun to leave can still
+ * arrive. The peer hears of the end when you free the handle. Wait for all calls
+ * before that. */
+LeyNetStatus leynet_messages_cancel(const LeyNetMessages *);
 /* Free event and progress JSON with leynet_string_free.
  * One cursor per observer, starting at open. On CAPACITY refresh the
  * snapshot and continue. After the shutdown event next returns STATE.
@@ -289,7 +320,7 @@ LeyNetStatus leynet_network_owner(const LeyNetNetwork *, char **out_peer_id);
 /* Reusable listener for peer_ids, or for every present and future member when
  * peer_ids is NULL. Waiting devices use no channel. Open one listener per
  * name. One accept at a time. wait=true waits through temporary pauses and
- * capacity pressure. Timeout keeps it armed.
+ * capacity pressure. Timeout keeps it armed. A timeout of 0 polls.
  * Keep the network alive. Finish calls before freeing the listener. */
 typedef struct LeyNetListener LeyNetListener;
 LeyNetStatus leynet_listener_open(const LeyNetNetwork *, const char *name, const char *peer_ids, LeyNetListener **out);
@@ -339,14 +370,17 @@ LeyNetStatus leynet_recovery_abandon(const LeyNetNetwork *, const char *key);
 LeyNetStatus leynet_subscriber_reconcile(const LeyNetSubscriber *, const char *key, uint64_t original_epoch, uint64_t *position);
 LeyNetStatus leynet_recovery_retire(const LeyNetNetwork *, const char *key);
 void leynet_transfer_free(LeyNetTransfer *);
-/* Discovery hints are untrusted. Verify the full device card independently. */
+/* Discovery hints are untrusted. Verify the full device card independently.
+ * discover listens for the whole timeout, which has to be above 0. */
 LeyNetStatus leynet_network_announce(const LeyNetNetwork *, const char *name, const char *destination);
 LeyNetStatus leynet_network_discover(const LeyNetNetwork *, const char *bind_address, uint32_t timeout_ms, char **out_json);
 LeyNetStatus leynet_network_pair_verified(const LeyNetNetwork *, const char *code, const char *device_json, char **peer_id);
 /* Keep the service alive until its calls finish. One operation at a time per call.
  * next returns the request once on a server and successive replies on a client.
  * An OK zero-length chunk is distinct from EMPTY (end). Free payloads with leynet_bytes_free.
- * Freeing an unfinished call cancels it on the client or fails it on the server. */
+ * Freeing an unfinished call cancels it on the client or fails it on the server.
+ * open, call, submit and commit need a timeout above 0. The one of a call covers
+ * its replies too. */
 typedef struct LeyNetService LeyNetService;
 typedef struct LeyNetCall LeyNetCall;
 LeyNetStatus leynet_service_open(const LeyNetNetwork *, const char *peer_id, const char *name,
@@ -360,12 +394,16 @@ LeyNetStatus leynet_service_submit(const LeyNetService *, const char *writer, co
 LeyNetStatus leynet_service_commit(const LeyNetService *, uint64_t sequence, const uint8_t *data,
     size_t len, uint32_t timeout_ms, char **receipt_json);
 /* Accept requests from allowed IDs (comma separated), or all eligible members
- * including later joins when peer_ids is NULL. Accept to drive new opens.
+ * including later joins when peer_ids is NULL. Accept to drive new opens. A
+ * timeout of 0 polls.
  * Read the caller before begin/reply. Free its ID with leynet_string_free. */
 LeyNetStatus leynet_serve(const LeyNetNetwork *, const char *name, const char *peer_ids, LeyNetService **out);
 LeyNetStatus leynet_call_peer(const LeyNetCall *, char **out);
 LeyNetStatus leynet_service_accept(const LeyNetService *, uint32_t timeout_ms, LeyNetCall **out);
 LeyNetStatus leynet_call_next(const LeyNetCall *, uint8_t **data, size_t *len);
+/* Waits while the caller does not read. That ends with the time limit of its call,
+ * which only the caller's device knows and enforces. leynet_call_cancel ends it
+ * here. If the caller is gone it fails within 30s. */
 LeyNetStatus leynet_call_reply(const LeyNetCall *, const uint8_t *data, size_t len, bool finish);
 /* Answer leynet_service_submit and leynet_service_commit durably. Instead of
  * next, call begin with a private directory for this service and peer. OK gives
@@ -381,7 +419,8 @@ LeyNetStatus leynet_call_cancel(const LeyNetCall *);
 void leynet_call_free(LeyNetCall *);
 void leynet_service_free(LeyNetService *);
 void leynet_messages_free(LeyNetMessages *);
-/* Gracefully flush and stop the network without freeing the handle.
+/* Gracefully flush and stop the network without freeing the handle. Calls that
+ * still wait on it end with an error. Wait for them before leynet_network_free.
  * Idempotent; subsequent leynet_network_free returns immediately. */
 LeyNetStatus leynet_network_shutdown(const LeyNetNetwork *);
 void leynet_network_free(LeyNetNetwork *);
@@ -484,6 +523,7 @@ LeyNetStatus leynet_channel_send(
     const uint8_t *frame,
     size_t len
 );
+/* A timeout of 0 polls. */
 LeyNetStatus leynet_channel_recv(
     LeyNetChannel *channel,
     uint32_t timeout_ms,

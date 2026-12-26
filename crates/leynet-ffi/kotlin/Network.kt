@@ -75,8 +75,11 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
         }
     }
 
-    /** Gracefully flush relays and stop sockets off the calling thread. Idempotent. */
-    suspend fun shutdown() = withContext(Dispatchers.IO) {
+    /**
+     * Gracefully flush relays and stop sockets off the calling thread. Calls that
+     * still wait on this network end with an error. Idempotent.
+     */
+    suspend fun shutdown() = withContext(Workers.ending) {
         handle.access { checked(api.leynet_network_shutdown(it)) }
     }
 
@@ -106,7 +109,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
         }
     }
 
-    suspend fun resumeSafe(timeoutMs: Int = 5000) = durableIO {
+    suspend fun resumeSafe(timeoutMs: Int = 5000) = durableIO(Workers.waiting) {
         JSONArray(handle.access { n -> string { api.leynet_network_resume_safe(n, timeoutMs.duration(), it) } }).records {
             RecoveryResult(it.getString("key"), it.kind(), RecoveryOutcome.valueOf(it.getString("outcome").uppercase()), it.getString("action"))
         }
@@ -124,7 +127,8 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
         return devices
     }
 
-    suspend fun pairVerified(code: String, device: NearbyDevice) = durableIO { pairVerified(code, device.json().toString()) }
+    suspend fun pairVerified(code: String, device: NearbyDevice) =
+        durableIO(Workers.waiting) { pairVerified(code, device.json().toString()) }
 
     suspend fun exportTelemetry(after: ULong, sink: (Observation) -> Unit): ULong {
         val report = withContext(Dispatchers.IO) { diagnosticReport() }
@@ -143,7 +147,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
 
     fun pendingEnrollments() = handle.access { n -> string { api.leynet_network_pending(n, it) } }
 
-    suspend fun reconcile(peer: String, timeoutMs: Int = 15000) = withContext(Dispatchers.IO) {
+    suspend fun reconcile(peer: String, timeoutMs: Int = 15000) = withContext(Workers.waiting) {
         handle.access { checked(api.leynet_network_reconcile(it, peer.valid(), timeoutMs.duration())) }
     }
 
@@ -168,7 +172,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                 handle.access { n -> string { api.leynet_network_review(n, it, mode, approval) } }
             }
             if (!decide(Enrollment(card, Access.entries[mode.value.toInt()]))) throw LeyNetException(Status.DENIED)
-            return durableIO {
+            return durableIO(Workers.waiting) {
                 string { api.leynet_approval_confirm(approval.value, threshold.toByte(), previous, it) }
             }
         } finally {
@@ -176,19 +180,19 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
         }
     }
 
-    suspend fun pairAsync(code: String) = durableIO { pair(code) }
+    suspend fun pairAsync(code: String) = durableIO(Workers.waiting) { pair(code) }
     suspend fun pairPeer(code: String) = peer(pairAsync(code))
     fun peer(id: String) = Peer(this, id)
 
     /** Allow the given devices, or every present and future member if null. */
-    suspend fun serve(name: String, allow: List<String>? = null): Service = openIO {
+    suspend fun serve(name: String, allow: List<String>? = null): Service = openIO(Dispatchers.IO) {
         require(allow == null || allow.isNotEmpty() && allow.all { it.length == 16 && ',' !in it })
         handle.access { n ->
             Service(pointer { api.leynet_serve(n, name.valid(), allow?.joinToString(",")?.valid(), it) })
         }
     }
 
-    suspend fun listen(name: String, allow: List<String>? = null): Listener = openIO {
+    suspend fun listen(name: String, allow: List<String>? = null): Listener = openIO(Dispatchers.IO) {
         require(allow == null || allow.isNotEmpty() && allow.all { it.length == 16 && ',' !in it })
         handle.access { n ->
             Listener(pointer { api.leynet_listener_open(n, name.valid(), allow?.joinToString(",")?.valid(), it) })
@@ -205,7 +209,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
                 // Do not keep the network's read lock while waiting. The
                 // scope joins the native call even if the collector cancels.
                 val keepGoing = coroutineScope {
-                    val wait = async(Dispatchers.IO) {
+                    val wait = async(Workers.waiting) {
                         val status = api.leynet_recovery_wait(cursor, intervalSeconds * 1000)
                         // The collector stopped it. Its own cancellation says so.
                         if (status == Status.EMPTY.ordinal || status == Status.CANCELLED.ordinal) return@async false
@@ -320,7 +324,7 @@ class Network private constructor(private val handle: Handle) : AutoCloseable {
         openIO { rpc(peer, name, listen, timeoutMs) }
     suspend fun openGroupAsync(name: String, peers: List<String>) = openIO { openGroup(name, peers) }
     suspend fun broadcastAsync(name: String, peers: List<String>, directory: String, epoch: ULong = 0uL) =
-        openIO { broadcast(name, peers, directory, epoch) }
+        openIO(Dispatchers.IO) { broadcast(name, peers, directory, epoch) }
     suspend fun subscribeAsync(name: String, owner: String, epoch: ULong = 0uL) =
         openIO { subscribe(name, owner, epoch) }
     suspend fun stageAsync(key: String, name: String, peers: List<String>, bytes: ByteArray) =

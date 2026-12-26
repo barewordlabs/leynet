@@ -9,18 +9,29 @@ use std::time::Duration;
 
 use leynet_host::{Error, Peer, ServiceClient, identity::Id};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines, Take,
+};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::home::Home;
 use crate::jobs::{Console, Event, Job, answer, file_channel, perform, show};
-use crate::node::{Node, control};
+use crate::node::{NAMES, Node, Tunnel, control};
+use crate::sync::Promise;
+use crate::transfers::Offer;
 use crate::{Failure, Result, transfers, tunnel};
 use zeroize::Zeroizing;
 
+/// The largest request, apart from one with the contents of small files.
 const REQUEST: usize = 4096;
+/// How long a device may take to answer. It saves small files first, and a slow disk
+/// can need some time for that.
+const ANSWER: Duration = Duration::from_secs(15);
+const SAVING: Duration = Duration::from_secs(120);
+/// Requests with small files that are saved at the same time.
+const UNPACKING: usize = 4;
 
 #[derive(Clone)]
 pub struct Share {
@@ -116,12 +127,13 @@ pub struct Up {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "call", deny_unknown_fields)]
 pub enum Call {
-    Offer {
-        name: String,
-        size: u64,
-        token: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folder: Option<String>,
+    Offer(Offer),
+    /// Small files with their contents, which follow in the next line. The answer
+    /// says how many of them are saved, from the first one on.
+    Pack {
+        files: Vec<Offer>,
+        #[serde(skip)]
+        data: Vec<u8>,
     },
     /// The sender cancelled an offer. Free what it reserved.
     Withdraw {
@@ -134,14 +146,44 @@ pub enum Call {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
-    Ready { stream: u32 },
-    Refused { reason: String },
+    /// The number of a stream, or of files.
+    Ready {
+        stream: u32,
+    },
+    Refused {
+        reason: String,
+    },
 }
 impl Call {
+    pub fn encoded(&self) -> Result<Vec<u8>> {
+        let mut text = serde_json::to_vec(self)?;
+        if let Self::Pack { data, .. } = self {
+            text.push(b'\n');
+            text.extend_from_slice(data);
+        }
+        Ok(text)
+    }
+    pub fn read(body: &[u8]) -> Result<Self> {
+        let end = body.iter().position(|b| *b == b'\n');
+        let (text, rest) = body.split_at(end.unwrap_or(body.len()));
+        if end.is_none() && text.len() > REQUEST {
+            return Err(Error::Packet.into());
+        }
+        match (serde_json::from_slice(text)?, rest.strip_prefix(b"\n")) {
+            (Self::Pack { files, .. }, Some(rest)) => Ok(Self::Pack {
+                files,
+                data: rest.to_vec(),
+            }),
+            (Self::Pack { .. }, None) | (_, Some(_)) => Err(Error::Packet.into()),
+            (call, None) => Ok(call),
+        }
+    }
     pub async fn ask(&self, client: &ServiceClient) -> Result<u32> {
-        let mut responses = client
-            .call(serde_json::to_vec(self)?, Duration::from_secs(15))
-            .await?;
+        let limit = match self {
+            Self::Pack { .. } => SAVING,
+            _ => ANSWER,
+        };
+        let mut responses = client.call(self.encoded()?, limit).await?;
         let data = responses.next().await?.ok_or(Error::Packet)?;
         while responses.next().await?.is_some() {}
         match serde_json::from_slice(&data)? {
@@ -157,148 +199,209 @@ impl Call {
     }
 }
 
-fn is_blocked_dir_entry(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-/// Create and verify a relative destination directory strictly inside `inbox`.
-fn safe_dest_dir(inbox: &std::path::Path, folder: Option<&str>) -> Result<PathBuf> {
-    let inbox_canon = inbox.canonicalize()?;
-    if inbox_canon != inbox {
-        return Err("The destination folder escaped the inbox.".into());
-    }
-    let Some(rel) = folder else {
-        return Ok(inbox_canon);
+/// The files at the start of a message that can be taken. The sender asks about the
+/// next one again, and hears what is wrong with it.
+fn good_files(
+    mut files: Vec<Offer>,
+    mut data: Vec<u8>,
+    max_file: u64,
+) -> Result<(Vec<Offer>, Vec<u8>)> {
+    let sum = |files: &[Offer]| {
+        let mut sizes = files.iter().map(|file| file.size);
+        let sum = sizes.try_fold(0u64, |sum, size| sum.checked_add(size));
+        sum.and_then(|sum| usize::try_from(sum).ok())
     };
-    let segments = transfers::folder_segments(rel).ok_or("That folder name is not accepted.")?;
-    let mut cur = inbox_canon.clone();
-    for seg in segments {
-        let candidate = cur.join(seg);
-        match candidate.symlink_metadata() {
-            Ok(meta) => {
-                if is_blocked_dir_entry(&meta) {
-                    return Err("A file or symlink blocks that destination folder.".into());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&candidate) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let meta = candidate.symlink_metadata()?;
-                        if is_blocked_dir_entry(&meta) {
-                            return Err("A file or symlink blocks that destination folder.".into());
-                        }
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
-        // Verify each canonicalized step stays a direct child of `cur` inside `inbox`.
-        // This blocks symlink/junction escapes while tolerating case-preserving
-        // filesystems (macOS APFS, Windows NTFS) when an existing directory differs in case.
-        let next = candidate.canonicalize()?;
-        if next.parent() != Some(cur.as_path()) || !next.starts_with(&inbox_canon) {
-            return Err("The destination folder escaped the inbox.".into());
-        }
-        cur = next;
+    if sum(&files) != Some(data.len()) {
+        return Err(Error::Packet.into());
     }
-    Ok(cur)
+    let good = files.iter().take_while(|file| file.check(max_file).is_ok());
+    let good = good.count();
+    if good == 0 {
+        files.first().ok_or(Error::Packet)?.check(max_file)?;
+    }
+    files.truncate(good);
+    data.truncate(sum(&files).unwrap_or(0));
+    Ok((files, data))
 }
 
 struct Server {
     node: Arc<Node>,
     up: Up,
     allowed: BTreeSet<Id>,
-    tunnels: Arc<tokio::sync::Semaphore>,
+    unpacking: tokio::sync::Semaphore,
+    saving: Saving,
+}
+
+/// Small files that are being saved, by their devices and tokens. If a device sends
+/// some again because an answer got lost, the first request can still be at work.
+#[derive(Default)]
+struct Saving {
+    files: std::sync::Mutex<BTreeSet<(Id, String)>>,
+    done: tokio::sync::Notify,
+}
+
+/// Keeps other requests away from some files until it is dropped.
+struct Claimed<'a>(&'a Saving, BTreeSet<(Id, String)>);
+
+impl Saving {
+    async fn claim(&self, id: Id, files: &[Offer]) -> Result<Claimed<'_>> {
+        let wanted: BTreeSet<_> = files.iter().map(|file| (id, file.token.clone())).collect();
+        if wanted.len() != files.len() {
+            return Err(Error::Packet.into());
+        }
+        loop {
+            let done = self.done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            {
+                let mut all = self.files.lock().map_err(|_| Error::State)?;
+                if all.is_disjoint(&wanted) {
+                    all.extend(wanted.iter().cloned());
+                    return Ok(Claimed(self, wanted));
+                }
+            }
+            done.await;
+        }
+    }
+}
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut all) = self.0.files.lock() {
+            all.retain(|file| !self.1.contains(file));
+        }
+        self.0.done.notify_waiters();
+    }
 }
 
 impl Server {
     fn admits(&self, id: Id) -> bool {
         self.allowed.is_empty() || self.allowed.contains(&id)
     }
+    /// What people call the device that this request is from.
+    fn name(&self, peer: &Peer) -> String {
+        let id = peer.id().text();
+        self.node.name(&id).unwrap_or(id)
+    }
+    /// The folder for what a device wants to send, if it may.
+    fn inbox_for(&self, peer: &Peer) -> Result<PathBuf> {
+        let inbox = self.up.inbox.as_deref();
+        let inbox = inbox.ok_or("That device is not receiving files.")?;
+        self.node.grants.check(peer.id(), "files")?;
+        if inbox.canonicalize()? != inbox {
+            return Err("That device's inbox moved. Restart leynet up there.".into());
+        }
+        let homes = crate::sync::Homes::new(crate::home::own_folders());
+        if homes.hold(inbox) || crate::sync::is_home(inbox) {
+            return Err(Failure::Message(format!(
+                "That device's inbox cannot receive files ({}).",
+                crate::sync::OWN
+            )));
+        }
+        Ok(inbox.to_owned())
+    }
+    /// Receives one file that was offered.
+    async fn receive(
+        self: Arc<Self>,
+        peer: Peer,
+        inbox: PathBuf,
+        path: PathBuf,
+        size: u64,
+        token: String,
+        mut room: Option<Promise>,
+    ) {
+        let (from, id) = (self.name(&peer), peer.id());
+        let (owner, offer) = (self.clone(), token.clone());
+        let folder = inbox.clone();
+        let control = leynet_host::TransferControl::default().on_offer(move |digest| {
+            let bound = owner.node.transfers.bind_offer(&folder, id, &offer, digest);
+            bound.map_err(|e| match e {
+                Failure::Network(e) => e,
+                Failure::Io(e) => e.into(),
+                Failure::Message(_) => Error::State,
+            })
+        });
+        let mut progress = control.progress();
+        // What has arrived takes no more room.
+        let spend = async {
+            let mut seen = None;
+            while progress.changed().await.is_ok() {
+                let now = progress.borrow_and_update().bytes;
+                let new = now.saturating_sub(seen.unwrap_or(now));
+                if let Some(room) = &mut room {
+                    room.spend(usize::try_from(new).unwrap_or(usize::MAX));
+                }
+                seen = Some(now);
+            }
+            std::future::pending::<()>().await;
+        };
+        let channel = file_channel(&token);
+        let result = tokio::select! {
+            result = peer.receive_file_with(&channel, &path, size, &control) => result,
+            () = self.node.grants.ended(id, "files") => Err(Error::Denied),
+            () = spend => return,
+        };
+        let transfers = &self.node.transfers;
+        let noted = match result {
+            Ok(_) => {
+                eprintln!("Received {} from {from}.", path.display());
+                transfers.received(id, &token)
+            }
+            Err(e) => {
+                eprintln!("Receiving {} from {from} stopped: {e}", path.display());
+                let full = matches!(&e, Error::Io(e) if transfers::is_full(e));
+                transfers.stopped(&inbox, id, &token, full)
+            }
+        };
+        if let Err(e) = noted {
+            eprintln!("Could not record it: {e}");
+        }
+    }
     async fn answer(self: &Arc<Self>, peer: &Peer, body: &[u8]) -> Result<u32> {
         if !self.admits(peer.id()) {
             return Err("That device does not accept requests from this one.".into());
         }
-        if body.len() > REQUEST {
-            return Err(Error::Packet.into());
-        }
-        match serde_json::from_slice(body)? {
-            Call::Offer {
-                name,
-                size,
-                token,
-                folder,
-            } => {
-                let inbox = self
-                    .up
-                    .inbox
-                    .as_deref()
-                    .ok_or("That device is not receiving files.")?;
-                self.node.grants.check(peer.id(), "files")?;
-                if inbox.canonicalize()? != inbox {
-                    return Err("The inbox moved. Restart leynet up.".into());
-                }
-                if size > self.up.max_file {
-                    return Err("That file is larger than the other device accepts.".into());
-                }
-                if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let call = Call::read(body)?;
+        self.node.grants.wait_known(&self.node.net, peer.id()).await;
+        match call {
+            Call::Offer(offer) => {
+                // A small one comes with its content.
+                if offer.size <= transfers::SMALL {
                     return Err(Error::Packet.into());
                 }
-                let name = transfers::file_name(&name).ok_or("That file name is not accepted.")?;
-                let dest_dir = safe_dest_dir(inbox, folder.as_deref())?;
+                let inbox = self.inbox_for(peer)?;
+                offer.check(self.up.max_file)?;
+                let (token, size) = (offer.token.clone(), offer.size);
                 let mut arrivals = self.node.arrivals.lock().map_err(|_| Error::State)?;
-                let path = self.node.transfers.target(
-                    &dest_dir,
-                    peer.id(),
-                    &token,
-                    name,
-                    size,
-                    self.up.max_pending,
-                )?;
-                let task = tokio::spawn({
-                    let (server, peer, path) = (self.clone(), peer.clone(), path.clone());
-                    async move {
-                        let from = peer.status().map(|s| s.name).unwrap_or_default();
-                        let (owner, id, offer) = (server.clone(), peer.id(), token.clone());
-                        let control =
-                            leynet_host::TransferControl::default().on_offer(move |digest| {
-                                owner.node.transfers.bind_offer(id, &offer, digest)
-                            });
-                        let result = peer
-                            .receive_file_with(&file_channel(&token), &path, size, &control)
-                            .await;
-                        match result {
-                            Ok(_) => {
-                                eprintln!("Received {} from {from}.", path.display());
-                                if let Err(e) = server.node.transfers.received(peer.id(), &token) {
-                                    eprintln!("Could not record it: {e}");
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("Receiving {} from {from} stopped: {e}", path.display());
-                            }
-                        }
-                    }
-                });
-
+                let transfers = &self.node.transfers;
+                let (path, room) =
+                    transfers.target(&inbox, peer.id(), &offer, self.up.max_pending)?;
+                let (server, peer) = (self.clone(), peer.clone());
+                let task = server.receive(peer, inbox, path.clone(), size, token, room);
+                let task = tokio::spawn(task);
                 arrivals.retain(|_, task| !task.is_finished());
                 if let Some(old) = arrivals.insert(path, task.abort_handle()) {
                     old.abort();
                 }
                 Ok(0)
+            }
+            Call::Pack { files, data } => {
+                let inbox = self.inbox_for(peer)?;
+                let (files, data) = good_files(files, data, self.up.max_file)?;
+                let id = peer.id();
+                let _claimed = self.saving.claim(id, &files).await?;
+                let _turn = self.unpacking.acquire().await.map_err(|_| Error::State)?;
+                let server = self.clone();
+                let saving = tokio::task::spawn_blocking(move || {
+                    let most = server.up.max_pending;
+                    let transfers = &server.node.transfers;
+                    transfers.unpack(&inbox, id, &files, &data, most)
+                });
+                let saved = saving.await.map_err(|_| Error::State)??;
+                let from = self.name(peer);
+                for (path, _) in saved.iter().filter(|(_, new)| *new) {
+                    eprintln!("Received {} from {from}.", path.display());
+                }
+                Ok(u32::try_from(saved.len()).map_err(|_| Error::State)?)
             }
             Call::Withdraw { token } => {
                 let name = |r: &transfers::Receiving| {
@@ -317,8 +420,7 @@ impl Server {
                         }
                     }
                     if self.node.transfers.discard(&entry.id()).is_ok() {
-                        let from = peer.status().map(|s| s.name).unwrap_or_default();
-                        eprintln!("{from} cancelled {}.", name(&entry));
+                        eprintln!("{} cancelled {}.", self.name(peer), name(&entry));
                         return Ok(0);
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -333,11 +435,7 @@ impl Server {
                     .iter()
                     .find(|s| s.name == name)
                     .ok_or("That device does not share this service.")?;
-                let permit = self
-                    .tunnels
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Failure::from("That device has reached its tunnel limit."))?;
+                let tunnel = self.node.tunnels.accept(peer.id()).await?;
                 let socket = tokio::time::timeout(
                     Duration::from_secs(10),
                     TcpStream::connect(share.target.as_str()),
@@ -350,10 +448,12 @@ impl Server {
                 let mut id = [0; 4];
                 getrandom::fill(&mut id).map_err(|_| Error::Entropy)?;
                 let stream = u32::from_be_bytes(id) | 1;
-                let peer = peer.clone();
+                let (server, peer) = (self.clone(), peer.clone());
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = tunnel::run(peer, stream, socket).await;
+                    let _tunnel = tunnel;
+                    let over = server.node.grants.ended(peer.id(), &name);
+                    let _ = tunnel::run_tcp(peer.clone(), tunnel::SHARE, stream, socket, &[], over)
+                        .await;
                 });
                 Ok(stream)
             }
@@ -389,6 +489,9 @@ impl Server {
             tokio::spawn(async move {
                 let reply = match server.answer(request.peer(), &request.body).await {
                     Ok(stream) => Reply::Ready { stream },
+                    Err(Failure::Io(e)) if transfers::is_full(&e) => Reply::Refused {
+                        reason: transfers::NO_ROOM.into(),
+                    },
                     Err(e) => Reply::Refused {
                         reason: e.to_string(),
                     },
@@ -410,6 +513,20 @@ impl Server {
         }
         std::future::pending().await
     }
+    /// Say what to do if the owner has not told this device who may use it.
+    async fn uninformed(self: Arc<Self>) -> Result<()> {
+        let joined = self.node.snapshot()?.owner == Some(false);
+        if joined
+            && !self
+                .node
+                .grants
+                .wait_informed(Duration::from_secs(10))
+                .await
+        {
+            eprintln!("{}", crate::grants::UNINFORMED);
+        }
+        std::future::pending().await
+    }
     /// Say when a device connects, changes its path or leaves.
     async fn follow(self: Arc<Self>) -> Result<()> {
         let mut online = BTreeMap::new();
@@ -428,70 +545,6 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
-    /// Continue files that an earlier run could not finish.
-    async fn resume(self: Arc<Self>) -> Result<()> {
-        let mut wait = BTreeMap::new();
-        let mut running = BTreeSet::new();
-        let mut jobs = tokio::task::JoinSet::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                Some(done) = jobs.join_next(), if !jobs.is_empty() => {
-                    let (entry, result): (transfers::Sending, Result<()>) =
-                        done.map_err(|_| Error::State)?;
-                    running.remove(&entry.peer);
-                    match result {
-                        Ok(()) => { wait.remove(&entry.token); }
-                        Err(e) => {
-                            if !wait.contains_key(&entry.token) {
-                                eprintln!("{} is waiting: {e}", entry.name());
-                            }
-                            let later = tokio::time::Instant::now() + Duration::from_secs(60);
-                            wait.insert(entry.token, later);
-                        }
-                    }
-                }
-            }
-            let entries = self.node.transfers.sending()?;
-            let pending: BTreeSet<_> = entries.iter().map(|e| e.token.clone()).collect();
-            wait.retain(|key, _| pending.contains(key));
-            if entries.is_empty() {
-                continue;
-            }
-            let online: BTreeSet<_> = self
-                .node
-                .devices()?
-                .into_iter()
-                .filter(|d| d.online)
-                .map(|d| d.id)
-                .collect();
-            for entry in entries {
-                if jobs.len() >= self.node.parallelism() {
-                    break;
-                }
-                if !online.contains(&entry.peer)
-                    || self.node.transfers.busy(&entry.token)?
-                    || wait
-                        .get(&entry.token)
-                        .is_some_and(|t| tokio::time::Instant::now() < *t)
-                    || !running.insert(entry.peer.clone())
-                {
-                    continue;
-                }
-                let server = self.clone();
-                jobs.spawn(async move {
-                    let result =
-                        transfers::deliver(&server.node, &entry, &mut Console::Quiet).await;
-                    if matches!(result, Ok(true)) {
-                        eprintln!("Sent {} to {}.", entry.display_name(), entry.device)
-                    }
-                    (entry, result.map(drop))
-                });
-            }
-        }
-    }
     async fn forward(self: Arc<Self>, listener: TcpListener, forward: Forward) -> Result<()> {
         loop {
             let socket = match listener.accept().await {
@@ -505,29 +558,61 @@ impl Server {
             let (server, forward) = (self.clone(), forward.clone());
             tokio::spawn(async move {
                 let _ = socket.set_nodelay(true);
+                // A connection that is refused below is not an empty answer.
+                let _ = socket.set_zero_linger();
                 match server.open(&forward).await {
-                    Ok((peer, stream)) => {
-                        let _ = tunnel::run(peer, stream, socket).await;
+                    Ok((peer, stream, _tunnel)) => {
+                        let over = server.node.left();
+                        let _ =
+                            tunnel::run_tcp(peer, tunnel::SHARE, stream, socket, &[], over).await;
                     }
                     Err(e) => eprintln!("{}/{}: {e}", forward.peer, forward.name),
                 }
             });
         }
     }
-    async fn open(&self, forward: &Forward) -> Result<(Peer, u32)> {
-        let (peer, status) = self.node.find(&forward.peer)?;
+    async fn open(&self, forward: &Forward) -> Result<(Peer, u32, Tunnel)> {
+        let (peer, status) = self.node.find_soon(&forward.peer, NAMES).await?;
+        let tunnel = self.node.tunnel(&peer).await?;
         let call = Call::Open {
             name: forward.name.clone(),
         };
         let stream = self.node.ask(&peer, &status, &call).await?;
-        Ok((peer, stream))
+        Ok((peer, stream, tunnel))
     }
+}
+
+/// The devices of an `--allow` option. The right belongs to the device that has the
+/// name now, whatever it is called later.
+pub async fn allowed(node: &Node, names: &[String]) -> Result<BTreeSet<Id>> {
+    let mut allowed = BTreeSet::new();
+    for name in names {
+        // A member needs the owner's list before it knows any names.
+        let (peer, _) = node.find_soon(name, Duration::from_secs(15)).await?;
+        allowed.insert(peer.id());
+    }
+    Ok(allowed)
 }
 
 pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     if let Some(inbox) = &mut up.inbox {
+        let homes = crate::sync::Homes::new(crate::home::own_folders());
+        if homes.hold(inbox) || crate::sync::is_home(inbox) {
+            return Err(Failure::Message(format!(
+                "The inbox cannot be inside {} ({}).",
+                inbox.display(),
+                crate::sync::OWN
+            )));
+        }
         std::fs::create_dir_all(&*inbox)?;
         *inbox = std::fs::canonicalize(&*inbox)?;
+        if homes.hold(inbox) || crate::sync::is_home(inbox) {
+            return Err(Failure::Message(format!(
+                "The inbox cannot be inside {} ({}).",
+                inbox.display(),
+                crate::sync::OWN
+            )));
+        }
     }
     let mut names = BTreeSet::new();
     if !up.shares.iter().all(|s| names.insert(s.name.as_str())) {
@@ -575,26 +660,30 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
             if !address.ip().is_loopback() {
                 eprintln!("Anyone who can reach {address} can reach shared HTTP services.");
             }
-            Some(listener)
+            let page = crate::discovery::Page::new(address)?;
+            if let Some(address) = page.address() {
+                eprintln!("Manage this device at {}", address.as_str());
+            }
+            Some((listener, page))
         }
         None => None,
     };
     let node = Arc::new(Node::open(home).await?);
     let _ = node.grants.sweep_expired(&node.net).await;
-    let mut allowed = BTreeSet::new();
-    for name in &up.allow {
-        // A member needs the owner's list before it knows any names.
-        let end = tokio::time::Instant::now() + Duration::from_secs(15);
-        let peer = loop {
-            match node.find(name) {
-                Ok((peer, _)) => break peer,
-                Err(e) if tokio::time::Instant::now() >= end => return Err(e),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
+    let allowed = allowed(&node, &up.allow).await?;
+    if !allowed.is_empty() {
+        // A name can move to another device later, but this right does not.
+        let named = |id: &Id| {
+            let id = id.text();
+            node.name(&id)
+                .map_or(id.clone(), |name| format!("{name} ({id})"))
         };
-        allowed.insert(peer.id());
+        let names: Vec<_> = allowed.iter().map(named).collect();
+        eprintln!("Only {} can use what this device offers.", names.join(", "));
     }
-    if let Err(e) = node.transfers.tidy() {
+    if let Err(e) = node.transfers.tidy()
+        && node.transfers.damage().is_none()
+    {
         eprintln!("Old unfinished files are still there: {e}");
     }
     let syncs = up.syncs.clone();
@@ -610,22 +699,24 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         node,
         up,
         allowed: allowed.clone(),
-        tunnels: Arc::new(tokio::sync::Semaphore::new(64)),
+        unpacking: tokio::sync::Semaphore::new(UNPACKING),
+        saving: Saving::default(),
     });
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(server.clone().follow());
     tasks.spawn(server.clone().exposed());
     tasks.spawn(server.clone().attend());
-    tasks.spawn(server.clone().resume());
+    tasks.spawn(transfers::keep_sending(server.node.clone()));
     tasks.spawn(crate::grants::enforce(server.node.clone()));
-    tasks.spawn(crate::grants::distribute(server.node.clone()));
+    tasks.spawn(server.clone().uninformed());
     tasks.spawn(crate::discovery::serve(
         server.node.clone(),
         advertised,
         allowed.clone(),
     ));
-    if let Some(listener) = http_listener {
-        tasks.spawn(crate::discovery::http_proxy(server.node.clone(), listener));
+    if let Some((listener, page)) = http_listener {
+        let node = server.node.clone();
+        tasks.spawn(crate::discovery::http_proxy(node, listener, page));
     }
     for (listener, forward) in listeners {
         tasks.spawn(server.clone().forward(listener, forward));
@@ -668,13 +759,24 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         tasks.spawn(server.clone().listen_tcp(control, token));
         guard
     };
-    eprintln!(
-        "Connected as {}. Press Ctrl-C to stop.",
-        server.node.snapshot()?.id
-    );
+    let this = match server.node.net.snapshot()? {
+        // It only gets its ID in this network with the first invitation.
+        s if s.owner.is_none() && server.node.owns(&s).is_some() => {
+            "the owner of a new network".into()
+        }
+        s => s.id,
+    };
+    eprintln!("Connected as {this}. Press Ctrl-C to stop.");
     let result = tokio::select! {
-        ended = tasks.join_next() => ended.and_then(|r| r.ok()).unwrap_or(Ok(())),
-        () = stopped() => Ok(()),
+        ended = tasks.join_next() => Err(why_it_ended(ended)),
+        () = stopped() => {
+            // A change from a moment ago reaches the devices that are connected.
+            tokio::select! {
+                _ = crate::grants::before_leaving(&server.node) => {}
+                () = stopped() => {}
+            }
+            Ok(())
+        }
     };
     #[cfg(unix)]
     let _ = std::fs::remove_file(home.socket());
@@ -685,6 +787,15 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
     let _ = server.node.net.shutdown().await;
     server.node.shutdown_station().await;
     result
+}
+
+/// No part of `leynet up` ends on its own. If one does, whatever started this
+/// program has to start it again, and does so only after an error.
+fn why_it_ended(part: Option<std::result::Result<Result<()>, tokio::task::JoinError>>) -> Failure {
+    match part {
+        Some(Ok(Err(e))) => e,
+        _ => "A part of leynet up has ended because of an error in LeyNet. Start it again.".into(),
+    }
 }
 
 async fn stopped() {
@@ -709,21 +820,34 @@ struct ControlEndpoint {
 }
 
 #[cfg(any(not(unix), test))]
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthenticatedJob {
-    token: String,
-    job: Job,
-}
-
-#[cfg(any(not(unix), test))]
 fn generate_token() -> Result<Arc<Zeroizing<String>>> {
     let mut raw = Zeroizing::new([0u8; 32]);
     getrandom::fill(raw.as_mut_slice()).map_err(|_| Error::Entropy)?;
     Ok(Arc::new(Zeroizing::new(hex::encode(raw.as_slice()))))
 }
 
-#[cfg(any(not(unix), test))]
+/// What a program gets to send before it has shown the token.
+const MAX_TOKEN_LINE: u64 = 1 << 10;
+/// The largest job, which names every file of a large folder.
+const MAX_JOB: u64 = 64 << 20;
+
+/// Read the job of a new connection. If every program on this computer can connect,
+/// the token comes first, in a line of its own.
+async fn first_job<R: AsyncRead + Unpin>(
+    lines: &mut Lines<BufReader<Take<R>>>,
+    expected: Option<&str>,
+) -> Result<Job> {
+    if let Some(expected) = expected {
+        let shown = Zeroizing::new(lines.next_line().await?.ok_or(Error::Packet)?);
+        if !token_matches(&shown, expected) {
+            return Err(Error::Denied.into());
+        }
+    }
+    lines.get_mut().get_mut().set_limit(MAX_JOB);
+    let line = lines.next_line().await?.ok_or(Error::Packet)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
 fn token_matches(got: &str, expected: &str) -> bool {
     got.len() == expected.len()
         && got
@@ -872,27 +996,8 @@ impl Server {
         R: AsyncRead + Send + Unpin,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let mut lines = BufReader::new(read.take(1 << 20)).lines();
-        let first = lines.next_line().await?.ok_or(Error::Packet)?;
-        let job: Job = match expected_token {
-            None => serde_json::from_str(&first)?,
-            Some(expected) => {
-                #[cfg(any(not(unix), test))]
-                {
-                    let envelope: AuthenticatedJob = serde_json::from_str(&first)?;
-                    if !token_matches(&envelope.token, expected.as_str()) {
-                        return Err(Error::Denied.into());
-                    }
-                    envelope.job
-                }
-                #[cfg(all(unix, not(test)))]
-                {
-                    let _ = expected;
-                    return Err(Error::Denied.into());
-                }
-            }
-        };
-        let inviting = matches!(job, Job::Invite { .. });
+        let mut lines = BufReader::new(read.take(MAX_TOKEN_LINE)).lines();
+        let job = first_job(&mut lines, expected_token.as_ref().map(|t| t.as_str())).await?;
         let (tx, answers) = tokio::sync::mpsc::channel(1);
         let mut console = Console::Remote(Box::pin(write), answers);
         if let Job::Pipe { peer, name, allow } = job {
@@ -912,12 +1017,7 @@ impl Server {
                 Err(e) => Event::Failed(e.to_string()),
             },
             // The command was interrupted.
-            () = gone => {
-                if inviting {
-                    self.node.net.cancel_invite().await?;
-                }
-                return Ok(());
-            }
+            () = gone => return Ok(()),
         };
         console.emit(end).await
     }
@@ -950,8 +1050,10 @@ pub async fn hand_over(home: &Home, job: &Job) -> Result<Option<Connection>> {
         let Ok(stream) = TcpStream::connect(endpoint.addr).await else {
             return Ok(None);
         };
-        let request = serde_json::json!({ "token": endpoint.token, "job": job });
-        (stream, Zeroizing::new(serde_json::to_vec(&request)?))
+        let mut request = Zeroizing::new(endpoint.token.into_bytes());
+        request.push(b'\n');
+        request.extend(serde_json::to_vec(job)?);
+        (stream, request)
     };
     line.push(b'\n');
     let (read, mut write) = stream.into_split();
@@ -1002,8 +1104,11 @@ async fn dispatch(home: &Home, job: &Job, interactive: bool) -> Result<Option<St
         return Ok(None);
     };
     let mut lines = read.lines();
-    let mut captured = String::new();
-    while let Some(line) = lines.next_line().await? {
+    let (mut captured, mut early) = (String::new(), None);
+    while let Some(line) = match early.take() {
+        Some(line) => Some(line),
+        None => lines.next_line().await?,
+    } {
         match serde_json::from_str(&line)? {
             Event::Done => return Ok(Some(captured)),
             Event::Failed(reason) => return Err(Failure::Message(reason)),
@@ -1012,8 +1117,14 @@ async fn dispatch(home: &Home, job: &Job, interactive: bool) -> Result<Option<St
                 if interactive {
                     show(&event);
                     if matches!(event, Event::Confirm(_)) {
-                        let text: &[u8] = if answer().await { b"yes\n" } else { b"no\n" };
-                        write.write_all(text).await?;
+                        tokio::select! {
+                            yes = answer() => {
+                                let text: &[u8] = if yes { b"yes\n" } else { b"no\n" };
+                                write.write_all(text).await?;
+                            }
+                            // Nobody waits for an answer any more.
+                            line = lines.next_line() => early = line?,
+                        }
                     }
                 }
             }
@@ -1063,6 +1174,9 @@ mod tests {
             transfers::folder_segments("photos/day1"),
             Some(vec!["photos", "day1"])
         );
+        // As deep as a synced folder.
+        let deep = ["a"; crate::sync::MAX_DEPTH].join("/");
+        assert!(transfers::folder_segments(&deep).is_some());
         for bad in [
             "",
             "/abs",
@@ -1072,7 +1186,8 @@ mod tests {
             "a/../b",
             "a/.git",
             "a\\b",
-            "a/b/c/d/e/f/g/h/i",
+            &["a"; crate::sync::MAX_DEPTH + 1].join("/"),
+            &vec!["n".repeat(200); 5].join("/"),
         ] {
             assert_eq!(transfers::folder_segments(bad), None, "{bad:?}");
         }
@@ -1093,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn token_comparison_and_envelope_roundtrip() {
+    fn token_comparison_and_endpoint_roundtrip() {
         let token = generate_token().unwrap();
         assert_eq!(token.len(), 64);
         assert!(token_matches(&token, &token));
@@ -1110,46 +1225,142 @@ mod tests {
         let ep_back: ControlEndpoint = serde_json::from_slice(&ep_bytes).unwrap();
         assert_eq!(ep_back.addr, endpoint.addr);
         assert!(token_matches(&ep_back.token, &token));
+    }
 
-        let payload = serde_json::to_vec(&AuthenticatedJob {
-            token: (**token).clone(),
-            job: Job::Transfers,
-        })
-        .unwrap();
-        let parsed: AuthenticatedJob = serde_json::from_slice(&payload).unwrap();
-        assert!(token_matches(&parsed.token, &token));
-        assert!(matches!(parsed.job, Job::Transfers));
+    /// Without the token nobody gets this program to remember a large job.
+    #[tokio::test]
+    async fn a_large_job_comes_after_the_token() -> Result<()> {
+        let token = "7".repeat(64);
+        let long = &"x".repeat(3 << 20);
+        let job = serde_json::to_string(&Job::Cancel { id: long.clone() })?;
+        let read = |data: String, expected: Option<String>| async move {
+            let mut rest = data.as_bytes();
+            let mut lines = BufReader::new((&mut rest).take(MAX_TOKEN_LINE)).lines();
+            let job = first_job(&mut lines, expected.as_deref()).await;
+            drop(lines);
+            (
+                job.is_ok_and(|job| matches!(job, Job::Cancel { id } if id == *long)),
+                rest.len(),
+            )
+        };
+        let taken = |data: &str, left: usize| data.len() - left;
+        let with = |first: &str| format!("{first}\n{job}\n");
+        for good in [
+            (job.clone() + "\n", None),
+            (with(&token), Some(token.clone())),
+        ] {
+            assert_eq!(read(good.0, good.1).await, (true, 0));
+        }
+        let other = "8".repeat(64);
+        for bad in [with(&other), with(""), job.clone(), "y".repeat(3 << 20)] {
+            let (done, left) = read(bad.clone(), Some(token.clone())).await;
+            assert!(!done && taken(&bad, left) as u64 <= MAX_TOKEN_LINE);
+        }
+        Ok(())
+    }
+
+    /// Otherwise the same file could get two names.
+    #[tokio::test]
+    async fn nobody_saves_a_file_that_is_being_saved() -> Result<()> {
+        let saving = Saving::default();
+        let files = |tokens: &[&str]| -> Vec<Offer> {
+            let offer = |token: &&str| Offer {
+                name: "a".into(),
+                size: 1,
+                token: (*token).into(),
+                folder: None,
+                modified: 1,
+                executable: false,
+            };
+            tokens.iter().map(offer).collect()
+        };
+        let (one, two) = (Id::from_bytes([1; 8]), Id::from_bytes([2; 8]));
+        let first = saving.claim(one, &files(&["a", "b"])).await?;
+        assert!(saving.claim(one, &files(&["c", "c"])).await.is_err());
+        // Others are not in the way, even with the same tokens.
+        drop(saving.claim(one, &files(&["c"])).await?);
+        drop(saving.claim(two, &files(&["a"])).await?);
+        let again = files(&["c", "b"]);
+        let second = saving.claim(one, &again);
+        tokio::pin!(second);
+        let soon = tokio::time::timeout(Duration::from_millis(50), &mut second).await;
+        assert!(soon.is_err());
+        drop(first);
+        drop(second.await?);
+        assert!(saving.files.lock().is_ok_and(|all| all.is_empty()));
+        Ok(())
     }
 
     #[test]
-    fn safe_dest_dir_handles_case_differing_dirs_and_blocks_escapes() {
-        let root = tempfile::tempdir().unwrap();
-        let inbox = root.path().canonicalize().unwrap();
-
-        // Pre-create an uppercase directory, then resolve a lowercase nested path into it.
-        // On case-insensitive filesystems (macOS APFS, Windows NTFS), `photos` resolves to
-        // `Photos` on disk; on case-sensitive filesystems, `photos` is created as a sibling.
-        // In both cases `safe_dest_dir` must succeed and remain strictly inside `inbox`.
-        std::fs::create_dir(inbox.join("Photos")).unwrap();
-        let dest = safe_dest_dir(&inbox, Some("photos/day1")).unwrap();
-        assert!(dest.starts_with(&inbox));
-        assert!(dest.is_dir());
-
-        // A regular file blocking a directory segment must be rejected.
-        std::fs::write(inbox.join("blocked"), b"x").unwrap();
-        assert!(safe_dest_dir(&inbox, Some("blocked/sub")).is_err());
-
-        // Path traversal must be rejected.
-        assert!(safe_dest_dir(&inbox, Some("../outside")).is_err());
-
-        // Symlink inside inbox pointing outside (or even inside) must be rejected.
-        #[cfg(unix)]
-        {
-            let outside = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink(outside.path(), inbox.join("escape")).unwrap();
-            assert!(safe_dest_dir(&inbox, Some("escape/sub")).is_err());
-            std::os::unix::fs::symlink(inbox.join("Photos"), inbox.join("alias")).unwrap();
-            assert!(safe_dest_dir(&inbox, Some("alias/sub")).is_err());
+    fn a_file_with_a_bad_name_stops_none_before_it() -> Result<()> {
+        let offer = |name: &str, size| Offer {
+            name: name.into(),
+            size,
+            token: "0f".repeat(16),
+            folder: None,
+            modified: 1,
+            executable: false,
+        };
+        let take = |files: &[Offer], data: &str| -> Result<(usize, String)> {
+            let (files, data) = good_files(files.to_vec(), data.into(), 9)?;
+            Ok((files.len(), String::from_utf8_lossy(&data).into_owned()))
+        };
+        let (a, b) = (offer("a", 2), offer("b", 3));
+        let all = [a.clone(), b.clone(), offer("up/c", 1), offer("d", 1)];
+        assert_eq!(take(&all, "aabbbcd")?, (2, "aabbb".into()));
+        assert_eq!(take(&[a.clone(), offer("e", 10)], &"x".repeat(12))?.0, 1);
+        for (files, data, why) in [
+            (&all[2..], "cd", "name is not accepted"),
+            (&[offer("e", 10)], "0123456789", "larger than"),
+            (&all, "aabbbc", "invalid"),
+            (&[a, offer("b", u64::MAX)], "a", "invalid"),
+            (&[], "", "invalid"),
+        ] {
+            let e = take(files, data).err().ok_or("refused")?.to_string();
+            assert!(e.contains(why), "{e}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_is_only_as_long_as_it_has_to_be() -> Result<()> {
+        let offer = |name: &str, size| Offer {
+            name: name.into(),
+            size,
+            token: "0f".repeat(16),
+            folder: None,
+            modified: 7,
+            executable: true,
+        };
+        let one = Call::Offer(offer("a", 9)).encoded()?;
+        assert!(matches!(Call::read(&one)?, Call::Offer(o) if o.size == 9 && o.executable));
+        let files = vec![offer("a", 2), offer("b", 3)];
+        // Whatever is in them, also what ends a line.
+        let data = b"\n{\n\0\n".to_vec();
+        let pack = Call::Pack {
+            files,
+            data: data.clone(),
+        };
+        let pack = pack.encoded()?;
+        let read = Call::read(&pack)?;
+        assert!(matches!(read, Call::Pack { files, data: d } if files.len() == 2 && d == data));
+
+        let end = pack.iter().position(|b| *b == b'\n').ok_or("a line")?;
+        let with_data = [&one[..], b"\nmore"].concat();
+        let long = Call::Offer(offer(&"n".repeat(REQUEST), 1)).encoded()?;
+        let text = String::from_utf8_lossy(&one);
+        let extra = text.replace("\"size\"", "\"x\":1,\"size\"");
+        assert!(extra != text && !text.contains("data"));
+        for bad in [
+            &pack[..end],
+            &with_data,
+            &long,
+            extra.as_bytes(),
+            b"",
+            b"\n",
+        ] {
+            assert!(Call::read(bad).is_err());
+        }
+        Ok(())
     }
 }

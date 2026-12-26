@@ -138,12 +138,27 @@ pub struct Group {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+pub(crate) struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<Group>,
     name: String,
     salt: Option<[u8; 16]>,
     peers: Vec<Contact>,
+}
+
+impl Profile {
+    /// Makes this a member of the network of `owner`.
+    pub(crate) fn join(&mut self, owner: Contact, meeting: String) {
+        self.peers = vec![owner];
+        self.group = Some(Group {
+            owner: false,
+            meeting,
+        });
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Contact> {
+        self.peers.first()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -347,6 +362,22 @@ impl Profiles {
         &self.networks[self.selected].peers
     }
 
+    /// The selected network, to add it to a later copy with [`Self::adopt`].
+    pub(crate) fn current(&self) -> Profile {
+        self.networks[self.selected].clone()
+    }
+
+    /// Add a network that was made with an earlier copy, and select it.
+    pub(crate) fn adopt(&mut self, network: Profile) -> Result<()> {
+        let taken = |n: &Profile| n.name.eq_ignore_ascii_case(&network.name);
+        if self.networks.len() >= MAX_NETWORKS || self.networks.iter().any(taken) {
+            return Err(Error::Configuration);
+        }
+        self.networks.push(network);
+        self.selected = self.networks.len() - 1;
+        Ok(())
+    }
+
     pub(crate) fn set_peers(&mut self, peers: Vec<Contact>) {
         self.networks[self.selected].peers = peers;
     }
@@ -420,13 +451,28 @@ pub fn lock_profiles(directory: &std::path::Path, moving: bool) -> Result<std::f
         .create(true)
         .truncate(false)
         .open(directory.join(".profiles.lock"))?;
-    if moving {
-        lock.try_lock()
-    } else {
-        lock.try_lock_shared()
-    }
-    .map_err(|_| Error::State)?;
+    lock_now(|| match moving {
+        true => lock.try_lock(),
+        false => lock.try_lock_shared(),
+    })?;
     Ok(lock)
+}
+
+/// Locks a file, unless somebody else has it. A program that is just being started
+/// holds all locks of the one that starts it for a moment, even those that this one
+/// has already given up. So one refusal does not count.
+pub(crate) fn lock_now(
+    mut attempt: impl FnMut() -> std::result::Result<(), std::fs::TryLockError>,
+) -> Result<()> {
+    for pause in [5, 20, 75] {
+        match attempt() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(pause));
+            }
+            done => return done.map_err(|_| Error::State),
+        }
+    }
+    attempt().map_err(|_| Error::State)
 }
 
 #[cfg(all(test, feature = "resident"))]
@@ -473,6 +519,36 @@ mod format_tests {
             assert!(Profiles::decode(invalid.as_bytes()).is_err());
             assert!(serde_json::from_str::<Profiles>(invalid).is_err());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::fs::TryLockError;
+
+    #[test]
+    fn a_lock_counts_as_taken_only_after_several_attempts() -> Result<()> {
+        for refusals in 0..6 {
+            let mut attempts = 0;
+            let locked = lock_now(|| {
+                attempts += 1;
+                match attempts > refusals {
+                    true => Ok(()),
+                    false => Err(TryLockError::WouldBlock),
+                }
+            });
+            assert_eq!(locked.is_ok(), refusals < 4);
+            assert_eq!(attempts, (refusals + 1).min(4));
+        }
+        let folder = tempfile::tempdir()?;
+        let first = lock_profiles(folder.path(), true)?;
+        assert!(lock_profiles(folder.path(), false).is_err());
+        drop(first);
+        let shared = lock_profiles(folder.path(), false)?;
+        assert!(lock_profiles(folder.path(), true).is_err());
+        drop((shared, lock_profiles(folder.path(), false)?));
         Ok(())
     }
 }

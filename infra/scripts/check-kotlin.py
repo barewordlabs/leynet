@@ -28,7 +28,8 @@ def main():
         library, consumer = work / "leynet.jar", work / "consumer.jar"
         kotlin.client(cp, library)
         kotlin.build(cp, consumer, ROOT / "infra/scripts/fixtures/Consumer.kt", library)
-        subprocess.run(["java", f"-Djna.library.path={folder}",
+        # Like a computer whose own encoding is not UTF-8.
+        subprocess.run(["java", f"-Djna.library.path={folder}", "-Djna.encoding=US-ASCII",
                         "-cp", os.pathsep.join([str(consumer), str(library), cp]),
                         "ConsumerKt", ROOT / "Cargo.lock", work / "received", folder / native, library],
                        check=True, timeout=90)

@@ -3,7 +3,6 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
@@ -33,6 +32,7 @@ import {
   parsePairCode,
   validateContactCard,
 } from "../dist/index.js";
+import { startWorker } from "./harness.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -113,191 +113,6 @@ async function waitForTcpReady(host, port, timeoutMs = 10_000) {
     await new Promise((r) => setTimeout(r, 30));
   }
   throw new Error(`timed out waiting for ${host}:${port}`);
-}
-
-/**
- * Minimal zero-dependency RFC 6455 loopback server wired directly to
- * `infra/cloudflare/src/switch.mjs` (`MeetingSwitchCore`) for live WebSocket
- * interoperability testing against the Cloudflare switch implementation.
- */
-async function startCloudflareSwitchServer() {
-  const switchModuleUrl = new URL(
-    "../../../infra/cloudflare/src/switch.mjs",
-    import.meta.url,
-  );
-  const { MeetingSwitchCore, validateUpgradeRequest } = await import(switchModuleUrl.href);
-
-  let seq = 1;
-  const accepted = new Set();
-  const adapter = {
-    getWebSockets: () => [...accepted].filter((ws) => !ws.closed),
-    acceptWebSocket: (ws) => accepted.add(ws),
-    getAlarm: async () => null,
-    setAlarm: async () => {},
-    now: () => Date.now(),
-    newId: () => `ws-${seq++}`,
-    log: () => {},
-  };
-  const core = new MeetingSwitchCore(adapter);
-
-  function encodeServerFrame(opcode, payload) {
-    const data = payload instanceof Uint8Array ? payload : new Uint8Array(0);
-    const len = data.byteLength;
-    let header;
-    if (len < 126) {
-      header = Buffer.from([0x80 | opcode, len]);
-    } else if (len < 65536) {
-      header = Buffer.alloc(4);
-      header[0] = 0x80 | opcode;
-      header[1] = 126;
-      header.writeUInt16BE(len, 2);
-    } else {
-      throw new Error("payload exceeds test switch frame size");
-    }
-    return Buffer.concat([header, Buffer.from(data.buffer, data.byteOffset, data.byteLength)]);
-  }
-
-  class NodeSwitchSocket {
-    constructor(socket) {
-      this.socket = socket;
-      this.attachment = null;
-      this.closed = false;
-      this.buf = Buffer.alloc(0);
-    }
-    serializeAttachment(value) {
-      this.attachment = JSON.parse(JSON.stringify(value));
-    }
-    deserializeAttachment() {
-      return this.attachment ? JSON.parse(JSON.stringify(this.attachment)) : null;
-    }
-    send(payload) {
-      if (this.closed || this.socket.destroyed) {
-        throw new Error("socket closed");
-      }
-      this.socket.write(encodeServerFrame(0x2, payload));
-    }
-    close(code = 1000) {
-      if (this.closed) return;
-      this.closed = true;
-      if (!this.socket.destroyed) {
-        const body = Buffer.alloc(2);
-        body.writeUInt16BE(code, 0);
-        try {
-          this.socket.write(encodeServerFrame(0x8, body));
-        } catch {
-          // Ignore write errors during shutdown.
-        }
-        this.socket.end();
-      }
-    }
-  }
-
-  const server = http.createServer((_req, res) => {
-    res.writeHead(404);
-    res.end();
-  });
-
-  server.on("upgrade", (req, socket) => {
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (typeof v === "string") headers.set(k, v);
-      else if (Array.isArray(v)) headers.set(k, v.join(", "));
-    }
-    const rawUrl = `http://${req.headers.host ?? "127.0.0.1"}${req.url ?? "/"}`;
-    const check = validateUpgradeRequest({ method: req.method, url: rawUrl, headers });
-    const wsKey = req.headers["sec-websocket-key"];
-    if (!check.ok || typeof wsKey !== "string") {
-      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-
-    const accept = crypto
-      .createHash("sha1")
-      .update(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-      .digest("base64");
-    socket.write(
-      "HTTP/1.1 101 Switching Protocols\r\n" +
-        "Upgrade: websocket\r\n" +
-        "Connection: Upgrade\r\n" +
-        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    );
-
-    const ws = new NodeSwitchSocket(socket);
-    const ready = core.acceptSocket(ws, socket.remoteAddress ?? "127.0.0.1");
-    let chain = ready.then((ok) => {
-      if (!ok) socket.destroy();
-    });
-
-    socket.on("data", (chunk) => {
-      ws.buf = Buffer.concat([ws.buf, chunk]);
-      while (ws.buf.length >= 2) {
-        const b0 = ws.buf[0];
-        const b1 = ws.buf[1];
-        const opcode = b0 & 0x0f;
-        const masked = (b1 & 0x80) !== 0;
-        let payloadLen = b1 & 0x7f;
-        let offset = 2;
-        if (payloadLen === 126) {
-          if (ws.buf.length < 4) return;
-          payloadLen = ws.buf.readUInt16BE(2);
-          offset = 4;
-        } else if (payloadLen === 127) {
-          socket.destroy();
-          return;
-        }
-        const maskLen = masked ? 4 : 0;
-        if (ws.buf.length < offset + maskLen + payloadLen) return;
-        const mask = masked ? ws.buf.subarray(offset, offset + 4) : null;
-        offset += maskLen;
-        const payload = Buffer.from(ws.buf.subarray(offset, offset + payloadLen));
-        ws.buf = ws.buf.subarray(offset + payloadLen);
-        if (mask) {
-          for (let i = 0; i < payload.length; i++) {
-            payload[i] ^= mask[i & 3];
-          }
-        }
-        if (opcode === 0x8) {
-          ws.closed = true;
-          chain = chain.then(() => core.handleClose(ws));
-          socket.end();
-          return;
-        }
-        if (opcode === 0x9) {
-          socket.write(encodeServerFrame(0xa, payload));
-          continue;
-        }
-        if (opcode === 0x2) {
-          const msg = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
-          chain = chain.then(() => core.handleMessage(ws, msg));
-        } else if (opcode === 0x1) {
-          chain = chain.then(() => core.handleMessage(ws, payload.toString("utf8")));
-        }
-      }
-    });
-
-    socket.on("close", () => {
-      ws.closed = true;
-      chain = chain.then(() => core.handleClose(ws));
-    });
-    socket.on("error", () => {
-      ws.closed = true;
-      chain = chain.then(() => core.handleClose(ws));
-    });
-  });
-
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-  return {
-    endpoint: `127.0.0.1:${port}`,
-    close: async () => {
-      for (const ws of accepted) {
-        ws.close(1000);
-      }
-      await new Promise((resolve) => server.close(() => resolve()));
-    },
-  };
 }
 
 /** Paired mock RTCDataChannel implementing RtcDataChannelLike for direct WebRTC testing. */
@@ -674,8 +489,8 @@ test("2a. LIVE WebSocket /v1/meet interop against real Rust leynet-meet binary",
   }
 });
 
-test("2b. LIVE WebSocket /v1/meet interop against Cloudflare switch.mjs", async () => {
-  const cfSwitch = await startCloudflareSwitchServer();
+test("2b. LIVE WebSocket /v1/meet interop against Cloudflare switch.mjs", async (t) => {
+  const endpoint = await startWorker(t);
   const wasmBytes = await readFile(resolveWasmPath());
   const wasmModule = new WebAssembly.Module(wasmBytes);
   const wasmA = await loadLeyNetWasm(wasmModule);
@@ -684,7 +499,7 @@ test("2b. LIVE WebSocket /v1/meet interop against Cloudflare switch.mjs", async 
   const alice = LeyNetWebClient.create({
     wasm: wasmA,
     appNamespace: "example.org/live-meet-cf/v1",
-    meetingEndpoint: cfSwitch.endpoint,
+    meetingEndpoint: endpoint,
     tickIntervalMs: 40,
   });
   const bob = LeyNetWebClient.create({
@@ -721,7 +536,6 @@ test("2b. LIVE WebSocket /v1/meet interop against Cloudflare switch.mjs", async 
   } finally {
     alice.close();
     bob.close();
-    await cfSwitch.close();
   }
 });
 

@@ -602,3 +602,128 @@ fn cancelling_a_stream_neither_stalls_nor_corrupts_the_channel() -> Result<()> {
     assert_eq!(answers, [(1, begun), (1, unsent), (2, vec![3; 3000])]);
     Ok(())
 }
+
+/// The acknowledgement of the opening is lost, and a later one arrives first.
+#[test]
+fn the_first_ack_that_arrives_sets_the_peer_window() -> Result<()> {
+    let now = Instant::now();
+    let mut a = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile())?;
+    let small = ChannelProfile {
+        initial_credit: 2,
+        ..default_test_profile()
+    };
+    let mut b = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, small)?;
+    let ChannelEvent::Opened { .. } = b.receive_frame(&a.open_frame()?, 0, now)? else {
+        return Err(Error::State);
+    };
+    let first = a.send_message(1, b"small", true, now)?;
+    let ChannelEvent::Messages { ack_frame, .. } = b.receive_frame(&first[0], 0, now)? else {
+        return Err(Error::State);
+    };
+    a.receive_frame(&ack_frame, 0, now)?;
+    // Everything arrives, two frames at a time.
+    let body: Vec<u8> = (0..9000u32).map(|n| n as u8).collect();
+    let mut frames = a.send_message(1, &body, true, now)?;
+    loop {
+        assert!(frames.len() <= 2, "{}", frames.len());
+        let mut next = Vec::new();
+        for frame in frames {
+            match b.receive_frame(&frame, 0, now)? {
+                ChannelEvent::AckOnly { ack_frame } => {
+                    let ChannelEvent::OutboundReady { frames } =
+                        a.receive_frame(&ack_frame, 0, now)?
+                    else {
+                        return Err(Error::State);
+                    };
+                    next.extend(frames);
+                }
+                ChannelEvent::Messages { messages, .. } => {
+                    assert_eq!(messages[0].payload, body);
+                    return Ok(());
+                }
+                event => panic!("{event:?}"),
+            }
+        }
+        frames = next;
+    }
+}
+
+/// The opener does not know the limit of the other side. What it sends beyond it
+/// must never arrive in part.
+#[test]
+fn a_message_over_the_limit_ends_the_session_on_both_sides() -> Result<()> {
+    let now = Instant::now();
+    let profile = |max_message_bytes| ChannelProfile {
+        max_message_bytes,
+        ..default_test_profile()
+    };
+    for (size, fits) in [(2048, true), (2049, false), (6000, false)] {
+        let mut a = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, profile(8192))?;
+        let mut b = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, profile(2048))?;
+        let ChannelEvent::Opened { ack_frame } = b.receive_frame(&a.open_frame()?, 0, now)? else {
+            return Err(Error::State);
+        };
+        a.receive_frame(&ack_frame, 0, now)?;
+        let mut arrived = 0;
+        for frame in a.send_message(1, &vec![7; size], true, now)? {
+            if let Ok(ChannelEvent::Messages { messages, .. }) = b.receive_frame(&frame, 0, now) {
+                assert_eq!(messages[0].payload.len(), size);
+                arrived += messages.len();
+            }
+        }
+        assert_eq!((arrived == 1, b.is_active()), (fits, fits), "{size} bytes");
+        if fits {
+            continue;
+        }
+        let error = b.error_frame(1, "too long")?;
+        let ChannelEvent::RemoteError { code: 1, detail } = a.receive_frame(&error, 0, now)? else {
+            return Err(Error::State);
+        };
+        assert_eq!(detail, "too long");
+        assert!(!a.is_active());
+    }
+    Ok(())
+}
+
+/// More unfinished messages than the memory for them allows. A session that went
+/// on would lack a part of one of them.
+#[test]
+fn too_many_unfinished_messages_end_the_session() -> Result<()> {
+    let now = Instant::now();
+    let small = ChannelProfile {
+        max_message_bytes: 2048,
+        ..default_test_profile()
+    };
+    let mut a = ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile())?;
+    let mut b = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, small)?;
+    b.receive_frame(&a.open_frame()?, 0, now)?;
+    let begin = |n: u32| {
+        ChannelFrame {
+            version: VERSION,
+            kind: FrameKind::Data,
+            flags: 0,
+            channel_id: 7,
+            stream_id: n,
+            seq: n,
+            ack_seq: 0,
+            credit: 0,
+            payload: vec![n as u8; MAX_FRAME_PAYLOAD],
+        }
+        .encode()
+    };
+    for n in 1..=3 {
+        b.receive_frame(&begin(n)?, 0, now)?;
+    }
+    assert!(matches!(
+        b.receive_frame(&begin(4)?, 0, now),
+        Err(Error::Capacity)
+    ));
+    assert!(!b.is_active());
+    assert!(b.receive_frame(&begin(5)?, 0, now).is_err());
+    // A frame beyond the window is refused before it changes anything.
+    let mut c = ChannelSession::new(test_id(2), SCOPE_ALPHA, 0, 7, small)?;
+    c.receive_frame(&a.open_frame()?, 0, now)?;
+    assert!(c.receive_frame(&begin(100)?, 0, now).is_err());
+    assert!(c.is_active());
+    Ok(())
+}

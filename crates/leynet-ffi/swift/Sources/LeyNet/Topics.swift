@@ -59,7 +59,7 @@ public final class TopicClient: @unchecked Sendable {
     /// definitely not committed. Missing evidence throws.
     public func reconcileEpoch(writer: String, epoch: UInt64) async throws -> UInt64? {
         guard !writer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             var position: UInt64 = 0
             try checked(leynet_subscriber_reconcile(self.raw, writer, epoch, &position))
             return position == 0 ? nil : position
@@ -68,7 +68,7 @@ public final class TopicClient: @unchecked Sendable {
 
     public func send(_ data: Data, writer: String) async throws -> UInt64 {
         guard !writer.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             var position: UInt64 = 0
             try data.withUnsafeBytes { buffer in
                 try checked(leynet_subscriber_publish(
@@ -84,7 +84,7 @@ public final class TopicClient: @unchecked Sendable {
     }
 
     public func next() async throws -> Publication? {
-        try await offload {
+        try await offload(.waiting) {
             var position: UInt64 = 0, sequence: UInt64 = 0
             var author: UnsafeMutablePointer<CChar>?
             var bytes: UnsafeMutablePointer<UInt8>?
@@ -104,7 +104,7 @@ public final class TopicClient: @unchecked Sendable {
     }
 
     public func acknowledge(_ position: UInt64) async throws {
-        try await offload { try checked(leynet_subscriber_acknowledge(self.raw, position)) }
+        try await offload(.waiting) { try checked(leynet_subscriber_acknowledge(self.raw, position)) }
     }
 }
 
@@ -167,7 +167,7 @@ extension LeyNetNetworkHandle {
 
     public func subscribe(_ name: String, owner: String, epoch: UInt64 = 0) async throws -> TopicClient {
         guard !name.utf8.contains(0), !owner.utf8.contains(0) else { throw LeyNetError.invalidArgument }
-        return try await offload {
+        return try await offload(.waiting) {
             var handle: OpaquePointer?
             try checked(leynet_subscriber_open(self.raw, owner, name, epoch, &handle))
             guard let handle else { throw LeyNetError.internalError }

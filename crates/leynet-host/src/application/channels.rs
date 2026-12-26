@@ -165,17 +165,17 @@ impl Door {
             return Ok(Some((Error::Denied, false)));
         }
         // The policy is the application's code. Never call it under the lock.
-        let known = {
+        let (known, passing) = {
             let state = self.network.lock()?;
             if !state.host.is_running() {
                 return Ok(None);
             }
-            state.host.known(&self.allowed)?
+            (state.host.known(&self.allowed)?, state.roster_unknown()?)
         };
         let rt = &self.network.runtime;
         if known.is_empty() {
             let members = matches!(self.allowed, Allowed::Members);
-            return Ok((!members).then_some((Error::NoRoute, false)));
+            return Ok((!members).then_some((Error::NoRoute, passing)));
         }
         let (mut accepted, mut permitted) = (false, false);
         for id in known {

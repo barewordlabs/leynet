@@ -178,7 +178,7 @@ _leynet() {
         args)
             case "$words[1]" in
                 create)
-                    _arguments '--meeting[Meeting point host]:host:' '--lan[Local address IP[:PORT]]::addr:' '--stun[STUN HOST:PORT]:addr:' '--backup-relay[Backup relay host]:host:' '--port-map[Enable LAN gateway port mapping]' '--offline-hours[Offline window hours]:hours:' '--protect[Encrypt device key with passphrase]'
+                    _arguments '--meeting[Meeting point host]:host:' '--lan[Local address, IP or IP:PORT]::addr:' '--stun[STUN HOST:PORT]:addr:' '--backup-relay[Backup relay host]:host:' '--port-map[Enable LAN gateway port mapping]' '--offline-hours[Offline window hours]:hours:' '--protect[Encrypt device key with passphrase]'
                     ;;
                 invite)
                     _arguments '--name[Name for new device]:name:' '--yes[Approve without asking]' '--qr[Show QR code on stderr]' '--link[Print leynet://pair/ link]' '--ttl[Auto-revoke guest after duration]:duration:' '*--only[Restrict guest to service/capability]:service:'
@@ -202,7 +202,7 @@ _leynet() {
                     _arguments '--listen[Wait for incoming pipe]' '--name[Pipe stream name]:name:' '*--allow[Allow device]:device:' '1:device:'
                     ;;
                 up)
-                    _arguments '--inbox[Save incoming files in folder]:folder:_files -/' '--max-file-mib[Max single file MiB]:mib:' '--max-pending-mib[Max pending MiB]:mib:' '*--share[Share NAME=HOST:PORT]:spec:' '*--forward[Forward [ADDR:]PORT=DEVICE/NAME]:spec:' '*--sync[Sync NAME=DIR]:spec:' '--share-proxy[Share SOCKS5 proxy]' '--proxy-egress[SOCKS5 egress policy]:policy:(lan internet any)' '*--socks[Forward SOCKS5 [ADDR:]PORT=DEVICE]:spec:' '--http[HTTP host proxy [ADDR:]PORT]:addr:' '*--allow[Allow device]:device:'
+                    _arguments '--inbox[Save incoming files in folder]:folder:_files -/' '--max-file-mib[Max single file MiB]:mib:' '--max-pending-mib[Max pending MiB]:mib:' '*--share[Share NAME=HOST:PORT]:spec:' '*--forward[Forward a port, PORT=DEVICE/NAME]:spec:' '*--sync[Sync NAME=DIR]:spec:' '--share-proxy[Share SOCKS5 proxy]' '--proxy-egress[SOCKS5 egress policy]:policy:(lan internet any)' '*--socks[Forward SOCKS5, PORT=DEVICE]:spec:' '--http[HTTP host proxy, PORT or ADDRESS:PORT]:addr:' '*--allow[Allow device]:device:'
                     ;;
                 key)
                     _values 'key action' 'protect[Encrypt identity.key into identity.enc]' 'rotate[Change passphrase on identity.enc]' 'status[Show key protection status]'
@@ -337,6 +337,22 @@ mod tests {
             for cmd in COMMANDS.split_whitespace() {
                 assert!(script.contains(cmd), "{shell:?} missing {cmd}");
             }
+        }
+    }
+
+    /// zsh ends a description at the first closing bracket. It refuses an option
+    /// with more behind it, and then completes nothing for the whole command.
+    #[test]
+    fn zsh_accepts_every_description() {
+        let specs = ZSH
+            .lines()
+            .flat_map(|line| line.split('\'').skip(1).step_by(2));
+        let described: Vec<_> = specs.filter_map(|spec| spec.split_once('[')).collect();
+        assert!(described.len() > 40, "{}", described.len());
+        for (option, rest) in described {
+            let (text, action) = rest.split_once(']').unwrap();
+            let ended = action.is_empty() || action.starts_with(':');
+            assert!(ended && !text.contains('['), "{option}[{rest}");
         }
     }
 }

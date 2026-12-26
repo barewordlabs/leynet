@@ -8,7 +8,7 @@ use crate::Instant;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use super::{Access, Contact, Datagram, Entry, LIMIT, Mesh, Peer, ReceivedAction};
+use super::{Access, Addresses, Contact, Datagram, Entry, LIMIT, Mesh, Peer, ReceivedAction};
 use crate::config::MAX_OFFLINE_WINDOW;
 use crate::identity::{Id, format_contact_card};
 use crate::{Error, Result, random};
@@ -326,7 +326,8 @@ impl Mesh {
         else {
             return;
         };
-        if until.is_some_and(|deadline| now < deadline) && !(lost && window.is_zero()) {
+        // Without a directory nothing can expire. Its first pages may be here.
+        if until.is_none_or(|deadline| now < deadline && !(lost && window.is_zero())) {
             return;
         }
         let owner = *owner;
@@ -356,7 +357,8 @@ impl Mesh {
     }
 
     /// Members that need their own meeting room because the owner relay is
-    /// away. Empty while the owner is connected. At most [`super::ROOM_LIMIT`].
+    /// away and no direct path leads to them. Empty while the owner is
+    /// connected. At most [`super::ROOM_LIMIT`].
     pub fn meeting_peers(&self, now: Instant) -> Vec<Id> {
         if !self.owner_offline(now) {
             return Vec::new();
@@ -367,7 +369,7 @@ impl Mesh {
             .filter(|id| {
                 self.peers
                     .get(id)
-                    .is_some_and(|e| e.peer.via.is_some() && !e.dormant)
+                    .is_some_and(|e| e.peer.via.is_some() && !e.dormant && !e.use_direct(now))
             })
             .take(super::ROOM_LIMIT)
             .collect()
@@ -467,6 +469,13 @@ impl Mesh {
             if let Some(mut old) = self.peers.remove(&id)
                 && old.peer.key == entry.peer.key
             {
+                let service = |peer: &Peer| peer.contact.access.service();
+                if service(&old.peer) && !service(&entry.peer) {
+                    // What is open belongs to the access that ends here.
+                    old.path_revision = old.path_revision.wrapping_add(1);
+                    #[cfg(feature = "channel")]
+                    self.app_scopes.remove(&id);
+                }
                 old.peer.contact = entry.peer.contact.clone();
                 *entry = old;
             } else {
@@ -554,6 +563,7 @@ impl Mesh {
         {
             return Err(Error::Packet);
         }
+        let patience = if count > 1023 { LEASE } else { PERIOD };
         if self
             .pending_roster
             .as_ref()
@@ -576,7 +586,7 @@ impl Mesh {
             self.pending_roster = Some(Assembly {
                 session,
                 generation,
-                deadline: now + if count > 1023 { LEASE } else { PERIOD },
+                deadline: now + patience,
                 window,
                 data,
                 received: vec![false; pages],
@@ -595,6 +605,8 @@ impl Mesh {
         pending.data[offset..offset + records.len()].copy_from_slice(records);
         pending.received[index] = true;
         pending.remaining -= 1;
+        // On a slow connection the pages arrive one by one.
+        pending.deadline = now + patience;
         if pending.remaining != 0 {
             return Ok(ReceivedAction::None);
         }
@@ -759,8 +771,9 @@ impl Mesh {
             return Err(Error::Denied);
         }
         let plan = &self.config.address_plan;
-        let mut ips = BTreeSet::from([plan.ipv4_of(self.id()), plan.ipv4_of(owner)]);
-        let mut macs = BTreeSet::from([plan.mac_of(self.id()), plan.mac_of(owner)]);
+        let mut addresses = Addresses::default();
+        addresses.claim(plan, self.id(), role)?;
+        addresses.claim(plan, owner, role)?;
         let mut keys = BTreeMap::new();
         for bytes in body.chunks_exact(33) {
             let key: [u8; 32] = bytes[1..].try_into().map_err(|_| Error::Packet)?;
@@ -778,9 +791,7 @@ impl Mesh {
                 via: Some(owner.text()),
                 meet: None,
             };
-            if !ips.insert(plan.ipv4_of(id)) || !macs.insert(plan.mac_of(id)) {
-                return Err(Error::Configuration);
-            }
+            addresses.claim(plan, id, access)?;
             keys.insert(id, contact);
         }
         let mut incoming = Vec::new();

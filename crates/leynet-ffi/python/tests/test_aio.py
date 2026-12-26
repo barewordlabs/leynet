@@ -38,7 +38,7 @@ class Wrappers(unittest.TestCase):
                 if not isinstance(call, ast.Call):
                     continue
                 target, args = call.func, call.args
-                if isinstance(target, ast.Name) and target.id == "_run":
+                if ast.unparse(target) in {"_run", "_start"}:
                     target, args = args[0], args[1:]
                 if not isinstance(target, ast.Attribute) or ast.unparse(target.value) != "self._inner":
                     continue

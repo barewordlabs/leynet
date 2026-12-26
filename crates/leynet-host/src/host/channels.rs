@@ -6,16 +6,17 @@
 //! routes while leaving authenticated independent direct sessions intact.
 
 use super::pacer::RelayPacer;
+use super::rooms::{Rooms, Stage};
 use super::{HostConfig, HostPolicy};
 use crate::network::Network;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc as queue;
+use tokio::sync::{mpsc as queue, watch};
 use tungstenite::Message;
 use zeroize::Zeroizing;
 
@@ -24,7 +25,7 @@ use leynet_core::mesh::{Contact, Mesh, contact_id, packet_addressed_to, packet_d
 use leynet_core::{Error, Result};
 
 use crate::Fence;
-use crate::meeting::data;
+use crate::meeting::{QUESTION, data};
 use crate::platform::LocalIpProvider;
 
 pub(super) struct Channels {
@@ -45,18 +46,46 @@ pub(super) struct Channels {
     pub(super) direct_task: Option<tokio::task::JoinHandle<()>>,
     /// Wakes the direct task to notice `stop`.
     pub(super) stopped: Arc<tokio::sync::Notify>,
+    /// Tells every leg that this device has another address.
+    pub(super) moved: watch::Sender<()>,
     #[cfg(test)]
     pub(super) router: Option<std::net::SocketAddrV4>,
     outgoing: BTreeMap<Id, Channel>,
-    // Legs to other members while the owner relay is away, with the last time
-    // the mesh asked for each. They linger so a flapping owner costs nothing.
-    rooms: BTreeMap<Id, (Channel, Instant)>,
+    // Legs to other members while the owner relay is away.
+    rooms: Rooms<Channel>,
+    crowd: Arc<Crowd>,
     relay_budget: u32,
 }
 
 // Packets waiting for one relay leg. About 90 ms at the default relay budget.
 const LEG: usize = 256;
-const ROOM_LINGER: Duration = Duration::from_secs(30);
+
+/// What the legs of one device learn about the room at their meeting point.
+#[derive(Default)]
+struct Crowd {
+    /// It has refused a connection since the last look.
+    refused: AtomicBool,
+    /// Has the leg to the owner ask for one more connection.
+    check: tokio::sync::Notify,
+    /// When the last of the refused legs tries again.
+    turn: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Crowd {
+    /// How long a refused leg waits before it tries again. An owner has a leg for
+    /// each member, and a meeting point also limits how often one address calls.
+    /// So all of them together try twice a second at most.
+    fn wait(&self, least: Duration) -> Duration {
+        let now = tokio::time::Instant::now();
+        let Ok(mut turn) = self.turn.lock() else {
+            return least;
+        };
+        let next = turn.map_or(now, |last| last + Duration::from_millis(500));
+        let next = next.max(now + least);
+        *turn = Some(next);
+        next - now
+    }
+}
 
 pub(super) enum Traffic {
     Control,
@@ -102,7 +131,20 @@ enum Outgoing {
 struct Channel {
     send: queue::Sender<Outgoing>,
     online: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl Channel {
+    fn stage(&self) -> Stage {
+        if self.online.load(Ordering::Acquire) {
+            Stage::Paired
+        } else if self.waiting.load(Ordering::Acquire) {
+            Stage::Waiting
+        } else {
+            Stage::Opening
+        }
+    }
 }
 
 impl Drop for Channel {
@@ -118,6 +160,9 @@ struct Leg {
     // only replaces the relay under a pair that keeps its own session.
     fenced: bool,
     online: Arc<AtomicBool>,
+    /// At a meeting point, where the peer may still be missing.
+    waiting: Arc<AtomicBool>,
+    crowd: Arc<Crowd>,
     fence: Fence,
     network: Network,
     policy: HostPolicy,
@@ -130,6 +175,20 @@ struct Leg {
 
 /// How long a leg waits on the primary relay before it also tries the backup.
 const PRIMARY_ONLY: Duration = Duration::from_secs(6);
+/// For so long, a refused leg tries again quickly. Room is often made at once.
+const EAGER: Duration = Duration::from_secs(30);
+
+/// A leg looks after its connection this often. The limits below count these looks
+/// and not the time, so that a process that was stopped hears what has arrived.
+const LOOK: Duration = Duration::from_millis(500);
+/// After 10 s without a sound, ask the switch for one. After 5 more, the
+/// connection is dead, as it is for the switch.
+const QUIET: u32 = 20;
+const DEAD: u32 = QUIET + 10;
+/// An answer over a new network takes about 3 s at most.
+const MOVED: u32 = 7;
+/// What to read at most from a connection that has just broken.
+const LAST: (usize, Duration) = (1024, Duration::from_secs(1));
 
 impl Leg {
     fn valid(&self) -> bool {
@@ -153,25 +212,73 @@ impl Leg {
             .await
             .map_err(|_| Error::Unavailable)
     }
-    async fn pump(&mut self, mut wire: data::Socket) -> Result<()> {
+
+    /// Carries packets until the connection ends.
+    async fn pump(
+        &mut self,
+        mut wire: data::Socket,
+        moved: &mut watch::Receiver<()>,
+    ) -> Result<()> {
         if !self.valid() {
             return Err(Error::State);
         }
         while self.receive.try_recv().is_ok() {}
         self.online.store(true, Ordering::Release);
+        let result = self.relay(&mut wire, moved).await;
+        self.online.store(false, Ordering::Release);
+        if wire.get_ref().broken() {
+            let _ = tokio::time::timeout(LAST.1, self.rest(&mut wire)).await;
+        }
+        result
+    }
+
+    /// Hands over what arrived before a write failed. The last packets of a peer
+    /// matter most, because it does not repeat its goodbye. So these wait while the
+    /// host is busy.
+    async fn rest(&self, wire: &mut data::Socket) {
+        for _ in 0..LAST.0 {
+            match wire.next().await {
+                Some(Ok(Message::Binary(bytes))) if bytes[..] == QUESTION => {}
+                Some(Ok(Message::Binary(bytes)))
+                    if self.valid() && packet_addressed_to(self.peer, self.local, &bytes) =>
+                {
+                    if self.to_host.send(Event::Packet(bytes)).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return,
+            }
+        }
+    }
+
+    async fn relay(
+        &mut self,
+        wire: &mut data::Socket,
+        moved: &mut watch::Receiver<()>,
+    ) -> Result<()> {
         self.reset().await?;
         let mut last = Instant::now();
         let mut pacer = RelayPacer::new(self.relay_budget, tokio::time::Instant::now());
         let mut silent = 0;
-        let mut timer = tokio::time::interval(Duration::from_millis(500));
+        let mut quiet = 0;
+        // Only the answer to this ping proves that the new network works.
+        let mut proof: Option<(u32, [u8; 8])> = None;
+        let mut timer = tokio::time::interval(LOOK);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while self.valid() && last.elapsed() < Duration::from_secs(48) {
             tokio::select! {
                 _=timer.tick()=>{
                     // Without an answer for 15 s, the switch gives up a leg, too.
                     silent=if pacer.next().is_none(){silent+1}else{0};
-                    if silent>30{return Err(Error::Unavailable);}
+                    quiet+=1;
+                    if let Some((looks,_))=&mut proof {*looks+=1;}
+                    if silent>30||quiet>=DEAD||proof.is_some_and(|(looks,_)|looks>=MOVED){
+                        return Err(Error::Unavailable);
+                    }
+                    if quiet==QUIET{Self::ask(wire,&mut pacer).await?;}
                 }
+                Ok(())=moved.changed()=>proof=Some((0,Self::ask(wire,&mut pacer).await?)),
                 packet=async {pacer.ready().await;self.receive.recv().await}=>{
                     let (packet,traffic)=match packet {
                         Some(Outgoing::Data(bytes,traffic))=>(bytes,traffic),
@@ -181,33 +288,71 @@ impl Leg {
                     if !self.valid(){break;}
                     if !traffic.permitted(self.policy,&self.scope_closed){continue;}
                     let bytes=packet.len();
-                    data::send(&mut wire,Message::Binary(packet.into())).await?;
+                    data::send(wire,Message::Binary(packet.into())).await?;
                     let now=tokio::time::Instant::now();
                     pacer.charge(now,bytes);
                     if let Traffic::Ip(bytes)=traffic {self.relay_tx.fetch_add(bytes,Ordering::Relaxed);}
                     if let Some(ping)=pacer.ping(now){
-                        data::send(&mut wire,Message::Ping(bytes::Bytes::copy_from_slice(&ping))).await?;
+                        data::send(wire,Message::Ping(bytes::Bytes::copy_from_slice(&ping))).await?;
                     }
                 }
                 msg=wire.next()=>{
                     if !self.valid(){break;}
+                    quiet=0;
                     match msg {
+                        // Another connection has registered as this device. Without an
+                        // answer, the switch takes this one for dead.
+                        Some(Ok(Message::Binary(bytes))) if bytes[..]==QUESTION=>{
+                            data::send(wire,Message::Binary(bytes)).await?;
+                            pacer.charge(tokio::time::Instant::now(),QUESTION.len());
+                        }
                         Some(Ok(Message::Binary(bytes)))=>{
                             if !packet_addressed_to(self.peer,self.local,&bytes){return Err(Error::Denied);}
                             last=Instant::now();
                             let _=self.to_host.try_send(Event::Packet(bytes));
                         }
                         Some(Ok(Message::Ping(_)))=>{
-                            tokio::time::timeout(Duration::from_secs(4),wire.flush()).await.map_err(|_|Error::Unavailable)?.map_err(|_|Error::Meeting)?;
+                            data::flush(wire).await?;
                             pacer.charge(tokio::time::Instant::now(),0);
                         }
-                        Some(Ok(Message::Pong(content)))=>pacer.pong(tokio::time::Instant::now(),&content),
+                        Some(Ok(Message::Pong(content)))=>{
+                            pacer.pong(tokio::time::Instant::now(),&content);
+                            proof=proof.filter(|(_,ping)|content[..]<ping[..]);
+                        }
                         _=>return Err(Error::Unavailable),
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Sends a ping, whether it is time for one or not.
+    async fn ask(wire: &mut data::Socket, pacer: &mut RelayPacer) -> Result<[u8; 8]> {
+        let ping = pacer.ask(tokio::time::Instant::now());
+        data::send(wire, Message::Ping(bytes::Bytes::copy_from_slice(&ping))).await?;
+        Ok(ping)
+    }
+
+    /// Registers at one meeting point and waits there for the peer.
+    async fn open(
+        &self,
+        endpoint: &str,
+        domain: [u8; 8],
+        label: &[u8; 32],
+    ) -> Result<data::Socket> {
+        let offerer = self.local < self.peer;
+        let endpoint = endpoint.to_owned();
+        let mut socket = data::register(endpoint, domain, offerer, label, &self.network)
+            .await
+            .inspect_err(|e| {
+                if matches!(e, Error::Capacity) {
+                    self.crowd.refused.store(true, Ordering::Release);
+                }
+            })?;
+        self.waiting.store(true, Ordering::Release);
+        data::matched(&mut socket, &self.network).await?;
+        Ok(socket)
     }
 
     /// Meet on the primary relay whenever both sides can reach it. Each side
@@ -221,27 +366,18 @@ impl Leg {
         domain: [u8; 8],
         label: &[u8; 32],
     ) -> Result<data::Socket> {
-        let open = |endpoint: &str| {
-            data::open(
-                endpoint.to_owned(),
-                domain,
-                self.local < self.peer,
-                label,
-                self.network.clone(),
-            )
-        };
+        let first = self.open(primary, domain, label);
         let Some(backup) = backup else {
-            return open(primary).await;
+            return first.await;
         };
-        let first = open(primary);
         tokio::pin!(first);
         match tokio::time::timeout(PRIMARY_ONLY, &mut first).await {
             Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(_)) if !self.valid() => return Err(Error::State),
-            Ok(Err(_)) => return open(backup).await,
+            Ok(Err(_)) => return self.open(backup, domain, label).await,
             Err(_) => {}
         }
-        let second = open(backup);
+        let second = self.open(backup, domain, label);
         tokio::pin!(second);
         tokio::select! {
             biased;
@@ -257,33 +393,91 @@ impl Leg {
             }
         }
     }
+
+    /// Like [`Self::connect`]. While a member waits for its owner, it can ask
+    /// whether the meeting point has room for one more. It then registers again
+    /// and only gives up its first connection for the second, so that it never
+    /// loses its own place.
+    async fn meet(
+        &self,
+        primary: &str,
+        backup: Option<&str>,
+        domain: [u8; 8],
+        label: &[u8; 32],
+    ) -> Result<data::Socket> {
+        let mut current = Box::pin(self.connect(primary, backup, domain, label));
+        loop {
+            tokio::select! {
+                result = &mut current => return result,
+                () = self.crowd.check.notified(), if self.fenced => {}
+            }
+            let mut next = Box::pin(self.connect(primary, backup, domain, label));
+            tokio::select! {
+                result = &mut current => match result {
+                    Ok(socket) => return Ok(socket),
+                    // The meeting point has replaced it with the next one.
+                    Err(_) => current = next,
+                },
+                // If this one is refused, the first one goes on waiting.
+                result = &mut next => if result.is_ok() {
+                    return result;
+                },
+            }
+        }
+    }
+
     async fn run(
         mut self,
         endpoint: String,
         fallback: Option<String>,
         domain: [u8; 8],
         label: Zeroizing<[u8; 32]>,
+        mut moved: watch::Receiver<()>,
     ) {
         let mut delay = 1u32;
+        // Since when the meeting point has refused this leg.
+        let mut refused: Option<Instant> = None;
         while self.valid() {
             let start = Instant::now();
-            if let Ok(socket) = self
-                .connect(&endpoint, fallback.as_deref(), domain, &label)
-                .await
-            {
-                let _ = self.pump(socket).await;
+            let socket = tokio::select! {
+                socket = self.meet(&endpoint, fallback.as_deref(), domain, &label) => socket,
+                // This may wait for long on a network that is gone.
+                Ok(()) = moved.changed() => {
+                    self.waiting.store(false, Ordering::Release);
+                    delay = 1;
+                    continue;
+                }
+            };
+            let full = matches!(socket, Err(Error::Capacity));
+            let paired = socket.is_ok();
+            if let Ok(socket) = socket {
+                let _ = self.pump(socket, &mut moved).await;
             }
-            let paired = self.online.swap(false, Ordering::AcqRel);
+            self.waiting.store(false, Ordering::Release);
             if paired && self.reset().await.is_err() {
+                return;
+            }
+            // Whoever opened a member room decides when to try again.
+            if full && !self.fenced {
                 return;
             }
             if paired || start.elapsed() > Duration::from_secs(10) {
                 delay = 1;
             }
             while self.receive.try_recv().is_ok() {}
-            let spread = crate::random::<1>().map_or(0, |b| u32::from(b[0]) % (delay * 4 + 1));
-            tokio::time::sleep(Duration::from_millis(u64::from(delay * 10 + spread) * 100)).await;
+            refused = full.then(|| refused.unwrap_or(start));
+            let eager = refused.is_some_and(|since| since.elapsed() < EAGER);
+            let step = if eager { 1 } else { delay };
+            let spread = crate::random::<1>().map_or(0, |b| u32::from(b[0]) % (step * 4 + 1));
+            let mut pause = Duration::from_millis(u64::from(step * 10 + spread) * 100);
+            if full {
+                pause = self.crowd.wait(pause);
+            }
             delay = (delay * 2).min(8);
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                Ok(()) = moved.changed() => delay = 1,
+            }
         }
     }
 }
@@ -332,10 +526,12 @@ impl Channels {
             stop: Arc::new(AtomicBool::new(false)),
             direct_task: None,
             stopped: Default::default(),
+            moved: watch::Sender::new(()),
             #[cfg(test)]
             router: None,
             outgoing: BTreeMap::new(),
-            rooms: BTreeMap::new(),
+            rooms: Rooms::new(id.id),
+            crowd: Default::default(),
             relay_budget: config.relay_bytes_per_second,
             tx,
             meeting: meeting.to_owned(),
@@ -386,11 +582,14 @@ impl Channels {
     ) -> Channel {
         let (send, receive) = queue::channel(LEG);
         let online = Arc::new(AtomicBool::new(false));
+        let waiting = Arc::new(AtomicBool::new(false));
         let leg = Leg {
             local,
             peer,
             fenced,
             online: online.clone(),
+            waiting: waiting.clone(),
+            crowd: self.crowd.clone(),
             receive,
             relay_budget: self.relay_budget,
             fence: self.fence.clone(),
@@ -405,37 +604,44 @@ impl Channels {
             self.fallback.clone(),
             self.app_domain,
             label,
+            self.moved.subscribe(),
         ));
-        Channel { send, online, task }
+        Channel {
+            send,
+            online,
+            waiting,
+            task,
+        }
     }
 
-    /// Hold a room for each listed member. Drop the others after a linger, or
-    /// at once when the directory no longer contains them.
-    pub fn meet(&mut self, node: &Mesh, now: Instant) -> Result<()> {
-        let wanted = node.meeting_peers(now);
-        if wanted.is_empty() && self.rooms.is_empty() {
+    /// Hold rooms for the members that the mesh wants to meet, as far as the
+    /// meeting point has room for them. Those that are `used` come first. Leave
+    /// the others, at once when the directory no longer contains them.
+    pub fn meet(&mut self, node: &Mesh, now: Instant, used: impl Fn(Id) -> bool) -> Result<()> {
+        let mut wanted = node.meeting_peers(now);
+        wanted.retain(|peer| {
+            self.policy == HostPolicy::Standard && !self.outgoing.contains_key(peer)
+        });
+        let refused = self.crowd.refused.swap(false, Ordering::AcqRel);
+        if wanted.is_empty() && !refused && self.rooms.idle() {
             return Ok(());
         }
         let runtime = data::runtime()?;
-        for peer in wanted {
-            if let Some((_, used)) = self.rooms.get_mut(&peer) {
-                *used = now;
-            } else if !self.outgoing.contains_key(&peer) && self.policy == HostPolicy::Standard {
-                let leg = self.leg(node.id(), peer, node.meeting_room(peer)?, false, runtime);
-                self.rooms.insert(peer, (leg, now));
-            }
-        }
-        self.rooms.retain(|peer, (_, used)| {
-            node.peer_path_revision(*peer).is_some()
-                && now.saturating_duration_since(*used) < ROOM_LINGER
+        let mut rooms = std::mem::replace(&mut self.rooms, Rooms::new(node.id()));
+        rooms.keep(|peer| node.peer_path_revision(peer).is_some());
+        let check = rooms.update(now, &wanted, refused, Channel::stage, used, |peer| {
+            let label = node.meeting_room(peer).ok()?;
+            Some(self.leg(node.id(), peer, label, false, runtime))
         });
+        self.rooms = rooms;
+        if check {
+            self.crowd.check.notify_one();
+        }
         Ok(())
     }
 
     fn channel(&self, id: Id) -> Option<&Channel> {
-        self.outgoing
-            .get(&id)
-            .or_else(|| self.rooms.get(&id).map(|(leg, _)| leg))
+        self.outgoing.get(&id).or_else(|| self.rooms.get(id))
     }
 
     // Each WebSocket send finishes its flush before the next queue item.
@@ -461,7 +667,7 @@ impl Channels {
         let queues = futures_util::future::join_all(
             self.outgoing
                 .values()
-                .chain(self.rooms.values().map(|(leg, _)| leg))
+                .chain(self.rooms.legs())
                 .filter(|leg| leg.online.load(Ordering::Acquire))
                 .map(|leg| Self::flush(leg.send.clone())),
         );
@@ -503,6 +709,8 @@ impl Drop for Channels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::SinkExt;
+
     #[test]
     fn continuity_relay_reserves_control_and_ack_slots_without_reordering() -> Result<()> {
         use crate::Priority::*;
@@ -538,26 +746,33 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "simulation")]
-    #[tokio::test(start_paused = true)]
-    async fn a_leg_outlasts_a_switch_that_stands_still_but_not_one_that_is_gone() -> Result<()> {
-        use tokio::time::Instant;
-        use tokio_tungstenite::WebSocketStream;
-        use tungstenite::protocol::Role;
-        const BUDGET: u32 = 256 * 1024;
+    const BUDGET: u32 = 256 * 1024;
 
+    type Switch = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    /// A connection to a switch that is played by the test.
+    async fn connection() -> (data::Socket, Switch) {
+        use crate::meeting::Stream;
+        use tungstenite::protocol::Role;
         // The network takes more than the leg may send before it needs an answer.
         let (here, there) = tokio::io::duplex(1 << 20);
-        let here: Box<dyn data::Stream> = Box::new(here);
-        let wire = WebSocketStream::from_raw_socket(here, Role::Client, None).await;
-        let mut switch = WebSocketStream::from_raw_socket(there, Role::Server, None).await;
+        let here = Stream::new(here);
+        let wire = data::Socket::from_raw_socket(here, Role::Client, None).await;
+        let switch = Switch::from_raw_socket(there, Role::Server, None).await;
+        (wire, switch)
+    }
+
+    /// A leg to peer 2, for a host that takes so many events at once.
+    fn leg(events: usize) -> (Leg, queue::Sender<Outgoing>, queue::Receiver<Event>) {
         let (send, receive) = queue::channel(LEG);
-        let (to_host, _events) = queue::channel(8);
-        let mut leg = Leg {
+        let (to_host, events) = queue::channel(events);
+        let leg = Leg {
             local: Id::from_bytes([1; 8]),
             peer: Id::from_bytes([2; 8]),
             fenced: true,
             online: Default::default(),
+            waiting: Default::default(),
+            crowd: Default::default(),
             fence: Fence::default(),
             network: Network(None),
             policy: HostPolicy::Standard,
@@ -567,8 +782,29 @@ mod tests {
             receive,
             relay_budget: BUDGET,
         };
+        (leg, send, events)
+    }
+
+    /// Something from the peer.
+    fn packet(n: u8) -> Message {
+        let mut bytes = vec![n; 100];
+        bytes[..4].copy_from_slice(b"LNM1");
+        bytes[4..12].fill(2);
+        bytes[12..20].fill(1);
+        bytes[36] = 2;
+        Message::binary(bytes)
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_outlasts_a_switch_that_stands_still_but_not_one_that_is_gone() -> Result<()> {
+        use tokio::time::Instant;
+
+        let (wire, mut switch) = connection().await;
+        let (mut leg, send, _events) = leg(8);
         let online = leg.online.clone();
-        let pump = tokio::spawn(async move { leg.pump(wire).await });
+        let (_moved, mut moves) = watch::channel(());
+        let pump = tokio::spawn(async move { leg.pump(wire, &mut moves).await });
         while !online.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
@@ -599,6 +835,248 @@ mod tests {
         assert!(matches!(end, Err(Error::Unavailable)));
         let silence = start.elapsed() - Duration::from_secs(3 + 1 + 3 + 13 + 3);
         assert!((14..18).contains(&silence.as_secs()), "{silence:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_goodbye_of_a_peer_survives_a_failed_write() -> Result<()> {
+        // Chance decides what the leg does first. Each of its writes fails.
+        for writes in ["an answer", "a packet", "a ping"].repeat(32) {
+            let (wire, mut switch) = connection().await;
+            let (mut leg, send, mut events) = leg(8);
+            for n in 1..=3 {
+                assert!(switch.send(packet(n)).await.is_ok());
+                if n == 1 && writes == "an answer" {
+                    assert!(switch.send(Message::Ping("1".into())).await.is_ok());
+                }
+            }
+            drop(switch);
+            let (moved, mut moves) = watch::channel(());
+            if writes == "a ping" {
+                let _ = moved.send(());
+            }
+            // The leg starts with a full queue, so it holds the packet by then.
+            for _ in 0..8 {
+                let _ = leg.to_host.try_send(Event::Paired(leg.peer));
+            }
+            let online = leg.online.clone();
+            let pump = tokio::spawn(async move { leg.pump(wire, &mut moves).await });
+            while !online.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            if writes == "a packet" {
+                let _ = send.try_send(Outgoing::Data(vec![7; 100], Traffic::Protocol));
+            }
+            let mut arrived = vec![];
+            while let Some(event) = events.recv().await {
+                if let Event::Packet(bytes) = event {
+                    arrived.push(Message::Binary(bytes));
+                }
+            }
+            assert_eq!(arrived, [packet(1), packet(2), packet(3)], "{writes}");
+            assert!(pump.await.unwrap().is_err());
+            assert!(!online.load(Ordering::Acquire));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn the_last_packets_wait_for_a_busy_host() -> Result<()> {
+        let (wire, mut switch) = connection().await;
+        let (mut leg, _send, mut events) = leg(1);
+        assert!(switch.send(Message::Ping("1".into())).await.is_ok());
+        for n in 1..=5 {
+            assert!(switch.send(packet(n)).await.is_ok());
+        }
+        drop(switch);
+        let (_moved, mut moves) = watch::channel(());
+        let pump = tokio::spawn(async move { leg.pump(wire, &mut moves).await });
+        let mut arrived = vec![];
+        while let Some(event) = events.recv().await {
+            if let Event::Packet(bytes) = event {
+                arrived.push(Message::Binary(bytes));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(arrived, (1..=5).map(packet).collect::<Vec<_>>());
+        assert!(pump.await.unwrap().is_err());
+        Ok(())
+    }
+
+    /// Runs a leg whose switch does this, and moves the device after a minute.
+    /// Returns when the leg has ended, in seconds, if it has within two minutes.
+    #[cfg(feature = "simulation")]
+    async fn lasts<F: Future<Output = ()> + Send + 'static>(
+        switch: impl FnOnce(Switch) -> F,
+        moves_after: u64,
+    ) -> Option<u64> {
+        let (wire, there) = connection().await;
+        let (mut leg, send, mut events) = leg(8);
+        let start = tokio::time::Instant::now();
+        let (moved, mut moves) = watch::channel(());
+        let pump = tokio::spawn(async move { leg.pump(wire, &mut moves).await });
+        let others = [
+            tokio::spawn(switch(there)),
+            tokio::spawn(async move { while events.recv().await.is_some() {} }),
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(moves_after)).await;
+                let _ = moved.send(());
+                std::future::pending().await
+            }),
+        ];
+        let end = tokio::time::timeout(Duration::from_secs(120), pump).await;
+        let ended = start.elapsed().as_secs();
+        others.iter().for_each(|task| task.abort());
+        drop(send);
+        end.ok().map(|_| ended)
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_leg_notices_soon_that_its_connection_is_dead() -> Result<()> {
+        const NEVER: u64 = 1000;
+        let answers = |mut switch: Switch| async move { while switch.next().await.is_some() {} };
+        let gone = |switch: Switch| async move {
+            let _open = switch;
+            std::future::pending().await
+        };
+        // Reads nothing, and still delivers what others had sent before.
+        let old = |mut switch: Switch| async move {
+            while switch.send(packet(1)).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            std::future::pending().await
+        };
+        // One question is enough for a quiet switch, whatever happens.
+        assert_eq!(lasts(answers, NEVER).await, None);
+        assert_eq!(lasts(answers, 30).await, None);
+        let ended = lasts(gone, NEVER).await;
+        assert!(matches!(ended, Some(14..=15)), "{ended:?}");
+        // After a change of network, only an answer counts.
+        assert_eq!(lasts(old, NEVER).await, None);
+        let ended = lasts(old, 30).await;
+        assert!(matches!(ended, Some(33..=34)), "{ended:?}");
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_leg_answers_the_switch_at_once() -> Result<()> {
+        use tokio::time::Instant;
+
+        let (wire, mut switch) = connection().await;
+        let (mut leg, send, _events) = leg(8);
+        let (_moved, mut moves) = watch::channel(());
+        let pump = tokio::spawn(async move { leg.pump(wire, &mut moves).await });
+        // Always more than the leg may send.
+        tokio::spawn(async move {
+            let packet = || Outgoing::Data(vec![7; 1400], Traffic::Protocol);
+            while send.send(packet()).await.is_ok() {}
+        });
+        for round in 0..20 {
+            let start = Instant::now();
+            let question = Message::binary(QUESTION.to_vec());
+            assert!(switch.send(question.clone()).await.is_ok());
+            let mut answered = None;
+            while let Ok(message) = tokio::time::timeout_at(start + LOOK, switch.next()).await {
+                if message.unwrap().unwrap() == question {
+                    assert!(answered.replace(start.elapsed()).is_none());
+                }
+            }
+            let waited = answered.expect("an answer");
+            assert!(waited < Duration::from_millis(50), "{round}: {waited:?}");
+        }
+        pump.abort();
+        Ok(())
+    }
+
+    #[cfg(feature = "simulation")]
+    #[tokio::test(start_paused = true)]
+    async fn refused_legs_take_turns() {
+        let crowd = Crowd::default();
+        let second = Duration::from_secs(1);
+        let waits: Vec<_> = (0..5).map(|_| crowd.wait(second).as_millis()).collect();
+        assert_eq!(waits, [1000, 1500, 2000, 2500, 3000]);
+        tokio::time::sleep(10 * second).await;
+        assert_eq!(crowd.wait(2 * second), 2 * second);
+    }
+
+    /// Until this is true.
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A leg that waits for its peer at a real meeting point keeps its place.
+    #[tokio::test]
+    async fn a_waiting_leg_can_register_again() -> Result<()> {
+        use crate::meeting::{Limits, Switch};
+        use leynet_core::identity::Identity;
+        use leynet_core::mesh::Access;
+
+        let limits = Limits {
+            per_source: 2,
+            ..Limits::default()
+        };
+        let switch = Switch::new(limits)?;
+        let traffic = switch.traffic();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = listener.local_addr()?.to_string();
+        let serving = tokio::spawn(async move {
+            let _ = switch.serve(listener, None, Fence::default()).await;
+        });
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let contact = Contact {
+            name: "Owner".into(),
+            card: Identity::generate()?.contact(),
+            endpoint: None,
+            via: None,
+            meet: None,
+            automatic: false,
+            access: Access::Full,
+        };
+        let id = Identity::generate()?.into();
+        let config = HostConfig::default();
+        let (channels, _inbox) =
+            Channels::start(&id, &[contact], &endpoint, &config, Fence::default())?;
+        until("it waits", || count(&traffic.waiting) == 1).await;
+        assert_eq!(count(&traffic.accepted_total), 1);
+
+        // Over a new network at once, and not when the old connection ends.
+        let _ = channels.moved.send(());
+        until("it registers again", || {
+            count(&traffic.accepted_total) == 2 && count(&traffic.waiting) == 1
+        })
+        .await;
+        until("the old one ends", || count(&traffic.connected) == 1).await;
+
+        // There is room for one more, so it moves over to that, and again.
+        for accepted in [3, 4] {
+            channels.crowd.check.notify_one();
+            until("it asks", || count(&traffic.accepted_total) == accepted).await;
+            until("one is left", || {
+                count(&traffic.connected) == 1 && count(&traffic.waiting) == 1
+            })
+            .await;
+        }
+        assert!(!channels.crowd.refused.load(Ordering::Acquire));
+
+        // Without room it stays where it is, and the device learns about that.
+        let network = Network(None);
+        let _other = data::register(endpoint, [9; 8], true, &[9; 32], &network).await?;
+        until("another one is there", || count(&traffic.waiting) == 2).await;
+        channels.crowd.check.notify_one();
+        until("it is refused", || {
+            channels.crowd.refused.load(Ordering::Acquire)
+        })
+        .await;
+        assert_eq!(count(&traffic.waiting), 2);
+        assert_eq!(count(&traffic.accepted_total), 5);
+        serving.abort();
         Ok(())
     }
 }

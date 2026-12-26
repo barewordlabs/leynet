@@ -154,9 +154,12 @@ impl Resident {
                     self.invite_purpose,
                     SelectorPolicy::unrestricted(),
                 )?;
+                // What people enter on a device, which needs both parts.
+                let meeting = snap.meeting.as_deref().unwrap_or_default();
                 Ok(json!({
+                    "invitation": format!("lyn1/{meeting}/{code}"),
                     "code": code,
-                    "meeting": snap.meeting,
+                    "meeting": meeting,
                     "access": role,
                 }))
             }

@@ -174,25 +174,40 @@ leynet pipe owner --name backup < dump.sql.zst
 leynet up --sync notes=~/Notes --forward 2222=owner/ssh --socks 1080=owner
 ```
 
+Devices call each other what the owner calls them, so `leynet send laptop photo.jpg`
+works between any two. `leynet rename` changes a name for everybody, and
+`leynet rename owner desk` names the owner itself.
+
 On the receiving end of a pipe, run `leynet pipe --listen --name backup > dump.sql.zst`.
 Other `leynet` commands delegate transparently through a running `leynet up` on
 Linux, macOS, and Windows.
+
+A synced folder has the same files on every device that syncs it. Whatever somebody
+changes or deletes on one device changes or goes on the others too, so sync does not
+replace a backup. If a file changes on two devices before they hear of each other, the
+later version keeps the name and the other one stays next to it as
+`name.conflict-<device>-<time>`. Keep what you need, and delete or rename the second
+file. `leynet status` and the dashboard list these conflicts, and what is not synced and
+why. Folders without files are not synced.
 
 <details>
 <summary><b>Day-to-day CLI capabilities (grants, dashboard, profiles, encrypted keys, services)</b></summary>
 
 - **Scoped, time-limited guest invitations:** pass `--ttl 4h` and/or
   `--only ssh` (or `files`, `proxy`, `pipe`, `sync:<name>`) on `leynet invite`.
-  Grants propagate from the authenticated owner to all members and
-  cryptographically revoke the guest on expiry. Run `leynet grants [--json]` to
-  inspect active grants.
+  The owner tells every member who belongs to the network and what its guests may
+  do. A member that has not heard from the owner yet lets only the owner in. When
+  the time is up, the guest is cryptographically revoked and its open connections
+  end. Run `leynet grants [--json]` to inspect active grants.
 - **Local service discovery, `.localhost` proxy & mesh dashboard:** run
   `leynet services [--json]` to list shared services across online devices, or
   pass `--http [ADDR:]PORT` on `leynet up` to route
   `http://<service>.<device>.localhost:<port>/` alongside a zero-dependency,
-  loopback-only interactive dashboard at `http://localhost:<port>/` for viewing
-  peers, paths, latencies, transfers, and grants, and for issuing/approving
-  invites, renaming or revoking devices, and cancelling transfers.
+  loopback-only interactive dashboard for viewing peers, paths, latencies,
+  transfers, and grants, and for issuing/approving invites, renaming or revoking
+  devices, and cancelling transfers. Open the address that `leynet up` prints. It
+  contains a key, since every program on the computer can reach the page. Without
+  the key, `http://localhost:<port>/` only shows the state.
 - **Resumable file recovery:** inspect queued and incoming transfers with
   `leynet transfers`, continue outgoing transfers with `leynet resume ID`, or
   discard either side with `leynet cancel ID` (incoming IDs start with `in-`).
@@ -212,7 +227,8 @@ Linux, macOS, and Windows.
   can use `LEYNET_KEY_PASSPHRASE`).
 - **Background service & shell completions:** configure a macOS LaunchAgent,
   Linux `systemd` user unit, or Windows logon task with `leynet service print`
-  or `leynet service install`, and generate completions with
+  or `leynet service install`. `leynet service status` says how to read its
+  messages, among them the address of the dashboard. Generate completions with
   `leynet completions bash|zsh|fish|powershell`.
 
 </details>
@@ -419,8 +435,11 @@ You can also deploy the wire-identical switch on
 [Cloudflare Workers](infra/cloudflare/README.md). Because Workers cannot answer
 UDP, configure an explicit STUN server with `--stun HOST:PORT` on `leynet create`
 and `leynet join`. Add a secondary relay with `--backup-relay` (or
-`leynet relay`) on every device for automatic data failover. For unattended
-always-on owners with failover and Prometheus metrics, run
+`leynet relay`) on every device for automatic data failover.
+
+For the `leynet` command, keep `leynet up` running on the owner's device, for
+example with `leynet service install`. For unattended owners of your own
+applications' networks, with failover and Prometheus metrics, run
 [`leynetd`](infra/README.md).
 
 ## Security posture
@@ -465,15 +484,15 @@ procedures.
 ## Status and limits
 
 **LeyNet `0.1.0`.** All wire protocols and network stores use version 1; the
-CLI upgrades v1 transfer lists on their next mutation. Review
+CLI upgrades older transfer lists on their next mutation. Review
 [compatibility](specs/compatibility.md) before downgrading.
 
 | Dimension | Current limit |
 |---|---|
 | Devices per network | `65,023` (or ~`1,300` with `leynetd`'s experimental Raft backend) |
 | Single message size | `64 KiB` (use file transfer or streaming RPC for larger payloads) |
-| Folder sync | `100,000` files per folder, each up to `1 TiB`, in up to `32` folders inside each other; `leynet up` says what it leaves out and why |
-| Simultaneous open channels | `8` to `128` by [deployment profile](specs/application-api.md#deployment-profiles) (any number of devices may be authorized) |
+| Folder sync | `100,000` files per folder, each up to `1 TiB`, in up to `32` folders inside each other. Hidden files, LeyNet's own folder and folders on another drive are never synced. `leynet up` says what it leaves out and why. Files stay executable or private where the disk can store that; permissions of folders are not carried. If names differ only in case and one device's disk ignores case, one of them gets a conflict name, or two folders become one, on every device |
+| Simultaneous open channels | `8` to `256` by [deployment profile](specs/application-api.md#deployment-profiles) (any number of devices may be authorized) |
 | Symmetric NATs | Pairs behind endpoint-dependent port-mapping routers stay on the relay unless both have direct IPv6 |
 | Browser package | Exchanges messages, files, calls and updates with [native applications and other browser clients](crates/leynet-wasm/README.md#who-it-can-talk-to), but not with the commands of the CLI. It reaches only the native device whose code it used, always through the meeting point, and a web page needs a proxy in front of that |
 

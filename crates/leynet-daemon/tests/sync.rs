@@ -4,12 +4,41 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Error, Result, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 struct Device(PathBuf);
 
-struct Running(Child);
+/// A program and what it has said so far.
+struct Running(Child, Arc<Mutex<String>>);
+
+impl Running {
+    fn start(command: &mut Command) -> Result<Self> {
+        let mut child = command.stderr(Stdio::piped()).spawn()?;
+        let mut log = BufReader::new(child.stderr.take().ok_or(Error::other("stderr"))?);
+        let running = Self(child, Arc::default());
+        let said = running.1.clone();
+        let mut next = move || {
+            let mut line = String::new();
+            let more = log.read_line(&mut line)? > 0;
+            eprint!("{line}");
+            said.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&line);
+            Ok::<_, Error>(more.then_some(line))
+        };
+        while !next()?
+            .ok_or(Error::other("leynet up ended early"))?
+            .starts_with("Connected as")
+        {}
+        thread::spawn(move || while matches!(next(), Ok(Some(_))) {});
+        Ok(running)
+    }
+    fn said(&self) -> String {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -41,25 +70,18 @@ impl Device {
     }
 
     fn up(&self, args: &[&str]) -> Result<Running> {
-        let mut command = self.command(&["up"]);
-        let mut child = command.args(args).stderr(Stdio::piped()).spawn()?;
-        let mut log = BufReader::new(child.stderr.take().ok_or(Error::other("stderr"))?);
-        let running = Running(child);
-        let mut line = String::new();
-        while !line.starts_with("Connected as") {
-            line.clear();
-            if log.read_line(&mut line)? == 0 {
-                return Err(Error::other("leynet up ended early"));
-            }
-        }
-        thread::spawn(move || std::io::copy(&mut log, &mut std::io::stderr()));
-        Ok(running)
+        Running::start(self.command(&["up"]).args(args))
     }
 }
 
 fn join(owner: &Device, member: &Device, name: &str) -> Result<()> {
+    invite(owner, member, name, &[])
+}
+
+fn invite(owner: &Device, member: &Device, name: &str, limits: &[&str]) -> Result<()> {
     let mut invite = owner
         .command(&["invite", "--name", name])
+        .args(limits)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -269,6 +291,33 @@ fn bidirectional_sync_edits_deletes_and_conflict_preservation() -> Result<()> {
         .collect();
     assert_eq!(preserved, expected, "both concurrent edits must survive");
     assert!(!dir_b.join("escape.txt").exists());
+
+    // Nobody has to read a log to learn of that.
+    wait("the status on both devices", || {
+        let told = |device: &Device| -> Result<bool> {
+            let text = device.ok(&["status"])?;
+            Ok(text.contains("Conflicting changes") && text.contains(&ca[0]))
+        };
+        Ok(told(&owner)? && told(&laptop)?)
+    })?;
+    let status: serde_json::Value =
+        serde_json::from_str(&owner.ok(&["status", "--json", "--wait", "0"])?)?;
+    let notes = &status["sync"]["notes"];
+    assert_eq!(notes["conflicts"], 1, "{status}");
+    assert_eq!(notes["conflict"], ca[0], "{status}");
+    #[cfg(unix)]
+    assert!(
+        notes["left_out"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|one| one["example"] == "escape.txt")),
+        "{status}"
+    );
+    // It is over once somebody has decided.
+    std::fs::remove_file(dir_a.join(&ca[0]))?;
+    wait("the end of the conflict", || {
+        let text = owner.ok(&["status"])? + &laptop.ok(&["status"])?;
+        Ok(!text.contains("Conflicting changes") && text.contains("Syncing notes"))
+    })?;
     Ok(())
 }
 
@@ -287,14 +336,23 @@ fn allow_enforces_sync_access_and_bad_sync_root_fails_closed() -> Result<()> {
     join(&owner, &laptop, "laptop")?;
     join(&owner, &phone, "phone")?;
 
-    // A regular file passed as a sync directory must fail closed immediately.
+    // A regular file is not synced, but everything else has to work. It starts
+    // as soon as there is a folder.
     let not_a_dir = path("plain.txt");
     std::fs::write(&not_a_dir, b"not a folder")?;
-    let bad = owner.run(&["up", "--sync", &format!("notes={}", not_a_dir.display())])?;
-    assert!(
-        !bad.status.success(),
-        "syncing a regular file must fail closed"
-    );
+    let bad = owner.up(&["--sync", &format!("notes={}", not_a_dir.display())])?;
+    wait("the reason", || {
+        Ok(bad.said().contains("must be a real directory"))
+    })?;
+    assert_eq!(std::fs::read(&not_a_dir)?, b"not a folder");
+    std::fs::remove_file(&not_a_dir)?;
+    std::fs::create_dir(&not_a_dir)?;
+    wait("the folder", || {
+        Ok(not_a_dir.join(".leynet-sync.json").is_file())
+    })?;
+    let said = bad.said();
+    assert_eq!(said.matches("Not syncing notes").count(), 1, "{said}");
+    drop(bad);
 
     let dir_owner = path("owner_notes");
     let dir_laptop = path("laptop_notes");
@@ -355,20 +413,25 @@ fn concurrent_edit_vs_delete_and_multiple_sync_folders() -> Result<()> {
     owner.ok(&["create", "--lan", &lan])?;
     join(&owner, &laptop, "laptop")?;
 
-    // Overlapping sync roots must fail closed before starting.
+    // Of two folders inside each other only the first one is synced.
     let overlap_root = path("overlap");
     let overlap_sub = overlap_root.join("child");
-    let bad_overlap = owner.run(&[
-        "up",
+    let overlap = owner.up(&[
         "--sync",
         &format!("a={}", overlap_root.display()),
         "--sync",
         &format!("b={}", overlap_sub.display()),
     ])?;
+    wait("the first folder", || {
+        Ok(overlap_root.join(".leynet-sync.json").is_file())
+    })?;
     assert!(
-        !bad_overlap.status.success(),
-        "overlapping sync roots must fail closed"
+        overlap.said().contains("Not syncing b"),
+        "{}",
+        overlap.said()
     );
+    assert!(!overlap_sub.join(".leynet-sync.json").exists());
+    drop(overlap);
 
     let notes_a = path("notes_a");
     let notes_b = path("notes_b");
@@ -655,4 +718,536 @@ fn a_folder_from_a_backup_loses_nothing() -> Result<()> {
     })?;
     assert_eq!(std::fs::read(&note)?, std::fs::read(dir_b.join("note.md"))?);
     Ok(())
+}
+
+fn text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn a_guest_changes_only_folders_that_it_may_use() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, guest) = (Device(path("owner")), Device(path("guest")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    invite(&owner, &guest, "guest", &["--only", "sync:open"])?;
+    let start = |device: &Device, side: &str| {
+        let folder = |name: &str| format!("{name}={}", path(&format!("{name}_{side}")).display());
+        device.up(&["--sync", &folder("notes"), "--sync", &folder("open")])
+    };
+    for folder in ["notes_a", "open_a", "notes_g", "open_g"] {
+        std::fs::create_dir(path(folder))?;
+    }
+    let (notes, open) = (path("notes_a"), path("open_a"));
+    std::fs::write(notes.join("plan.txt"), "ours")?;
+    std::fs::write(path("notes_g/plan.txt"), "theirs, and newer")?;
+    std::fs::write(path("notes_g/evil.txt"), "evil")?;
+    std::fs::write(path("open_g/one.txt"), "one")?;
+    let _owner = start(&owner, "a")?;
+    let _guest = start(&guest, "g")?;
+    // The other folder has had as much time after each of them.
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        std::fs::write(path("open_g").join(name), name)?;
+        wait("the folder that is open", || {
+            Ok(text(&open.join(name)) == name)
+        })?;
+    }
+    assert_eq!(exact_entries(&notes)?, ["plan.txt".to_owned()].into());
+    assert_eq!(text(&notes.join("plan.txt")), "ours");
+    assert_eq!(text(&path("notes_g/plan.txt")), "theirs, and newer");
+
+    // The right ends while the guest is connected.
+    let limits = owner.0.join("grants.json");
+    let changed = text(&limits).replace("sync:open", "sync:other");
+    let next = path("limits");
+    std::fs::write(&next, changed)?;
+    std::fs::rename(next, &limits)?;
+    let mut n = 0;
+    wait("the owner to stop taking files", || {
+        n += 1;
+        let name = format!("late{n}");
+        std::fs::write(path("open_g").join(&name), "late")?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if open.join(&name).exists() {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(true)
+    })
+}
+
+/// On two computers it often has the same place in the synced folder.
+#[test]
+fn leynets_own_folder_is_never_synced() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("a/L/leynet")), Device(path("b/L/leynet")));
+    std::fs::create_dir_all(path("a/L"))?;
+    std::fs::create_dir_all(path("b/L"))?;
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let keys = || -> Result<_> {
+        let key = |device: &Device| std::fs::read(device.0.join("identity.key"));
+        Ok((key(&owner)?, key(&laptop)?))
+    };
+    let before = keys()?;
+    // One that this program knows nothing about, such as a copy of another
+    // profile's.
+    std::fs::create_dir(path("a/other"))?;
+    for file in ["identity.key", "settings.json", ".leynet-home"] {
+        std::fs::copy(owner.0.join(file), path("a/other").join(file))?;
+    }
+    for inside in ["a/L/leynet", "a/L/leynet/profiles/x", "a/other"] {
+        let sync = format!("x={}", path(inside).display());
+        let mut up = owner.command(&["up", "--sync", &sync]);
+        let mut up = up.stderr(Stdio::piped()).spawn()?;
+        // It would run on if it accepted this.
+        let ended = wait("the refusal", || Ok(up.try_wait()?.is_some()));
+        up.kill()?;
+        let output = up.wait_with_output()?;
+        ended?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        let refused = !output.status.success() && said.contains("own folder");
+        assert!(refused, "{said}");
+    }
+    assert!(!owner.0.join("profiles").exists());
+
+    std::fs::write(path("a/hello"), "hello")?;
+    std::fs::write(path("b/L/reply"), "reply")?;
+    let a = owner.up(&["--sync", &format!("all={}", path("a").display())])?;
+    let _b = laptop.up(&["--sync", &format!("all={}", path("b").display())])?;
+    for name in ["hello", "two", "three"] {
+        std::fs::write(path("a").join(name), name)?;
+        wait("other files", || {
+            Ok(text(&path("b").join(name)) == name && text(&path("a/L/reply")) == "reply")
+        })?;
+    }
+    assert!(keys()? == before && !path("b/other").exists());
+    for folder in ["a/L", "b/L"] {
+        let names = ["leynet".to_owned(), "reply".to_owned()];
+        assert_eq!(exact_entries(&path(folder))?, names.into());
+    }
+    let said = a.said();
+    assert_eq!(said.matches("LeyNet's own folder").count(), 1, "{said}");
+    Ok(())
+}
+
+/// Many programs have files with the names and sizes of LeyNet's keys, and other
+/// devices can try to send some. Neither may stop the folder, or anything else.
+#[test]
+fn a_file_like_a_key_stays_where_it_is_and_stops_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, guest) = (Device(path("owner")), Device(path("guest")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    invite(&owner, &guest, "guest", &["--only", "sync:notes"])?;
+    let keys = ["identity.key", "app/identity.key", "app/Identity.enc"];
+    for (side, size) in [("a", 32), ("b", 96)] {
+        std::fs::create_dir_all(path(side).join("app"))?;
+        for name in keys {
+            std::fs::write(path(side).join(name), side.repeat(size))?;
+        }
+    }
+    std::fs::write(path("b/app/notes"), "notes")?;
+    let sync = |side: &str| format!("notes={}", path(side).display());
+    let inbox = path("inbox");
+    for name in ["first", "second"] {
+        // It starts again with these files in the folder.
+        let a = owner.up(&["--sync", &sync("a"), "--inbox", &inbox.to_string_lossy()])?;
+        let _b = guest.up(&["--sync", &sync("b")])?;
+        std::fs::write(path("b/app").join(name), name)?;
+        wait("everything else", || {
+            Ok(text(&path("a/app").join(name)) == name && text(&path("a/app/notes")) == "notes")
+        })?;
+        let said = a.said();
+        let reason = "the key of a device";
+        assert_eq!(said.matches(reason).count(), 1, "{said}");
+    }
+    for (side, size) in [("a", 32), ("b", 96)] {
+        for name in keys {
+            assert_eq!(
+                text(&path(side).join(name)),
+                side.repeat(size),
+                "{side}/{name}"
+            );
+        }
+        let list = text(&path(side).join(".leynet-sync.json")).to_lowercase();
+        assert!(!list.contains("identity") && list.contains("app/notes"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_stays_executable_and_a_private_file_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    std::fs::create_dir_all(dir_a.join(".git"))?;
+    let allow =
+        |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    let mode = |path: &Path| match std::fs::metadata(path) {
+        Ok(meta) => meta.permissions().mode() & 0o777,
+        Err(_) => 0,
+    };
+    let all = [
+        ("run.sh", 0o755),
+        ("diary", 0o600),
+        ("tool", 0o700),
+        ("text", 0o644),
+    ];
+    for (name, mode) in all {
+        std::fs::write(dir_a.join(name), name)?;
+        allow(&dir_a.join(name), mode)?;
+    }
+    for name in [".env", ".git/config", ".DS_Store"] {
+        std::fs::write(dir_a.join(name), "hidden")?;
+    }
+    let a = owner.up(&["--sync", &format!("notes={}", dir_a.display())])?;
+    let b = laptop.up(&["--sync", &format!("notes={}", dir_b.display())])?;
+    wait("the files with their rights", || {
+        Ok(all
+            .iter()
+            .all(|(name, wanted)| mode(&dir_b.join(name)) == *wanted))
+    })?;
+    // In both directions, also without a new content.
+    allow(&dir_b.join("run.sh"), 0o644)?;
+    allow(&dir_b.join("text"), 0o600)?;
+    std::fs::write(dir_b.join("diary"), "a new page")?;
+    wait("the new rights", || {
+        Ok(mode(&dir_a.join("run.sh")) == 0o644
+            && mode(&dir_a.join("text")) == 0o600
+            && text(&dir_a.join("diary")) == "a new page")
+    })?;
+    assert_eq!(mode(&dir_a.join("diary")), 0o600);
+    assert_eq!(
+        (files_in(&dir_a)?, files_in(&dir_b)?),
+        (5, 4),
+        "with .git/config"
+    );
+    // Only who has hidden files hears of them, and only once.
+    assert!(!b.said().contains("hidden"), "{}", b.said());
+    std::fs::write(dir_a.join(".more"), "hidden")?;
+    std::fs::write(dir_a.join("done"), "done")?;
+    wait("another scan", || Ok(text(&dir_b.join("done")) == "done"))?;
+    let said = a.said();
+    let hidden: Vec<_> = said.lines().filter(|l| l.contains("hidden")).collect();
+    assert_eq!(hidden.len(), 1, "{said}");
+    assert!(hidden[0].contains(" and 2 more"), "{hidden:?}");
+    Ok(())
+}
+
+#[test]
+fn a_lost_list_loses_no_work() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    std::fs::create_dir(&dir_a)?;
+    let sync_a = format!("notes={}", dir_a.display());
+    let a = owner.up(&["--sync", &sync_a])?;
+    let _b = laptop.up(&["--sync", &format!("notes={}", dir_b.display())])?;
+    for version in ["first", "second", "third"] {
+        for name in ["note.md", "todo.md"] {
+            std::fs::write(dir_a.join(name), version)?;
+            wait(version, || Ok(text(&dir_b.join(name)) == version))?;
+        }
+    }
+    std::fs::remove_file(dir_a.join("todo.md"))?;
+    wait("the end of the file", || {
+        Ok(!dir_b.join("todo.md").exists())
+    })?;
+
+    // The list is gone, and somebody goes on working. Then every number that it
+    // had given to a change is given again.
+    drop(a);
+    std::fs::remove_file(dir_a.join(".leynet-sync.json"))?;
+    std::fs::write(dir_a.join("note.md"), "an hour of work")?;
+    std::fs::write(dir_a.join("todo.md"), "a new list")?;
+    let _a = owner.up(&["--sync", &sync_a])?;
+    let texts = |dir: &Path| -> Result<BTreeSet<String>> {
+        let names = exact_entries(dir)?;
+        Ok(names.iter().map(|name| text(&dir.join(name))).collect())
+    };
+    let all = ["an hour of work", "a new list", "third"].map(str::to_owned);
+    wait("everything on both devices", || {
+        Ok(texts(&dir_a)? == all.clone().into() && texts(&dir_b)? == all.clone().into())
+    })?;
+    assert_eq!(text(&dir_a.join("todo.md")), "a new list");
+    assert_eq!(text(&dir_b.join("todo.md")), "a new list");
+    Ok(())
+}
+
+#[test]
+fn folders_change_their_case_and_take_the_names_of_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    std::fs::create_dir_all(dir_a.join("Docs/deep"))?;
+    std::fs::create_dir(dir_a.join("pack"))?;
+    for name in ["Docs/one", "Docs/deep/two", "pack/part", "page"] {
+        std::fs::write(dir_a.join(name), name)?;
+    }
+    let _a = owner.up(&["--sync", &format!("notes={}", dir_a.display())])?;
+    let _b = laptop.up(&["--sync", &format!("notes={}", dir_b.display())])?;
+    wait("the first files", || Ok(files_in(&dir_b)? == 4))?;
+
+    // The Finder has left hidden files there, which are never synced.
+    std::fs::write(dir_b.join("Docs/.DS_Store"), "x")?;
+    std::fs::write(dir_b.join("pack/.DS_Store"), "x")?;
+    std::fs::rename(dir_a.join("Docs"), dir_a.join("docs"))?;
+    std::fs::remove_file(dir_a.join("page"))?;
+    std::fs::create_dir(dir_a.join("page"))?;
+    std::fs::write(dir_a.join("page/index"), "a folder now")?;
+    std::fs::remove_dir_all(dir_a.join("pack"))?;
+    std::fs::write(dir_a.join("pack"), "a file now")?;
+    wait("the new names", || {
+        let names = exact_entries(&dir_b)?;
+        let new = ["docs", "pack", "page"].iter().all(|n| names.contains(*n));
+        Ok(new
+            && files_in(&dir_b)? == 4
+            && text(&dir_b.join("docs/one")) == "Docs/one"
+            && text(&dir_b.join("docs/deep/two")) == "Docs/deep/two"
+            && text(&dir_b.join("page/index")) == "a folder now"
+            && text(&dir_b.join("pack")) == "a file now")
+    })?;
+    // And nothing of it comes back.
+    std::fs::write(dir_b.join("done"), "done")?;
+    wait("an answer", || Ok(text(&dir_a.join("done")) == "done"))?;
+    let names = ["docs", "done", "pack", "page"].map(str::to_owned);
+    assert_eq!(exact_entries(&dir_a)?, names.into());
+    assert_eq!((files_in(&dir_a)?, files_in(&dir_b)?), (5, 5));
+    Ok(())
+}
+
+/// A file and a folder, or two folders, whose names differ only in case. Disks that
+/// ignore case have room for one of them, so all devices have to agree on it.
+#[test]
+fn names_that_differ_in_case_end_up_the_same_everywhere() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    let put = |dir: &Path, name: &str, text: &str| -> Result<()> {
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().ok_or(Error::other("folder"))?)?;
+        std::fs::write(file, text)
+    };
+    // Nobody is connected when these come.
+    put(&dir_a, "g", "a file")?;
+    put(&dir_b, "G/x", "in a folder")?;
+    for n in 0..300 {
+        put(&dir_a, &format!("Docs/{n}"), "the same")?;
+        put(&dir_b, &format!("docs/{n}"), "the same")?;
+    }
+    put(&dir_a, "Docs/ours", "ours")?;
+    put(&dir_b, "docs/theirs", "theirs")?;
+    put(&dir_a, "h", "moves")?;
+    let _a = owner.up(&["--sync", &format!("notes={}", dir_a.display())])?;
+    let _b = laptop.up(&["--sync", &format!("notes={}", dir_b.display())])?;
+    // Whether the disk tells such names apart. This file is there already.
+    let exact = !dir_a.join("DOCS/OURS").exists();
+    let all = |dir: &Path| -> Result<BTreeSet<String>> {
+        let mut all = exact_entries(dir)?;
+        for folder in ["G", "Docs", "docs", "H"] {
+            // The name as it is stored.
+            if exact_entries(dir)?.contains(folder) {
+                let inside = exact_entries(&dir.join(folder))?;
+                all.extend(inside.iter().map(|name| format!("{folder}/{name}")));
+            }
+        }
+        Ok(all)
+    };
+    let same = || -> Result<bool> { Ok(all(&dir_a)? == all(&dir_b)?) };
+    let files = if exact { 2 * 301 } else { 302 };
+    let done = wait("the same files on both devices", || {
+        Ok(same()? && files_in(&dir_a)? == files + 3 && dir_a.join("h").is_file())
+    });
+    if done.is_err() {
+        let (a, b) = (all(&dir_a)?, all(&dir_b)?);
+        let only = |a: &BTreeSet<String>, b| a.difference(b).cloned().collect::<Vec<_>>();
+        eprintln!(
+            "only here: {:?}, only there: {:?}",
+            only(&a, &b),
+            only(&b, &a)
+        );
+    }
+    done?;
+    assert_eq!(text(&dir_a.join("G/x")), "in a folder");
+    if exact {
+        assert_eq!(text(&dir_b.join("g")), "a file");
+    } else {
+        let aside = conflict_files(&dir_a, "g")?;
+        assert_eq!(aside.len(), 1);
+        assert_eq!(text(&dir_b.join(&aside[0])), "a file");
+        assert!(exact_entries(&dir_b)?.contains("Docs"));
+        assert_eq!(text(&dir_b.join("Docs/ours")), "ours");
+        assert_eq!(text(&dir_a.join("Docs/theirs")), "theirs");
+    }
+
+    // A file moves into a folder that gets its name.
+    std::fs::rename(dir_a.join("h"), dir_a.join("moving"))?;
+    std::fs::create_dir(dir_a.join("H"))?;
+    std::fs::rename(dir_a.join("moving"), dir_a.join("H/h"))?;
+    wait("the move", || {
+        Ok(same()? && text(&dir_b.join("H/h")) == "moves" && !exact_entries(&dir_b)?.contains("h"))
+    })?;
+    assert!(conflict_files(&dir_b, "h")?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_the_disk_refuses_is_not_asked_for_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    std::fs::create_dir(&dir_a)?;
+    let film = vec![7; 8 << 20];
+    std::fs::write(dir_a.join("film"), &film)?;
+    let part = dir_b.join(part_name("film", &film));
+    let _a = owner.up(&["--sync", &format!("notes={}", dir_a.display())])?;
+    // No file of this program may be larger than 2 MiB. It only finds out when
+    // it writes one.
+    let script = "trap '' XFSZ; ulimit -f 4096; exec \"$0\" \"$@\"";
+    let mut shell = Command::new("sh");
+    shell.env("LEYNET_HOME", &laptop.0);
+    shell.args(["-c", script, env!("CARGO_BIN_EXE_leynet"), "up", "--sync"]);
+    let b = Running::start(shell.arg(format!("notes={}", dir_b.display())))?;
+    wait("the message", || Ok(b.said().contains("film")))?;
+    // News from the other device is a reason to try everything again.
+    for n in 0..8 {
+        std::fs::write(dir_a.join(format!("small{n}")), "small")?;
+        wait("a small file", || {
+            for _ in 0..20 {
+                assert!(!part.exists(), "it arrives again");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(dir_b.join(format!("small{n}")).exists())
+        })?;
+    }
+    let said = b.said();
+    assert_eq!(said.matches("film").count(), 1, "{said}");
+    // Another version of it gets its chance.
+    std::fs::write(dir_a.join("film"), "a short film")?;
+    wait("the short film", || {
+        Ok(text(&dir_b.join("film")) == "a short film")
+    })
+}
+
+/// Local edits that keep the original size and modification time (in-place or
+/// atomic replacement) must never be silently overwritten by a peer's edit.
+#[test]
+fn preserved_mtime_local_edits_preserve_both_versions_everywhere() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+    let (dir_a, dir_b) = (path("a"), path("b"));
+    let (sync_a, sync_b) = (
+        format!("notes={}", dir_a.display()),
+        format!("notes={}", dir_b.display()),
+    );
+    std::fs::create_dir(&dir_a)?;
+    let fixed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let set_fixed = |p: &Path| -> Result<()> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)?
+            .set_modified(fixed)
+    };
+
+    std::fs::write(dir_a.join("doc.txt"), b"original")?;
+    set_fixed(&dir_a.join("doc.txt"))?;
+    std::fs::write(dir_a.join("atomic.txt"), b"original")?;
+    set_fixed(&dir_a.join("atomic.txt"))?;
+    std::fs::write(dir_a.join("live.txt"), b"original")?;
+    set_fixed(&dir_a.join("live.txt"))?;
+    std::fs::write(dir_a.join("control.txt"), b"ctrl-1")?;
+
+    let a = owner.up(&["--sync", &sync_a])?;
+    let _b = laptop.up(&["--sync", &sync_b])?;
+    wait("initial sync", || {
+        Ok(text(&dir_b.join("doc.txt")) == "original"
+            && text(&dir_b.join("atomic.txt")) == "original"
+            && text(&dir_b.join("live.txt")) == "original"
+            && text(&dir_b.join("control.txt")) == "ctrl-1")
+    })?;
+
+    // 1. Live in-place edit with identical size and restored mtime propagates.
+    std::fs::write(dir_a.join("live.txt"), b"live-A11")?;
+    set_fixed(&dir_a.join("live.txt"))?;
+    wait("live preserved-mtime edit", || {
+        Ok(text(&dir_b.join("live.txt")) == "live-A11")
+    })?;
+
+    // 2. Offline in-place AND atomic preserved-mtime edits on A vs edits on B.
+    drop(a);
+    let orig_mtime = std::fs::metadata(dir_a.join("doc.txt"))?.modified()?;
+    std::fs::write(dir_a.join("doc.txt"), b"edited-A")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir_a.join("doc.txt"))?
+        .set_modified(orig_mtime)?;
+
+    let orig_atomic = std::fs::metadata(dir_a.join("atomic.txt"))?.modified()?;
+    let staging = path("atomic-stage.tmp");
+    std::fs::write(&staging, b"atomic-A")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staging)?
+        .set_modified(orig_atomic)?;
+    std::fs::rename(&staging, dir_a.join("atomic.txt"))?;
+
+    std::fs::write(dir_b.join("doc.txt"), b"edited-B")?;
+    std::fs::write(dir_b.join("atomic.txt"), b"atomic-B")?;
+    std::fs::write(dir_b.join("control.txt"), b"ctrl-2")?;
+
+    let _a = owner.up(&["--sync", &sync_a])?;
+    let versions = |dir: &Path, stem: &str| -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        let main = dir.join(format!("{stem}.txt"));
+        if main.is_file() {
+            out.insert(text(&main));
+        }
+        for copy in conflict_files(dir, stem)? {
+            out.insert(text(&dir.join(copy)));
+        }
+        Ok(out)
+    };
+    let want_doc = BTreeSet::from(["edited-A".to_owned(), "edited-B".to_owned()]);
+    let want_atomic = BTreeSet::from(["atomic-A".to_owned(), "atomic-B".to_owned()]);
+    wait("both edits preserved on both devices", || {
+        Ok(text(&dir_a.join("control.txt")) == "ctrl-2"
+            && versions(&dir_a, "doc")? == want_doc
+            && versions(&dir_b, "doc")? == want_doc
+            && versions(&dir_a, "atomic")? == want_atomic
+            && versions(&dir_b, "atomic")? == want_atomic)
+    })
 }

@@ -28,6 +28,8 @@ pub trait DatagramCarrier: Send + Sync {
 pub(super) enum Port {
     Udp(Arc<UdpSocket>),
     External(Arc<dyn DatagramCarrier>),
+    /// The worker has stopped.
+    Closed,
 }
 
 pub(super) struct Core {
@@ -44,6 +46,7 @@ pub(super) struct Core {
     pub(super) ipv6: Option<Arc<UdpSocket>>,
     pub(super) switch_marker: SocketAddr,
     pub(super) channels: Option<Channels>,
+    pub(super) device: Option<Box<dyn PacketDevice>>,
     pub(super) inbound: VecDeque<Packet>,
     pub(super) ip_sink: Option<IpSink>,
     pub(super) errors: u64,
@@ -375,6 +378,7 @@ impl Core {
             ipv6: None,
             switch_marker,
             channels,
+            device: None,
             inbound: VecDeque::new(),
             ip_sink: None,
             errors: 0,
@@ -394,7 +398,7 @@ impl Core {
     }
     pub(super) fn now(&self) -> Instant {
         match self.socket {
-            Port::Udp(_) => Instant::now(),
+            Port::Udp(_) | Port::Closed => Instant::now(),
             Port::External(_) => tokio::time::Instant::now().into_std(),
         }
     }
@@ -442,7 +446,7 @@ impl Core {
                 Some(ipv6) if to.is_ipv6() => Arc::clone(ipv6),
                 _ => Arc::clone(socket),
             }),
-            Port::External(_) => None,
+            Port::External(_) | Port::Closed => None,
         }
     }
 
@@ -473,6 +477,7 @@ impl Core {
                 }
             }
             Port::External(port) => port.try_send(to, bytes.to_vec())?,
+            Port::Closed => return Err(Error::State),
         }
         if let Traffic::Ip(n) = traffic {
             self.bytes.direct_tx = self.bytes.direct_tx.saturating_add(n);
@@ -505,6 +510,7 @@ impl Core {
                 }
             }
             Port::External(port) => port.try_send(to, bytes)?,
+            Port::Closed => return Err(Error::State),
         }
         if let Traffic::Ip(n) = traffic {
             self.bytes.direct_tx = self.bytes.direct_tx.saturating_add(n);

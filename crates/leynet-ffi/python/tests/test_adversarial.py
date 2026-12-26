@@ -9,14 +9,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+from typing import Callable
 import unittest
 
 from leynet import (
     Access,
+    Channel,
     Extensions,
+    Group,
     KeyStore,
     LeyNetError,
     Network,
@@ -46,6 +52,74 @@ def _pair(owner: Network, guest: Network) -> tuple[str, str]:
     if errors:
         raise errors[0]
     return owner_id, accepted[0]
+
+
+def _wait_until_away(channel: Channel) -> None:
+    """Until a channel has noticed that its peer left, a message can still set out."""
+    limit = time.monotonic() + 60.0
+    while channel.stats()["ready"]:
+        if time.monotonic() > limit:
+            raise TimeoutError("the other device never went away")
+        time.sleep(0.005)
+
+
+# Ends with an open network for each kind of callbacks, and perhaps a thread that
+# still uses one. Without a thread, Python frees them all as it ends.
+OPEN_AT_EXIT = """
+import atexit, os, sys, threading
+
+def report():
+    from leynet.callbacks import _active_callback_count
+    print("callbacks left:", _active_callback_count(), flush=True)
+
+# Comes after the hook of leynet, because that one is registered later.
+atexit.register(report)
+
+from leynet import Extensions, KeyStore, LeyNetError, Network, NetworkIo
+
+sys.path.insert(0, sys.argv[1])
+from test_leynet import x25519
+
+secret = os.urandom(32)
+base = (9).to_bytes(32, "little")
+
+def storage():
+    saved = []
+    def commit(data):
+        saved[:] = [bytes(data)]
+        return True
+    return Extensions(load=lambda: saved[0] if saved else None, commit=commit)
+
+def open_network(secret=None, **callbacks):
+    return Network(secret, "com.example.py.adv.exit", config={"local_discovery": False}, **callbacks)
+
+networks = [
+    open_network(os.urandom(32), extensions=storage()),
+    open_network(os.urandom(32), extensions=storage()),
+    open_network(key_store=KeyStore(
+        lambda salt: x25519(secret, base),
+        lambda salt, own, peer: x25519(secret, peer),
+    )),
+    open_network(os.urandom(32), network_io=NetworkIo(
+        valid=lambda: True,
+        resolve=lambda host, port: [],
+        bind_udp=lambda address: -1,
+        connect_tcp=lambda address, timeout_ms: -1,
+    )),
+]
+networks[0].invite()
+networks[1].invite()
+
+def wait():
+    try:
+        networks[1].accept()
+    except LeyNetError:
+        pass
+
+if sys.argv[2] == "a thread waits":
+    threading.Thread(target=wait, daemon=True).start()
+print("end of program", flush=True)
+"""
 
 
 class TestLeyNetPythonAdversarial(unittest.TestCase):
@@ -379,6 +453,64 @@ class TestLeyNetPythonAdversarial(unittest.TestCase):
             self.assertEqual(len(wait_errs), 1)
             self.assertEqual(len(accept_errs), 1)
 
+    def _assert_close_ends(self, handle: Channel | Group, *calls: Callable[[], object]) -> None:
+        ended: list[Status | None] = []
+
+        def wait(call: Callable[[], object]) -> None:
+            try:
+                call()
+                ended.append(None)
+            except LeyNetError as error:
+                ended.append(error.status)
+
+        waiting = [threading.Thread(target=wait, args=(call,), daemon=True) for call in calls]
+        for thread in waiting:
+            thread.start()
+        # A call that begins after close() gets another answer.
+        limit = time.monotonic() + 30.0
+        while handle._handle._in_use < len(calls) and time.monotonic() < limit:
+            time.sleep(0.01)
+        closing = threading.Thread(target=handle.close, daemon=True)
+        closing.start()
+        for thread in (closing, *waiting):
+            thread.join(timeout=30.0)
+            self.assertFalse(thread.is_alive(), f"{thread.name} still waits")
+        self.assertEqual(ended, [Status.CANCELLED] * len(calls))
+
+    def test_closing_a_channel_or_group_ends_the_calls_that_wait_on_it(self) -> None:
+        """However long the other device is away."""
+        ns = "com.example.py.adv.away"
+        with Network(os.urandom(32), ns) as owner, Network(os.urandom(32), ns) as guest:
+            owner_id, guest_id = _pair(owner, guest)
+            far: list[Channel] = []
+
+            def open_far() -> None:
+                far.extend(guest.peer(owner_id).channel(name) for name in ("chat", "news"))
+
+            opening = threading.Thread(target=open_far, daemon=True)
+            opening.start()
+            near = owner.peer(guest_id).channel("chat")
+            group = owner.group("news", [guest_id])
+            opening.join(timeout=30.0)
+            owner.stage_recovery("later", [guest_id], "news", b"are you there?")
+            guest.shutdown()
+            _wait_until_away(near)
+
+            near.queue(b"are you there?")
+            self._assert_close_ends(
+                near,
+                lambda: near.send(b"hello?"),
+                near.flush,
+                lambda: near.receive(timeout_ms=600_000),
+            )
+            with self.assertRaises(LeyNetError):
+                near.send(b"closed")
+            self._assert_close_ends(
+                group,
+                lambda: group.send(b"hello?"),
+                lambda: owner.deliver_recovery("later", group),
+            )
+
     def test_network_io_and_migrate_lifecycle_zero_leak(self) -> None:
         from leynet import NetworkIo
         from leynet.callbacks import _active_callback_count
@@ -416,6 +548,20 @@ class TestLeyNetPythonAdversarial(unittest.TestCase):
         while _active_callback_count() > before and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(_active_callback_count(), before)
+
+    def test_python_exits_with_open_networks_that_have_callbacks(self) -> None:
+        """Up to 3.13 such a program never ended: LeyNet and Python waited for each other."""
+        for case in ("nobody waits", "a thread waits"):
+            with self.subTest(case):
+                program = subprocess.run(
+                    [sys.executable, "-B", "-c", OPEN_AT_EXIT, str(Path(__file__).parent), case],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(program.returncode, 0, program.stderr)
+                self.assertIn("end of program", program.stdout)
+                self.assertIn("callbacks left: 0", program.stdout)
 
     def test_asyncio_pairing_channels_rpc_file_and_cancellation(self) -> None:
         """Verify first-class Python asyncio API end-to-end with async with/for and cancellation."""
@@ -564,6 +710,111 @@ class TestLeyNetPythonAdversarial(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, 10)
 
         asyncio.run(asyncio.wait_for(scenario(), 120))
+
+    def test_asyncio_closing_a_channel_or_group_ends_its_sends(self) -> None:
+        """Also one that was cancelled, but whose thread still waits for the other device."""
+        import asyncio
+        import leynet.aio as aio
+
+        async def scenario() -> None:
+            ns = "com.example.py.adv.aio_away"
+            async with (
+                await aio.AsyncNetwork.open(os.urandom(32), ns) as owner,
+                await aio.AsyncNetwork.open(os.urandom(32), ns) as guest,
+            ):
+                code = await owner.invite(Access.FULL)
+                to_guest, to_owner = await asyncio.gather(owner.accept(), guest.pair(code))
+                left, right = await asyncio.gather(to_guest.channel("chat"), to_owner.channel("chat"))
+                group, member = await asyncio.gather(
+                    owner.group("news", [to_guest.id]), to_owner.channel("news")
+                )
+                await guest.shutdown()
+                _wait_until_away(left.sync)
+                async with left:
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(left.send(b"are you there?"), 0.2)
+                    sending = asyncio.create_task(left.send(b"hello?"))
+                    while left.sync._handle._in_use < 2:
+                        await asyncio.sleep(0.01)
+                with self.assertRaises(LeyNetError) as ended:
+                    await sending
+                self.assertEqual(ended.exception.status, Status.CANCELLED)
+
+                async with group:
+                    sending = asyncio.create_task(group.send(b"hello?"))
+                    while group._inner._handle._in_use < 1:
+                        await asyncio.sleep(0.01)
+                with self.assertRaises(LeyNetError) as ended:
+                    await sending
+                self.assertEqual(ended.exception.status, Status.CANCELLED)
+                await right.aclose()
+                await member.aclose()
+
+        asyncio.run(asyncio.wait_for(scenario(), 60))
+
+    def test_asyncio_nobody_joins_after_accept_or_review_is_cancelled(self) -> None:
+        """Giving up withdraws the invitation, and leaves nothing that takes the next device."""
+        import asyncio
+        import leynet.aio as aio
+
+        async def scenario() -> None:
+            ns = "com.example.py.adv.giveup"
+            async with (
+                await aio.AsyncNetwork.open(os.urandom(32), ns) as owner,
+                await aio.AsyncNetwork.open(os.urandom(32), ns) as guest,
+            ):
+                for wait in (owner.accept, owner.review):
+                    await owner.invite(Access.FULL)
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(wait(), 0.1)
+                    self.assertEqual(owner.sync._handle._in_use, 0)
+                    self.assertFalse((await owner.snapshot())["inviting"])
+                code = await owner.invite(Access.FULL)
+                member, _ = await asyncio.gather(owner.accept(), guest.pair(code))
+                self.assertEqual(member.id, (await guest.snapshot())["id"])
+
+        asyncio.run(asyncio.wait_for(scenario(), 120))
+
+    def test_asyncio_keeps_a_device_that_joins_while_accept_is_cancelled(self) -> None:
+        import asyncio
+        import leynet.aio as aio
+
+        class TooLate:
+            """A network where the device joins in the moment that nobody waits any more."""
+
+            def __init__(self) -> None:
+                self.withdrawn = threading.Event()
+                self.declined = threading.Event()
+
+            def accept(self) -> str:
+                self.withdrawn.wait(60)
+                return "0123456789abcdef"
+
+            def review(self) -> SimpleNamespace:
+                self.withdrawn.wait(60)
+                return SimpleNamespace(_handle=SimpleNamespace(close=self.declined.set))
+
+            def cancel_invite(self) -> None:
+                self.withdrawn.set()
+
+            def peer(self, peer_id: str) -> SimpleNamespace:
+                return SimpleNamespace(id=peer_id)
+
+        async def scenario() -> None:
+            network = aio.AsyncNetwork(TooLate())  # type: ignore[arg-type]
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(network.accept(), 0.05)
+            network.sync.withdrawn.clear()
+            # This one would wait if the device were lost.
+            joined = await asyncio.wait_for(network.accept(), 30)
+            self.assertEqual(joined.id, "0123456789abcdef")
+
+            # Nobody can decide about a request any more, so it is declined.
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(network.review(), 0.05)
+            self.assertTrue(network.sync.declined.is_set())
+
+        asyncio.run(scenario())
 
     def test_host_and_raw_channel_abi(self) -> None:
         """Verify lower-level Host packet ABI round-trip and fail-closed checks."""

@@ -22,18 +22,12 @@ void free_async_inputs(AsyncWorkData *w) {
         w->in_bytes = NULL;
     }
     w->in_len = 0;
-    if (w->ks_bridge != NULL) {
-        ks_release(w->ks_bridge);
-        w->ks_bridge = NULL;
-    }
-    if (w->ext_bridge != NULL) {
-        ext_release(w->ext_bridge);
-        w->ext_bridge = NULL;
-    }
-    if (w->io_bridge != NULL) {
-        netio_release(w->io_bridge);
-        w->io_bridge = NULL;
-    }
+    bridge_release(w->ks_bridge);
+    w->ks_bridge = NULL;
+    bridge_release(w->ext_bridge);
+    w->ext_bridge = NULL;
+    bridge_release(w->io_bridge);
+    w->io_bridge = NULL;
 }
 
 static void discard_async_outputs(AsyncWorkData *w, bool async_free_handle) {
@@ -1027,6 +1021,7 @@ napi_value queue_async_op2(
     w->job.run = async_execute;
     w->job.done = async_complete;
     w->job.abort = async_abort;
+    w->job.ends_others = w->op == OP_NETWORK_SHUTDOWN || w->op == OP_NETWORK_CANCEL_INVITE;
     if (!submit_job(env, &w->job)) {
         release_handle_op(env, box);
         release_handle_op(env, box2);

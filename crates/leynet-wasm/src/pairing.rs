@@ -286,7 +286,10 @@ enum OffererState {
     WaitingMatch,
     AwaitingMagic,
     AwaitingJoinerResponse(Box<Exchange>),
-    AwaitingConfirm { proof: Zeroizing<[u8; PROOF]> },
+    AwaitingConfirm {
+        proof: Zeroizing<[u8; PROOF]>,
+        refusal: [u8; PROOF],
+    },
     Confirmed,
     Failed,
 }
@@ -480,11 +483,13 @@ impl WasmOfferer {
                     .try_into()
                     .map_err(|_| WasmError::from(leynet_core::Error::Packet))?;
                 let (confirmation, offerer_proof) = exchange.finish(hello)?;
+                let refusal = confirmation.refusal();
                 // Verify joiner's proof FIRST before releasing offerer's proof (spec §6).
                 let (peer_pk, app_secret) = confirmation.verify(joiner_proof)?;
                 validate_public_key(&peer_pk)?;
                 self.state = OffererState::AwaitingConfirm {
                     proof: Zeroizing::new(offerer_proof),
+                    refusal,
                 };
                 Ok(PairingStep::Verified {
                     peer_card: format_contact_card(&peer_pk),
@@ -493,9 +498,9 @@ impl WasmOfferer {
                     app_secret_hex: Zeroizing::new(hex::encode(app_secret.as_slice())),
                 })
             }
-            OffererState::AwaitingConfirm { proof } => {
+            waiting @ OffererState::AwaitingConfirm { .. } => {
                 // Keep state intact so caller can still confirm.
-                self.state = OffererState::AwaitingConfirm { proof };
+                self.state = waiting;
                 Err(WasmError::from(leynet_core::Error::State))
             }
             OffererState::Confirmed | OffererState::Failed => {
@@ -509,7 +514,7 @@ impl WasmOfferer {
     pub fn confirm(&mut self) -> WasmResult<[u8; PROOF]> {
         let prev = std::mem::replace(&mut self.state, OffererState::Failed);
         match prev {
-            OffererState::AwaitingConfirm { proof } => {
+            OffererState::AwaitingConfirm { proof, .. } => {
                 self.state = OffererState::Confirmed;
                 Ok(*proof)
             }
@@ -518,6 +523,17 @@ impl WasmOfferer {
                 Err(WasmError::from(leynet_core::Error::State))
             }
         }
+    }
+
+    /// The 32 bytes for a verified joiner that the application does not want. It
+    /// would take its code for a wrong one otherwise.
+    pub fn refuse(&mut self) -> WasmResult<[u8; PROOF]> {
+        let OffererState::AwaitingConfirm { refusal, .. } = &self.state else {
+            return Err(WasmError::from(leynet_core::Error::State));
+        };
+        let refusal = *refusal;
+        self.state = OffererState::Failed;
+        Ok(refusal)
     }
 }
 
@@ -648,9 +664,12 @@ impl WasmJoiner {
                 let proof: &[u8; PROOF] = msg
                     .try_into()
                     .map_err(|_| WasmError::from(leynet_core::Error::WrongCode))?;
-                let (peer_pk, app_secret) = confirmation
-                    .verify(proof)
-                    .map_err(|_| WasmError::from(leynet_core::Error::WrongCode))?;
+                let (peer_pk, app_secret) = confirmation.verify(proof).map_err(|e| {
+                    WasmError::from(match e {
+                        leynet_core::Error::Declined => e,
+                        _ => leynet_core::Error::WrongCode,
+                    })
+                })?;
                 validate_public_key(&peer_pk)?;
                 self.state = JoinerState::Complete;
                 Ok(PairingStep::Complete {

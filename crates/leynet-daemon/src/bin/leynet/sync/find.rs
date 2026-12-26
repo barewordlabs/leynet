@@ -2,12 +2,16 @@
 //! a name that differs only in case is another name.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::disk::open_nofollow_read;
+use super::disk::{self, open_nofollow_read};
 use super::entry::validate_rel_path;
+use super::names;
+use super::own::{self, Own};
 use crate::{Failure, Result};
 
 pub fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
@@ -71,81 +75,121 @@ pub enum Spot {
     Free(PathBuf),
     /// Not even its folder exists.
     NoFolder,
-    /// Here the name means another file, which differs in case.
-    OtherCase,
-    /// The same for one of its folders.
-    FolderOtherCase,
-    /// A link or a folder has the name.
+    /// A file has the name in another case, which means the same here. This is
+    /// its path as it is stored, unless the system has a third name for it.
+    OtherCase(PathBuf, Option<String>),
+    /// The same for a folder on the way.
+    FolderOtherCase(Option<String>),
+    /// This folder has the name, in whatever case.
+    Folder(String),
+    /// This file has the name of a folder on the way, in whatever case.
+    Blocked(String),
+    /// A link has the name.
     Taken,
+    /// It is in a folder that is not synced here, or it is a file that never is.
+    LeftOut,
 }
 
 impl Spot {
-    /// Whether no file or folder has exactly this name.
+    /// Whether there is certainly no file with exactly this name.
     pub fn is_absent(&self) -> bool {
-        !matches!(self, Self::File(..) | Self::Taken)
+        !matches!(self, Self::File(..) | Self::Taken | Self::LeftOut)
     }
 }
 
 enum Way {
     Open(PathBuf),
     Missing,
-    OtherCase,
+    OtherCase(Option<String>),
+    Blocked(String),
+    LeftOut,
 }
 
 /// Checks each folder on the way to a file once. That makes it fast for many
 /// files, but it should not live longer than one step.
 pub struct Finder<'a> {
     root: &'a Path,
+    own: Arc<Own>,
+    /// The disk of the synced folder, as somebody saw it last.
+    drive: Option<u64>,
     checked: HashSet<String>,
 }
 
 impl<'a> Finder<'a> {
-    pub fn new(root: &'a Path) -> Self {
+    pub fn new(root: &'a Path, own: Arc<Own>) -> Self {
         Self {
             root,
+            own,
+            drive: None,
             checked: HashSet::new(),
         }
+    }
+
+    /// Spares the question for the disk of the folder, unless a file seems to be
+    /// on another one.
+    pub fn on_drive(mut self, drive: u64) -> Self {
+        self.drive = Some(drive);
+        self
     }
 
     pub fn root(&self) -> &Path {
         self.root
     }
 
+    /// Checks every folder again, after some of them changed.
+    pub fn start_over(&mut self) {
+        self.checked.clear();
+    }
+
     pub fn look(&mut self, rel_path: &str) -> Result<Spot> {
         let (folder, name) = split(rel_path)?;
+        if self.own.covers(rel_path) {
+            return Ok(Spot::LeftOut);
+        }
         let path = match self.way(folder)? {
             Way::Open(folder) => folder.join(name),
             Way::Missing => return Ok(Spot::NoFolder),
-            Way::OtherCase => return Ok(Spot::FolderOtherCase),
+            Way::OtherCase(stored) => return Ok(Spot::FolderOtherCase(stored)),
+            Way::Blocked(file) => return Ok(Spot::Blocked(file)),
+            Way::LeftOut => return Ok(Spot::LeftOut),
         };
-        Ok(match path.symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => Spot::Free(path),
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Spot::Free(path)),
             Err(e) => return Err(e.into()),
-            Ok(meta) if is_link_or_reparse(&meta) || !meta.is_file() => Spot::Taken,
-            Ok(meta) => match named_exactly(&path, name, &meta)? {
-                true => Spot::File(path, meta),
-                false => Spot::OtherCase,
-            },
+            Ok(meta) => meta,
+        };
+        if is_link_or_reparse(&meta) || !(meta.is_file() || meta.is_dir()) {
+            return Ok(Spot::Taken);
+        }
+        let stored = match named_exactly(&path, name, &meta)? {
+            true if meta.is_dir() => Some(rel_path.to_owned()),
+            true if own::is_key(name, meta.len()) => return Ok(Spot::LeftOut),
+            true => return Ok(Spot::File(path, meta)),
+            false => self.as_stored(folder, name, &meta)?,
+        };
+        Ok(match stored {
+            Some(folder) if meta.is_dir() => Spot::Folder(folder),
+            stored => Spot::OtherCase(path, stored),
         })
     }
 
     /// Opens a file to read it, if it exists.
     pub fn open(&mut self, rel_path: &str) -> Result<Option<(PathBuf, File, fs::Metadata)>> {
-        let path = match self.look(rel_path)? {
-            Spot::File(path, _) => path,
-            Spot::Taken => return Err(taken()),
-            _ => return Ok(None),
-        };
-        let file = match open_nofollow_read(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(taken());
+        match self.look(rel_path)? {
+            Spot::File(path, _) => open_plain(path),
+            Spot::Taken => Err(taken()),
+            _ => Ok(None),
         }
-        Ok(Some((path, file, meta)))
+    }
+
+    /// The same for a file whose name was just read from its folder. Some disks
+    /// only remember by which name a file was first asked for.
+    pub fn open_listed(&mut self, rel_path: &str) -> Result<Option<(PathBuf, File, fs::Metadata)>> {
+        match self.look(rel_path)? {
+            Spot::OtherCase(path, _) | Spot::File(path, _) => open_plain(path),
+            Spot::Taken => Err(taken()),
+            _ => Ok(None),
+        }
     }
 
     /// The folder of a file, which is created if it does not exist.
@@ -168,21 +212,88 @@ impl<'a> Finder<'a> {
         }
     }
 
+    /// The last folder on the way to a file that is there already. What cannot
+    /// have its place yet can wait in it.
+    pub fn nearest_folder(&mut self, rel_path: &str) -> Result<PathBuf> {
+        let (folder, _) = split(rel_path)?;
+        let mut path = self.root.to_path_buf();
+        for part in folder.split('/').filter(|part| !part.is_empty()) {
+            let next = path.join(part);
+            let Ok(meta) = next.symlink_metadata() else {
+                break;
+            };
+            let folder = !is_link_or_reparse(&meta) && meta.is_dir();
+            if !folder || !named_exactly(&next, part, &meta)? {
+                break;
+            }
+            path = next;
+        }
+        Ok(path)
+    }
+
+    /// Gives a folder on the way to a file the spelling that the file asks for.
+    /// Everything in it stays, also what is never synced. Returns the new path of
+    /// the folder, or nothing if the file system keeps the old one.
+    pub fn respell(&mut self, rel_path: &str, stored: &str) -> Result<Option<String>> {
+        let wanted = first_parts(rel_path, stored);
+        fs::rename(self.full(stored), self.full(wanted))?;
+        self.start_over();
+        let same = matches!(self.way(wanted)?, Way::OtherCase(Some(now)) if now == stored);
+        Ok((!same).then(|| wanted.to_owned()))
+    }
+
+    /// The place of something in the folder, whatever is there.
+    pub fn full(&self, rel_path: &str) -> PathBuf {
+        let parts = rel_path.split('/').filter(|part| !part.is_empty());
+        parts.fold(self.root.to_path_buf(), |path, part| path.join(part))
+    }
+
+    /// How an entry of a folder is really spelled that can be found as `name`.
+    /// Windows also finds it by a short name of its own making. That is no
+    /// other spelling.
+    fn as_stored(&self, folder: &str, name: &str, meta: &fs::Metadata) -> Result<Option<String>> {
+        let (dir, wanted) = (self.full(folder), names::folded(name));
+        let (mut unlike, place) = (Vec::new(), disk::place(meta));
+        for entry in fs::read_dir(&dir)? {
+            let stored = entry?.file_name();
+            match stored.to_str() {
+                Some(stored) if names::folded(stored) == wanted => {
+                    return Ok(Some(joined(folder, stored)));
+                }
+                Some(stored) if place.is_some() && !(stored.is_ascii() && name.is_ascii()) => {
+                    unlike.push(stored.to_owned());
+                }
+                _ => {}
+            }
+        }
+        // The file system has its own idea of which letters are the same.
+        let same = |stored: &String| {
+            let meta = dir.join(stored).symlink_metadata();
+            meta.is_ok_and(|meta| disk::place(&meta) == place)
+        };
+        Ok(unlike
+            .iter()
+            .find(|name| same(name))
+            .map(|stored| joined(folder, stored)))
+    }
+
     fn way(&mut self, folder: &str) -> Result<Way> {
         let parts = || folder.split('/').filter(|part| !part.is_empty());
-        let mut path = self.root.to_path_buf();
-        path.extend(parts());
+        let path = self.full(folder);
         if self.checked.contains(folder) {
             return Ok(Way::Open(path));
         }
+        if self.own.covers(folder) {
+            return Ok(Way::LeftOut);
+        }
         // Usually one question shows that no part is a link or misspelled.
-        let direct = fs::canonicalize(&path).is_ok_and(|real| real == path)
-            && path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        let mut last = path.symlink_metadata().ok().filter(|meta| meta.is_dir());
+        let direct = last.is_some() && fs::canonicalize(&path).is_ok_and(|real| real == path);
         if !direct {
             verify_root_unchanged(self.root)?;
         }
         if !direct || !cfg!(any(windows, target_vendor = "apple")) {
-            let mut path = self.root.to_path_buf();
+            let (mut path, mut rel) = (self.root.to_path_buf(), String::new());
             for part in parts() {
                 path.push(part);
                 let meta = match path.symlink_metadata() {
@@ -190,20 +301,86 @@ impl<'a> Finder<'a> {
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Way::Missing),
                     Err(e) => return Err(e.into()),
                 };
-                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                if is_link_or_reparse(&meta) || !(meta.is_dir() || meta.is_file()) {
                     return Err("A file or symlink blocks a synced subfolder.".into());
                 }
-                if !named_exactly(&path, part, &meta)? {
-                    return Ok(Way::OtherCase);
+                if self.own.is(&meta) {
+                    return Ok(Way::LeftOut);
                 }
+                let exact = named_exactly(&path, part, &meta)?;
+                let stored = match exact {
+                    true => Some(joined(&rel, part)),
+                    false => self.as_stored(&rel, part, &meta)?,
+                };
+                match stored {
+                    Some(file) if meta.is_file() => return Ok(Way::Blocked(file)),
+                    Some(folder) if exact => rel = folder,
+                    stored => return Ok(Way::OtherCase(stored)),
+                }
+                last = Some(meta);
             }
         }
-        if !direct && fs::canonicalize(&path)? != path {
+        if !direct && !same_path(&fs::canonicalize(&path)?, &path) {
             return Err("A synced file is outside its folder.".into());
+        }
+        // Another drive can go away with everything on it.
+        if let Some(meta) = last {
+            let drive = Some(disk::drive(&meta));
+            if self.drive != drive {
+                // The number of a drive changes when it is connected again.
+                self.drive = Some(disk::drive(&self.root.symlink_metadata()?));
+            }
+            if self.drive != drive || self.own.is(&meta) {
+                return Ok(Way::LeftOut);
+            }
         }
         self.checked.insert(folder.to_owned());
         Ok(Way::Open(path))
     }
+}
+
+fn open_plain(path: PathBuf) -> Result<Option<(PathBuf, File, fs::Metadata)>> {
+    let file = match open_nofollow_read(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(taken());
+    }
+    Ok(Some((path, file, meta)))
+}
+
+fn joined(folder: &str, name: &str) -> String {
+    match folder {
+        "" => name.to_owned(),
+        _ => format!("{folder}/{name}"),
+    }
+}
+
+/// As many parts of a path as another one has.
+pub fn first_parts<'a>(path: &'a str, other: &str) -> &'a str {
+    let end = path.match_indices('/').nth(other.matches('/').count());
+    end.and_then(|(end, _)| path.get(..end)).unwrap_or(path)
+}
+
+/// Whether two paths only differ in a way that means nothing here.
+fn same_path(one: &Path, other: &Path) -> bool {
+    one == other
+        || one.iter().count() == other.iter().count()
+            && one
+                .iter()
+                .zip(other)
+                .all(|(one, other)| same_name(one, other))
+}
+
+fn same_name(one: &OsStr, other: &OsStr) -> bool {
+    one == other
+        || one
+            .to_str()
+            .zip(other.to_str())
+            .is_some_and(|(one, other)| names::same(one, other))
 }
 
 fn split(rel_path: &str) -> Result<(&str, &str)> {
@@ -216,11 +393,28 @@ pub fn taken() -> Failure {
 }
 
 /// Whether an entry was stored with exactly this name. Many file systems also
-/// find `readme.md` as `README.md`. These systems tell the stored name.
+/// find `readme.md` as `README.md`. These systems tell the stored name, but not
+/// on every drive.
 #[cfg(any(windows, target_vendor = "apple"))]
 fn named_exactly(path: &Path, name: &str, _: &fs::Metadata) -> Result<bool> {
     match fs::canonicalize(path) {
-        Ok(real) => Ok(real.file_name() == Some(name.as_ref())),
+        Ok(real)
+            if real
+                .file_name()
+                .is_some_and(|real| same_name(real, name.as_ref())) =>
+        {
+            Ok(true)
+        }
+        #[cfg(target_vendor = "apple")]
+        Ok(_) if super::room::echoes_names(path) => {
+            for entry in fs::read_dir(path.parent().unwrap_or(path))? {
+                if same_name(&entry?.file_name(), name.as_ref()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Ok(_) => Ok(false),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -270,7 +464,7 @@ pub fn prune_empty_folders(root: &Path, folder: &Path) {
     let mut next = Some(folder);
     while let Some(folder) = next.filter(|folder| *folder != root && folder.starts_with(root)) {
         let plain = folder.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-        if !plain || fs::remove_dir(folder).is_err() {
+        if !plain || super::disk::remove_dir(folder).is_err() {
             return;
         }
         next = folder.parent();
@@ -288,7 +482,7 @@ mod tests {
         fs::create_dir(root.join("Sub"))?;
         fs::write(root.join("Sub/Readme.md"), b"x")?;
         fs::write(root.join("1234"), b"x")?;
-        let mut finder = Finder::new(&root);
+        let mut finder = Finder::new(&root, Arc::default());
         for (path, there) in [
             ("Sub/Readme.md", true),
             ("1234", true),
@@ -305,9 +499,9 @@ mod tests {
         }
         if root.join("SUB").exists() {
             let spot = finder.look("Sub/README.md")?;
-            assert!(matches!(spot, Spot::OtherCase));
+            assert!(matches!(spot, Spot::OtherCase(_, Some(file)) if file == "Sub/Readme.md"));
             let spot = finder.look("sub/other")?;
-            assert!(matches!(spot, Spot::FolderOtherCase));
+            assert!(matches!(spot, Spot::FolderOtherCase(Some(folder)) if folder == "Sub"));
             assert!(finder.make_folder("sub/other").is_err());
         } else {
             // Where both exist, each is itself.
@@ -322,7 +516,7 @@ mod tests {
     fn folders_come_and_go_with_their_files() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = init_sync_root(dir.path())?;
-        let mut finder = Finder::new(&root);
+        let mut finder = Finder::new(&root, Arc::default());
         assert!(matches!(finder.look("a/b/c")?, Spot::NoFolder));
         let folder = finder.make_folder("a/b/c")?;
         assert_eq!(folder, root.join("a").join("b"));
@@ -348,23 +542,117 @@ mod tests {
         fs::write(root.join("file"), b"x")?;
         symlink(outside.path(), root.join("out"))?;
         symlink(outside.path().join("deep/secret"), root.join("secret"))?;
-        for path in ["out/deep/secret", "out/new", "file/inside"] {
-            assert!(Finder::new(&root).look(path).is_err(), "{path}");
-            assert!(Finder::new(&root).open(path).is_err(), "{path}");
-            assert!(Finder::new(&root).make_folder(path).is_err(), "{path}");
+        let finder = || Finder::new(&root, Arc::default());
+        for path in ["out/deep/secret", "out/new"] {
+            assert!(finder().look(path).is_err(), "{path}");
+            assert!(finder().open(path).is_err(), "{path}");
+            assert!(finder().make_folder(path).is_err(), "{path}");
+            assert_eq!(finder().nearest_folder(path)?, root);
         }
-        assert!(matches!(Finder::new(&root).look("secret")?, Spot::Taken));
-        assert!(Finder::new(&root).open("secret").is_err());
-        assert!(Finder::new(&root).look("../up").is_err());
+        assert!(matches!(finder().look("secret")?, Spot::Taken));
+        assert!(finder().open("secret").is_err());
+        assert!(finder().look("../up").is_err());
 
         // The folder itself is replaced while the program runs.
         let moved = root.with_extension("moved");
         fs::rename(&root, &moved)?;
         symlink(&moved, &root)?;
-        assert!(Finder::new(&root).look("file").is_err());
+        assert!(finder().look("file").is_err());
         fs::remove_file(&root)?;
         fs::rename(&moved, &root)?;
-        assert!(Finder::new(&root).open("file")?.is_some());
+        assert!(finder().open("file")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn what_has_the_name_of_a_file_or_folder_is_told_apart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = init_sync_root(dir.path())?;
+        fs::create_dir_all(root.join("pack/deep"))?;
+        fs::write(root.join("pack/page"), b"x")?;
+        let mut finder = Finder::new(&root, Arc::default());
+        assert!(matches!(finder.look("pack/deep")?, Spot::Folder(name) if name == "pack/deep"));
+        for path in ["pack/page/a", "pack/page/a/b"] {
+            assert!(matches!(finder.look(path)?, Spot::Blocked(file) if file == "pack/page"));
+            assert_eq!(finder.nearest_folder(path)?, root.join("pack"));
+            assert!(finder.look(path)?.is_absent() && finder.make_folder(path).is_err());
+        }
+        assert_eq!(
+            finder.nearest_folder("pack/deep/er/x")?,
+            root.join("pack/deep")
+        );
+        if root.join("PACK").exists() {
+            // The case makes no difference for what has the name.
+            assert!(matches!(finder.look("pack/Deep")?, Spot::Folder(name) if name == "pack/deep"));
+            let spot = finder.look("pack/Page/a")?;
+            assert!(matches!(spot, Spot::Blocked(file) if file == "pack/page"));
+            for (path, stored) in [("Pack/x", "pack"), ("pack/Deep/x", "pack/deep")] {
+                let spot = finder.look(path)?;
+                assert!(matches!(spot, Spot::FolderOtherCase(Some(folder)) if folder == stored));
+            }
+            assert_eq!(finder.nearest_folder("pack/Deep/x")?, root.join("pack"));
+            let folder = finder.respell("pack/Deep/x", "pack/deep")?;
+            assert_eq!(folder.as_deref(), Some("pack/Deep"));
+            assert!(matches!(finder.look("pack/Deep/x")?, Spot::Free(_)));
+            assert!(!finder.look("pack/page")?.is_absent());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_is_cut_where_another_one_ends() {
+        for (path, other, cut) in [
+            ("a/b/c", "X", "a"),
+            ("a/b/c", "X/Y", "a/b"),
+            ("a/b/c", "X/Y/Z", "a/b/c"),
+            ("a", "X/Y", "a"),
+        ] {
+            assert_eq!(first_parts(path, other), cut);
+        }
+    }
+
+    #[test]
+    fn nothing_on_another_drive_or_in_leynets_folder_is_touched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = init_sync_root(dir.path())?;
+        fs::create_dir_all(root.join("sub/home"))?;
+        fs::write(root.join("sub/file"), b"x")?;
+        fs::write(root.join("top"), b"x")?;
+        let mut own = Own::default();
+        own.add("sub/home");
+        let mut finder = Finder::new(&root, Arc::new(own));
+        for path in ["sub/home/identity.key", "sub/home/new/x", "sub/home"] {
+            let spot = finder.look(path)?;
+            assert!(matches!(spot, Spot::LeftOut) && !spot.is_absent(), "{path}");
+            assert!(finder.open(path)?.is_none());
+        }
+        assert!(finder.make_folder("sub/home/x").is_err());
+        assert!(finder.open("sub/file")?.is_some());
+        // A drive that was connected again has another number than before.
+        let other = disk::drive(&root.symlink_metadata()?).wrapping_add(1);
+        let mut finder = Finder::new(&root, Arc::default()).on_drive(other);
+        assert!(finder.open("sub/file")?.is_some());
+        #[cfg(unix)]
+        {
+            // Every system has a real one here.
+            let root = Path::new("/");
+            let drive = |path: &Path| fs::metadata(path).map(|meta| disk::drive(&meta));
+            assert_ne!(drive(root)?, drive(&root.join("dev"))?);
+            for known in [drive(root)?, other] {
+                let mut finder = Finder::new(root, Arc::default()).on_drive(known);
+                let spot = finder.look("dev/null")?;
+                assert!(matches!(spot, Spot::LeftOut) && !spot.is_absent());
+                assert!(finder.make_folder("dev/x").is_err());
+            }
+        }
+
+        // Whatever wrote it, this may be somebody's key.
+        fs::write(root.join("sub/identity.key"), [7; 32])?;
+        fs::write(root.join("sub/identity.enc"), [7; 33])?;
+        let spot = finder.look("sub/identity.key")?;
+        assert!(matches!(spot, Spot::LeftOut) && !spot.is_absent());
+        assert!(finder.open("sub/identity.key")?.is_none());
+        assert!(finder.open("sub/identity.enc")?.is_some());
         Ok(())
     }
 }

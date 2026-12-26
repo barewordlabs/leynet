@@ -23,6 +23,8 @@ export const LNM1_MIN_LEN = LNM1_HEADER_LEN + 16; // 53 bytes
 export const REGISTRATION_LEN = 48;
 /** On a matched data leg, a message of this length goes straight back. */
 export const ECHO_LEN = 8;
+/** `LNQ1`. With this the switch asks a matched data leg whether its device is still there. */
+export const QUESTION = Object.freeze([0x4c, 0x4e, 0x51, 0x31, 0, 0, 0, 0]);
 export const LNR1_VERSION = 1;
 
 export const KIND_DATA = 0;
@@ -42,6 +44,18 @@ export const JOIN_WAIT_TIMEOUT_MS = 182_000;
 export const EXCHANGE_TIMEOUT_MS = 26_000;
 export const FORWARD_IDLE_TIMEOUT_MS = 60_000;
 export const FORWARD_PERSIST_INTERVAL_MS = 5_000;
+/** A leg that says nothing for so long after the question has lost its device. */
+export const ANSWER_TIMEOUT_MS = 3_000;
+/**
+ * What may wait in memory for all receivers together. An instance has 128 MB, and one
+ * instance serves everybody. One receiver gets an eighth of what is left of it.
+ */
+export const MAX_QUEUED_BYTES = 48 * 1024 * 1024;
+export const QUEUE_SHARE = 8;
+/** What a message that waits takes in memory, beside its content. */
+export const MESSAGE_OVERHEAD = 256;
+/** The runtime cannot say that a queue became shorter, so look at all of them, but not often. */
+export const QUEUE_CHECK_INTERVAL_MS = 100;
 export const SOURCE_SWEEP_INTERVAL_MS = 5_000;
 export const SOURCE_IDLE_RETENTION_MS = 60_000;
 
@@ -446,6 +460,10 @@ export class MeetingSwitchCore {
     this.socketsById = new Map();
     this.stateByWs = new WeakMap();
     this.waitingByRoomKey = new Map();
+    // What waited for each receiver when it was last looked at, and the sum.
+    this.queues = new Map();
+    this.queuedBytes = 0;
+    this.queuesCheckedMs = 0;
     this.sourceCounts = new Map();
     this.totalOpening = 0;
     this.rateBuckets = new Map();
@@ -461,6 +479,10 @@ export class MeetingSwitchCore {
     this.totalOpening = 0;
 
     for (const ws of this.adapter.getWebSockets()) {
+      this.countQueue(ws);
+      // A connection that was closed here is listed until the device answers, and one
+      // that lost its device answers never. Others may have taken its place.
+      if (ws.readyState > 1) continue;
       const att = this.readAttachment(ws);
       if (!att || typeof att.id !== "string") {
         this.safeClose(ws, 1011, "state");
@@ -756,19 +778,18 @@ export class MeetingSwitchCore {
         const deadlineMs =
           now + (reg.kind === KIND_DATA ? FORWARD_IDLE_TIMEOUT_MS : EXCHANGE_TIMEOUT_MS);
 
-        att.phase = nextPhase;
-        att.roomKey = null;
-        att.peerId = waitingAtt.id;
-        att.step = 0;
-        att.deadlineMs = deadlineMs;
-        att.lastActiveMs = now;
-
-        waitingAtt.phase = nextPhase;
-        waitingAtt.roomKey = null;
-        waitingAtt.peerId = att.id;
-        waitingAtt.step = 0;
-        waitingAtt.deadlineMs = deadlineMs;
-        waitingAtt.lastActiveMs = now;
+        for (const [one, other] of [
+          [att, waitingAtt],
+          [waitingAtt, att],
+        ]) {
+          one.phase = nextPhase;
+          one.roomKey = null;
+          one.pairKey = reg.kind === KIND_DATA ? key : null;
+          one.peerId = other.id;
+          one.step = 0;
+          one.deadlineMs = deadlineMs;
+          one.lastActiveMs = now;
+        }
 
         this.writeAttachment(ws, att, now);
         this.writeAttachment(waitingWs, waitingAtt, now);
@@ -791,6 +812,7 @@ export class MeetingSwitchCore {
           purpose: reg.purpose,
           phase: nextPhase,
         });
+        if (reg.kind === KIND_DATA) await this.askOlder(ws, att, key, now);
         return;
       }
     }
@@ -824,6 +846,26 @@ export class MeetingSwitchCore {
       return;
     }
     await this.scheduleAlarmIfEarlier(att.deadlineMs);
+    if (reg.kind === KIND_DATA) await this.askOlder(ws, att, key, now);
+  }
+
+  /**
+   * This device has just registered, and it was already half of a pair. Maybe it lost
+   * that connection, which can look alive for a long time after a change of network,
+   * while its peer still uses the other half. Or it runs twice. So ask the older one.
+   */
+  async askOlder(ws, att, key, now) {
+    for (const older of [...this.socketsById.values()]) {
+      const state = this.getState(older);
+      if (older === ws || state?.pairKey !== key || state.host !== att.host) continue;
+      if (!this.safeSend(older, new Uint8Array(QUESTION))) {
+        this.teardown(older, 1011, "send failed");
+        continue;
+      }
+      state.answerByMs ??= now + ANSWER_TIMEOUT_MS;
+      this.writeAttachment(older, state, now);
+      await this.scheduleAlarmIfEarlier(state.answerByMs);
+    }
   }
 
   handleExchanging(ws, att, bytes, now) {
@@ -880,9 +922,16 @@ export class MeetingSwitchCore {
   }
 
   handleForwarding(ws, att, bytes, now) {
+    if (typeof att.answerByMs === "number") {
+      att.answerByMs = null;
+      this.writeAttachment(ws, att, now);
+    }
     if (bytes.byteLength === ECHO_LEN) {
-      // Browsers cannot send pings. Like one, this does not count as use.
-      if (!this.safeSend(ws, bytes)) this.teardown(ws, 1011, "send failed");
+      // An answer must not go back, or it would go back and forth forever.
+      if (QUESTION.every((byte, at) => bytes[at] === byte)) return;
+      // Browsers cannot send pings. Like one, this does not count as use. If it
+      // fails, what this connection sent before its end still has to go on.
+      if (this.hasRoom(ws, now)) this.safeSend(ws, bytes);
       return;
     }
     if (!isValidLnm1Frame(bytes)) {
@@ -898,9 +947,16 @@ export class MeetingSwitchCore {
       return;
     }
 
-    if (!this.safeSend(peerWs, bytes)) {
-      this.teardown(ws, 1011, "peer send failed");
-      return;
+    // Like any router, drop what a slow receiver has no room for. Channels send it
+    // again and slow down.
+    if (this.hasRoom(peerWs, now)) {
+      if (!this.safeSend(peerWs, bytes)) {
+        this.teardown(ws, 1011, "peer send failed");
+        return;
+      }
+    } else if (!peerAtt.slow) {
+      peerAtt.slow = true;
+      this.adapter.log("switch.limited", { reason: "slow_receiver" });
     }
 
     att.lastActiveMs = now;
@@ -911,6 +967,51 @@ export class MeetingSwitchCore {
     }
   }
 
+  /**
+   * Whether more may wait in memory for this receiver. The more waits for all of them,
+   * the less one gets, so that those who do not read cannot take everything.
+   */
+  hasRoom(ws, now) {
+    const own = this.countQueue(ws);
+    const fits = () => own <= (MAX_QUEUED_BYTES - this.queuedBytes) / QUEUE_SHARE;
+    if (own === 0 || fits()) return true;
+    if (now - this.queuesCheckedMs < QUEUE_CHECK_INTERVAL_MS) return false;
+    this.queuesCheckedMs = now;
+    for (const other of [...this.queues.keys()]) this.countQueue(other);
+    return fits();
+  }
+
+  /** What waits for this receiver now, after `sent` bytes went into its queue. */
+  countQueue(ws, sent = 0) {
+    const waiting = ws.bufferedAmount ?? 0;
+    if (waiting === 0) {
+      this.forgetQueue(ws);
+      return 0;
+    }
+    let queue = this.queues.get(ws);
+    if (!queue) {
+      queue = { cost: 0, bytes: waiting - sent, messages: 0, left: 0, next: null };
+      this.queues.set(ws, queue);
+    }
+    queue.bytes += sent;
+    if (sent > 0) queue.messages += 1;
+    // The runtime counts bytes, but a small message takes more than that. So remember a
+    // place in the queue. When everything up to it has left, take the current end.
+    if (!queue.next || queue.bytes - waiting >= queue.next.bytes) {
+      queue.left = queue.next?.messages ?? 0;
+      queue.next = { bytes: queue.bytes, messages: queue.messages };
+    }
+    const cost = waiting + (queue.messages - queue.left) * MESSAGE_OVERHEAD;
+    this.queuedBytes += cost - queue.cost;
+    queue.cost = cost;
+    return cost;
+  }
+
+  forgetQueue(ws) {
+    this.queuedBytes -= this.queues.get(ws)?.cost ?? 0;
+    this.queues.delete(ws);
+  }
+
   handleClose(ws, code = 1000, reason = "peer closed") {
     this.ensureRehydrated();
     const safeCode = normalizeCloseCode(code);
@@ -919,11 +1020,14 @@ export class MeetingSwitchCore {
         ? reason
         : "peer closed";
     this.teardown(ws, safeCode, safeReason, true);
+    // Only now is the memory free. The runtime keeps its count as it was.
+    this.forgetQueue(ws);
   }
 
   handleError(ws) {
     this.ensureRehydrated();
     this.teardown(ws, 1011, "error", true);
+    this.forgetQueue(ws);
   }
 
   async handleAlarm() {
@@ -934,8 +1038,9 @@ export class MeetingSwitchCore {
 
     for (const ws of this.socketsById.values()) {
       const att = this.getState(ws);
-      if (!att || att.deadlineMs <= now) {
-        expired.push({ ws, phase: att?.phase ?? "unknown" });
+      const dead = typeof att?.answerByMs === "number" && att.answerByMs <= now;
+      if (!att || att.deadlineMs <= now || dead) {
+        expired.push({ ws, phase: att?.phase ?? "unknown", reason: dead ? "replaced" : "timeout" });
       }
     }
 
@@ -944,16 +1049,16 @@ export class MeetingSwitchCore {
       const att = this.getState(item.ws);
       if (att && this.socketsById.has(att.id)) {
         this.adapter.log("switch.timeout", { phase: item.phase });
-        this.teardown(item.ws, 1000, "timeout");
+        this.teardown(item.ws, 1000, item.reason);
       }
     }
 
     let nextDeadline = null;
     for (const ws of this.socketsById.values()) {
       const att = this.getState(ws);
-      if (att && typeof att.deadlineMs === "number") {
-        if (nextDeadline === null || att.deadlineMs < nextDeadline) {
-          nextDeadline = att.deadlineMs;
+      for (const due of [att?.deadlineMs, att?.answerByMs]) {
+        if (typeof due === "number" && (nextDeadline === null || due < nextDeadline)) {
+          nextDeadline = due;
         }
       }
     }
@@ -1029,6 +1134,7 @@ export class MeetingSwitchCore {
   safeSend(ws, payload) {
     try {
       ws.send(payload);
+      this.countQueue(ws, payload.byteLength);
       return true;
     } catch {
       return false;

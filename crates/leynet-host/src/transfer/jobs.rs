@@ -4,7 +4,7 @@ use super::*;
 use crate::waiting::Mutex;
 use crate::{FileStorage, Storage};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -71,6 +71,8 @@ pub struct TransferJob {
     peer: Peer,
     path: PathBuf,
     plan: Plan,
+    /// The file is in its place, but the sender may not know it yet.
+    published: Mutex<Option<TransferReceipt>>,
 }
 impl TransferJob {
     pub async fn open(
@@ -140,6 +142,7 @@ impl TransferJob {
             peer,
             path,
             plan,
+            published: Mutex::new(None),
         })
     }
     async fn store(
@@ -164,6 +167,46 @@ impl TransferJob {
     pub(super) async fn bind(&self, bytes: u64, hash: [u8; 32]) -> Result<()> {
         self.store((bytes, hash), None).await
     }
+    /// Bind this job to an expected file size and SHA-256 content digest before
+    /// starting transfer attempts. Any mismatch against the file on disk fails
+    /// closed with [`Error::Denied`].
+    pub async fn bind_content(&self, bytes: u64, sha256: [u8; 32]) -> Result<()> {
+        self.bind(bytes, sha256).await
+    }
+    pub(super) fn publish(&self, receipt: TransferReceipt) -> Result<()> {
+        *self.published.lock().map_err(|_| Error::State)? = Some(receipt);
+        Ok(())
+    }
+    /// Whether the peer is still the one that this job is for.
+    pub(super) fn check_peer(&self) -> Result<()> {
+        if self.peer.job_scope()? != self.plan.scope {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    async fn attempt(&self, control: &TransferControl) -> Result<TransferReceipt> {
+        let network = &self.peer.network;
+        // The application can pause its network for hours. That uses no attempt.
+        let mut changes = network.runtime.changes.subscribe();
+        while network.runtime.suspended.load(Ordering::Acquire) {
+            changes.changed().await.map_err(|_| Error::State)?;
+        }
+        match self.check_peer() {
+            // The channel waits for the list of devices, and is checked after that.
+            Err(_) if network.roster_unknown()? => {}
+            checked => checked?,
+        }
+        let (name, path) = (&self.plan.name, &self.path);
+        match self.plan.receive_limit {
+            Some(limit) => {
+                let receive = self
+                    .peer
+                    .receive_inner(name, path, limit, control, Some(self));
+                receive.await
+            }
+            None => self.peer.send_inner(name, path, control, Some(self)).await,
+        }
+    }
     /// Historical publication receipt. No transfer is initiated.
     pub fn receipt(&self) -> Result<Option<TransferReceipt>> {
         Ok(self
@@ -185,45 +228,35 @@ impl TransferJob {
         }
         control
             .drive(async {
-                for attempt in 0..attempts {
-                    if self.peer.job_scope()? != self.plan.scope {
-                        return Err(Error::Denied);
-                    }
-                    let result = match self.plan.receive_limit {
-                        Some(limit) => {
-                            self.peer
-                                .receive_inner(
-                                    &self.plan.name,
-                                    &self.path,
-                                    limit,
-                                    control,
-                                    Some(self),
-                                )
-                                .await
-                        }
-                        None => {
-                            self.peer
-                                .send_inner(&self.plan.name, &self.path, control, Some(self))
-                                .await
-                        }
-                    };
-                    match result {
-                        Ok(receipt) => {
-                            self.store((receipt.bytes, receipt.sha256), Some(receipt))
-                                .await?;
-                            return Ok(receipt);
-                        }
-                        Err(Error::Unavailable | Error::DeliveryUncertain | Error::NoRoute)
-                            if attempt + 1 < attempts =>
-                        {
-                            tokio::time::sleep(Duration::from_millis(250 << attempt.min(5))).await;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(Error::Unavailable)
+                let receipt = self.exchange(control, attempts).await?;
+                self.store((receipt.bytes, receipt.sha256), Some(receipt))
+                    .await?;
+                Ok(receipt)
             })
             .await
+    }
+    async fn exchange(&self, control: &TransferControl, attempts: u8) -> Result<TransferReceipt> {
+        let published = || self.published.lock().map_err(|_| Error::State);
+        *published()? = None;
+        let mut failed = 0;
+        loop {
+            let before = *published()?;
+            let error = match self.attempt(control).await {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) => error,
+            };
+            failed += 1;
+            let passing = matches!(
+                error,
+                Error::Unavailable | Error::DeliveryUncertain | Error::NoRoute
+            );
+            if !passing || failed == attempts {
+                // An earlier attempt has verified the file and put it in its place.
+                // The sender did not ask again since, so it knows that.
+                return before.ok_or(error);
+            }
+            tokio::time::sleep(Duration::from_millis(125 << failed.min(6))).await;
+        }
     }
     /// Resume unfinished work or return its cached receipt without contacting a peer.
     pub async fn run(

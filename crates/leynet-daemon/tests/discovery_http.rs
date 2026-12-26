@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 struct Device(PathBuf);
 
-struct Running(Child);
+/// Holds what follows `?key=` in the address that `leynet up --http` prints.
+struct Running(Child, String);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -45,12 +46,15 @@ impl Device {
         let mut command = self.command(&["up"]);
         let mut child = command.args(args).stderr(Stdio::piped()).spawn()?;
         let mut log = BufReader::new(child.stderr.take().ok_or(Error::other("stderr"))?);
-        let running = Running(child);
+        let mut running = Running(child, String::new());
         let mut line = String::new();
         while !line.starts_with("Connected as") {
             line.clear();
             if log.read_line(&mut line)? == 0 {
                 return Err(Error::other("leynet up ended early"));
+            }
+            if let Some((_, key)) = line.trim_end().split_once("/?key=") {
+                running.1 = key.to_owned();
             }
         }
         thread::spawn(move || std::io::copy(&mut log, &mut std::io::stderr()));
@@ -678,11 +682,12 @@ fn dashboard_control_plane_enforces_csrf_and_drives_invite_rename_revoke() -> Re
         .parse()
         .map_err(Error::other)?;
     let http_arg = owner_addr.to_string();
-    let _owner = owner.up(&["--http", &http_arg])?;
+    let running = owner.up(&["--http", &http_arg])?;
 
-    // 1. Fetch CSRF token from same-origin loopback GET /.
+    // 1. Fetch CSRF token from the address that leynet up has printed.
     let get_index = format!(
-        "GET / HTTP/1.1\r\nHost: localhost:{owner_port}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        "GET /?key={} HTTP/1.1\r\nHost: localhost:{owner_port}\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        running.1
     );
     let index_resp = send_http_request(owner_addr, get_index.as_bytes())?;
     assert_eq!(index_resp.status, 200);
@@ -885,7 +890,7 @@ fn dashboard_adds_the_first_device_and_keeps_its_limits() -> Result<()> {
     owner.ok(&["create", "--lan", &lan])?;
     let web = port()?;
     let addr = SocketAddr::from(([127, 0, 0, 1], web));
-    let _owner = owner.up(&["--http", &addr.to_string()])?;
+    let running = owner.up(&["--http", &addr.to_string()])?;
     let get = |path: &str| {
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: localhost:{web}\r\nConnection: close\r\n\r\n");
@@ -894,7 +899,8 @@ fn dashboard_adds_the_first_device_and_keeps_its_limits() -> Result<()> {
     let overview = || -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&get("/_leynet/api/overview")?.body)?)
     };
-    let csrf = extract_csrf_token(&String::from_utf8_lossy(&get("/")?.body))?;
+    let page = get(&format!("/?key={}", running.1))?;
+    let csrf = extract_csrf_token(&String::from_utf8_lossy(&page.body))?;
     let post = |path: &str, body: serde_json::Value| {
         let body = body.to_string();
         let request = format!(
@@ -945,5 +951,342 @@ fn dashboard_adds_the_first_device_and_keeps_its_limits() -> Result<()> {
             .collect()
     };
     assert_eq!(ids("peers", "id"), ids("grants", "peer_id"));
+    Ok(())
+}
+
+/// A network is there from `leynet create` on, and every way to look at it says so,
+/// with what to do next. A device that is in no network hears that instead.
+#[test]
+fn a_new_network_is_not_taken_for_none() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Device(root.path().join("owner"));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    let check = || -> Result<()> {
+        let text = owner.ok(&["status"])?;
+        let owns = format!("owns the network at {lan}");
+        for part in ["No other devices yet", &owns, "Run leynet invite here"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(!text.contains("Not in a network"), "{text}");
+        let status = owner.ok(&["status", "--json", "--wait", "0"])?;
+        let status: serde_json::Value = serde_json::from_str(&status)?;
+        assert_eq!(status["owner"], true);
+        assert_eq!(status["meeting"], lan);
+        assert_eq!(status["health"]["state"], "ready");
+        assert_eq!(status["health"]["notices"][0]["code"], "no_devices");
+        let text = owner.ok(&["doctor"])?;
+        assert!(text.contains("has no other devices yet"), "{text}");
+        assert!(text.contains("Run leynet invite here"), "{text}");
+        assert!(!text.contains("Not in a network"), "{text}");
+        Ok(())
+    };
+    check()?;
+    let web = port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], web));
+    let _running = owner.up(&["--http", &addr.to_string()])?;
+    check()?;
+    let get = |path: &str| {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost:{web}\r\n\r\n");
+        send_http_request(addr, request.as_bytes())
+    };
+    for path in ["/", "/_leynet/api/overview"] {
+        let page = String::from_utf8_lossy(&get(path)?.body).into_owned();
+        assert!(page.contains("Ready. No other devices yet."), "{page}");
+        assert!(page.contains("Run leynet invite here"), "{page}");
+        assert!(!page.contains("Not in a network"), "{page}");
+        // It only gets the ID that others see with its first invitation.
+        assert!(page.contains("without an ID yet") || page.contains("\"self_id\": null"));
+    }
+
+    // This one never got into the network whose code it had.
+    let lost = Device(root.path().join("lost"));
+    let mut join = lost.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join.stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(format!("lyn1/127.0.0.1:{}/12345678\n", port()?).as_bytes())?;
+    assert!(!join.wait()?.success());
+    let status = lost.ok(&["status"])?;
+    assert!(
+        status.contains("Not in a network") && status.contains("leynet join"),
+        "{status}"
+    );
+    let status = lost.ok(&["status", "--json", "--wait", "0"])?;
+    let status: serde_json::Value = serde_json::from_str(&status)?;
+    assert_eq!(status["owner"], serde_json::Value::Null);
+    assert_eq!(status["health"]["state"], "not_joined");
+    let doctor = lost.run(&["doctor"])?;
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(!doctor.status.success() && text.contains("not in a network."));
+    // Nobody but its owner can add devices to a network.
+    let invite = lost.run(&["invite", "--yes"])?;
+    let text = String::from_utf8_lossy(&invite.stderr);
+    assert!(!invite.status.success() && text.contains("not in a network."));
+    Ok(())
+}
+
+/// A browser sends a whole form before it reads. It gets the answer even if nobody
+/// wants the form.
+#[test]
+fn an_answer_of_the_page_arrives_before_the_connection_ends() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Device(root.path().join("owner"));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let web = port()?;
+    let _running = owner.up(&["--http", &web.to_string()])?;
+    let mut socket = TcpStream::connect(("127.0.0.1", web))?;
+    socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let head = format!("POST / HTTP/1.1\r\nHost: app.nowhere.localhost:{web}\r\n\r\n");
+    socket.write_all(head.as_bytes())?;
+    for _ in 0..20 {
+        socket.write_all(&[b'x'; 50_000])?;
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer)?;
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    assert!(answer.contains("No device is called nowhere"), "{answer}");
+    Ok(())
+}
+
+/// Every program and user on this computer can open the page. Only the address
+/// that `leynet up` prints lets somebody change something with it.
+#[test]
+fn the_page_takes_orders_only_from_who_has_its_address() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Device(root.path().join("owner"));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let web = port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], web));
+    let running = owner.up(&["--http", &addr.to_string()])?;
+    let key = running.1.as_str();
+    assert_eq!(key.len(), 64);
+    let get = |target: &str, host: &str| {
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: {host}:{web}\r\nConnection: close\r\n\r\n");
+        send_http_request(addr, request.as_bytes())
+    };
+    let token = |page: &HttpResponse| extract_csrf_token(&String::from_utf8_lossy(&page.body)).ok();
+
+    let wrong = "0".repeat(64);
+    let address = |key: &str| format!("/?key={key}");
+    for (target, host) in [
+        ("/".into(), "localhost"),
+        (address(""), "localhost"),
+        (address(&wrong), "localhost"),
+        (address(&key[..63]), "localhost"),
+        // It is only for this computer.
+        (address(key), "192.168.1.5"),
+    ] {
+        let page = get(&target, host)?;
+        assert_eq!(page.status, 200, "it can still look");
+        assert!(token(&page).is_none(), "{target} {host}");
+        let text = String::from_utf8_lossy(&page.body);
+        assert!(
+            text.contains("open the address that leynet up printed"),
+            "{text}"
+        );
+        assert!(text.contains("LeyNet Mesh Dashboard") && !text.contains(key));
+    }
+
+    let page = get(&address(key), "localhost")?;
+    let first = token(&page).ok_or(Error::other("no token"))?;
+    assert!(!String::from_utf8_lossy(&page.body).contains("look-only"));
+    // Other programs on this computer would get a cookie, too, whatever their port.
+    assert!(!page.headers.to_ascii_lowercase().contains("set-cookie"));
+    assert_eq!(
+        token(&get(&address(key), "localhost")?),
+        Some(first.clone())
+    );
+
+    for (token, status) in [(wrong.as_str(), 403), (key, 403), (first.as_str(), 200)] {
+        let request = format!(
+            "POST /_leynet/api/invite/cancel HTTP/1.1\r\nHost: localhost:{web}\r\n\
+             X-LeyNet-Token: {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        assert_eq!(send_http_request(addr, request.as_bytes())?.status, status);
+    }
+    Ok(())
+}
+
+/// Commands and the page share one place for an invitation. None of them can
+/// take away what another one waits with.
+#[test]
+fn an_invitation_belongs_to_the_command_that_made_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (owner, laptop) = (
+        Device(root.path().join("owner")),
+        Device(root.path().join("laptop")),
+    );
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let web = port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], web));
+    let running = owner.up(&["--http", &addr.to_string()])?;
+    let request = format!(
+        "GET /?key={} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        running.1
+    );
+    let page = send_http_request(addr, request.as_bytes())?;
+    let token = extract_csrf_token(&String::from_utf8_lossy(&page.body))?;
+    let post = |path: &str| {
+        let request = format!(
+            "POST /_leynet/api/{path} HTTP/1.1\r\nHost: localhost:{web}\r\n\
+             X-LeyNet-Token: {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        send_http_request(addr, request.as_bytes())
+    };
+    let invite = |args: &[&str]| -> Result<(Running, String)> {
+        let mut child = owner
+            .command(&["invite", "--yes"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut code = String::new();
+        BufReader::new(child.stdout.take().ok_or(Error::other("stdout"))?).read_line(&mut code)?;
+        Ok((Running(child, String::new()), code))
+    };
+    let refused = |args: &[&str], reason: &str| -> Result<()> {
+        let output = owner.run(&[&["invite", "--yes"], args].concat())?;
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && text.contains(reason), "{text}");
+        Ok(())
+    };
+
+    let (mut first, code) = invite(&["--name", "laptop", "--only", "files"])?;
+    assert!(code.starts_with("lyn1/"), "{code}");
+    refused(&[], "still waiting for its device")?;
+    refused(&["--ttl", "1s"], "at least 5s")?;
+    let busy = post("invite")?;
+    assert_eq!(busy.status, 409);
+    assert!(String::from_utf8_lossy(&busy.body).contains("still waiting for its device"));
+    assert_eq!(post("invite/cancel")?.status, 200);
+
+    // The first one has lost nothing, and its device gets the right limits.
+    let mut join = laptop.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join.stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(code.as_bytes())?;
+    assert!(join.wait()?.success() && first.0.wait()?.success());
+    let grants: serde_json::Value = serde_json::from_str(&owner.ok(&["grants", "--json"])?)?;
+    assert_eq!(grants[0]["name"], "laptop");
+    assert_eq!(grants[0]["allowed_services"], serde_json::json!(["files"]));
+
+    // The page replaces and withdraws what it made itself.
+    assert_eq!(post("invite")?.status, 200);
+    refused(&[], "still waiting for its device")?;
+    assert_eq!(post("invite")?.status, 200);
+    assert_eq!(post("invite/cancel")?.status, 200);
+    // So does a command that is interrupted.
+    for _ in 0..2 {
+        wait("room for the next invitation", || {
+            Ok(invite(&[])?.1.starts_with("lyn1/"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Approving a pending device through the dashboard with an already-taken name
+/// must fail with 409 Conflict and keep the pending approval open for a unique name.
+#[test]
+fn dashboard_approve_rejects_duplicate_device_names_without_losing_approval() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (owner, first, second) = (
+        Device(root.path().join("owner")),
+        Device(root.path().join("first")),
+        Device(root.path().join("second")),
+    );
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let web = port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], web));
+    let running = owner.up(&["--http", &addr.to_string()])?;
+
+    // Pair the first device as "laptop".
+    let mut inv1 = owner
+        .command(&["invite", "--name", "laptop", "--yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut code1 = String::new();
+    BufReader::new(inv1.stdout.take().ok_or(Error::other("stdout"))?).read_line(&mut code1)?;
+    let mut join1 = first.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join1
+        .stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(code1.as_bytes())?;
+    assert!(inv1.wait()?.success() && join1.wait()?.success());
+
+    let page_req = format!(
+        "GET /?key={} HTTP/1.1\r\nHost: localhost:{web}\r\nConnection: close\r\n\r\n",
+        running.1
+    );
+    let page = send_http_request(addr, page_req.as_bytes())?;
+    let token = extract_csrf_token(&String::from_utf8_lossy(&page.body))?;
+    let post = |path: &str, body: &str| {
+        let req = format!(
+            "POST /_leynet/api/{path} HTTP/1.1\r\nHost: localhost:{web}\r\n\
+             X-LeyNet-Token: {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        send_http_request(addr, req.as_bytes())
+    };
+    let overview = || -> Result<serde_json::Value> {
+        let req = format!(
+            "GET /_leynet/api/overview HTTP/1.1\r\nHost: localhost:{web}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_http_request(addr, req.as_bytes())?;
+        Ok(serde_json::from_slice(&resp.body)?)
+    };
+
+    // Invite second device without pre-setting a name.
+    let created = post("invite", "{}")?;
+    assert_eq!(created.status, 200);
+    let created_json: serde_json::Value = serde_json::from_slice(&created.body)?;
+    let code2 = created_json["code"]
+        .as_str()
+        .ok_or_else(|| Error::other("missing invite code"))?;
+    let mut join2 = second.command(&["join"]).stdin(Stdio::piped()).spawn()?;
+    join2
+        .stdin
+        .take()
+        .ok_or(Error::other("stdin"))?
+        .write_all(format!("{code2}\n").as_bytes())?;
+
+    wait("second device awaiting approval", || {
+        Ok(overview()?["invite"]["stage"] == "awaiting_approval")
+    })?;
+
+    // Approving with duplicate name "laptop" (or case variant "LAPTOP") must fail 409.
+    let dup = post("invite/approve", r#"{"name":"laptop"}"#)?;
+    assert_eq!(dup.status, 409, "{}", String::from_utf8_lossy(&dup.body));
+    let dup_case = post("invite/approve", r#"{"name":"LAPTOP"}"#)?;
+    assert_eq!(
+        dup_case.status,
+        409,
+        "{}",
+        String::from_utf8_lossy(&dup_case.body)
+    );
+
+    // Pending approval is still alive; approving with a unique name succeeds.
+    let ok = post("invite/approve", r#"{"name":"tablet"}"#)?;
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+    assert!(join2.wait()?.success());
+    wait("approved tablet visible", || {
+        let ov = overview()?;
+        let names: Vec<_> = ov["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        Ok(names.contains(&"laptop") && names.contains(&"tablet") && names.len() == 2)
+    })?;
     Ok(())
 }

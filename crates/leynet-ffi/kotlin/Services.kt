@@ -104,11 +104,11 @@ class Service internal constructor(raw: Pointer) : AutoCloseable {
     suspend fun commitReceipt(sequence: ULong, data: ByteArray, timeoutMs: Int = 30000) =
         operationReceipt(commit(sequence, data, timeoutMs))
 
-    suspend fun submit(writer: String, data: ByteArray, timeoutMs: Int = 30000): String = durableIO {
+    suspend fun submit(writer: String, data: ByteArray, timeoutMs: Int = 30000): String = durableIO(Workers.waiting) {
         handle.access { s -> string { api.leynet_service_submit(s, writer.valid(), data, data.size.toLong(), timeoutMs.duration(), it) } }
     }
 
-    suspend fun commit(sequence: ULong, data: ByteArray, timeoutMs: Int = 30000): String = durableIO {
+    suspend fun commit(sequence: ULong, data: ByteArray, timeoutMs: Int = 30000): String = durableIO(Workers.waiting) {
         handle.access { s -> string { api.leynet_service_commit(s, sequence.toLong(), data, data.size.toLong(), timeoutMs.duration(), it) } }
     }
 
@@ -160,7 +160,10 @@ class Call internal constructor(raw: Pointer) : AutoCloseable {
      * command and returns the next state, without outside effects. It is
      * stored before the caller hears about it. Returns false if this command
      * was applied before. Use one private directory per service and peer. */
-    suspend fun apply(directory: String, reduce: (state: ByteArray, command: ByteArray) -> ByteArray): Boolean = durableIO {
+    suspend fun apply(
+        directory: String,
+        reduce: (state: ByteArray, command: ByteArray) -> ByteArray
+    ): Boolean = durableIO(Workers.waiting) {
         handle.access { c ->
             val state = PointerByReference()
             val stateSize = LongByReference()

@@ -44,6 +44,8 @@ import {
   RpcServer,
   WebRTCSignaling,
   WebRTCSignalingOptions,
+  reportHandlerError,
+  startTimer,
   receiveBlob as receiveBlobTransfer,
   receiveFile as receiveFileTransfer,
   sendBlob as sendBlobTransfer,
@@ -75,6 +77,7 @@ export type WebSocketFactory = (url: string) => WebSocketLike;
 
 /** Minimal structural interface matching browser and Node `RTCDataChannel`s. */
 export interface RtcDataChannelLike {
+  readonly label?: string;
   readonly readyState: string;
   binaryType?: string;
   send(data: Uint8Array | ArrayBuffer): void;
@@ -94,6 +97,11 @@ export interface DatagramCarrier {
   readonly name: string;
   /** Whether a direct path to `peerId` is currently open and ready for datagrams. */
   isReady(peerId: string): boolean;
+  /**
+   * Whether a path that is ready may still be dead. Until that is clear, datagrams take
+   * the relay as well. The peer takes each of them only once.
+   */
+  isDoubtful?(peerId: string): boolean;
   /** Transmit one complete encrypted `LNM1` datagram to `peerId`. Returns `true` if sent. */
   send(peerId: string, datagram: Uint8Array): boolean;
   /** Subscribe to inbound encrypted `LNM1` datagrams; returns an unsubscribe callback. */
@@ -134,23 +142,46 @@ async function eventDataToBytes(data: unknown): Promise<Uint8Array | null> {
   return null;
 }
 
+/** `LNA1`, then 0 for a question or 1 for an answer. */
+const PATH_CHECK_BYTES = 5;
+const PATH_CHECK_MAGIC = [0x4c, 0x4e, 0x41, 0x31] as const;
+/** How often to ask while datagrams leave, or while the path is dead. */
+const PATH_CHECK_MS = 1_000;
+/**
+ * After so long without any sign of life, datagrams take the relay as well. What arrives
+ * here does not prove that the other direction works. Only answers do, but they can wait
+ * behind a lot of data.
+ */
+const PATH_DOUBT_MS = { silence: 1_500, answer: 5_000 } as const;
+/** After so long datagrams only take the relay, until there are answers again. */
+const PATH_DEAD_MS = { silence: 5_000, answer: 20_000 } as const;
+
+interface DirectPath {
+  readonly channel: RtcDataChannelLike;
+  readonly onMessage: (event: unknown) => void;
+  readonly onClose: () => void;
+  /** When the last question was sent. */
+  askedAt: number;
+  /** When the first one was sent since anything has arrived here. */
+  silentSince: number | null;
+  /** The same since the last answer. */
+  unansweredSince: number | null;
+}
+
 /**
  * Pluggable direct peer carrier over WebRTC `RTCDataChannel`.
  *
  * Only complete encrypted `LNM1` datagrams (`53..=1690` bytes) pass through
  * this carrier; all authentication, replay protection, and `LNC1` reliability
  * remain inside `leynet-wasm`.
+ *
+ * A data channel can stay open although nothing arrives any more, for example after a
+ * change of network. So this asks the other end for an answer now and then. Without one
+ * it counts as not ready, and the client uses the relay until the path works again.
  */
 export class WebRTCDataChannelCarrier implements DatagramCarrier {
   readonly name = "webrtc-datachannel";
-  private readonly channels = new Map<
-    string,
-    {
-      channel: RtcDataChannelLike;
-      onMessage: (event: unknown) => void;
-      onClose: () => void;
-    }
-  >();
+  private readonly channels = new Map<string, DirectPath>();
   private readonly handlers = new Set<(peerId: string, datagram: Uint8Array) => void>();
 
   /** Attach an `RTCDataChannel` carrying encrypted `LNM1` frames for `peerId`. */
@@ -165,7 +196,13 @@ export class WebRTCDataChannelCarrier implements DatagramCarrier {
     const onMessage = (event: unknown) => {
       const raw = (event as { data?: unknown })?.data;
       void eventDataToBytes(raw).then((bytes) => {
-        if (!bytes || !isValidLnm1Frame(bytes)) {
+        if (!bytes) return;
+        const check = PATH_CHECK_MAGIC.every((byte, at) => bytes[at] === byte);
+        if (check ? bytes.byteLength !== PATH_CHECK_BYTES : !isValidLnm1Frame(bytes)) return;
+        path.silentSince = null;
+        if (check) {
+          if (bytes[4] === 0) this.say(path, 1);
+          else path.unansweredSince = null;
           return;
         }
         for (const handler of this.handlers) {
@@ -181,9 +218,33 @@ export class WebRTCDataChannelCarrier implements DatagramCarrier {
       }
     };
 
+    const path: DirectPath = {
+      channel,
+      onMessage,
+      onClose,
+      askedAt: Number.NEGATIVE_INFINITY,
+      silentSince: null,
+      unansweredSince: null,
+    };
     channel.addEventListener("message", onMessage);
     channel.addEventListener("close", onClose);
-    this.channels.set(peerId, { channel, onMessage, onClose });
+    this.channels.set(peerId, path);
+  }
+
+  private say(path: DirectPath, kind: 0 | 1): void {
+    try {
+      path.channel.send(Uint8Array.of(...PATH_CHECK_MAGIC, kind));
+    } catch {
+      // A channel that cannot send is not open either.
+    }
+  }
+
+  private exceeds(path: DirectPath, limit: { silence: number; answer: number }): boolean {
+    const now = performance.now();
+    return (
+      now - (path.silentSince ?? now) >= limit.silence ||
+      now - (path.unansweredSince ?? now) >= limit.answer
+    );
   }
 
   /** Detach the `RTCDataChannel` associated with `peerId` without necessarily closing it. */
@@ -202,9 +263,26 @@ export class WebRTCDataChannelCarrier implements DatagramCarrier {
     }
   }
 
+  /**
+   * The client calls this whenever it has something to send, and then this also asks for
+   * an answer if that is due. So no timer is needed.
+   */
   isReady(peerId: string): boolean {
-    const entry = this.channels.get(peerId);
-    return entry !== undefined && entry.channel.readyState === "open";
+    const path = this.channels.get(peerId);
+    if (path?.channel.readyState !== "open") return false;
+    const now = performance.now();
+    if (now - path.askedAt >= PATH_CHECK_MS) {
+      path.askedAt = now;
+      path.silentSince ??= now;
+      path.unansweredSince ??= now;
+      this.say(path, 0);
+    }
+    return !this.exceeds(path, PATH_DEAD_MS);
+  }
+
+  isDoubtful(peerId: string): boolean {
+    const path = this.channels.get(peerId);
+    return path !== undefined && this.exceeds(path, PATH_DOUBT_MS);
   }
 
   send(peerId: string, datagram: Uint8Array): boolean {
@@ -303,7 +381,11 @@ export interface OfferPairingOptions {
   access?: AccessMode;
   /** Optional `AppScope` tags to grant to the newly paired peer immediately. */
   grantScopes?: number[];
-  /** Optional application approval hook called BEFORE sending the offerer confirmation proof. */
+  /**
+   * Asks whether to trust this device, before it hears that the pairing worked. The
+   * meeting point ends the exchange after 26 seconds. An answer that comes later is
+   * ignored: {@link ActivePairingOffer.waitForJoiner} has failed by then.
+   */
   onApprove?: (result: PairingResult) => boolean | Promise<boolean>;
   /** Overall offer timeout in milliseconds (default `180_000`). */
   timeoutMs?: number;
@@ -348,6 +430,11 @@ interface RelayLeg {
   ws: WebSocketLike | null;
   readonly pacer: RelayPacer;
   phase: "connecting" | "opening" | "waiting" | "forwarding" | "closed";
+  /** Since when it is in this phase. */
+  since: number;
+  /** When the peer's last datagram came over this leg, and when over a direct path. */
+  relayedAt: number;
+  directAt: number;
   preForwardQueue: Uint8Array[];
   reconnectAttempts: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -355,6 +442,13 @@ interface RelayLeg {
 }
 
 const MAX_PRE_FORWARD_QUEUE = 16;
+/** If the peer has only used the relay for so long, the direct path may be dead. */
+const DETOUR_MS = 1_000;
+/**
+ * A connection is over if it takes longer than this to match. A meeting point closes one
+ * that has waited for 42 s.
+ */
+const PATIENCE_MS = { connecting: 15_000, opening: 15_000, waiting: 45_000 } as const;
 /** Bounds on messages kept for {@link LeyNetWebClient.nextMessage}. The oldest go first. */
 const MAX_UNREAD_MESSAGES = 1024;
 const MAX_UNREAD_BYTES = 16 * 1024 * 1024;
@@ -370,21 +464,20 @@ function defaultWebSocketFactory(url: string): WebSocketLike {
   return new globalThis.WebSocket(url) as unknown as WebSocketLike;
 }
 
-/** Show an application handler's error without stopping the other handlers. */
-function reportHandlerError(err: unknown): void {
-  const report = (globalThis as { reportError?: (err: unknown) => void }).reportError;
-  if (typeof report === "function") {
-    report.call(globalThis, err);
-  } else {
-    console.error("A LeyNet handler failed:", err);
-  }
-}
-
 type MessageFilter = (msg: InboundChannelMessage) => boolean;
 
-/** Nobody gets the messages of a named channel, which has scope 0, without asking. */
+/**
+ * Nobody gets the messages of a named channel, which has scope 0, without asking. A
+ * filter that fails does not want the message, which then stays for somebody else.
+ */
 function wants(filter: MessageFilter | undefined, msg: InboundChannelMessage): boolean {
-  return filter ? filter(msg) : msg.scope !== 0;
+  if (!filter) return msg.scope !== 0;
+  try {
+    return filter(msg);
+  } catch (err) {
+    reportHandlerError(err);
+    return false;
+  }
 }
 
 const RELAY_BYTES_PER_SECOND = 4 * 1024 * 1024;
@@ -397,6 +490,7 @@ class Receipts {
   sent = 0;
   private arrived = 0;
   private ended = false;
+  /** In the order of their numbers, whoever asked first. */
   private readonly waiting: Array<{
     readonly number: number;
     readonly resolve: () => void;
@@ -418,7 +512,10 @@ class Receipts {
     if (this.arrived >= number) return Promise.resolve();
     if (this.ended) return Promise.reject(uncertain());
     return new Promise((resolve, reject) => {
-      this.waiting.push({ number, resolve, reject });
+      // Almost always the last one.
+      let at = this.waiting.length;
+      while (at > 0 && this.waiting[at - 1]!.number > number) at -= 1;
+      this.waiting.splice(at, 0, { number, resolve, reject });
     });
   }
 
@@ -514,6 +611,7 @@ export class LeyNetWebClient {
     this.tickTimer = setInterval(() => {
       if (!this.closed) {
         this.pumpTick();
+        this.lookAfterLegs();
       }
     }, this.tickMs);
     // Avoid keeping Node.js processes alive solely for the background tick timer.
@@ -529,32 +627,19 @@ export class LeyNetWebClient {
 
   /** Create a new {@link LeyNetWebClient} (generating a fresh identity if `secretHex` is omitted). */
   static create(options: LeyNetWebClientOptions): LeyNetWebClient {
-    let secretHex = options.secretHex;
-    let publicKeyHex: string;
-    if (!secretHex) {
-      const generated = generateIdentity(options.wasm);
-      secretHex = generated.secret_hex;
-      publicKeyHex = generated.public_key_hex;
-    } else {
-      const meshTmp = LeyNetMesh.create(options.wasm, {
-        secretHex,
-        appNamespace: options.appNamespace,
-        appDomainHex: options.appDomainHex,
-        contacts: options.contacts,
-        defaultChannelProfile: options.defaultChannelProfile,
-      });
-      publicKeyHex = meshTmp.card.slice("lyn1-".length);
-      return new LeyNetWebClient(options.wasm, meshTmp, publicKeyHex, options);
-    }
-
     const mesh = LeyNetMesh.create(options.wasm, {
-      secretHex,
+      secretHex: options.secretHex || generateIdentity(options.wasm).secret_hex,
       appNamespace: options.appNamespace,
       appDomainHex: options.appDomainHex,
       contacts: options.contacts,
       defaultChannelProfile: options.defaultChannelProfile,
     });
-    return new LeyNetWebClient(options.wasm, mesh, publicKeyHex, options);
+    try {
+      return new LeyNetWebClient(options.wasm, mesh, mesh.card.slice("lyn1-".length), options);
+    } catch (err) {
+      mesh.destroy();
+      throw err;
+    }
   }
 
   get id(): string {
@@ -573,6 +658,8 @@ export class LeyNetWebClient {
   registerCarrier(carrier: DatagramCarrier): () => void {
     const unsub = carrier.onDatagram((peerId, datagram) => {
       if (this.closed) return;
+      const leg = this.legs.get(peerId);
+      if (leg) leg.directAt = performance.now();
       this.handleInboundDatagram(peerId, datagram);
     });
     this.carriers.set(carrier, unsub);
@@ -703,9 +790,18 @@ export class LeyNetWebClient {
 
       let settled = false;
       let cancelled = false;
+      // Whoever has proved the code hears it if nothing comes of it.
+      let refusal: Uint8Array | null = null;
       const cleanup = () => {
         if (settled) return;
         settled = true;
+        if (refusal) {
+          try {
+            ws.send(refusal);
+          } catch {
+            // It has left already.
+          }
+        }
         queue.close();
         try {
           ws.close(1000, "done");
@@ -738,11 +834,23 @@ export class LeyNetWebClient {
                 appSecretHex: step.appSecretHex,
               };
               if (options.onApprove) {
-                const approved = await options.onApprove(result);
+                // The other device does not wait forever. If it leaves meanwhile, an
+                // answer comes too late, and nobody may believe that it worked.
+                const approved = await queue.untilClosed(
+                  options.onApprove(result),
+                  () =>
+                    new Error(
+                      cancelled
+                        ? "pairing offer cancelled"
+                        : "the other device has stopped waiting, so create a new code",
+                    ),
+                );
                 if (!approved) {
+                  refusal = offerer.refuse();
                   throw new Error("pairing rejected by application");
                 }
               }
+              const proof = offerer.confirm();
               if (options.autoAddContact !== false) {
                 this.mesh.addContact({
                   name: options.contactName ?? `Peer ${result.peerId.slice(-4)}`,
@@ -753,7 +861,6 @@ export class LeyNetWebClient {
                   this.mesh.grantScope(result.peerId, scope);
                 }
               }
-              const proof = offerer.confirm();
               ws.send(proof);
               return result;
             }
@@ -770,6 +877,11 @@ export class LeyNetWebClient {
         waitForJoiner,
         cancel() {
           cancelled = true;
+          try {
+            refusal = offerer.refuse();
+          } catch {
+            // Nobody waits for an approval.
+          }
           cleanup();
         },
       };
@@ -886,16 +998,25 @@ export class LeyNetWebClient {
             // Relay disconnect handler will trigger reconnect.
           }
         },
-        () => leg.ws?.close(),
+        () => this.loseRelay(leg),
       ),
       phase: "connecting",
+      since: performance.now(),
+      relayedAt: Number.NEGATIVE_INFINITY,
+      directAt: Number.NEGATIVE_INFINITY,
       preForwardQueue: [],
       reconnectAttempts: 0,
       reconnectTimer: null,
       stopped: false,
     };
     this.legs.set(peerId, leg);
-    this.openRelayLeg(leg);
+    try {
+      this.openRelayLeg(leg);
+    } catch (err) {
+      // For example a page with https that may not use ws. A later call tries again.
+      this.disconnectPeer(peerId);
+      throw err;
+    }
   }
 
   /** Stop and close the `/v1/meet` relay leg for `peerId`. */
@@ -1121,7 +1242,7 @@ export class LeyNetWebClient {
         resolve(msg);
       };
       const waiter = { filter, deliver, fail };
-      const timer = setTimeout(
+      const timer = startTimer(
         () => fail(new Error("timed out waiting for inbound LNC1 message")),
         timeoutMs,
       );
@@ -1245,7 +1366,7 @@ export class LeyNetWebClient {
       this.tickTimer = null;
     }
     // The goodbyes do not wait behind data that nobody will confirm any more.
-    for (const leg of this.legs.values()) leg.pacer.clear();
+    for (const leg of this.legs.values()) leg.pacer.finish();
     try {
       this.mesh.farewell();
       this.flushOutbound();
@@ -1284,14 +1405,18 @@ export class LeyNetWebClient {
       return;
     }
 
-    leg.phase = "connecting";
+    const enter = (phase: RelayLeg["phase"]) => {
+      leg.phase = phase;
+      leg.since = performance.now();
+    };
+    enter("connecting");
     const ws = this.wsFactory(endpointToWebSocketUrl(leg.endpoint));
     ws.binaryType = "arraybuffer";
     leg.ws = ws;
 
     const onOpen = () => {
       if (leg.stopped || leg.ws !== ws) return;
-      leg.phase = "opening";
+      enter("opening");
       try {
         ws.send(regFrame);
       } catch {
@@ -1304,13 +1429,14 @@ export class LeyNetWebClient {
       const raw = (event as { data?: unknown })?.data;
       void eventDataToBytes(raw).then((bytes) => {
         if (!bytes || leg.stopped || leg.ws !== ws) return;
+        leg.pacer.heard();
         if (leg.phase === "opening" || leg.phase === "waiting") {
           if (bytes.byteLength === 1 && bytes[0] === 1) {
-            leg.phase = "waiting";
+            enter("waiting");
             return;
           }
           if (bytes.byteLength === 1 && bytes[0] === 2) {
-            leg.phase = "forwarding";
+            enter("forwarding");
             leg.reconnectAttempts = 0;
             for (const frame of leg.preForwardQueue.splice(0)) leg.pacer.send(frame);
             this.pumpTick();
@@ -1320,21 +1446,18 @@ export class LeyNetWebClient {
           return;
         }
         if (leg.phase === "forwarding") {
-          if (bytes.byteLength === ECHO_BYTES) leg.pacer.echoed(bytes);
-          else this.handleInboundDatagram(leg.peerId, bytes);
+          if (bytes.byteLength === ECHO_BYTES) {
+            leg.pacer.echoed(bytes);
+            return;
+          }
+          leg.relayedAt = performance.now();
+          this.handleInboundDatagram(leg.peerId, bytes);
         }
       });
     };
 
     const onClose = () => {
-      if (leg.ws !== ws) return;
-      leg.ws = null;
-      leg.pacer.clear();
-      leg.preForwardQueue.length = 0;
-      if (!leg.stopped && !this.closed) {
-        leg.phase = "connecting";
-        this.scheduleReconnect(leg);
-      }
+      if (leg.ws === ws) this.loseRelay(leg);
     };
 
     const onError = () => {
@@ -1352,6 +1475,33 @@ export class LeyNetWebClient {
     ws.addEventListener("error", onError);
   }
 
+  /** This connection is over, whether the browser knows that already or not. */
+  private loseRelay(leg: RelayLeg): void {
+    const { ws } = leg;
+    leg.ws = null;
+    leg.pacer.clear();
+    leg.preForwardQueue.length = 0;
+    if (!leg.stopped && !this.closed) {
+      leg.phase = "connecting";
+      this.scheduleReconnect(leg);
+    }
+    try {
+      ws?.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+
+  /** Find connections that have died without a word, for example with their network. */
+  private lookAfterLegs(): void {
+    const now = performance.now();
+    for (const leg of this.legs.values()) {
+      if (!leg.ws || leg.phase === "closed") continue;
+      if (leg.phase === "forwarding") leg.pacer.look();
+      else if (now - leg.since >= PATIENCE_MS[leg.phase]) this.loseRelay(leg);
+    }
+  }
+
   private scheduleReconnect(leg: RelayLeg): void {
     if (leg.stopped || this.closed || leg.reconnectTimer !== null) return;
     const backoff = Math.min(
@@ -1361,7 +1511,13 @@ export class LeyNetWebClient {
     leg.reconnectAttempts += 1;
     leg.reconnectTimer = setTimeout(() => {
       leg.reconnectTimer = null;
-      this.openRelayLeg(leg);
+      try {
+        this.openRelayLeg(leg);
+      } catch (err) {
+        // It worked before, so it may work again.
+        reportHandlerError(err);
+        this.scheduleReconnect(leg);
+      }
     }, backoff);
   }
 
@@ -1383,17 +1539,20 @@ export class LeyNetWebClient {
   private flushOutbound(): void {
     const batch = this.mesh.drainOutbound();
     for (const dgram of batch) {
+      const leg = this.legs.get(dgram.peerId);
       let delivered = false;
       // Prefer any ready direct carrier (e.g. WebRTC RTCDataChannel) first.
       for (const carrier of this.carriers.keys()) {
         if (carrier.isReady(dgram.peerId) && carrier.send(dgram.peerId, dgram.bytes)) {
-          delivered = true;
+          // The peer can notice first that the path is dead. Then its datagrams come
+          // over the relay, and the answers have to take the same way.
+          const detour = leg !== undefined && leg.relayedAt - leg.directAt >= DETOUR_MS;
+          delivered = !detour && !carrier.isDoubtful?.(dgram.peerId);
           break;
         }
       }
       if (delivered) continue;
       // Fall back to the bilateral `/v1/meet` WebSocket relay leg.
-      const leg = this.legs.get(dgram.peerId);
       if (leg && leg.phase === "forwarding" && leg.ws && leg.ws.readyState === WS_OPEN) {
         leg.pacer.send(dgram.bytes);
       } else if (leg && !leg.stopped && leg.phase !== "closed") {
@@ -1523,6 +1682,8 @@ export class LeyNetWebClient {
 interface BinarySocketQueue {
   waitOpen(timeoutMs: number): Promise<void>;
   nextMessage(timeoutMs: number): Promise<Uint8Array>;
+  /** Waits for this work, but fails as soon as the connection has ended. */
+  untilClosed<T>(work: T | Promise<T>, reason: () => Error): Promise<T>;
   close(): void;
 }
 
@@ -1531,8 +1692,9 @@ function createBinarySocketQueue(ws: WebSocketLike): BinarySocketQueue {
   const waiters: Array<{
     resolve: (msg: Uint8Array) => void;
     reject: (err: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
+    timer: ReturnType<typeof setTimeout> | undefined;
   }> = [];
+  const onEnd = new Set<() => void>();
   let closedErr: Error | null = null;
   let openResolve: (() => void) | null = null;
   let openReject: ((err: Error) => void) | null = null;
@@ -1551,6 +1713,7 @@ function createBinarySocketQueue(ws: WebSocketLike): BinarySocketQueue {
       clearTimeout(w.timer);
       w.reject(err);
     }
+    for (const tell of onEnd) tell();
   };
 
   const onOpen = () => {
@@ -1617,13 +1780,29 @@ function createBinarySocketQueue(ws: WebSocketLike): BinarySocketQueue {
       if (ready) return Promise.resolve(ready);
       if (closedErr) return Promise.reject(closedErr);
       return new Promise<Uint8Array>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        const timer = startTimer(() => {
           const idx = waiters.findIndex((w) => w.timer === timer);
           if (idx >= 0) waiters.splice(idx, 1);
           reject(new Error("timed out waiting for /v1/meet message"));
         }, timeoutMs);
         waiters.push({ resolve, reject, timer });
       });
+    },
+    async untilClosed<T>(work: T | Promise<T>, reason: () => Error): Promise<T> {
+      let tell = () => {};
+      const ended = new Promise<never>((_, reject) => {
+        tell = () => reject(reason());
+        onEnd.add(tell);
+      });
+      if (closedErr) tell();
+      try {
+        const result = await Promise.race([ended, work]);
+        // It can be about to end, and nothing would arrive any more.
+        if (closedErr || ws.readyState !== WS_OPEN) throw reason();
+        return result;
+      } finally {
+        onEnd.delete(tell);
+      }
     },
     close(): void {
       ws.removeEventListener("open", onOpen);

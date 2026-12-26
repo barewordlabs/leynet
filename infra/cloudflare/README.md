@@ -15,7 +15,9 @@ the `stun` configuration field or `leynet create --stun` and `leynet join
   outer peer IDs. It has no application decryption keys or secret code digits.
 - The WebSocket attachment contains the source IPv4 address or IPv6 /64 for
   admission control. While waiting it also contains the app domain and room
-  label or public selector. A match clears the room key on both legs.
+  label or public selector. A match clears the selector on both legs. A data pair
+  keeps its label, so that a device that comes back over another network can end
+  its old pair.
   [Attachments survive hibernation until the connection closes](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#websocketserializeattachment).
 - In-memory rate limits can outlive a connection. Inactive buckets become
   eligible for removal after 60 seconds without attempts. A later admission
@@ -35,6 +37,13 @@ the `stun` configuration field or `leynet create --stun` and `leynet join
   instance (`primary`) so per-source IP quotas and global connection ceilings
   apply uniformly. Deploy distinct regional or per-product Worker hostnames when
   higher aggregate fan-out is needed.
+- **Slow receivers:** A Worker cannot make a sender wait. What a device does not
+  read waits in memory, and an instance has 128 MB for everybody. So the switch
+  drops packets for a device that falls more than about 5 MiB behind, or less
+  when many do, and logs `slow_receiver` once for its connection. Channels send
+  dropped packets again and slow down. The switch learns this from
+  [`WebSocket.bufferedAmount`](https://github.com/cloudflare/workerd/pull/8479),
+  which the runtime has since November 2026.
 
 ## Verification & Deployment
 

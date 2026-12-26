@@ -816,7 +816,6 @@ impl Broadcast {
             .changed
             .subscribe();
         while self.active(id)? {
-            let admission = self.network.runtime.changes.subscribe();
             let result = tokio::select! {
                 result=async {
                     self.network.wait_admission(id,ChannelKind::Rpc).await?;
@@ -828,33 +827,21 @@ impl Broadcast {
                     }
                 }=>continue
             };
-            match result {
-                Err(
-                    Error::Unavailable
-                    | Error::State
-                    | Error::NoRoute
-                    | Error::Capacity
-                    | Error::ServiceUnavailable
-                    | Error::Cancelled,
-                ) => {
-                    self.network.lock().map(drop)?;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                Err(Error::Superseded) => return Ok(()),
-                Err(Error::Denied) => {
-                    // A withdrawal is final. An application pause is reversible,
-                    // and a permanent builder refusal must be visible to run().
-                    if !self.active(id)? {
-                        return Ok(());
-                    }
-                    if !admission.has_changed().unwrap_or(false)
-                        && self.network.runtime.permits(id, ChannelKind::Rpc)?
-                    {
-                        return Err(Error::Denied);
-                    }
-                }
-                other => return other,
+            let Err(error) = result else { return Ok(()) };
+            // A withdrawal is final. So is a damaged log, which ends run(), and a
+            // closed network.
+            if matches!(error, Error::Superseded) || !self.active(id)? {
+                return Ok(());
             }
+            self.network.lock().map(drop)?;
+            // A permanent builder refusal must be visible to run().
+            let policy = &self.network.runtime.policy;
+            if !policy.allow_channel(id, &self.service, ChannelKind::Rpc) {
+                return Err(Error::Denied);
+            }
+            // All else passes, or it comes from this reader. A device with a fault
+            // or another version must not end the topic for the others.
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Ok(())
     }
@@ -897,7 +884,7 @@ impl Broadcast {
             if let Err(e) = request.respond(reply).await
                 && !matches!(
                     e,
-                    Error::Cancelled | Error::Unavailable | Error::DeliveryUncertain
+                    Error::Cancelled | Error::Unavailable | Error::DeliveryUncertain | Error::State
                 )
             {
                 return Err(e);

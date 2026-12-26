@@ -70,6 +70,10 @@ for (const op of input.ops) {
     const ws = sockets.get(op.client);
     core.handleClose(ws);
     results.push({ closed: true });
+  } else if (op.type === "wait") {
+    nowMs += op.ms;
+    if (alarmMs !== null && alarmMs <= nowMs) await core.handleAlarm();
+    results.push({});
   } else if (op.type === "drain") {
     const ws = sockets.get(op.client);
     const frames = ws.sent.splice(0, ws.sent.length);

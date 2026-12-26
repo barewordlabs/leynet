@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use leynet_host::{
     HostConfig, LocalIpProvider, RouteTableIpProvider, config::PortPlan, identity::Identity,
@@ -76,6 +77,22 @@ pub struct Home {
     explicit_home: bool,
 }
 
+/// An empty file that marks a folder with a device's key, so that folder sync
+/// stays away from it wherever it is. Nothing that comes from another device can
+/// have such a name, because hidden names are refused everywhere.
+pub const MARK: &str = ".leynet-home";
+
+/// The LeyNet folder that this program works with, with all its profiles.
+static BASE: OnceLock<PathBuf> = OnceLock::new();
+
+/// LeyNet's own folders on this computer: the one in use, and the usual one
+/// even if it does not exist yet. Folder sync has to stay away from the keys in
+/// them.
+pub fn own_folders() -> Vec<PathBuf> {
+    let usual = Home::base_dir(None).ok();
+    BASE.get().cloned().into_iter().chain(usual).collect()
+}
+
 fn create_private_dir(dir: &Path) -> Result<()> {
     let existed = dir.exists();
     let mut options = fs::DirBuilder::new();
@@ -121,6 +138,7 @@ impl Home {
     pub fn locate_profile(home: Option<PathBuf>, profile: Option<String>) -> Result<Self> {
         let explicit_home = home.is_some();
         let base = Self::base_dir(home)?;
+        let _ = BASE.set(base.clone());
         match profile {
             None => Ok(Self {
                 path: base,
@@ -253,6 +271,12 @@ impl Home {
         }
         Ok(())
     }
+    fn mark(&self) -> Result<()> {
+        match self.write(MARK, b"") {
+            Err(Failure::Io(e)) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            done => done,
+        }
+    }
     fn write(&self, name: &str, data: &[u8]) -> Result<()> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -277,7 +301,7 @@ impl Home {
         }
         if self.exists() {
             return Err(Failure::Message(format!(
-                "This device already has a network in {}. Choose another folder with --home or --profile.",
+                "This device already has a network in {}, or tried to join one. Run leynet leave first, or choose another folder with --home or --profile.",
                 self.path.display()
             )));
         }
@@ -296,6 +320,7 @@ impl Home {
             None
         };
         self.prepare()?;
+        self.mark()?;
         // An earlier attempt may have stopped after writing the key.
         if !enc_exists && !raw_exists {
             let identity = Identity::generate()?;
@@ -421,6 +446,7 @@ impl Home {
             "identity.next",
             "control.sock",
             "control.json",
+            MARK,
         ] {
             let path = self.path.join(name);
             if let Err(e) = fs::remove_file(&path)
@@ -540,6 +566,9 @@ impl Home {
     }
     pub fn identity(&self) -> Result<LoadedIdentity> {
         self.check()?;
+        // It may come from a backup without hidden files. This is only a
+        // precaution, so a folder that cannot be written still works.
+        let _ = self.mark();
         let enc_exists = self.path.join("identity.enc").exists();
         let raw_exists = self.path.join("identity.key").exists();
         if enc_exists && raw_exists {

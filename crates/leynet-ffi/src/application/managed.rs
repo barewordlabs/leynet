@@ -137,8 +137,18 @@ impl Serving {
     }
 }
 pub struct LeyNetTopic {
-    active: Mutex<Option<Serving>>,
+    active: tokio::sync::Mutex<Option<Serving>>,
     limit: usize,
+}
+impl LeyNetTopic {
+    /// Another call can hold this while LeyNet needs a callback for it. So the
+    /// wait goes through [`run`], which lets this thread answer callbacks.
+    fn active(&self) -> Call<tokio::sync::MutexGuard<'_, Option<Serving>>> {
+        match self.active.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(_) => run(async { Ok(self.active.lock().await) }),
+        }
+    }
 }
 
 pub(super) fn members(list: &str, limit: usize) -> Call<Vec<Id>> {
@@ -162,7 +172,7 @@ pub unsafe extern "C" fn leynet_topic_lag(t: *const LeyNetTopic, out: *mut *mut 
     unsafe {
         output(out, || {
             let topic = t.as_ref().ok_or(Status::InvalidArgument)?;
-            let guard = topic.active.lock().map_err(|_| Status::State)?;
+            let guard = topic.active()?;
             let active = guard.as_ref().ok_or(Status::State)?;
             let (position, readers) = active.log.lag()?;
             if !readers.is_empty() && active.task.is_finished() {
@@ -194,7 +204,7 @@ pub unsafe extern "C" fn leynet_topic_advance(
         output(out, || {
             let topic = t.as_ref().ok_or(Status::InvalidArgument)?;
             let ids = members(read_c_str(ids)?, topic.limit)?;
-            let mut guard = topic.active.lock().map_err(|_| Status::State)?;
+            let mut guard = topic.active()?;
             let active = guard.as_ref().ok_or(Status::State)?;
             let depth = match depth {
                 0 => leynet_host::DEFAULT_RECEIPT_DEPTH,
@@ -217,7 +227,7 @@ pub unsafe extern "C" fn leynet_topic_advance(
 pub unsafe extern "C" fn leynet_topic_evict(t: *const LeyNetTopic, id: *const c_char) -> Status {
     run_status(|| unsafe {
         let topic = t.as_ref().ok_or(Status::InvalidArgument)?;
-        let guard = topic.active.lock().map_err(|_| Status::State)?;
+        let guard = topic.active()?;
         run(guard
             .as_ref()
             .ok_or(Status::State)?
@@ -250,7 +260,7 @@ pub unsafe extern "C" fn leynet_topic_start(
                 FileStorage::open_broadcast(read_c_str(dir)?)?,
             ))?;
             Ok(Box::into_raw(Box::new(LeyNetTopic {
-                active: Mutex::new(Some(Serving::start(topic)?)),
+                active: tokio::sync::Mutex::new(Some(Serving::start(topic)?)),
                 limit,
             })))
         })
@@ -262,7 +272,7 @@ pub unsafe extern "C" fn leynet_topic_start(
 pub unsafe extern "C" fn leynet_topic_free(handle: *mut LeyNetTopic) {
     if !handle.is_null() {
         let topic = unsafe { Box::from_raw(handle) };
-        if let Some(active) = topic.active.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        if let Some(active) = topic.active.into_inner() {
             active.task.abort();
         }
     }
@@ -607,7 +617,8 @@ pub unsafe extern "C" fn leynet_recovery_deliver(
         output(out, || {
             let mut job = run(network(n)?.recovery().publication(read_c_str(key)?))?;
             if let Some(group) = g.as_ref() {
-                job = run(job.deliver(&group.0))?;
+                // Unfinished, it leaves its recipients marked as uncertain.
+                job = group.cancel.wait(job.deliver(&group.group))?;
             }
             into_c_string(serde_json::to_string(&job.receipt()).map_err(|_| Status::Internal)?)
         })
@@ -795,7 +806,11 @@ pub unsafe extern "C" fn leynet_messages_peer(
     ch: *const LeyNetMessages,
     out: *mut *mut c_char,
 ) -> Status {
-    unsafe { output(out, || into_c_string(channel(ch)?.peer().id().text())) }
+    unsafe {
+        output(out, || {
+            into_c_string(messages(ch)?.channel.peer().id().text())
+        })
+    }
 }
 
 #[cfg(test)]

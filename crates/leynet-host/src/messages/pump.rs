@@ -7,12 +7,15 @@ pub(super) struct Pump {
     pub(super) kind: ChannelKind,
     pub(super) settings: Settings,
     pub(super) flow: Arc<Flow>,
+    pub(super) open: Arc<AtomicBool>,
     pub(super) latest: Arc<AtomicU64>,
     pub(super) epoch: u64,
     pub(super) replacement: Arc<StdMutex<Option<Delivery>>>,
     pub(super) spare_payloads: Arc<StdMutex<Vec<Vec<u8>>>>,
     pub(super) binding: Binding,
     pub(super) peer: Peer,
+    /// Messages that wait for the next path. They go before all in `writes`.
+    pub(super) held: VecDeque<Write>,
     pub(super) writes: mpsc::Receiver<Write>,
     pub(super) delivery: mpsc::Sender<Delivery>,
     pub(super) stats: Arc<StdMutex<ChannelStats>>,
@@ -67,45 +70,115 @@ impl Pump {
         peer: &Peer,
         binding: &Binding,
     ) -> Result<(ChannelHandle, u64)> {
+        let rt = &peer.network.runtime;
+        let mut taken: Option<tokio::time::Instant> = None;
         loop {
-            let epoch = peer.network.runtime.generation();
-            if peer.network.runtime.suspended.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            let status = peer.status()?;
-            match status.state {
-                PeerState::Incompatible => return Err(Error::Denied),
-                PeerState::Online => {
-                    if status
-                        .negotiated
-                        .and_then(|s| s.version(Protocol::Channel))
-                        .is_none()
-                    {
-                        return Err(Error::Denied);
+            let epoch = rt.generation();
+            if !rt.suspended.load(Ordering::Acquire) {
+                match Self::find_peer(observation_id, peer, binding) {
+                    Ok(Some(handle)) => return Ok((handle, epoch)),
+                    Ok(None) => {}
+                    // The network can have stopped or started anew in between.
+                    Err(_) if epoch != rt.generation() => {}
+                    Err(Error::State) => {
+                        let now = tokio::time::Instant::now();
+                        if now >= *taken.get_or_insert(now) + ENDING {
+                            return Err(Error::State);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        continue;
                     }
-                    let handle =
-                        peer.network
-                            .channel(peer.id, binding.scope(), Some(binding.route()))?;
-                    peer.network.runtime.observe(
-                        Some(observation_id),
-                        if status.relayed {
-                            "relay_path"
-                        } else {
-                            "direct_path"
-                        },
-                        "Authenticated route selected during channel setup.",
-                    );
-                    return Ok((handle, epoch));
+                    Err(e) => return Err(e),
                 }
-                _ => tokio::time::sleep(Duration::from_millis(50)).await,
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    /// Whether the channel cannot go on after the path or the peer's end changed.
-    /// A message without acknowledgement may have arrived, and no call survives.
-    fn broken(&self, uncertain: usize) -> bool {
-        uncertain > 0 || self.kind == ChannelKind::Rpc && self.ready.is_none()
+    fn find_peer(
+        observation_id: u64,
+        peer: &Peer,
+        binding: &Binding,
+    ) -> Result<Option<ChannelHandle>> {
+        let status = match peer.status() {
+            Err(Error::NoRoute) if peer.network.roster_unknown()? => return Ok(None),
+            status => status?,
+        };
+        match status.state {
+            PeerState::Incompatible => return Err(Error::Denied),
+            PeerState::Online => {}
+            _ => return Ok(None),
+        }
+        let agreed = status.negotiated.and_then(|s| s.version(Protocol::Channel));
+        // Opening the route also grants its scope, so this has to come first.
+        if agreed.is_none() || !status.access.service() {
+            return Err(Error::Denied);
+        }
+        let handle = peer
+            .network
+            .channel(peer.id, binding.scope(), Some(binding.route()))?;
+        peer.network.runtime.observe(
+            Some(observation_id),
+            if status.relayed {
+                "relay_path"
+            } else {
+                "direct_path"
+            },
+            "Authenticated route selected during channel setup.",
+        );
+        Ok(Some(handle))
+    }
+    /// Whether a message without acknowledgement may have arrived.
+    pub(super) fn uncertain(&self) -> bool {
+        self.pending.iter().any(|p| p.first.is_none())
+    }
+    /// No call survives a change of the path or of the peer's end.
+    fn has_calls(&self) -> bool {
+        self.kind == ChannelKind::Rpc && self.ready.is_none()
+    }
+    /// Get ready for another path, or for a peer that opened its end anew. Returns
+    /// whether the channel can go on. What has not left yet goes out again then.
+    fn start_over(&mut self) -> bool {
+        self.open.store(false, Ordering::Release);
+        if self.uncertain() || self.has_calls() {
+            return false;
+        }
+        self.paced.clear();
+        while let Some(pending) = self.pending.pop_back() {
+            self.hold(pending.write);
+        }
+        true
+    }
+    /// Put back a message that nothing has left of.
+    fn hold(&mut self, mut write: Write) {
+        write.permit.park();
+        if let Some(state) = &write.state {
+            // Fails if its time has run out. Then nobody sends it any more.
+            let _ = state.compare_exchange(SUBMITTED, WAITING, Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.held.push_front(write);
+    }
+    /// The next message for a channel that is `open`, or else one to hold.
+    async fn next_write(
+        open: bool,
+        held: &mut VecDeque<Write>,
+        writes: &mut mpsc::Receiver<Write>,
+    ) -> Option<Write> {
+        if open && let Some(write) = held.pop_front() {
+            return Some(write);
+        }
+        writes.recv().await
+    }
+    /// Whether there is room for one more message.
+    fn takes_writes(&self, open: bool) -> bool {
+        let most = self.writes.max_capacity();
+        match open {
+            true => self.pending.len() < most,
+            // Those that were under way, and as many from the queue.
+            false => self.held.len() < 2 * most,
+        }
+    }
+    pub(super) fn into_writes(self) -> mpsc::Receiver<Write> {
+        self.writes
     }
     /// Whether the path or the network of this channel is another one now.
     fn path_ended(&self, handle: &ChannelHandle) -> Result<bool> {
@@ -166,11 +239,12 @@ impl Pump {
                     if self.last_words(&mut handle, &mut channel, &mut out)? {
                         return Err(Error::Unavailable);
                     }
-                    if self.broken(self.pending.len()) {
+                    if !self.start_over() {
                         return Err(Error::State);
                     }
                     let mut stats = self.stats.lock().map_err(|_| Error::State)?;
                     stats.ready = false;
+                    stats.waiting_writes = self.held.len();
                     stats.reconnects += 1;
                     stats.state = ChannelState::Reconnecting;
                     self.event(stats.state);
@@ -220,21 +294,27 @@ impl Pump {
                                 // Every call went with the channel. Other kinds
                                 // wait for the peer to open it again.
                                 Step::Unknown => {
-                                    if self.broken(0) {
+                                    if self.has_calls() {
                                         return Err(Error::State);
                                     }
                                     continue;
                                 }
-                                Step::Reply(reply) | Step::Paired(reply) => {
+                                Step::Reply(reply) => {
                                     self.send(&handle, &reply, None, &mut buffers.wire)?;
                                     continue;
                                 }
-                                Step::Restarted { reply, uncertain } => {
+                                Step::Paired(reply) => {
+                                    self.send(&handle, &reply, None, &mut buffers.wire)?;
+                                    // The opening is next, and must not wait for
+                                    // the timer.
+                                    timer.reset_immediately();
+                                    continue;
+                                }
+                                Step::Restarted { reply, .. } => {
                                     deferred_ack = false;
-                                    if self.broken(uncertain) {
+                                    if !self.start_over() {
                                         return Err(Error::State);
                                     }
-                                    self.paced.clear();
                                     scheduled = None;
                                     {
                                         let mut stats =
@@ -327,6 +407,8 @@ impl Pump {
                         self.event(ChannelState::Ready);
                     }
                     s.ready = channel.ready();
+                    self.open.store(s.ready, Ordering::Release);
+                    s.waiting_writes = self.held.len();
                     if s.ready {
                         s.state = ChannelState::Ready;
                     }
@@ -432,9 +514,20 @@ impl Pump {
                         }
                         if scheduled.is_some(){tokio::task::yield_now().await;}
                     }
-                    write=self.writes.recv(), if channel.ready() && self.pending.len()<self.writes.max_capacity()=>{
-                        let Some(write)=write else{return Ok(())};
-                        self.write(&handle,&mut channel,&mut out,&mut buffers,write)?;
+                    write=Self::next_write(channel.ready(),&mut self.held,&mut self.writes), if self.takes_writes(channel.ready())=>{
+                        let Some(mut write)=write else{return Ok(())};
+                        if channel.ready(){
+                            // The path can have ended since the check above. Then
+                            // this takes the next one instead of getting lost.
+                            self.held.push_front(write);
+                            if !self.path_ended(&handle)? && let Some(write)=self.held.pop_front(){
+                                self.write(&handle,&mut channel,&mut out,&mut buffers,write)?;
+                            }
+                        }else{
+                            // Other channels can use the window until the peer is back.
+                            write.permit.park();
+                            self.held.push_back(write);
+                        }
                     }
                     _=handle.signal.notified()=>{}
                 }
@@ -478,7 +571,7 @@ impl Pump {
             let p = self.pending.pop_front().ok_or(Error::State)?;
             let rtt = channel.session().and_then(ChannelSession::smoothed_rtt);
             self.flow.feedback(Some((p.len, rtt)));
-            self.completed(p.len, p.done)?;
+            self.completed(p.len, p.write.done)?;
         }
         Ok(())
     }
@@ -535,27 +628,32 @@ impl Pump {
             self.recycle_payload(write.message.payload);
             return Ok(());
         }
-        let Message { stream_id, payload } = write.message;
-        let len = payload.len() as u64;
+        let len = write.message.payload.len() as u64;
         if self.kind.unreliable() {
-            let length = channel.update_into(&payload, write.expires, &mut buffers.packet)?;
-            self.recycle_payload(payload);
+            let payload = &write.message.payload;
+            let length = channel.update_into(payload, write.expires, &mut buffers.packet)?;
             let packet = &buffers.packet[..length];
             match handle.send_prioritized_into(packet, None, &mut buffers.wire) {
-                Ok(()) => self.completed(len, write.done)?,
-                Err(e) => {
-                    self.stats.lock().map_err(|_| Error::State)?.dropped += 1;
-                    let _ = write.done.send(Err(e));
+                Err(Error::State) if self.path_ended(handle)? => self.hold(write),
+                result => {
+                    self.recycle_payload(write.message.payload);
+                    if let Err(e) = result {
+                        self.stats.lock().map_err(|_| Error::State)?.dropped += 1;
+                        let _ = write.done.send(Err(e));
+                    } else {
+                        self.completed(len, write.done)?;
+                    }
                 }
             }
         } else {
             let now = tokio::time::Instant::now().into_std();
-            channel.send(stream_id, &payload, now, out)?;
-            self.recycle_payload(payload);
+            let last = channel.session().map_or(0, ChannelSession::last_sequence);
+            let Message { stream_id, payload } = &write.message;
+            channel.send(*stream_id, payload, now, out)?;
             self.pending.push_back(Pending {
                 len,
-                done: write.done,
-                _permit: write.permit,
+                first: Some(last.saturating_add(1)),
+                write,
             });
             self.emit(handle, channel, false, out, buffers, now)?;
         }
@@ -571,6 +669,16 @@ impl Pump {
         {
             payload.clear();
             pool.push(payload);
+        }
+    }
+
+    /// A frame has left this device. From its first one on, a message may arrive.
+    fn departed(&mut self, sequence: u32) {
+        let first = Some(sequence);
+        if let Some(pending) = self.pending.iter_mut().find(|p| p.first == first) {
+            pending.first = None;
+            let payload = std::mem::take(&mut pending.write.message.payload);
+            self.recycle_payload(payload);
         }
     }
 
@@ -632,30 +740,32 @@ impl Pump {
         buffers: &mut Buffers,
         now: Instant,
     ) -> Result<()> {
-        // Reserve capacity before acknowledging. Enqueue the completion
-        // ACK before waking a reader that might immediately shut down.
-        let reserved = if out.messages.is_empty() {
-            None
-        } else {
-            Some(
-                self.delivery
-                    .try_reserve_many(out.messages.len())
-                    .map_err(|_| Error::Capacity)?,
-            )
-        };
-        if acknowledge {
-            self.acknowledge(handle, channel, buffers)?;
+        {
+            // Reserve capacity before acknowledging. Enqueue the completion
+            // ACK before waking a reader that might immediately shut down.
+            let reserved = if out.messages.is_empty() {
+                None
+            } else {
+                Some(
+                    self.delivery
+                        .try_reserve_many(out.messages.len())
+                        .map_err(|_| Error::Capacity)?,
+                )
+            };
+            if acknowledge {
+                self.acknowledge(handle, channel, buffers)?;
+            }
+            if let Some(permits) = reserved {
+                for (slot, msg) in permits.zip(out.messages.drain(..)) {
+                    self.deliver(handle, msg, 0, Some(slot))?;
+                }
+            }
         }
         for (seq, len) in out.frames.drain(..) {
             if self.ready.is_none() {
                 self.paced.push_back((seq, len));
             } else {
                 self.transmit(handle, channel, seq, buffers, now)?;
-            }
-        }
-        if let Some(permits) = reserved {
-            for (slot, msg) in permits.zip(out.messages.drain(..)) {
-                self.deliver(handle, msg, 0, Some(slot))?;
             }
         }
         Ok(())
@@ -669,9 +779,10 @@ impl Pump {
     ) -> Result<()> {
         let length = channel.acknowledge_into(&mut buffers.packet)?;
         self.send(handle, &buffers.packet[..length], None, &mut buffers.wire)
+            .map(drop)
     }
     fn transmit(
-        &self,
+        &mut self,
         handle: &ChannelHandle,
         channel: &mut Channel,
         sequence: u32,
@@ -682,30 +793,30 @@ impl Pump {
             return Ok(());
         };
         let priority = Some(self.settings.priority);
-        self.send(
-            handle,
-            &buffers.packet[..length],
-            priority,
-            &mut buffers.wire,
-        )
+        let packet = &buffers.packet[..length];
+        if self.send(handle, packet, priority, &mut buffers.wire)? {
+            self.departed(sequence);
+        }
+        Ok(())
     }
+    /// Returns whether the packet has left this device.
     fn send(
         &self,
         handle: &ChannelHandle,
         packet: &[u8],
         priority: Option<crate::Priority>,
         wire: &mut [u8; crate::mesh::DATAGRAM],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match handle.send_prioritized_into(packet, priority, wire) {
-            Ok(()) => {}
+            Ok(()) => Ok(true),
             // A full datagram queue is loss. LNC1 still owns the unacknowledged frame.
             Err(Error::Capacity | Error::Unavailable | Error::NoRoute) => {
                 self.stats.lock().map_err(|_| Error::State)?.backpressure += 1;
+                Ok(false)
             }
             // The pump notices that next, and first takes what arrived before.
-            Err(Error::State) if self.path_ended(handle)? => {}
-            Err(e) => return Err(e),
+            Err(Error::State) if self.path_ended(handle)? => Ok(false),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 }
