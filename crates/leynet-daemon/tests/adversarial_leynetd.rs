@@ -203,7 +203,12 @@ fn leynetd_relay_survives_probe_abuse_and_rst_storms() -> Result<()> {
         }
     }
     let huge = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(2048));
-    let huge_resp = http_get(health_addr, huge.as_bytes())?;
+    // It takes a few connections at once and drops the rest, so this one may have to wait
+    // until those from above are gone.
+    let mut huge_resp = String::new();
+    while huge_resp.is_empty() && Instant::now() < deadline {
+        huge_resp = http_get(health_addr, huge.as_bytes()).unwrap_or_default();
+    }
     assert!(huge_resp.contains("404 Not Found"), "{huge_resp}");
 
     let post_resp = http_get(health_addr, b"POST /metrics HTTP/1.1\r\n\r\n")?;

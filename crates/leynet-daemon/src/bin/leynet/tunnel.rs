@@ -835,8 +835,11 @@ mod tests {
             let ((mut left, inner_left), (mut right, inner_right)) =
                 tokio::try_join!(program(), program())?;
             let (tell, told) = tokio::sync::oneshot::channel::<()>();
+            // It is only over if somebody says so, and not once nobody can any more.
             let broken = async {
-                let _ = told.await;
+                if told.await.is_err() {
+                    std::future::pending().await
+                }
             };
             let (to_a, to_b) = (to_a.clone(), to_b.clone());
             let one = tokio::spawn(async move {
@@ -924,16 +927,19 @@ mod tests {
                 drop(right);
                 // It hears of that only now. Until then it can send more, unless its
                 // own connection is broken as well.
+                // Linux says only once that it is, and that can be here.
+                let mut heard = None;
                 for _ in 0..20 {
                     let sent = left.write_all(&[7; 20_000]).await;
                     assert!(sent.is_ok() || breaks, "{sent:?}");
+                    heard = heard.or(sent.err().map(|e| e.kind()));
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 // It is so slow that its system never has everything at once.
                 let (mut got, mut piece) = (Vec::<u8>::new(), vec![0; 2 * CHUNK]);
                 let end = loop {
                     match left.read(&mut piece).await {
-                        Ok(0) => break Ok(()),
+                        Ok(0) => break heard.map_or(Ok(()), Err),
                         Ok(n) => got.extend(&piece[..n]),
                         Err(e) => break Err(e.kind()),
                     }
@@ -944,7 +950,12 @@ mod tests {
             let (got, end) = tokio::time::timeout(Duration::from_secs(60), work)
                 .await
                 .map_err(|_| Error::Expired)??;
-            assert!(got == data, "{} bytes, then {end:?}", got.len());
+            // Windows throws away what a program has not read when its connection breaks.
+            let whole = match cfg!(windows) && breaks {
+                true => data.starts_with(&got),
+                false => got == data,
+            };
+            assert!(whole, "{} of {size} bytes, then {end:?}", got.len());
             let reset = Err(ErrorKind::ConnectionReset);
             assert_eq!(end, if breaks { reset } else { Ok(()) });
             for task in [one, two] {
@@ -952,6 +963,53 @@ mod tests {
                 let result = result.map_err(|_| Error::Expired)?;
                 assert_eq!(result.map_err(|_| Error::State)?.is_err(), breaks);
             }
+        }
+        tokio::try_join!(a.shutdown(), b.shutdown())?;
+        Ok(())
+    }
+
+    /// The service breaks off while nobody reads its answer. This end has no room for more
+    /// of that then, and only notices because it still has something for the service.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_break_is_no_end_whoever_hears_of_it_first() -> Result<()> {
+        let (a, b, to_b, to_a) = pair().await?;
+        let ((mut left, inner_left), (mut right, inner_right)) =
+            tokio::try_join!(program(), program())?;
+        let never = std::future::pending;
+        let one =
+            tokio::spawn(async move { run_tcp(to_b, SHARE, 21, inner_left, &[], never()).await });
+        let two =
+            tokio::spawn(async move { run_tcp(to_a, SHARE, 21, inner_right, &[], never()).await });
+        let work = async {
+            left.write_all(b"a").await?;
+            right.read_exact(&mut [0]).await?;
+            // As much as the systems and both ends take.
+            let answer = [1; CHUNK];
+            let fill = async { while right.write_all(&answer).await.is_ok() {} };
+            let _ = tokio::time::timeout(Duration::from_secs(2), fill).await;
+            right.set_zero_linger()?;
+            drop(right);
+            let mut heard = false;
+            for _ in 0..20 {
+                heard |= left.write_all(&[2; 100]).await.is_err();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut piece = vec![0; CHUNK];
+            let end = loop {
+                match left.read(&mut piece).await {
+                    Ok(0) => break heard,
+                    Ok(_) => {}
+                    Err(_) => break true,
+                }
+            };
+            Ok::<_, io::Error>(end)
+        };
+        let heard = tokio::time::timeout(Duration::from_secs(60), work).await;
+        assert!(heard.map_err(|_| Error::Expired)??, "it looks complete");
+        for task in [one, two] {
+            let ended = tokio::time::timeout(Duration::from_secs(60), task).await;
+            let ended = ended.map_err(|_| Error::Expired)?;
+            assert!(ended.map_err(|_| Error::State)?.is_err());
         }
         tokio::try_join!(a.shutdown(), b.shutdown())?;
         Ok(())
@@ -1011,10 +1069,12 @@ mod tests {
             let answer = vec![1; 64 << 20];
             let _ = tokio::time::timeout(Duration::from_secs(2), right.write_all(&answer)).await;
             drop(right);
-            left.write_all(&vec![2; 64 << 20]).await
+            // Windows takes any amount at once while it has some room.
+            while left.write_all(&[2; CHUNK]).await.is_ok() {}
+            Ok::<_, io::Error>(())
         };
-        let end = tokio::time::timeout(Duration::from_secs(60), work).await;
-        assert!(end.map_err(|_| Error::Expired)?.is_err());
+        let heard = tokio::time::timeout(Duration::from_secs(60), work).await;
+        heard.map_err(|_| Error::Expired)??;
         // The service has ended by itself, but its answer did not arrive.
         for (task, breaks) in [(one, true), (two, false)] {
             let ended = tokio::time::timeout(Duration::from_secs(60), task).await;

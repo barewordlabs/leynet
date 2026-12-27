@@ -455,10 +455,14 @@ fn folder_in_with_homes(
     Ok((current, made))
 }
 
-/// The folder of a file in the inbox, as in an offer.
-fn folder_of<'a>(inbox: &Path, path: &'a Path) -> Option<&'a str> {
-    let folder = path.parent()?.strip_prefix(inbox).ok()?.to_str()?;
-    Some(folder).filter(|folder| !folder.is_empty())
+/// The folder of a file in the inbox, as in an offer. That has the same form on every
+/// system, but a path has not.
+fn folder_of(inbox: &Path, path: &Path) -> Option<String> {
+    let folder = path.parent()?.strip_prefix(inbox).ok()?;
+    let parts: Option<Vec<_>> = folder.iter().map(|part| part.to_str()).collect();
+    parts
+        .map(|parts| parts.join("/"))
+        .filter(|folder| !folder.is_empty())
 }
 
 /// What a device hears whose file does not fit. These begin alike, because no larger
@@ -546,7 +550,7 @@ fn put_in_place(inbox: &Path, arrivals: &mut [Arrival]) -> (usize, Result<()>) {
 /// Writes a small file next to its place.
 fn write_part(inbox: &Path, Arrival { entry, content, .. }: &mut Arrival) -> Result<Temp> {
     let digest = entry.digest.ok_or(Error::State)?;
-    let (_, made) = folder_in(inbox, folder_of(inbox, &entry.path), true)?;
+    let (_, made) = folder_in(inbox, folder_of(inbox, &entry.path).as_deref(), true)?;
     entry.made = made;
     let stage = TransferControl::partial_path(Id::parse(&entry.peer)?, &entry.path, &digest)?;
     // A crash can have left a part of it.
@@ -712,7 +716,7 @@ impl Transfers {
             ..old.clone()
         };
         if old.finished.is_none() {
-            let (_, made) = folder_in(inbox, folder_of(inbox, &old.path), true)?;
+            let (_, made) = folder_in(inbox, folder_of(inbox, &old.path).as_deref(), true)?;
             bound.made = incoming.made(&old.path, made);
         }
         // The partial file comes after this.
@@ -938,6 +942,11 @@ mod tests {
     #[test]
     fn a_folder_of_the_inbox_never_leads_out_of_it() -> Result<()> {
         let (_folder, _, inbox) = inbox()?;
+        // What an offer said comes back from the path that it led to.
+        for folder in [None, Some("a"), Some("photos/day1/a")] {
+            let (place, _) = folder_in(&inbox, folder, false)?;
+            assert_eq!(folder_of(&inbox, &place.join("x")).as_deref(), folder);
+        }
         // On case-insensitive filesystems (macOS APFS, Windows NTFS), `photos`
         // resolves to `Photos` on disk; elsewhere it is created as a sibling. In
         // both cases it must remain strictly inside `inbox`.
@@ -1432,9 +1441,11 @@ mod tests {
         assert!(take(one, "t1", "a.txt", 6, 20).is_err());
         assert!(take(one, "over", "b", 16, 20).is_err());
         assert_eq!(take(one, "t1", "a.txt", 5, 5)?, first);
-        // A name that differs only in case would be the same one on many disks.
+        // A name that differs only in case is the same one on many disks.
         let next = take(one, "t2", "A.txt", 5, 20)?;
-        assert_eq!(next, inbox.join("A (3).txt"));
+        let exact = !inbox.join("A.TXT").exists();
+        let free = if exact { "A.txt" } else { "A (3).txt" };
+        assert_eq!(next, inbox.join(free));
         // Another device cannot claim an offer by repeating its token.
         assert_ne!(take(two, "t1", "a.txt", 5, 20)?, first);
         transfers.received(one, "t1")?;

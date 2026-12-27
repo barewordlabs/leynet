@@ -1087,6 +1087,10 @@ fn plan_prepared(
 /// Validates policy exclusions, reads `(size, modified)`, and computes the full
 /// SHA-256 content digest of a regular file without trusting metadata alone.
 fn fingerprint(path: &Path, name: &str) -> Result<(u64, u64, Sha)> {
+    // Windows cannot open a folder like that, and a pipe would never open.
+    if !named(path, std::fs::metadata(path))?.is_file() {
+        return Err(Failure::Message(format!("{} is not a file.", plain(path))));
+    }
     let mut file = named(path, std::fs::File::open(path))?;
     let meta = named(path, file.metadata())?;
     if !meta.is_file() {
