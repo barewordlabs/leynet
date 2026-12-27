@@ -331,6 +331,36 @@ A switch change follows ordinary session reset and uncertain delivery rules.
 Reopening uses the saved membership and the current offline window. The
 backup cannot approve devices or extend that window.
 
+## Show a pass to the meeting point
+
+A meeting point can ask for a [pass](../infra/README.md#only-serve-your-own-customers) from
+its operator. The app that owns the network shows it on each open:
+
+```rust
+let network = LeyNet::builder()
+    .identity(identity)
+    .namespace("com.example.workspace")
+    .storage(storage)
+    .meeting("meet.example.com")
+    .meeting_pass(license.meeting_pass.parse()?)
+    .build()
+    .await?;
+```
+
+`HostConfig::meeting_pass` does the same. One of two devices needs a pass, and whoever
+invites others. So the devices that join need none as long as they talk to the owner. If two
+members should reach each other while it is away, give one of them a pass, too. A pass goes
+to the meeting point and to the backup relay, and never to another device. It is only sent
+over TLS, or inside the same computer. Keep it out of logs, as whoever has it can use it.
+
+Without a valid pass, `invite` fails with `Error::PassMissing` or `Error::PassRefused`.
+A running network reports the notice `MeetingRefused` in `health()` and the reason in
+`snapshot()?.meeting_refusal`, and asks again about once a minute. Direct connections go on.
+To use a new pass, open the network again with it.
+
+A meeting point can also limit how much it forwards. Then relayed connections slow down.
+Send backups and other bulk data over a direct connection.
+
 ## Explain a network to people
 
 `network.health().await?` reports how the network is doing without contacting

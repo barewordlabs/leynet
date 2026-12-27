@@ -16,21 +16,22 @@ allocation. `leynet-core` and `leynet-host` contain **zero `unsafe` code**.
 
 | Component | Path | Files | Approx. LOC | `unsafe` Surface |
 |---|---|---:|---:|---|
-| Sans-I/O protocol core | `crates/leynet-core/src` | 28 | 15,452 | None (`0`) |
-| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 49 | 27,749 | None (`0`) |
-| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,611 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
-| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 7 | 6,486 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
-| C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,878 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
+| Sans-I/O protocol core | `crates/leynet-core/src` | 29 | 15,765 | None (`0`) |
+| Embeddable runtime & `/v1/meet` switch | `crates/leynet-host/src` | 51 | 28,842 | None (`0`) |
+| WebAssembly sans-I/O ABI | `crates/leynet-wasm/src` | 10 | 6,614 | Linear-memory alloc/dealloc, pointer reads, incremental SHA-256 handles |
+| WebAssembly TypeScript/ESM SDK | `crates/leynet-wasm/ts` | 8 | 6,606 | N/A (strict TypeScript, zero npm deps; named channels, `LFT1`, `LND1`, WebRTC signaling) |
+| C ABI & Swift/Kotlin/Python/Node bridge | `crates/leynet-ffi/src` | 10 | 4,883 | C ABI pointer & `size_t` struct-size validation, `KeyStore`/`Extensions`/`NetworkIo` callbacks |
 | Node.js C11 Node-API addon | `crates/leynet-ffi/node/src` | 6 | 6,649 | C11 (`-Wall -Wextra -Werror` / MSVC `/W3 /WX`), dedicated worker pool handle refcounting, TSFN `KeyStore`/`Extensions`/`NetworkIo` bridges |
 | Python `ctypes` & `asyncio` bindings | `crates/leynet-ffi/python/leynet` | 9 | 5,055 | `ctypes` struct layouts & global refcounted callback registry |
-| CLI & production daemons | `crates/leynet-daemon/src` | 54 | 41,808 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags, Apple `fsync`/`fcntl`, free disk space, Windows file numbers, Apple CoreFoundation for file names) |
-| Cloudflare Workers switch | `infra/cloudflare/src` | 2 | 1,227 | N/A (JavaScript, differential-tested against Rust `Switch`) |
+| CLI & production daemons | `crates/leynet-daemon/src` | 54 | 42,113 | Minimal OS FFI (`termios` echo guard, Unix/Windows socket/file flags, Apple `fsync`/`fcntl`, free disk space, Windows file numbers, Apple CoreFoundation for file names) |
+| Cloudflare Workers switch | `infra/cloudflare/src` | 4 | 1,602 | N/A (JavaScript, differential-tested against Rust `Switch`) |
 
 ## 2. Cryptographic Primitives & Key Management
 
 | Purpose | Primitive / Construction | Primary Source |
 |---|---|---|
 | Static & ephemeral DH | X25519 (`x25519-dalek` / `snow`) with canonical & low-order key rejection | `crates/leynet-core/src/identity.rs`, `crates/leynet-core/src/identity/handle.rs` |
+| Meeting-point passes (`LNP1`) | Ed25519 signatures (`aws-lc-rs` in Rust, WebCrypto in the Worker) with a context prefix, an end time and a list of blocked holders | `crates/leynet-core/src/pass.rs`, `crates/leynet-host/src/meeting/pass.rs`, `infra/cloudflare/src/pass.mjs` |
 | Peer transport (`LNM1`) | `Noise_KK_25519_ChaChaPoly_SHA256`, 128-packet replay window, sessions replaced before a 5-minute limit | `crates/leynet-core/src/mesh/link.rs`, `crates/leynet-core/src/mesh/` |
 | Short-code pairing (`LNJ1`) | SPAKE2 over Ed25519 group (`spake2`), 8-digit code (2 public selector + 6 secret), explicit key confirmation & reflection prevention | `crates/leynet-core/src/join.rs`, `crates/leynet-host/src/invite.rs` |
 | Key derivation & domain separation | HKDF-SHA256 / SHA-256 (`app_domain` 8-byte namespace isolation, bilateral `KIND_DATA` room keys) | `crates/leynet-core/src/config.rs`, `crates/leynet-core/src/identity.rs` |

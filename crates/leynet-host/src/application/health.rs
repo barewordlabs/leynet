@@ -1,7 +1,7 @@
 //! One explanation of how a network is doing, for people. Built from state
 //! that the network already keeps, without contacting anyone.
 use super::*;
-use crate::DirectoryStatus;
+use crate::{DirectoryStatus, MeetingRefusal};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -34,6 +34,8 @@ pub enum NoticeCode {
     Paused,
     WaitingForOwner,
     WorkingOffline,
+    /// The meeting point turned this device away because of a pass.
+    MeetingRefused,
     /// The list of devices could not be saved. A restart may need the owner.
     DirectoryUnsaved,
     /// This app's storage does not keep the list. A restart needs the owner.
@@ -268,6 +270,23 @@ impl LeyNet {
                 format!("Connected to {online} of {}.", count(devices, "device"))
             }
         };
+        if let Some(refusal) = snapshot.meeting_refusal.filter(|_| !paused) {
+            say(
+                NoticeCode::MeetingRefused,
+                "The meeting point needs a pass",
+                match refusal {
+                    MeetingRefusal::PassMissing => {
+                        "It connects two devices only if one of them has a pass from its \
+                         operator, and neither has one."
+                    }
+                    MeetingRefusal::PassRefused => {
+                        "It does not accept this device's pass. The pass can be over, \
+                         withdrawn, for another meeting point, or in use too often."
+                    }
+                }
+                .into(),
+            );
+        }
         let window = span(offline.window_seconds);
         match offline.restart {
             RestartReadiness::Failing => say(

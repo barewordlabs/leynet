@@ -82,11 +82,17 @@ fn hung_up(error: &std::io::Error) -> bool {
     )
 }
 
+/// Whether the meeting point let nobody in because of a pass. It says so.
+pub(crate) fn needs_pass(error: &Error) -> bool {
+    matches!(error, Error::PassMissing | Error::PassRefused)
+}
+
 async fn confirmation(ws: &mut Socket, expected: u8, network: &Network) -> Result<()> {
     loop {
         network.check()?;
         match ws.next().await {
             Some(Ok(Message::Binary(b))) if b.as_ref() == [expected] => return network.check(),
+            Some(Ok(Message::Binary(b))) => return Err(refusal(&b).unwrap_or(Error::Meeting)),
             Some(Ok(Message::Ping(_))) => ws.flush().await.map_err(|_| Error::Meeting)?,
             Some(Ok(Message::Pong(_))) => {}
             _ => return Err(Error::Meeting),
@@ -101,8 +107,9 @@ pub(crate) async fn register(
     app_domain: [u8; 8],
     offerer: bool,
     room: &[u8; 32],
-    network: &Network,
+    entry: &Entry,
 ) -> Result<Socket> {
+    let network = &entry.network;
     static DIALS: Semaphore = Semaphore::const_new(16);
     let permit = DIALS.acquire().await.map_err(|_| Error::Unavailable)?;
     let policy = network.clone();
@@ -131,8 +138,15 @@ pub(crate) async fn register(
             Stream::new(tcp)
         };
         network.check()?;
+        let registration = Registration {
+            kind: KIND_DATA,
+            role: if offerer { ROLE_OFFERER } else { ROLE_JOINER },
+            purpose: 0,
+            app_domain,
+            room: *room,
+        };
         let (mut ws, _) = client_async_with_config(
-            format!("{scheme}://{endpoint}{PATH}"),
+            url(scheme, &endpoint, Some(registration.door())),
             stream,
             Some(config()),
         )
@@ -142,21 +156,17 @@ pub(crate) async fn register(
             false => Error::Meeting,
         })?;
         network.check()?;
-        let frame = Registration {
-            kind: KIND_DATA,
-            role: if offerer { ROLE_OFFERER } else { ROLE_JOINER },
-            purpose: 0,
-            app_domain,
-            room: *room,
-        }
-        .encode()?;
+        let frame = registration.encode_with(entry.pass_for(&endpoint))?;
         send(&mut ws, Message::Binary(frame.to_vec().into())).await?;
-        if confirmation(&mut ws, 1, network).await.is_err() {
-            // It keeps some connections for those that others wait for.
-            network.check()?;
-            return Err(Error::Capacity);
+        match confirmation(&mut ws, 1, network).await {
+            Ok(()) => Ok(ws),
+            Err(e) if needs_pass(&e) => Err(e),
+            Err(_) => {
+                // It keeps some connections for those that others wait for.
+                network.check()?;
+                Err(Error::Capacity)
+            }
         }
-        Ok(ws)
     })
     .await
     .map_err(|_| Error::Meeting)?
@@ -176,6 +186,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_meeting_point_is_told_from_one_that_is_gone() -> Result<()> {
         let network = Network::default();
+        let entry = Entry::default();
         let limits = Limits {
             connections: 8,
             handshakes: 8,
@@ -185,8 +196,8 @@ mod tests {
         let server = Server::bind_with_limits(([127, 0, 0, 1], 0).into(), limits)?;
         let endpoint = server.address().to_string();
         let enter = |n: u8, first| {
-            let (endpoint, network) = (endpoint.clone(), &network);
-            async move { register(endpoint, [1; 8], first, &[n; 32], network).await }
+            let (endpoint, entry) = (endpoint.clone(), &entry);
+            async move { register(endpoint, [1; 8], first, &[n; 32], entry).await }
         };
         // Two places are left for those that others wait for.
         let mut held = vec![];

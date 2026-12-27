@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash, createPrivateKey, createPublicKey, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { Passes, readPass } from "../src/pass.mjs";
+import { instanceName, readSettings } from "../src/settings.mjs";
 import {
   ANSWER_TIMEOUT_MS,
   DATA_WAIT_TIMEOUT_MS,
@@ -16,8 +20,12 @@ import {
   PARITY_ANY,
   PARITY_EVEN,
   PARITY_ODD,
+  PASS_MISSING,
+  PASS_REFUSED,
+  Purse,
   QUESTION,
   QUEUE_SHARE,
+  REFUSED,
   ROLE_JOINER,
   ROLE_OFFERER,
   ROLE_RESERVE,
@@ -65,7 +73,7 @@ class FakeWebSocket {
   }
 }
 
-function createHarness(limits) {
+function createHarness(limits, passes) {
   let nowMs = 1_700_000_000_000;
   let seq = 1;
   let alarmMs = null;
@@ -89,7 +97,7 @@ function createHarness(limits) {
     },
   };
 
-  let core = new MeetingSwitchCore(adapter, limits);
+  let core = new MeetingSwitchCore(adapter, limits, passes);
 
   return {
     get core() {
@@ -106,7 +114,7 @@ function createHarness(limits) {
       nowMs += ms;
     },
     hibernateAndWake() {
-      core = new MeetingSwitchCore(adapter, limits);
+      core = new MeetingSwitchCore(adapter, limits, passes);
     },
     /** The device has answered the close, or its connection is really gone. */
     gone(ws) {
@@ -220,6 +228,71 @@ test("upgrade validation enforces exact /v1/meet path and rejects Origin", () =>
     validateUpgradeRequest(makeReq("http://127.0.0.1:8787/v1/meet", { Upgrade: "websocket" })).ok,
     true,
   );
+});
+
+test("a door is two lowercase hex digits after the path, and nothing else is", () => {
+  const ask = (path) =>
+    validateUpgradeRequest(
+      new Request(`https://meet.example.org${path}`, { headers: { Upgrade: "websocket" } }),
+    );
+  assert.deepEqual([ask("/v1/meet").door, ask("/v1/meet/00").door], [null, 0]);
+  assert.deepEqual([ask("/v1/meet/a7").door, ask("/v1/meet/ff").door], [0xa7, 255]);
+  for (const path of [
+    "/v1/meet/", "/v1/meet/0", "/v1/meet/0A", "/v1/meet/008", "/v1/meet/08/", "/v1/meet/08?",
+    "/v1/meet08", "/v1/meet/g0", "/v1/meet/%30%30", "/v1/meet/08?x=1",
+  ]) {
+    assert.equal(ask(path).status, 404, path);
+  }
+});
+
+test("both sides reach the same instance, and all instances are used", () => {
+  assert.equal(instanceName(null, 1), "primary");
+  for (const instances of [1, 2, 5, 256]) {
+    const names = new Set();
+    for (let door = 0; door < 256; door += 1) names.add(instanceName(door, instances));
+    assert.equal(names.size, instances);
+    // A device that knows no doors meets those behind the first one.
+    assert.ok(names.has(instanceName(null, instances)));
+  }
+});
+
+test("a mistake in the settings never opens the meeting point", () => {
+  const key = "ab".repeat(32);
+  const open = readSettings({});
+  assert.deepEqual([open.passes, open.instances, open.limits.connections], [null, 1, 1024]);
+  const closed = readSettings({
+    LEYNET_PASS_KEYS: ` ${key} , ${"cd".repeat(32)}`,
+    LEYNET_BLOCKED_HOLDERS: "11".repeat(16),
+    LEYNET_LIMITS: '{"connections":4096,"relayAllowance":1000000,"relayAllowancePerSecond":1024}',
+    LEYNET_INSTANCES: "8",
+  });
+  assert.deepEqual([closed.passes.keys.length, closed.instances], [2, 8]);
+  assert.deepEqual([closed.limits.connections, closed.limits.relayAllowance], [4096, 1000000]);
+  for (const wrong of [
+    { LEYNET_PASS_KEYS: key.slice(1) },
+    { LEYNET_PASS_KEYS: key.toUpperCase() },
+    { LEYNET_PASS_KEYS: Array(9).fill(key).join(",") },
+    { LEYNET_PASS_KEYS: key, LEYNET_BLOCKED_HOLDERS: "11" },
+    { LEYNET_BLOCKED_HOLDERS: "11".repeat(16) },
+    { LEYNET_LIMITS: "no" },
+    { LEYNET_LIMITS: "null" },
+    { LEYNET_LIMITS: "[]" },
+    { LEYNET_LIMITS: '{"connection":9}' },
+    { LEYNET_LIMITS: '{"constructor":9}' },
+    { LEYNET_LIMITS: '{"connections":"9"}' },
+    { LEYNET_LIMITS: '{"connections":64}' },
+    { LEYNET_LIMITS: '{"relayAllowance":262143,"relayAllowancePerSecond":1024}' },
+    { LEYNET_LIMITS: '{"relayAllowance":262144}' },
+    { LEYNET_LIMITS: '{"relayAllowancePerSecond":1024}' },
+    { LEYNET_LIMITS: '{"relayAllowance":262144,"relayAllowancePerSecond":1023}' },
+    { LEYNET_LIMITS: '{"relayAllowance":262144,"relayAllowancePerSecond":262145}' },
+    { LEYNET_INSTANCES: "0" },
+    { LEYNET_INSTANCES: "257" },
+    { LEYNET_INSTANCES: "1.5" },
+    { LEYNET_INSTANCES: "x" },
+  ]) {
+    assert.throws(() => readSettings(wrong), Error, JSON.stringify(wrong));
+  }
 });
 
 test("IPv6 /64 prefix and IPv4-mapped IPv6 normalization match limits.rs", () => {
@@ -950,4 +1023,252 @@ test("global handshakes limit caps concurrent opening sockets across distinct IP
   await h.core.handleMessage(c4.ws, registration(KIND_DATA, ROLE_JOINER, 0, APP_A, room));
   h.core.handleClose(c1.ws, 1000, "🚀".repeat(50));
   assert.equal(c4.ws.closed?.reason, "peer closed");
+});
+
+/** Somebody who issues passes, made with Node.js alone, as another program would. */
+function issuer(byte) {
+  const der = Buffer.from("302e020100300506032b657004220420", "hex");
+  const key = createPrivateKey({
+    format: "der",
+    type: "pkcs8",
+    key: Buffer.concat([der, Buffer.alloc(32, byte)]),
+  });
+  const publicKey = createPublicKey(key).export({ format: "der", type: "spki" }).subarray(-32);
+  const issue = (name, until) => {
+    const seconds = Buffer.alloc(8);
+    seconds.writeBigUInt64BE(BigInt(until));
+    const body = Buffer.concat([Buffer.from("LNP1"), Buffer.from(holder(name), "hex"), seconds]);
+    const signed = Buffer.concat([Buffer.from("leynet/v1/meeting-pass\0"), body]);
+    return new Uint8Array(Buffer.concat([body, sign(null, signed, key)]));
+  };
+  return { publicKey: publicKey.toString("hex"), issue };
+}
+
+const holder = (name) =>
+  createHash("sha256").update("leynet/v1/pass-holder\0").update(name).digest("hex").slice(0, 32);
+const START = 1_700_000_000;
+const LATER = START + 1_000_000;
+const ours = issuer(1);
+const passes = () => new Passes([issuer(3).publicKey, ours.publicKey], [holder("blocked")]);
+const withPass = (frame, pass) => new Uint8Array(pass ? [...frame, ...pass] : frame);
+const data = (role, n, pass) =>
+  withPass(registration(KIND_DATA, role, 0, APP_A, new Uint8Array(32).fill(n)), pass);
+const answers = (ws) => ws.sent.map((bytes) => [...bytes]);
+const wasRefused = (ws, reason) => {
+  assert.deepEqual(answers(ws).at(-1), [REFUSED, reason]);
+  assert.equal(ws.closed?.code, 1008);
+};
+
+test("a pass is the same wherever it is issued, and nobody can change one", async () => {
+  const known = readFileSync(
+    new URL("../../../crates/leynet-host/src/meeting/pass.txt", import.meta.url),
+    "utf8",
+  ).trim();
+  const pass = ours.issue("license 4711", 1_800_000_000);
+  assert.equal(Buffer.from(pass).toString("hex"), known);
+  const now = START * 1000;
+  assert.equal(await passes().accepts(readPass(pass), now), true);
+  assert.equal(await passes().accepts(readPass(pass), 1_800_000_000_000 - 1), true);
+  assert.equal(await passes().accepts(readPass(pass), 1_800_000_000_000), false);
+  assert.equal(await passes().accepts(readPass(ours.issue("blocked", LATER)), now), false);
+  assert.equal(await passes().accepts(readPass(issuer(2).issue("one", LATER)), now), false);
+  for (let at = 0; at < pass.length; at += 1) {
+    const other = Uint8Array.from(pass);
+    other[at] ^= 1;
+    const read = readPass(other);
+    assert.equal(at < 4, read === null);
+    if (read) assert.equal(await passes().accepts(read, now), false, String(at));
+  }
+  const farAway = readPass(ours.issue("one", 2n ** 64n - 1n));
+  assert.equal(await passes().accepts(farAway, now), true);
+});
+
+test("one pass connects two devices, and none connects nobody", async () => {
+  const pass = ours.issue("one", LATER);
+  for (const [first, second] of [[pass, null], [null, pass], [pass, pass]]) {
+    const h = createHarness({}, passes());
+    const [a, b] = [await h.connect(), await h.connect()];
+    await h.core.handleMessage(a.ws, data(ROLE_OFFERER, 1, first));
+    h.hibernateAndWake();
+    await h.core.handleMessage(b.ws, data(ROLE_JOINER, 1, second));
+    assert.deepEqual([answers(a.ws), answers(b.ws)], [[[1], [2]], [[1], [2]]]);
+    assert.equal(h.core.strangers, 0);
+  }
+  const h = createHarness({}, passes());
+  const [a, b] = [await h.connect(), await h.connect()];
+  await h.core.handleMessage(a.ws, data(ROLE_OFFERER, 1));
+  assert.equal(h.core.strangers, 1);
+  h.hibernateAndWake();
+  await h.core.handleMessage(b.ws, data(ROLE_JOINER, 1));
+  for (const { ws } of [a, b]) wasRefused(ws, PASS_MISSING);
+  assert.equal(h.core.strangers, 0);
+  // Whoever shows a bad one is refused, even if it would need none.
+  for (const bad of [
+    issuer(2).issue("one", LATER),
+    ours.issue("one", START),
+    ours.issue("blocked", LATER),
+  ]) {
+    const { ws } = await h.connect();
+    await h.core.handleMessage(ws, data(ROLE_JOINER, 1, bad));
+    wasRefused(ws, PASS_REFUSED);
+  }
+  assert.equal(JSON.stringify(h.logs).includes(holder("blocked")), false);
+});
+
+test("whoever offers a code needs a pass, and whoever enters it does not", async () => {
+  const h = createHarness({}, passes());
+  const code = (role, room, pass) =>
+    withPass(registration(KIND_RENDEZVOUS, role, 7, APP_A, room), pass);
+  for (const [role, room] of [
+    [ROLE_OFFERER, joinRoom("4", "2")],
+    [ROLE_RESERVE, reserveRoom("4", "2")],
+  ]) {
+    const { ws } = await h.connect();
+    await h.core.handleMessage(ws, code(role, room));
+    wasRefused(ws, PASS_MISSING);
+  }
+  const [host, guest] = [await h.connect(), await h.connect()];
+  const pass = ours.issue("one", LATER);
+  await h.core.handleMessage(host.ws, code(ROLE_RESERVE, reserveRoom("4", "2"), pass));
+  await h.core.handleMessage(guest.ws, code(ROLE_JOINER, joinRoom("4", "2")));
+  assert.deepEqual(answers(host.ws), [[1, 0x34, 0x32], [2]]);
+  assert.deepEqual(answers(guest.ws), [[1], [2]]);
+});
+
+test("strangers and copies of a pass leave room for others", async () => {
+  const limits = { connections: 16, handshakes: 16, perSource: 16, perPass: 2 };
+  const h = createHarness(limits, passes());
+  const enter = async (room, pass) => {
+    const { ws } = await h.connect();
+    await h.core.handleMessage(ws, data(ROLE_OFFERER, room, pass));
+    return ws;
+  };
+  for (let room = 1; room <= 4; room += 1) assert.equal((await enter(room)).closed, null);
+  assert.deepEqual(answers(await enter(5)), []);
+  const [one, two] = [ours.issue("one", LATER), ours.issue("two", LATER)];
+  const held = [await enter(5, one), await enter(6, one)];
+  h.hibernateAndWake();
+  wasRefused(await enter(7, one), PASS_REFUSED);
+  assert.equal((await enter(7, two)).closed, null);
+  h.gone(held[0]);
+  assert.equal((await enter(8, one)).closed, null);
+});
+
+test("nobody gets past a limit while passes are checked", async () => {
+  const limits = { offersPerSource: 2, perPass: 3 };
+  const h = createHarness(limits, passes());
+  const pass = ours.issue("one", LATER);
+  const both = async (frames) => {
+    const sockets = [];
+    for (const _ of frames) sockets.push((await h.connect()).ws);
+    await Promise.all(frames.map((frame, at) => h.core.handleMessage(sockets[at], frame)));
+    return sockets.filter((ws) => !ws.closed);
+  };
+  const offer = withPass(
+    registration(KIND_RENDEZVOUS, ROLE_RESERVE, 7, APP_A, reserveRoom("0", "0")),
+    pass,
+  );
+  assert.equal((await both(Array(6).fill(offer))).length, 2);
+  assert.equal((await both([1, 2, 3, 4].map((n) => data(ROLE_OFFERER, n, pass)))).length, 1);
+  // Somebody who does not wait for the answer is not let in twice.
+  const { ws } = await h.connect();
+  const frame = data(ROLE_OFFERER, 9, ours.issue("two", LATER));
+  await Promise.all([h.core.handleMessage(ws, frame), h.core.handleMessage(ws, frame)]);
+  assert.equal(ws.closed?.code, 1002);
+  assert.deepEqual([h.core.holderCounts.get(holder("two")), answers(ws)], [undefined, []]);
+});
+
+test("a pair ends with its last pass", async () => {
+  const [short, long] = [ours.issue("one", START + 20), ours.issue("two", LATER)];
+  for (const [guest, stays] of [[null, false], [long, true]]) {
+    const h = createHarness({}, passes());
+    const [a, b] = [await h.connect(), await h.connect()];
+    await h.core.handleMessage(a.ws, data(ROLE_OFFERER, 1, short));
+    await h.core.handleMessage(b.ws, data(ROLE_JOINER, 1, guest));
+    h.advance(19_000);
+    await h.core.handleMessage(a.ws, lnm1Frame(1, 2));
+    h.hibernateAndWake();
+    await h.core.handleAlarm();
+    assert.equal(b.ws.closed, null);
+    if (!stays) assert.equal(h.alarmMs, (START + 20) * 1000);
+    h.advance(1000);
+    await h.core.handleAlarm();
+    assert.deepEqual([a.ws.closed === null, b.ws.closed === null], [stays, stays]);
+  }
+});
+
+test("an account limits large messages, keeps small ones, and survives hibernation", async () => {
+  const limits = { relayAllowance: 100_000, relayAllowancePerSecond: 64 };
+  const h = createHarness(limits, passes());
+  const pass = ours.issue("one", LATER);
+  const pairs = [];
+  for (const room of [1, 2]) {
+    const [host, guest] = [await h.connect(), await h.connect()];
+    await h.core.handleMessage(host.ws, data(ROLE_OFFERER, room, pass));
+    await h.core.handleMessage(guest.ws, data(ROLE_JOINER, room));
+    pairs.push([host.ws, guest.ws]);
+  }
+  let arrived = 0;
+  for (const [host, guest] of pairs) {
+    host.sent = [];
+    // The guest has no pass, and what it sends counts all the same.
+    for (let n = 0; n < 60; n += 1) await h.core.handleMessage(guest, lnm1Frame(1, 2, 2, 1000));
+    arrived += host.sent.length;
+  }
+  assert.equal(arrived, 100);
+  // What an instance forgets while it sleeps, every connection remembers.
+  h.advance(5000);
+  await h.core.handleMessage(pairs[0][0], lnm1Frame(2, 1, 2, 100));
+  h.hibernateAndWake();
+  const [host, guest] = pairs[0];
+  host.sent = [];
+  await h.core.handleMessage(guest, lnm1Frame(1, 2, 2, 1000));
+  assert.equal(host.sent.length, 0);
+  await h.core.handleMessage(guest, lnm1Frame(1, 2, 2, 100));
+  assert.equal(host.sent.length, 1);
+  assert.equal(h.logs.filter((log) => log.reason === "allowance").length > 0, true);
+  // One that goes on and on has to leave.
+  for (let n = 0; n < 1100; n += 1) await h.core.handleMessage(guest, lnm1Frame(1, 2, 2, 1000));
+  assert.equal(guest.closed, null);
+  for (let n = 0; n < 100; n += 1) await h.core.handleMessage(guest, lnm1Frame(1, 2, 2, 1000));
+  assert.deepEqual([guest.closed?.code, host.closed?.code], [1008, 1008]);
+  assert.equal(pairs[1][0].closed, null);
+});
+
+test("an address pays where nobody has a pass, and accounts do not pile up", async () => {
+  const limits = { connections: 8, relayAllowance: 65_536, relayAllowancePerSecond: 65_536 };
+  const h = createHarness(limits);
+  for (let n = 0; n < 30; n += 1) {
+    const [a, b] = [await h.connect(`192.0.2.${n}`), await h.connect(`198.51.100.${n}`)];
+    await h.core.handleMessage(a.ws, data(ROLE_OFFERER, 1));
+    await h.core.handleMessage(b.ws, data(ROLE_JOINER, 1));
+    await h.core.handleMessage(a.ws, lnm1Frame(1, 2));
+    assert.equal(h.core.purses.has(`source 192.0.2.${n}`), true);
+    h.gone(a.ws);
+    h.gone(b.ws);
+    h.advance(1000);
+    assert.ok(h.core.purses.size <= 9, String(h.core.purses.size));
+  }
+  // Without an allowance there are none.
+  const free = createHarness();
+  const [a, b] = [await free.connect(), await free.connect()];
+  await free.core.handleMessage(a.ws, data(ROLE_OFFERER, 1));
+  await free.core.handleMessage(b.ws, data(ROLE_JOINER, 1));
+  await free.core.handleMessage(a.ws, lnm1Frame(1, 2));
+  assert.equal(free.core.purses.size, 0);
+});
+
+test("devices keep each other while an account is empty", () => {
+  let now = 0;
+  const purse = new Purse({ relayAllowance: 100_000, relayAllowancePerSecond: 1000 }, now);
+  while (purse.take(1200, now) === "forward");
+  for (let second = 0; second < 86_400; second += 1) {
+    now += 1000;
+    if (second % 10 === 0) assert.equal(purse.take(100, now), "forward");
+    assert.notEqual(purse.take(1200, now), "end");
+  }
+  let small = 0;
+  while (purse.take(1, now) === "forward") small += 1;
+  assert.ok(small <= 125_000 / 256);
+  assert.equal(new Purse({ relayAllowance: 9, relayAllowancePerSecond: 1 }, 0).isFull(0), true);
 });

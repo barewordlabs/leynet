@@ -5,6 +5,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::pin::Pin;
 use std::time::Duration;
 
+use leynet_host::pass::MeetingPass;
 use leynet_host::{
     Error, FileStorage, Health, HealthState, Notice, NoticeCode, PairCode, RestartReadiness,
 };
@@ -427,6 +428,7 @@ pub async fn join(
             lan: false,
             stun: stun.clone(),
             backup_relay: backup_relay.clone(),
+            meeting_pass: None,
             port_mapping,
             offline_hours: 24,
         },
@@ -801,7 +803,7 @@ pub async fn relay(home: &Home, host: Option<String>, none: bool) -> Result<()> 
         );
         return Ok(());
     }
-    config_set(home, None, None, false, None, host, none).await?;
+    config_set(home, None, None, false, None, host, none, None).await?;
     println!("Use the same backup relay on every device in this network.");
     Ok(())
 }
@@ -833,6 +835,19 @@ async fn accepts(endpoint: &str) -> bool {
         .is_ok_and(|r| r.is_ok())
 }
 
+/// How long the pass for the meeting point is still valid, in words. Fails with the same
+/// if it is over.
+fn pass_lasts(pass: &MeetingPass) -> std::result::Result<String, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    match pass.until().saturating_sub(now) {
+        0 => Err("is over".into()),
+        left if left < 2 * 86_400 => Ok(format!("is valid for {} more hours", left / 3600)),
+        left => Ok(format!("is valid for {} more days", left / 86_400)),
+    }
+}
+
 pub fn config_show(home: &Home, json: bool) -> Result<()> {
     let settings = home.settings()?;
     let key_protection = home.key_state().unwrap_or("unknown");
@@ -848,6 +863,7 @@ pub fn config_show(home: &Home, json: bool) -> Result<()> {
             "lan": settings.lan,
             "stun": settings.stun,
             "backup_relay": settings.backup_relay,
+            "meeting_pass_until": settings.meeting_pass.as_ref().map(MeetingPass::until),
             "port_mapping": settings.port_mapping,
             "offline_hours": settings.offline_hours,
             "key_protection": key_protection,
@@ -870,6 +886,11 @@ pub fn config_show(home: &Home, json: bool) -> Result<()> {
         "backup_relay:   {}",
         settings.backup_relay.as_deref().unwrap_or("none")
     );
+    let pass = settings.meeting_pass.as_ref().map(pass_lasts);
+    println!(
+        "meeting_pass:   {}",
+        pass.map_or("none".into(), |lasts| lasts.unwrap_or_else(|over| over))
+    );
     println!(
         "port_mapping:   {}",
         if settings.port_mapping { "on" } else { "off" }
@@ -888,6 +909,8 @@ pub async fn config_set(
     offline_hours: Option<u64>,
     backup_relay: Option<String>,
     no_backup_relay: bool,
+    // `Some(None)` forgets the pass.
+    meeting_pass: Option<Option<MeetingPass>>,
 ) -> Result<()> {
     if port_map.is_none()
         && stun.is_none()
@@ -895,9 +918,10 @@ pub async fn config_set(
         && offline_hours.is_none()
         && backup_relay.is_none()
         && !no_backup_relay
+        && meeting_pass.is_none()
     {
         return Err(
-            "Specify at least one setting to change (e.g. --port-map true, --stun HOST:PORT, --no-stun, --offline-hours N, --backup-relay HOST)."
+            "Specify at least one setting to change (e.g. --port-map true, --stun HOST:PORT, --no-stun, --offline-hours N, --backup-relay HOST, --meeting-pass FILE)."
                 .into(),
         );
     }
@@ -918,6 +942,9 @@ pub async fn config_set(
         next.backup_relay = None;
     } else if let Some(relay_host) = backup_relay {
         next.backup_relay = Some(relay_host);
+    }
+    if let Some(pass) = meeting_pass {
+        next.meeting_pass = pass;
     }
 
     let host_cfg = leynet_host::HostConfig {
@@ -1183,6 +1210,17 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
             "meeting",
             reached,
             format!("The meeting point {meeting} accepts connections."),
+        );
+    }
+    if let Some(pass) = &settings.meeting_pass {
+        let lasts = pass_lasts(pass);
+        report(
+            "meeting_pass",
+            lasts.is_ok(),
+            format!(
+                "The pass for the meeting point {}.",
+                lasts.unwrap_or_else(|over| over)
+            ),
         );
     }
     if let Some(backup) = &settings.backup_relay {

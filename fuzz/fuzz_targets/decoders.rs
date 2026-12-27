@@ -23,6 +23,10 @@ fuzz_target!(|bytes: &[u8]| {
         let encoded = registration.encode().expect("a decoded registration is valid");
         assert_eq!(encoded.as_slice(), bytes);
     }
+    if let Ok((registration, pass)) = Registration::decode_with(bytes) {
+        let encoded = registration.encode_with(pass.as_ref()).expect("both are valid");
+        assert_eq!(encoded.as_slice(), bytes);
+    }
     let _ = psk_rpc::parse(bytes);
     if let Some((nonce, reply)) = bytes.split_first_chunk() {
         let _ = stun::parse_xor_mapped_ipv4(reply, *nonce);

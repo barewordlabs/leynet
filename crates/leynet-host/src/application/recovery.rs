@@ -75,6 +75,11 @@ impl Problem {
                 Retry::Never,
                 "Request a fresh invitation from the owner.",
             ),
+            PassMissing | PassRefused => (
+                "meeting_pass",
+                Retry::Never,
+                "Give this device a valid pass for the meeting point.",
+            ),
             Configuration | Packet => (
                 "invalid_input",
                 Retry::Never,

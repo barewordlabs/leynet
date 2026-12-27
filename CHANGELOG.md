@@ -25,13 +25,25 @@ Initial public release of LeyNet v1.
   clients follow.
 - Managed networks ask their meeting point's host name for their public address
   on UDP 3478 when `stun` is not set. Set it to an empty string to prevent this.
-- Update your meeting points, `leynet-meet` or the Cloudflare Worker, before you
-  use the browser package. They now send messages of 8 bytes straight back, which
-  tells browsers what has arrived. With an older one, browsers need a few seconds
-  longer to connect, and large uploads can still break off as described below.
-  They also ask a device with such a message whether it is still there.
+- Update your meeting points, `leynet-meet` or the Cloudflare Worker, before you update
+  any device. Devices now ask a meeting point with a host name for `/v1/meet/<door>`,
+  which older ones refuse.
+- Meeting points now send messages of 8 bytes straight back, which tells browsers
+  what has arrived. They also ask a device with such a message whether it is still
+  there.
 
 ### Added
+- **Meeting points for your own customers:** `leynet-meet`, `leynetd` relays and the
+  Cloudflare Worker can ask for a pass. The operator signs passes with
+  `leynet-meet new-pass` or `meeting::PassIssuer`, and the meeting point needs no list of
+  customers. One of two devices needs a pass. Apps set `HostConfig::meeting_pass`, the C
+  configuration field `meeting_pass` or `meetingPass` in the browser package, and `leynet`
+  has `--meeting-pass`.
+- **An allowance for relayed data:** A meeting point can limit how much it forwards for each
+  customer (`--relay-allowance`, `--relay-allowance-per-second`). Connections slow down to
+  that and do not end.
+- **More connections on Cloudflare:** `LEYNET_INSTANCES` spreads devices over up to 256
+  Durable Objects, and `LEYNET_LIMITS` changes the limits of the Worker.
 - **SOCKS5 egress isolation (`--proxy-egress lan|internet|any`):** Default `lan`
   policy blocks loopback, link-local/cloud metadata (`169.254.0.0/16`),
   IPv4-mapped/IPv4-compatible/SIIT IPv6 bypasses, 6to4, Teredo, local NAT64 and

@@ -3,13 +3,13 @@
  * `/v1/meet` LNR1 multi-app meeting-point switch.
  */
 import { DurableObject } from "cloudflare:workers";
-import { LIMITS_DEFAULT, MeetingSwitchCore, validateUpgradeRequest } from "./switch.mjs";
-
-const SWITCH_INSTANCE_NAME = "primary";
+import { instanceName, readSettings } from "./settings.mjs";
+import { MeetingSwitchCore, validateUpgradeRequest } from "./switch.mjs";
 
 export class LeyNetMeetingSwitch extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    const { limits, passes } = readSettings(env);
     this.core = new MeetingSwitchCore(
       {
         getWebSockets: () => this.ctx.getWebSockets(),
@@ -22,7 +22,8 @@ export class LeyNetMeetingSwitch extends DurableObject {
           console.log(JSON.stringify({ event, ...fields }));
         },
       },
-      LIMITS_DEFAULT,
+      limits,
+      passes,
     );
   }
 
@@ -70,7 +71,14 @@ export default {
     if (!check.ok) {
       return new Response(null, { status: check.status });
     }
-    const stub = env.MEETING_SWITCH.getByName(SWITCH_INSTANCE_NAME);
+    let instances;
+    try {
+      ({ instances } = readSettings(env));
+    } catch (error) {
+      console.error(JSON.stringify({ event: "switch.misconfigured", reason: error.message }));
+      return new Response(null, { status: 503 });
+    }
+    const stub = env.MEETING_SWITCH.getByName(instanceName(check.door, instances));
     return stub.fetch(request);
   },
 };

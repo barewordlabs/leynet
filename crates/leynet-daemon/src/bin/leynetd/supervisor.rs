@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use leynet_host::meeting::{Reflector, Switch};
+use leynet_host::meeting::{Passes, Reflector, Switch};
 use leynet_host::{Fence, Host};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -53,8 +53,14 @@ fn prepare(cfg: &Config, state: &State) -> Result<Prepared> {
             }
             Ok(Prepared::Owner(vault, owner))
         }
-        Service::Relay { tls, limits, .. } => Ok(Prepared::Relay(
-            Switch::new(*limits)?,
+        Service::Relay {
+            tls,
+            limits,
+            pass_keys,
+            blocked_holders,
+            ..
+        } => Ok(Prepared::Relay(
+            Switch::with_passes(*limits, Passes::from_text(pass_keys, blocked_holders)?)?,
             tls.as_ref().map(|p| p.build()).transpose()?,
         )),
     }

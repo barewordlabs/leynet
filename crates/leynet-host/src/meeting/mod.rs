@@ -6,6 +6,8 @@
 
 use crate::network::Network;
 mod limits;
+mod pass;
+mod purse;
 mod reflect;
 mod stream;
 mod switch;
@@ -20,9 +22,10 @@ use std::time::{Duration, Instant};
 use leynet_core::config::DEFAULT_SWITCH_WS_PORT;
 use leynet_core::join::CODE;
 use leynet_core::mesh::DATAGRAM;
+use leynet_core::pass::MeetingPass;
 use leynet_core::rendezvous::{
     KIND_DATA, KIND_RENDEZVOUS, PATH, ROLE_JOINER, ROLE_OFFERER, ROLE_RESERVE, Registration,
-    SelectorPolicy, join_room, reserve_room, validate_endpoint,
+    SelectorPolicy, is_path, join_room, path, refusal, reserve_room, validate_endpoint,
 };
 use leynet_core::{Error, Result};
 use tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response};
@@ -31,6 +34,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 pub use limits::{Limits, Traffic};
+pub use pass::{PassIssuer, Passes, holder_of};
 pub use reflect::Reflector;
 #[cfg(test)]
 pub(crate) use stream::Stream;
@@ -39,6 +43,42 @@ pub use switch::Switch;
 /// `LNQ1`. With this a switch asks a matched data leg whether its device is still
 /// there. The device sends it back.
 pub(crate) const QUESTION: [u8; 8] = *b"LNQ1\0\0\0\0";
+
+/// What a device uses to get into a meeting point.
+#[derive(Clone, Default)]
+pub(crate) struct Entry {
+    pub network: Network,
+    pub pass: Option<MeetingPass>,
+}
+
+impl Entry {
+    /// The pass, unless others could read it on the way. A meeting point without a host
+    /// name has no TLS.
+    fn pass_for(&self, endpoint: &str) -> Option<&MeetingPass> {
+        let plain = endpoint.parse::<SocketAddr>();
+        let safe = plain.map_or(true, |address| address.ip().is_loopback());
+        self.pass.as_ref().filter(|_| safe)
+    }
+}
+
+impl From<Network> for Entry {
+    fn from(network: Network) -> Self {
+        Self {
+            network,
+            pass: None,
+        }
+    }
+}
+
+/// The address to ask for. A meeting point with a host name can run as several
+/// instances, and picks one by the door.
+fn url(scheme: &str, endpoint: &str, door: Option<u8>) -> String {
+    let path = match door {
+        Some(door) if scheme == "wss" => path(door),
+        _ => PATH.into(),
+    };
+    format!("{scheme}://{endpoint}{path}")
+}
 
 pub const DEFAULT_PORT: u16 = DEFAULT_SWITCH_WS_PORT;
 pub const MEET_PATH: &str = PATH;
@@ -215,7 +255,7 @@ impl Wire {
         offerer: bool,
         room: &[u8; 32],
     ) -> Result<Self> {
-        Self::register_data_on(endpoint, app_domain, offerer, room, Network::default())
+        Self::register_data_on(endpoint, app_domain, offerer, room, Entry::default())
     }
 
     pub(crate) fn register_data_on(
@@ -223,7 +263,7 @@ impl Wire {
         app_domain: [u8; 8],
         offerer: bool,
         room: &[u8; 32],
-        network: Network,
+        entry: Entry,
     ) -> Result<Self> {
         let reg = Registration {
             kind: KIND_DATA,
@@ -232,7 +272,7 @@ impl Wire {
             app_domain,
             room: *room,
         };
-        let mut connection = Self::open_raw_on(endpoint, &reg.encode()?, network)?;
+        let mut connection = Self::open(endpoint, &reg, entry)?;
         if connection.next::<1>(Duration::from_secs(6))? != [1] {
             return Err(Error::CodeUnavailable);
         }
@@ -253,7 +293,7 @@ impl Wire {
             purpose,
             offerer,
             code,
-            Network::default(),
+            Entry::default(),
         )
     }
 
@@ -263,7 +303,7 @@ impl Wire {
         purpose: u8,
         offerer: bool,
         code: &[u8; CODE],
-        network: Network,
+        entry: Entry,
     ) -> Result<Self> {
         let reg = Registration {
             kind: KIND_RENDEZVOUS,
@@ -272,7 +312,7 @@ impl Wire {
             app_domain,
             room: join_room(code)?,
         };
-        let mut connection = Self::open_raw_on(endpoint, &reg.encode()?, network)?;
+        let mut connection = Self::open(endpoint, &reg, entry)?;
         if connection.next::<1>(Duration::from_secs(6))? != [1] {
             return Err(Error::CodeUnavailable);
         }
@@ -295,7 +335,7 @@ impl Wire {
             purpose,
             policy,
             code,
-            Network::default(),
+            Entry::default(),
         )
     }
 
@@ -305,7 +345,7 @@ impl Wire {
         purpose: u8,
         policy: SelectorPolicy,
         code: &mut [u8; CODE],
-        network: Network,
+        entry: Entry,
     ) -> Result<Self> {
         let reg = Registration {
             kind: KIND_RENDEZVOUS,
@@ -314,7 +354,7 @@ impl Wire {
             app_domain,
             room: reserve_room(code, policy)?,
         };
-        let mut connection = Self::open_raw_on(endpoint, &reg.encode()?, network)?;
+        let mut connection = Self::open(endpoint, &reg, entry)?;
         let [result, a, b] = connection.next::<3>(Duration::from_secs(6))?;
         if result == 0 {
             return Err(Error::Capacity);
@@ -330,18 +370,24 @@ impl Wire {
     /// binary frame (used by high-level registration methods and conformance
     /// tests).
     pub fn open_raw(endpoint: &str, initial_frame: &[u8]) -> Result<Self> {
-        Self::open_raw_on(endpoint, initial_frame, Network::default())
+        Self::connect(endpoint, None, initial_frame, Network::default())
     }
 
-    pub(crate) fn open_raw_on(
+    fn open(endpoint: &str, reg: &Registration, entry: Entry) -> Result<Self> {
+        let frame = reg.encode_with(entry.pass_for(endpoint))?;
+        Self::connect(endpoint, Some(reg.door()), &frame, entry.network)
+    }
+
+    fn connect(
         endpoint: &str,
+        door: Option<u8>,
         initial_frame: &[u8],
         network: Network,
     ) -> Result<Self> {
         let (tcp, scheme) = dial(endpoint, &network)?;
         let tls = tls_config()?;
         let (ws, _) = tungstenite::client_tls_with_config(
-            format!("{scheme}://{endpoint}{PATH}"),
+            url(scheme, endpoint, door),
             tcp,
             Some(config()),
             Some(tungstenite::Connector::Rustls(Arc::new(tls))),
@@ -368,7 +414,9 @@ impl Wire {
             }
             self.tcp()?.set_read_timeout(Some(left))?;
             if let Some(bytes) = self.read_data()? {
-                return bytes.try_into().map_err(|_| Error::Packet);
+                return bytes
+                    .try_into()
+                    .map_err(|bytes: Vec<u8>| refusal(&bytes).unwrap_or(Error::Packet));
             }
         }
     }
@@ -404,7 +452,7 @@ impl Wire {
             return if bytes == [2] {
                 Ok(true)
             } else {
-                Err(Error::Packet)
+                Err(refusal(&bytes).unwrap_or(Error::Packet))
             };
         }
         if ping.elapsed() >= Duration::from_secs(20) {
@@ -439,7 +487,10 @@ impl Callback for MeetingUpgrade {
         req: &Request,
         reply: Response,
     ) -> std::result::Result<Response, ErrorResponse> {
-        if req.uri().path_and_query().map(|u| u.as_str()) != Some(PATH)
+        if !req
+            .uri()
+            .path_and_query()
+            .is_some_and(|u| is_path(u.as_str()))
             || req.headers().contains_key("origin")
         {
             let mut error = ErrorResponse::new(None);
@@ -485,10 +536,13 @@ impl Server {
     }
 
     pub fn bind_with_limits(address: SocketAddr, limits: Limits) -> Result<Self> {
-        limits.check()?;
+        Self::bind_with(address, Switch::new(limits)?)
+    }
+
+    /// Runs a switch with settings of its own, such as [`Switch::with_passes`].
+    pub fn bind_with(address: SocketAddr, switch: Switch) -> Result<Self> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
-        let switch = Switch::new(limits)?;
         // The public address still works without this.
         let inner = match address.ip().is_loopback() {
             true => None,
@@ -578,6 +632,70 @@ mod reservation_tests {
     use super::*;
     use leynet_core::config::app_domain_from_namespace;
     use leynet_core::rendezvous::SelectorParity;
+
+    #[test]
+    fn only_a_meeting_point_with_a_host_name_gets_a_door() {
+        let meet = |scheme, endpoint| url(scheme, endpoint, Some(0xa7));
+        assert_eq!(
+            meet("wss", "meet.example.com"),
+            "wss://meet.example.com/v1/meet/a7"
+        );
+        assert_eq!(meet("ws", "10.0.0.5:1"), "ws://10.0.0.5:1/v1/meet");
+        assert_eq!(url("wss", "a.example", None), "wss://a.example/v1/meet");
+    }
+
+    #[test]
+    fn nobody_else_can_read_a_pass_on_its_way() -> Result<()> {
+        let pass = PassIssuer::from_secret(&[1; 32])?.issue([7; 16], 1)?;
+        let entry = Entry {
+            pass: Some(pass),
+            ..Entry::default()
+        };
+        for safe in ["meet.example.com", "127.0.0.1:48774", "[::1]:48774"] {
+            assert!(entry.pass_for(safe).is_some(), "{safe}");
+        }
+        for open in ["192.168.1.20:48774", "10.0.0.5:1", "169.254.1.1:1"] {
+            assert!(entry.pass_for(open).is_none(), "{open}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_hears_why_it_cannot_get_in() -> Result<()> {
+        let issuer = PassIssuer::from_secret(&[1; 32])?;
+        let passes = Passes::new([issuer.public_key()], [])?;
+        let switch = Switch::with_passes(Limits::default(), Some(passes))?;
+        let server = Server::bind_with(([127, 0, 0, 1], 0).into(), switch)?;
+        let ep = server.address().to_string();
+        let entry = |until| {
+            Ok::<_, Error>(Entry {
+                pass: Some(issuer.issue(holder_of("one"), until)?),
+                ..Entry::default()
+            })
+        };
+        let policy = SelectorPolicy::unrestricted();
+        let reserve = |entry| Wire::reserve_on(&ep, [1; 8], 2, policy, &mut [b'1'; 8], entry);
+        let (none, over, good) = (Entry::default(), entry(1)?, entry(1 << 40)?);
+        assert!(matches!(reserve(none.clone()), Err(Error::PassMissing)));
+        assert!(matches!(reserve(over.clone()), Err(Error::PassRefused)));
+        let _offer = reserve(good.clone())?;
+
+        let room = [7; 32];
+        let enter = |first, entry| Wire::register_data_on(&ep, [1; 8], first, &room, entry);
+        let (stop, soon) = (AtomicBool::new(false), Duration::from_secs(20));
+        let mut one = enter(true, none.clone())?;
+        assert!(matches!(
+            enter(false, none.clone()),
+            Err(Error::PassMissing)
+        ));
+        let told = one.matched(Instant::now() + soon, &stop);
+        assert!(matches!(told, Err(Error::PassMissing)), "{told:?}");
+        assert!(matches!(enter(false, over), Err(Error::PassRefused)));
+        let mut one = enter(true, none)?;
+        let mut other = enter(false, good)?;
+        one.matched(Instant::now() + soon, &stop)?;
+        other.matched(Instant::now() + soon, &stop)
+    }
 
     /// The owner of a local network reaches its own meeting point whatever a
     /// firewall does with the public address.

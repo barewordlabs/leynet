@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use leynet_host::pass::MeetingPass;
 use leynet_host::{
     HostConfig, LocalIpProvider, RouteTableIpProvider, config::PortPlan, identity::Identity,
     rendezvous::validate_endpoint,
@@ -53,6 +54,9 @@ pub struct Settings {
     /// A second meeting point for devices that are already in the network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_relay: Option<String>,
+    /// For a meeting point that does not serve everybody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_pass: Option<MeetingPass>,
     /// Probe the LAN gateway via PCP, NAT-PMP, or UPnP-IGD for a direct UDP port mapping.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub port_mapping: bool,
@@ -69,6 +73,20 @@ impl Settings {
             "Use another host name for the backup relay, such as backup.example.com.".into()
         })
     }
+}
+
+/// Reads a pass for the meeting point.
+pub fn read_pass(file: &Path) -> Result<MeetingPass> {
+    let mut text = Zeroizing::new(String::new());
+    fs::File::open(file)
+        .and_then(|f| f.take(1024).read_to_string(&mut text))
+        .map_err(|e| Failure::Message(format!("Could not read {}: {e}", file.display())))?;
+    text.parse().map_err(|_| {
+        Failure::Message(format!(
+            "{} does not hold a pass. Ask the operator of the meeting point for one.",
+            file.display()
+        ))
+    })
 }
 
 pub struct Home {
@@ -347,6 +365,7 @@ impl Home {
     pub fn create(
         &self,
         meeting: Option<String>,
+        meeting_pass: Option<MeetingPass>,
         lan: Option<String>,
         stun: Option<String>,
         backup_relay: Option<String>,
@@ -407,6 +426,7 @@ impl Home {
                 lan: resolved_lan.is_some(),
                 stun,
                 backup_relay,
+                meeting_pass,
                 port_mapping,
                 offline_hours,
             },
@@ -471,6 +491,7 @@ impl Home {
                 lan: false,
                 stun,
                 backup_relay,
+                meeting_pass: None,
                 port_mapping,
                 offline_hours: 24,
             },

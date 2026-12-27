@@ -25,6 +25,15 @@ import {
   parsePairCode,
 } from "./protocol.js";
 import { LeyNetWasm, LeyNetWasmError } from "./wasm.js";
+import {
+  MeetingRefusal,
+  doorOf,
+  endpointToWebSocketUrl,
+  readPass,
+  readRefusal,
+  refusalError,
+  withPass,
+} from "./meeting.js";
 import { Peer } from "./named.js";
 import { ECHO_BYTES, RelayPacer } from "./pacer.js";
 import {
@@ -313,25 +322,6 @@ export class WebRTCDataChannelCarrier implements DatagramCarrier {
   }
 }
 
-/**
- * Convert a LeyNet meeting-point endpoint (`host` or private/loopback `ip:port`)
- * or explicit `ws://`/`wss://` URL into a `/v1/meet` WebSocket URL.
- */
-export function endpointToWebSocketUrl(endpoint: string): string {
-  const trimmed = endpoint.trim();
-  if (trimmed.startsWith("ws://") || trimmed.startsWith("wss://")) {
-    const parsed = new URL(trimmed);
-    if (parsed.pathname === "/" || parsed.pathname === "") {
-      parsed.pathname = "/v1/meet";
-    }
-    return parsed.toString();
-  }
-  const isSocketAddr =
-    /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(trimmed) || /^\[[0-9a-fA-F:]+\]:\d+$/.test(trimmed);
-  const scheme = isSocketAddr ? "ws" : "wss";
-  return `${scheme}://${trimmed}/v1/meet`;
-}
-
 /** Options for {@link LeyNetWebClient.create}. */
 export interface LeyNetWebClientOptions {
   /** Pre-instantiated `leynet-wasm` module bridge. */
@@ -344,6 +334,12 @@ export interface LeyNetWebClientOptions {
   appDomainHex?: string;
   /** Optional default `/v1/meet` meeting-point endpoint (`host` or private/loopback `ip:port`). */
   meetingEndpoint?: string;
+  /**
+   * A pass from the operator of the meeting point, if it does not serve everybody. One
+   * of two devices needs one, and whoever offers a code. It goes to every meeting point
+   * that this client uses, and to nobody else. It never goes over a network without TLS.
+   */
+  meetingPass?: string;
   /** Initial pinned contacts. */
   contacts?: ContactInput[];
   /** Default `LNC1` channel profile for auto-accepted inbound channels. */
@@ -442,6 +438,8 @@ interface RelayLeg {
 }
 
 const MAX_PRE_FORWARD_QUEUE = 16;
+/** How long to stay away without a valid pass. Nobody gets one in a moment. */
+const REFUSED_PAUSE_MS = 60_000;
 /** If the peer has only used the relay for so long, the direct path may be dead. */
 const DETOUR_MS = 1_000;
 /**
@@ -585,6 +583,8 @@ export class LeyNetWebClient {
   private readonly endedReceipts = new Map<number, Receipts>();
   /** Who uses a named channel, by its number. Nobody else gets its messages then. */
   private readonly readers = new Map<number, Set<(msg: InboundChannelMessage) => void>>();
+  private readonly meetingPass: Uint8Array | null;
+  private refusal: MeetingRefusal | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
 
@@ -598,6 +598,7 @@ export class LeyNetWebClient {
     this.mesh = mesh;
     this.publicKeyHex = publicKeyHex;
     this.meetingEndpoint = options.meetingEndpoint;
+    this.meetingPass = options.meetingPass ? readPass(options.meetingPass) : null;
     this.wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 250;
     this.reconnectMaxMs = options.reconnectMaxMs ?? 5_000;
@@ -652,6 +653,14 @@ export class LeyNetWebClient {
 
   get appDomainHex(): string {
     return this.mesh.appDomainHex;
+  }
+
+  /**
+   * Why the meeting point did not let this client in the last time, or null. It tries
+   * again about every minute. Until then only a direct path can connect it.
+   */
+  get meetingRefusal(): MeetingRefusal | null {
+    return this.refusal;
   }
 
   /** Register a direct datagram carrier (e.g. {@link WebRTCDataChannelCarrier}). */
@@ -774,14 +783,18 @@ export class LeyNetWebClient {
       parity: options.parity,
     });
 
-    const ws = this.wsFactory(endpointToWebSocketUrl(endpoint));
+    const { reserveFrame } = offerer;
+    const url = endpointToWebSocketUrl(endpoint, doorOf(reserveFrame));
+    const ws = this.wsFactory(url);
     ws.binaryType = "arraybuffer";
     const queue = createBinarySocketQueue(ws);
 
     try {
       await queue.waitOpen(Math.min(timeoutMs, 10_000));
-      ws.send(offerer.reserveFrame);
+      ws.send(withPass(reserveFrame, this.meetingPass, url));
       const reserveReply = await queue.nextMessage(Math.min(timeoutMs, 10_000));
+      const turnedAway = readRefusal(reserveReply);
+      if (turnedAway) throw refusalError(turnedAway);
       const reserved = offerer.step(reserveReply);
       if (reserved.status !== "reserved") {
         throw new Error(`unexpected reserve response: ${reserved.status}`);
@@ -916,13 +929,15 @@ export class LeyNetWebClient {
       code: parsed.digits,
     });
 
-    const ws = this.wsFactory(endpointToWebSocketUrl(parsed.endpoint));
+    const { registrationFrame } = joiner;
+    const ws = this.wsFactory(endpointToWebSocketUrl(parsed.endpoint, doorOf(registrationFrame)));
     ws.binaryType = "arraybuffer";
     const queue = createBinarySocketQueue(ws);
 
     try {
       await queue.waitOpen(Math.min(timeoutMs, 10_000));
-      ws.send(joiner.registrationFrame);
+      // Whoever enters a code needs no pass.
+      ws.send(registrationFrame);
 
       for (;;) {
         const remaining = deadline - Date.now();
@@ -1060,6 +1075,7 @@ export class LeyNetWebClient {
         throw new Error("LeyNetWebClient closed while waiting for peer");
       }
       if (Date.now() >= deadline) {
+        if (this.refusal && !this.isPeerLive(peerId)) throw refusalError(this.refusal);
         throw new Error(`timed out waiting for peer ${peerId} to come online`);
       }
       await delay(25);
@@ -1410,7 +1426,8 @@ export class LeyNetWebClient {
       leg.since = performance.now();
     };
     enter("connecting");
-    const ws = this.wsFactory(endpointToWebSocketUrl(leg.endpoint));
+    const url = endpointToWebSocketUrl(leg.endpoint, doorOf(regFrame));
+    const ws = this.wsFactory(url);
     ws.binaryType = "arraybuffer";
     leg.ws = ws;
 
@@ -1418,7 +1435,7 @@ export class LeyNetWebClient {
       if (leg.stopped || leg.ws !== ws) return;
       enter("opening");
       try {
-        ws.send(regFrame);
+        ws.send(withPass(regFrame, this.meetingPass, url));
       } catch {
         ws.close();
       }
@@ -1438,8 +1455,15 @@ export class LeyNetWebClient {
           if (bytes.byteLength === 1 && bytes[0] === 2) {
             enter("forwarding");
             leg.reconnectAttempts = 0;
+            this.refusal = null;
             for (const frame of leg.preForwardQueue.splice(0)) leg.pacer.send(frame);
             this.pumpTick();
+            return;
+          }
+          const refusal = readRefusal(bytes);
+          if (refusal) {
+            this.refusal = refusal;
+            this.loseRelay(leg, REFUSED_PAUSE_MS);
             return;
           }
           ws.close(1002, "unexpected control frame");
@@ -1476,14 +1500,14 @@ export class LeyNetWebClient {
   }
 
   /** This connection is over, whether the browser knows that already or not. */
-  private loseRelay(leg: RelayLeg): void {
+  private loseRelay(leg: RelayLeg, pauseMs = 0): void {
     const { ws } = leg;
     leg.ws = null;
     leg.pacer.clear();
     leg.preForwardQueue.length = 0;
     if (!leg.stopped && !this.closed) {
       leg.phase = "connecting";
-      this.scheduleReconnect(leg);
+      this.scheduleReconnect(leg, pauseMs);
     }
     try {
       ws?.close();
@@ -1502,7 +1526,7 @@ export class LeyNetWebClient {
     }
   }
 
-  private scheduleReconnect(leg: RelayLeg): void {
+  private scheduleReconnect(leg: RelayLeg, pauseMs = 0): void {
     if (leg.stopped || this.closed || leg.reconnectTimer !== null) return;
     const backoff = Math.min(
       this.reconnectBaseMs * 2 ** Math.min(leg.reconnectAttempts, 6),
@@ -1518,7 +1542,7 @@ export class LeyNetWebClient {
         reportHandlerError(err);
         this.scheduleReconnect(leg);
       }
-    }, backoff);
+    }, pauseMs + backoff);
   }
 
   private handleInboundDatagram(peerId: string, datagram: Uint8Array): void {

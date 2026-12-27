@@ -278,6 +278,10 @@ for each caller and service. Free the ID from `leynet_call_peer` with
 Pass `{"relay_fallback":"backup.example.com"}` through the configuration JSON
 on every device to enable [data relay failover](https://github.com/barewordlabs/leynet/blob/main/specs/application-api.md#use-a-backup-relay).
 
+If the meeting point asks for a [pass](https://github.com/barewordlabs/leynet/blob/main/infra/README.md#only-serve-your-own-customers),
+add it in the same way as `{"meeting_pass":"4c4e5031…"}` on the device that invites
+the others. Keep it out of logs.
+
 ## Build a desktop SDK
 
 ```sh

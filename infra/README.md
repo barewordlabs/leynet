@@ -43,6 +43,67 @@ the relay template sets.
 `leynet-meet` keeps nothing on disk and can be restarted at any time. Use a
 `leynetd` relay when you need failover, metrics and a health check.
 
+## Only serve your own customers
+
+Anybody who knows its address can use a meeting point. If you run one for the customers
+of an app, let it ask for a pass. You sign the passes yourself, for example together with
+a license, and the meeting point needs no list of your customers.
+
+1. Create a key. Keep the file secret and away from the meeting point. Whoever has it can
+   issue passes.
+
+   ```sh
+   leynet-meet new-pass-key pass.key
+   ```
+
+2. Give the public key that this prints to the meeting point. Repeat `--pass-key` for up to
+   eight keys, so that you can replace one without a break.
+
+   ```sh
+   leynet-meet --listen 0.0.0.0:443 --stun-listen 0.0.0.0:3478 \
+     --tls-cert fullchain.pem --tls-key private.pem --pass-key PUBLIC_KEY
+   ```
+
+3. Sign a pass for each customer. A program can do the same with
+   `leynet_host::meeting::PassIssuer`, or in any language with Ed25519 and
+   [section 7.6 of the specification](../specs/leynet-v1.md#76-passes).
+
+   ```sh
+   leynet-meet new-pass --key pass.key --for "license 4711" --days 400
+   ```
+
+4. Give it to the device that owns the network: `leynet create --meeting HOST
+   --meeting-pass FILE`, `leynet config set --meeting-pass FILE`, `meeting_pass_file` for
+   `leynetd`, or [your app](../specs/application-api.md#show-a-pass-to-the-meeting-point).
+   The devices that it invites need none, because one pass is enough for two devices. Only
+   two devices that both have none cannot meet, for example two members while the owner is
+   away.
+
+Whoever has a pass can use it, so 64 connections at a time can share one
+(`--max-per-pass`). To end one early, start the meeting point with `--block-holder` and the
+holder that `new-pass` shows for the same name. Connections end when their pass does.
+
+### Limit what it forwards
+
+Two devices without a direct path send everything through the meeting point. To limit what
+that costs you, give each customer an allowance:
+
+```sh
+leynet-meet … --pass-key PUBLIC_KEY \
+  --relay-allowance 16777216 --relay-allowance-per-second 16384
+```
+
+A customer can have 16 MiB forwarded at once here and gets back 16 KiB in each second, for
+all devices together. After that the meeting point drops what is too much, and connections
+slow down to that pace by themselves. They do not end, because heartbeats still get
+through. Without passes, each address has an allowance of its own. The smallest one is 256
+KiB with 1 KiB per second.
+
+A `leynetd` relay has the same settings in its `service` object: `pass_keys`,
+`blocked_holders`, and in `limits` the fields `per_pass`, `relay_allowance` and
+`relay_allowance_per_second`. Its metrics count refused connections in
+`leynet_relay_unpassed_total` and dropped messages in `leynet_relay_dropped_total`.
+
 ## Prepare the service
 
 Run the commands below from the extracted archive root. Each archive
@@ -409,6 +470,7 @@ These fields of an owner's `service` object change how members behave.
 |---|---|
 | `offline_window_seconds` | How long members keep working without this owner. The default is one day. A removed device that cannot reach the owner may still be accepted by members that cannot reach it either, for up to this long. Zero ends the network with the owner |
 | `stun` | Where this owner asks for its public address. The default is the meeting point on UDP 3478. An empty string uses local addresses only |
+| `meeting_pass_file` | A file with a [pass](#only-serve-your-own-customers), if the meeting point asks for one |
 | `app_namespace` | The namespace of the application whose devices may join |
 
 ## Membership & Synthetic Monitoring

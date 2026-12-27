@@ -256,6 +256,7 @@ impl Node {
             .config(HostConfig {
                 stun: settings.stun,
                 relay_fallback: settings.backup_relay,
+                meeting_pass: settings.meeting_pass,
                 port_mapping: settings.port_mapping,
                 ..HostConfig::default()
             })

@@ -745,15 +745,22 @@ receive member rosters or secret code digits.
     literals are rejected.
 - **HTTP upgrade enforcement:**
   - Method MUST be `GET`.
-  - Raw path+query MUST be exact `/v1/meet` (reject trailing `?`, extra query
-    parameters, or alternate paths with `404`).
+  - Raw path+query MUST be exact `/v1/meet` or `/v1/meet/<door>` (reject trailing
+    `?`, extra query parameters, or alternate paths with `404`).
+- **Door:** two lowercase hex digits for one byte that both sides of a room can
+  compute: `room[0]` of a data channel, or `app_domain[0] + purpose` (modulo 256) of
+  a rendezvous. A client adds it for a meeting point with a host name. A switch that
+  runs as several instances picks one by it, so that both sides reach the same one.
+  Any other switch accepts and ignores it. A switch MUST NOT take the door for the
+  room.
   - Requests containing an `Origin` header MUST be rejected (`404`) to prevent
     cross-site browser WebSocket upgrades.
   - Non-loopback plaintext HTTP requests MUST be rejected (`404`).
 
-### 7.2 Registration Frame (`LNR1`, 48 Bytes Fixed)
+### 7.2 Registration Frame (`LNR1`, 48 Bytes, or 140 with a Pass)
 
-First binary WebSocket message after upgrade:
+First binary WebSocket message after upgrade. A pass (section 7.6) can follow
+directly in the same message. A switch that asks for none ignores what it says.
 
 | Offset | Length | Field | Description |
 |---|---|---|---|
@@ -832,7 +839,7 @@ First binary WebSocket message after upgrade:
 | Per-send write deadline | `4 s` |
 | Answer to a question | `3 s` |
 | Source admission bucketing | IPv4 `/32`, IPv6 `/64` |
-| Default limits (`Limits::default()`) | `1024` connections, `128` handshakes, `128` per source, `480/min` attempts, `100` offers/source, `4 MiB/s` per leg |
+| Default limits (`Limits::default()`) | `1024` connections, `128` handshakes, `128` per source, `480/min` attempts, `100` offers/source, `4 MiB/s` per leg, `64` per pass, no relay allowance |
 
 - A same-side registration for an occupied `Data` room replaces the one that
   waits, and the switch closes the older leg. Only the pair can derive the
@@ -904,6 +911,61 @@ runs out without a match it drops both and starts over. A device that can reach
 the primary is therefore always found there first. Rendezvous rooms use only the
 primary. A switch that is named by host must not have a socket address as its
 backup, because that would give up TLS.
+
+### 7.6 Passes
+
+A meeting point can be open to everybody, or only serve holders of a pass. Then its
+operator signs the passes, and it needs no list of its customers. A pass is a bearer
+credential. Send it only to a meeting point, never to a peer, and keep it out of logs. A
+client MUST NOT send it without TLS, except to its own computer.
+
+`LNP1`, 92 bytes, big endian. As text it is lowercase hex.
+
+| Offset | Length | Field | Description |
+|---|---|---|---|
+| `0..4` | 4 B | `magic` | ASCII `LNP1` |
+| `4..20` | 16 B | `holder` | Whom the operator gave it to. Opaque for everybody else |
+| `20..28` | 8 B | `until` | Unix time in seconds. It is valid before that moment |
+| `28..92` | 64 B | `signature` | Ed25519 (RFC 8032) over the ASCII bytes `leynet/v1/meeting-pass`, a zero byte and bytes `0..28` |
+
+A switch with at least one public key of an operator follows these rules:
+
+- A pass that is damaged, signed by nobody it knows, over, or whose holder is blocked
+  is refused. So is one more connection of a holder that has `per_pass` already.
+- Whoever offers a code (`role = 1` or `2` in `Rendezvous`) needs a pass. Whoever
+  enters it needs none.
+- One of the two sides of a data channel needs a pass. The other can come first and
+  wait. At most a quarter of all connections can wait without one.
+- A pair ends when the last pass that it was made with is over.
+- **Refusal:** the switch sends `[3, reason]` and closes. Reason `1`: this needs a pass,
+  and nobody has shown one. Reason `2`: the pass is refused. If both sides of a data
+  channel come without one, both get reason `1`.
+
+### 7.7 Relay allowance
+
+A meeting point has to forward what two devices send until they have a direct path, and
+for some there is none. An operator can limit how much that is without ending it:
+
+- An account can hold `relay_allowance` bytes, at least 256 KiB, and is full at first. It
+  gets back `relay_allowance_per_second`, at least 1 KiB. Without an allowance there is no
+  such limit. Two idle devices need less than 200 bytes per second.
+- The account belongs to the holder of the sender's pass, else to the holder of its
+  peer's pass, else to the sender's address (IPv4, or IPv6 `/64`). All connections of a
+  holder share it.
+- Each forwarded message takes its length, but at least 256 bytes. If the account has
+  less, the switch drops the message, like a router whose queue is full. Channels send
+  it again and slow down.
+- Messages of up to 256 bytes can overdraw the account by a quarter of the allowance.
+  These are heartbeats, confirmations and what paths need, so that two devices do not
+  lose each other because of a large transfer.
+- An echo costs as much as a message of that length. The switch answers it even if the
+  account is empty, and then counts it as dropped.
+- What is dropped counts, too. That count falls by `relay_allowance_per_second`. Once it
+  is more than the allowance and 1 MiB, the switch closes the connection, because its
+  device does not slow down.
+
+Backups and other bulk data that must not take this way belong on a direct-only
+connection (see the end of section 11).
 
 ---
 
@@ -1081,6 +1143,7 @@ after replacing durable voter files.
 `leynet-core` exposes one typed, application-neutral `Error` enum:
 
 - `CodeUnavailable`, `CodeExpired`, `WrongCode`, `Declined`, `Meeting`
+- `PassMissing`, `PassRefused`
 - `Configuration`, `Entropy`, `Authentication`, `Packet`
 - `Unavailable`, `ServiceHandshake`, `ServiceReply`, `ServiceUnavailable`
 - `NoRoute`, `Capacity`, `Denied`, `State`, `Interface`, `Io` *(when `std::io` enabled)*

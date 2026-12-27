@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use leynet_core::pass::Holder;
 use leynet_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,14 @@ pub struct Limits {
     pub attempts_per_minute: u32,
     pub offers_per_source: usize,
     pub bytes_per_second: u32,
+    /// Connections with the same pass at a time. Only counts if there are [`Passes`].
+    ///
+    /// [`Passes`]: super::Passes
+    pub per_pass: usize,
+    /// Bytes that somebody can have forwarded at once, and what comes back each second.
+    /// Zero means that there is no such limit.
+    pub relay_allowance: u32,
+    pub relay_allowance_per_second: u32,
 }
 
 impl Default for Limits {
@@ -30,13 +39,23 @@ impl Default for Limits {
             attempts_per_minute: 480,
             offers_per_source: 100,
             bytes_per_second: 4 * 1024 * 1024,
+            per_pass: 64,
+            relay_allowance: 0,
+            relay_allowance_per_second: 0,
         }
     }
 }
 
 impl Limits {
     pub fn check(&self) -> Result<()> {
-        if !(8..=65536).contains(&self.connections)
+        // Less would not carry the heartbeats of a few devices.
+        let allowance = match self.relay_allowance {
+            0 => self.relay_allowance_per_second == 0,
+            most => most >= 262_144 && (1024..=most).contains(&self.relay_allowance_per_second),
+        };
+        if !allowance
+            || self.per_pass == 0
+            || !(8..=65536).contains(&self.connections)
             || !(2..=self.connections).contains(&self.handshakes)
             || !(2..=self.connections).contains(&self.per_source)
             || !(1..=1024).contains(&self.offers_per_source)
@@ -63,6 +82,10 @@ pub struct Traffic {
     pub pairs_total: AtomicU64,
     pub frames_total: AtomicU64,
     pub bytes_total: AtomicU64,
+    /// Connections that were refused because of their pass, or because they had none.
+    pub unpassed_total: AtomicU64,
+    /// Messages that were dropped because an account was empty.
+    pub dropped_total: AtomicU64,
 }
 
 pub(super) struct Count<'a>(&'a AtomicU64);
@@ -92,6 +115,8 @@ struct Book {
     active: usize,
     last_sweep: Instant,
     sources: HashMap<IpAddr, Source>,
+    /// Connections of each customer.
+    holders: HashMap<Holder, usize>,
 }
 
 pub(super) struct Admission {
@@ -105,6 +130,7 @@ pub(super) struct Permit {
     ip: IpAddr,
     opening: bool,
     offering: bool,
+    holder: Option<Holder>,
 }
 
 fn prefix(ip: IpAddr) -> IpAddr {
@@ -123,6 +149,7 @@ impl Admission {
                 active: 0,
                 last_sweep: Instant::now(),
                 sources: HashMap::new(),
+                holders: HashMap::new(),
             }),
         }
     }
@@ -170,6 +197,7 @@ impl Admission {
             ip,
             opening: true,
             offering: false,
+            holder: None,
         })
     }
 }
@@ -187,6 +215,27 @@ impl Permit {
         source.offers += usize::from(offering);
         Ok(())
     }
+
+    /// Notes whose pass this connection has. Fails if there are too many already.
+    pub fn hold(&mut self, holder: Holder) -> Result<()> {
+        let mut book = self.admission.book.lock().map_err(|_| Error::State)?;
+        let active = book.holders.entry(holder).or_default();
+        if self.holder.is_some() || *active >= self.admission.limits.per_pass {
+            return Err(Error::Capacity);
+        }
+        *active += 1;
+        self.holder = Some(holder);
+        Ok(())
+    }
+
+    /// Where the connection comes from: one address, or one network with IPv6.
+    pub fn source(&self) -> IpAddr {
+        self.ip
+    }
+
+    pub fn holder(&self) -> Option<Holder> {
+        self.holder
+    }
 }
 
 impl Drop for Permit {
@@ -196,6 +245,14 @@ impl Drop for Permit {
                 s.active -= 1;
                 s.opening -= usize::from(self.opening);
                 s.offers -= usize::from(self.offering);
+            }
+            if let Some(holder) = &self.holder
+                && let Some(active) = book.holders.get_mut(holder)
+            {
+                *active -= 1;
+                if *active == 0 {
+                    book.holders.remove(holder);
+                }
             }
             book.active -= 1;
         }

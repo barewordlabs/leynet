@@ -52,7 +52,8 @@ pub use leynet_core::mesh::Interests;
 #[cfg(feature = "psk-gateway")]
 pub use leynet_core::psk_rpc;
 pub use leynet_core::{
-    Error, Result, channel, compat, config, identity, join, mesh, rendezvous, stream_carrier, stun,
+    Error, Result, channel, compat, config, identity, join, mesh, pass, rendezvous, stream_carrier,
+    stun,
 };
 
 // The application layer.
@@ -87,8 +88,8 @@ pub use fence::{Fence, LeaseStart};
 pub use host::direct_psk_exchange;
 pub use host::{
     CarrierBytes, ChannelHandle, ChannelInbound, DEFAULT_OFFLINE_WINDOW, DIRECTORY_BYTES,
-    DatagramCarrier, DirectoryStatus, Host, HostConfig, HostPolicy, ManagedRole, Options,
-    SavedDirectory, Snapshot,
+    DatagramCarrier, DirectoryStatus, Host, HostConfig, HostPolicy, ManagedRole, MeetingRefusal,
+    Options, SavedDirectory, Snapshot,
 };
 pub use invite::{DEFAULT_INVITE_TTL, Invitation, InviteSpec, Pairing, claim_invite};
 pub use network::NetworkIo;

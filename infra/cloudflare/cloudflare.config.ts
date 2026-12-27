@@ -6,6 +6,13 @@ const domains = (process.env.LEYNET_DOMAINS ?? "")
   .map((d) => d.trim())
   .filter(Boolean);
 
+// Section 7.6 and 7.7 of `specs/leynet-v1.md`, and the README here.
+const settings = Object.fromEntries(
+  ["LEYNET_PASS_KEYS", "LEYNET_BLOCKED_HOLDERS", "LEYNET_LIMITS", "LEYNET_INSTANCES"].flatMap(
+    (name) => (process.env[name] ? [[name, bindings.text(process.env[name])]] : []),
+  ),
+);
+
 export default defineConfig({
   worker: {
     name: "leynet-meet",
@@ -26,6 +33,7 @@ export default defineConfig({
       LeyNetMeetingSwitch: exports.durableObject({ storage: "sqlite" }),
     },
     env: {
+      ...settings,
       MEETING_SWITCH: bindings.durableObject({
         worker: "leynet-meet",
         exportName: "LeyNetMeetingSwitch",

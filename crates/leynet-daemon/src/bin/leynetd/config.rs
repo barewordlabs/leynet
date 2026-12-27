@@ -84,6 +84,9 @@ pub enum Service {
         /// Defaults to the meeting point on UDP 3478. Empty means local only.
         stun: Option<String>,
         relay_fallback: Option<String>,
+        /// Holds a pass, if the meeting point asks for one.
+        #[serde(default)]
+        meeting_pass_file: Option<PathBuf>,
         /// How long members keep working after losing this owner. Defaults to
         /// one day. A revoked member that cannot reach the owner keeps access
         /// to other members for up to this long. Zero disables it.
@@ -111,6 +114,13 @@ pub enum Service {
         tls: Option<Tls>,
         #[serde(default)]
         limits: Limits,
+        /// Public keys in hex. With at least one, this meeting point only connects
+        /// devices if one of them has a pass that such a key has signed.
+        #[serde(default)]
+        pass_keys: Vec<String>,
+        /// Whose passes to refuse, in hex.
+        #[serde(default)]
+        blocked_holders: Vec<String>,
     },
 }
 
@@ -126,6 +136,7 @@ impl Service {
         let Service::Owner {
             stun,
             relay_fallback,
+            meeting_pass_file,
             offline_window_seconds,
             app_namespace,
             address_plan,
@@ -150,6 +161,11 @@ impl Service {
         }
         cfg.stun = stun.clone();
         cfg.relay_fallback = relay_fallback.clone();
+        if let Some(path) = meeting_pass_file {
+            let text = private_file(path, 1024)?;
+            let text = std::str::from_utf8(&text).map_err(|_| Failure::Config)?;
+            cfg.meeting_pass = Some(text.parse().map_err(|_| Failure::Config)?);
+        }
         cfg.validate()?;
         Ok(cfg)
     }

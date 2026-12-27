@@ -224,7 +224,8 @@ Use `cancel_invite()` to withdraw an outstanding invitation.
 
 The [lower-level API](../crates/leynet-host/src/invite.rs) takes the
 invitation parameters individually. `Invitation::start(endpoint, app_domain,
-purpose, policy, identity, ttl)` returns an invitation and code.
+purpose, policy, identity, ttl, pass)` returns an invitation and code. The
+pass is for a meeting point that asks for one, and `None` otherwise.
 `Invitation::poll()` yields `Option<Pairing>`. The offerer calls
 `Pairing::confirm()` after persisting the pairing or establishing the session.
 On the joiner, the free function `leynet_host::claim_invite(endpoint,

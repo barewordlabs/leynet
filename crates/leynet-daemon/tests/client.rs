@@ -100,6 +100,10 @@ fn port() -> Result<u16> {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], candidate));
         match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(20)) {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Ok(candidate),
+            // Windows only refuses after two seconds. There no child inherits this socket.
+            Err(_) if cfg!(windows) && std::net::TcpListener::bind(addr).is_ok() => {
+                return Ok(candidate);
+            }
             _ => continue,
         }
     }

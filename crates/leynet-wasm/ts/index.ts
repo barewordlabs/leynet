@@ -58,7 +58,6 @@ export type {
 export {
   LeyNetWebClient,
   WebRTCDataChannelCarrier,
-  endpointToWebSocketUrl,
 } from "./client.js";
 export type {
   ActivePairingOffer,
@@ -70,6 +69,9 @@ export type {
   WebSocketFactory,
   WebSocketLike,
 } from "./client.js";
+
+export { endpointToWebSocketUrl } from "./meeting.js";
+export type { MeetingRefusal } from "./meeting.js";
 
 export { NamedChannel, Peer, ServiceClient, ServiceServer } from "./named.js";
 export type { NamedChannelOptions } from "./named.js";

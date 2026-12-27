@@ -267,6 +267,12 @@ enum ConfigAction {
         /// Remove the backup relay.
         #[arg(long, conflicts_with = "backup_relay")]
         no_backup_relay: bool,
+        /// Show the pass in this file to the meeting point.
+        #[arg(long, value_name = "FILE")]
+        meeting_pass: Option<PathBuf>,
+        /// Forget the pass for the meeting point.
+        #[arg(long, conflicts_with = "meeting_pass")]
+        no_meeting_pass: bool,
     },
 }
 
@@ -294,6 +300,10 @@ struct Create {
     /// Host name of a meeting point such as leynet-meet. Works anywhere.
     #[arg(long, conflicts_with = "lan")]
     meeting: Option<String>,
+    /// A file with a pass, if the meeting point asks for one. The other devices
+    /// need none.
+    #[arg(long, value_name = "FILE", conflicts_with = "lan")]
+    meeting_pass: Option<PathBuf>,
     /// This device's private address and optional port, such as
     /// 192.168.1.20:48774. Omit the address to use the detected private IPv4
     /// address and default port 48774.
@@ -376,6 +386,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Create(c) => {
             let endpoint = home.create(
                 c.meeting,
+                c.meeting_pass.as_deref().map(home::read_pass).transpose()?,
                 c.lan,
                 c.paths.stun,
                 c.paths.backup_relay,
@@ -434,7 +445,17 @@ async fn run(cli: Cli) -> Result<()> {
                 offline_hours,
                 backup_relay,
                 no_backup_relay,
+                meeting_pass,
+                no_meeting_pass,
             } => {
+                let pass = match no_meeting_pass {
+                    true => Some(None),
+                    false => meeting_pass
+                        .as_deref()
+                        .map(home::read_pass)
+                        .transpose()?
+                        .map(Some),
+                };
                 return jobs::config_set(
                     &home,
                     port_map,
@@ -443,6 +464,7 @@ async fn run(cli: Cli) -> Result<()> {
                     offline_hours,
                     backup_relay,
                     no_backup_relay,
+                    pass,
                 )
                 .await;
             }

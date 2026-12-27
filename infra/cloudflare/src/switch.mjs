@@ -7,7 +7,7 @@
  * hibernation inside `ws.serializeAttachment()`).
  *
  * Security invariants:
- * - Frame inspection: only the 48-byte LNR1 registration frame, 4-step
+ * - Frame inspection: only the 48-byte LNR1 registration frame with its pass, 4-step
  *   LNJ1 envelope lengths/magic/purpose byte, and 37-byte unencrypted LNM1
  *   outer header are inspected. Noise payloads and join secrets are opaque.
  * - Multi-app isolation: every `(app_domain, purpose)` receives its own
@@ -15,6 +15,8 @@
  * - Attachments retain source buckets and pending room labels across
  *   hibernation. Matching clears labels. Never log these fields or payloads.
  */
+
+import { PASS_LEN, readPass } from "./pass.mjs";
 
 export const PATH = "/v1/meet";
 export const DATAGRAM_MAX = 1690;
@@ -56,6 +58,19 @@ export const QUEUE_SHARE = 8;
 export const MESSAGE_OVERHEAD = 256;
 /** The runtime cannot say that a queue became shorter, so look at all of them, but not often. */
 export const QUEUE_CHECK_INTERVAL_MS = 100;
+/** Sent with a reason instead of a confirmation if a connection has no valid pass. */
+export const REFUSED = 3;
+/** This needs a pass, and nobody has shown one. */
+export const PASS_MISSING = 1;
+/** The pass is not valid here, or not any more. */
+export const PASS_REFUSED = 2;
+/** What a message costs at least, and the longest one that can overdraw an account. */
+export const LEAST_COST = 256;
+/**
+ * How much may be dropped beyond the allowance. Until a device notices that something got
+ * lost, it has sent more already.
+ */
+export const PATIENCE = 1048576;
 export const SOURCE_SWEEP_INTERVAL_MS = 5_000;
 export const SOURCE_IDLE_RETENTION_MS = 60_000;
 
@@ -72,7 +87,64 @@ export const LIMITS_DEFAULT = Object.freeze({
   attemptsPerMinute: 480,
   offersPerSource: 100,
   bytesPerSecond: 4 * 1024 * 1024,
+  perPass: 64,
+  relayAllowance: 0,
+  relayAllowancePerSecond: 0,
 });
+
+/**
+ * How much somebody may have forwarded: the account of one customer, or of one address.
+ * Matches `Purse` in `crates/leynet-host/src/meeting/purse.rs`.
+ */
+export class Purse {
+  constructor(limits, now, saved = null) {
+    this.most = limits.relayAllowance;
+    this.perSecond = limits.relayAllowancePerSecond;
+    this.left = saved?.left ?? this.most;
+    this.waste = saved?.waste ?? 0;
+    this.at = saved?.at ?? now;
+  }
+
+  catchUp(now) {
+    const back = (Math.max(0, now - this.at) / 1000) * this.perSecond;
+    this.left = Math.min(this.most, this.left + back);
+    this.waste = Math.max(0, this.waste - back);
+    this.at = now;
+  }
+
+  /** "forward", "drop", or "end" for a device that goes on as if nothing were lost. */
+  take(length, now) {
+    this.catchUp(now);
+    const cost = Math.max(length, LEAST_COST);
+    const least = length <= LEAST_COST ? -this.most / 4 : 0;
+    if (this.left - cost >= least) {
+      this.left -= cost;
+      return "forward";
+    }
+    this.waste += cost;
+    return this.waste > this.most + PATIENCE ? "end" : "drop";
+  }
+
+  /** Whether a new one would be the same. */
+  isFull(now) {
+    this.catchUp(now);
+    return this.left >= this.most && this.waste <= 0;
+  }
+
+  /** Takes the worse of two memories of the same account. */
+  remember(saved, now) {
+    const other = new Purse({}, now, saved);
+    Object.assign(other, { most: this.most, perSecond: this.perSecond });
+    other.catchUp(now);
+    this.catchUp(now);
+    this.left = Math.min(this.left, other.left);
+    this.waste = Math.max(this.waste, other.waste);
+  }
+
+  save() {
+    return { left: this.left, waste: this.waste, at: this.at };
+  }
+}
 
 /**
  * Extract the exact raw path + query component from a request URL without
@@ -124,9 +196,9 @@ function normalizeCloseCode(code) {
 
 /**
  * Validate an incoming HTTP request before WebSocket upgrade.
- * Rejects plaintext non-loopback requests, any path other than exact `/v1/meet`,
- * any request with an `Origin` header (preventing cross-site browser upgrades),
- * and non-WebSocket upgrades.
+ * Rejects plaintext non-loopback requests, any path other than exact `/v1/meet` or
+ * `/v1/meet/<door>`, any request with an `Origin` header (preventing cross-site
+ * browser upgrades), and non-WebSocket upgrades. The door is a number, or null.
  */
 export function validateUpgradeRequest(request) {
   if (!request || request.method !== "GET") {
@@ -138,7 +210,8 @@ export function validateUpgradeRequest(request) {
   ) {
     return { ok: false, status: 404, reason: "scheme" };
   }
-  if (rawPathAndQuery(request.url) !== PATH) {
+  const door = /^\/v1\/meet(?:\/([0-9a-f]{2}))?$/.exec(rawPathAndQuery(request.url));
+  if (!door || door[0] !== rawPathAndQuery(request.url)) {
     return { ok: false, status: 404, reason: "path" };
   }
   if (request.headers.has("origin")) {
@@ -148,7 +221,12 @@ export function validateUpgradeRequest(request) {
   if (!upgrade || upgrade.toLowerCase() !== "websocket") {
     return { ok: false, status: 404, reason: "upgrade" };
   }
-  return { ok: true, status: 101, reason: null };
+  return {
+    ok: true,
+    status: 101,
+    reason: null,
+    door: door[1] === undefined ? null : parseInt(door[1], 16),
+  };
 }
 
 /**
@@ -453,9 +531,16 @@ function toUint8Array(message) {
  * Hibernation-safe core switch engine.
  */
 export class MeetingSwitchCore {
-  constructor(adapter, limits = LIMITS_DEFAULT) {
+  /** Without `passes` everybody can use it. */
+  constructor(adapter, limits = LIMITS_DEFAULT, passes = null) {
     this.adapter = adapter;
     this.limits = { ...LIMITS_DEFAULT, ...limits };
+    this.passes = passes;
+    /** The connections of each customer, and how many wait without a pass. */
+    this.holderCounts = new Map();
+    this.strangers = 0;
+    this.purses = new Map();
+    this.pursesSweptMs = adapter.now();
     this.rehydrated = false;
     this.socketsById = new Map();
     this.stateByWs = new WeakMap();
@@ -477,6 +562,9 @@ export class MeetingSwitchCore {
     this.waitingByRoomKey.clear();
     this.sourceCounts.clear();
     this.totalOpening = 0;
+    this.holderCounts.clear();
+    this.strangers = 0;
+    const now = this.adapter.now();
 
     for (const ws of this.adapter.getWebSockets()) {
       this.countQueue(ws);
@@ -496,11 +584,79 @@ export class MeetingSwitchCore {
         att.phase === "opening" ? 1 : 0,
         att.offering ? 1 : 0,
       );
+      if (att.holder) this.adjustHolderCount(att.holder, 1);
+      if (att.payer && att.purse) this.purseOf(att.payer, now)?.remember(att.purse, now);
       if (att.phase === "waiting" && typeof att.roomKey === "string") {
-        this.waitingByRoomKey.set(att.roomKey, ws);
+        this.startWaiting(att.roomKey, ws, att);
       }
     }
     this.rehydrated = true;
+  }
+
+  startWaiting(key, ws, att) {
+    this.waitingByRoomKey.set(key, ws);
+    this.strangers += att.stranger ? 1 : 0;
+  }
+
+  stopWaiting(key, ws) {
+    if (this.waitingByRoomKey.get(key) !== ws) return;
+    this.waitingByRoomKey.delete(key);
+    this.strangers -= this.getState(ws)?.stranger ? 1 : 0;
+  }
+
+  adjustHolderCount(holder, delta) {
+    const count = (this.holderCounts.get(holder) ?? 0) + delta;
+    if (count > 0) this.holderCounts.set(holder, count);
+    else this.holderCounts.delete(holder);
+  }
+
+  /** The account of `payer`, or null without an allowance. */
+  purseOf(payer, now) {
+    if (this.limits.relayAllowance === 0) return null;
+    let purse = this.purses.get(payer);
+    if (!purse) {
+      purse = new Purse(this.limits, now);
+      this.purses.set(payer, purse);
+    }
+    return purse;
+  }
+
+  /** Whether there is room for the accounts of these. */
+  hasPursesFor(payers, now) {
+    const most = this.limits.connections;
+    if (this.purses.size >= most && now - this.pursesSweptMs >= SOURCE_SWEEP_INTERVAL_MS) {
+      this.pursesSweptMs = now;
+      this.sweepPurses(now);
+    }
+    return this.purses.size < most * 8 || payers.every((payer) => this.purses.has(payer));
+  }
+
+  /** Those who have gone keep what they owe until they have it back. */
+  sweepPurses(now) {
+    const used = new Set();
+    for (const ws of this.socketsById.values()) used.add(this.getState(ws)?.payer);
+    for (const [payer, purse] of this.purses) {
+      if (!used.has(payer) && purse.isFull(now)) this.purses.delete(payer);
+    }
+  }
+
+  /** What becomes of a message: "forward", "drop" or "end". */
+  toll(att, length, now) {
+    const toll = (att.payer && this.purseOf(att.payer, now)?.take(length, now)) || "forward";
+    if (toll !== "forward" && !att.overdrawn) {
+      att.overdrawn = true;
+      this.adapter.log("switch.limited", { reason: "allowance" });
+    }
+    return toll;
+  }
+
+  /** Tells a device why it cannot use this meeting point. */
+  refuse(ws, reason) {
+    this.adapter.log("switch.rejected", {
+      reason: reason === PASS_MISSING ? "pass_missing" : "pass_refused",
+    });
+    this.safeSend(ws, new Uint8Array([REFUSED, reason]));
+    this.teardown(ws, 1008, "pass");
   }
 
   getState(ws) {
@@ -525,6 +681,7 @@ export class MeetingSwitchCore {
 
   writeAttachment(ws, att, now) {
     att.persistedAtMs = now;
+    att.purse = att.payer ? this.purses.get(att.payer)?.save() : undefined;
     try {
       ws.serializeAttachment(att);
     } catch {
@@ -685,20 +842,30 @@ export class MeetingSwitchCore {
     }
   }
 
+  hasTooManyOffers(ws, att, reg) {
+    const offers = this.sourceCounts.get(att.sourceKey)?.offers ?? 0;
+    if (!reg.offering || offers < this.limits.offersPerSource) return false;
+    this.adapter.log("switch.limited", { reason: "offers_per_source", kind: reg.kind });
+    this.teardown(ws, 1008, "capacity");
+    return true;
+  }
+
   async handleOpening(ws, att, bytes, now) {
-    const reg = validateRegistration(bytes);
-    if (!reg) {
+    if (att.checking) {
+      this.adapter.log("switch.rejected", { reason: "early_message", kind: att.kind });
+      this.teardown(ws, 1002, "unexpected message");
+      return;
+    }
+    const reg = validateRegistration(bytes.subarray(0, REGISTRATION_LEN));
+    const extra = bytes.byteLength - REGISTRATION_LEN;
+    const pass = extra === PASS_LEN ? readPass(bytes.subarray(REGISTRATION_LEN)) : null;
+    if (!reg || (extra !== 0 && !pass)) {
       this.adapter.log("switch.rejected", { reason: "invalid_registration" });
       this.teardown(ws, 1008, "denied");
       return;
     }
 
-    const counts = this.sourceCounts.get(att.sourceKey) ?? { active: 1, opening: 1, offers: 0 };
-    if (reg.offering && counts.offers >= this.limits.offersPerSource) {
-      this.adapter.log("switch.limited", { reason: "offers_per_source", kind: reg.kind });
-      this.teardown(ws, 1008, "capacity");
-      return;
-    }
+    if (this.hasTooManyOffers(ws, att, reg)) return;
 
     const roomLimit = Math.floor((this.limits.connections * 3) / 4);
     att.kind = reg.kind;
@@ -707,6 +874,29 @@ export class MeetingSwitchCore {
     att.lastActiveMs = now;
     att.rateWindowMs = now;
     att.rateBytesLeft = this.limits.bytesPerSecond;
+
+    if (this.passes && pass) {
+      att.checking = true;
+      const fine = await this.passes.accepts(pass, now);
+      // It can have gone in the meantime.
+      if (!this.socketsById.has(att.id)) return;
+      att.checking = false;
+      // Others from the same address can have come in the meantime, too.
+      if (this.hasTooManyOffers(ws, att, reg)) return;
+      if (!fine || (this.holderCounts.get(pass.holder) ?? 0) >= this.limits.perPass) {
+        this.refuse(ws, PASS_REFUSED);
+        return;
+      }
+      att.holder = pass.holder;
+      att.untilMs = pass.untilMs;
+      this.adjustHolderCount(pass.holder, 1);
+    } else if (this.passes && reg.offering) {
+      // The other side of a data channel may have one. But nobody else can wait for a
+      // code, so whoever offers it needs one.
+      this.refuse(ws, PASS_MISSING);
+      return;
+    }
+    att.stranger = Boolean(this.passes) && !att.holder;
 
     if (reg.kind === KIND_RENDEZVOUS && reg.role === ROLE_RESERVE) {
       const picked = selectReserveSlot(
@@ -738,7 +928,7 @@ export class MeetingSwitchCore {
       att.phase = "waiting";
       att.roomKey = picked.key;
       att.deadlineMs = now + JOIN_WAIT_TIMEOUT_MS;
-      this.waitingByRoomKey.set(picked.key, ws);
+      this.startWaiting(picked.key, ws, att);
       this.writeAttachment(ws, att, now);
 
       if (!this.safeSend(ws, new Uint8Array([1, picked.a, picked.b]))) {
@@ -769,12 +959,19 @@ export class MeetingSwitchCore {
         this.adapter.log("switch.rejected", { reason: "same_polarity", kind: reg.kind });
         this.teardown(ws, 1008, "denied");
         return;
+      } else if (reg.kind === KIND_DATA && att.stranger && waitingAtt.stranger) {
+        this.refuse(waitingWs, PASS_MISSING);
+        this.refuse(ws, PASS_MISSING);
+        return;
       } else {
-        this.waitingByRoomKey.delete(key);
+        this.stopWaiting(key, waitingWs);
         this.adjustSourceCount(att.sourceKey, 0, -1, reg.offering ? 1 : 0);
         att.offering = reg.offering;
 
         const nextPhase = reg.kind === KIND_DATA ? "forwarding" : "exchanging";
+        // One valid pass is enough for both.
+        const untilMs = Math.max(att.untilMs ?? 0, waitingAtt.untilMs ?? 0) || null;
+        const [own, others] = [att.holder, waitingAtt.holder];
         const deadlineMs =
           now + (reg.kind === KIND_DATA ? FORWARD_IDLE_TIMEOUT_MS : EXCHANGE_TIMEOUT_MS);
 
@@ -789,6 +986,18 @@ export class MeetingSwitchCore {
           one.step = 0;
           one.deadlineMs = deadlineMs;
           one.lastActiveMs = now;
+          one.untilMs = untilMs;
+        }
+        const payer = (mine, theirs, source) =>
+          (mine ?? theirs) ? `holder ${mine ?? theirs}` : `source ${source}`;
+        if (reg.kind === KIND_DATA && this.limits.relayAllowance > 0) {
+          att.payer = payer(own, others, att.sourceKey);
+          waitingAtt.payer = payer(others, own, waitingAtt.sourceKey);
+          if (!this.hasPursesFor([att.payer, waitingAtt.payer], now)) {
+            this.adapter.log("switch.limited", { reason: "accounts" });
+            this.teardown(ws, 1008, "capacity");
+            return;
+          }
         }
 
         this.writeAttachment(ws, att, now);
@@ -806,7 +1015,7 @@ export class MeetingSwitchCore {
           return;
         }
 
-        await this.scheduleAlarmIfEarlier(deadlineMs);
+        await this.scheduleAlarmIfEarlier(Math.min(deadlineMs, untilMs ?? deadlineMs));
         this.adapter.log("switch.matched", {
           kind: reg.kind,
           purpose: reg.purpose,
@@ -827,8 +1036,13 @@ export class MeetingSwitchCore {
       return;
     }
 
-    if (this.waitingByRoomKey.size >= roomLimit) {
-      this.adapter.log("switch.limited", { reason: "room_capacity", kind: reg.kind });
+    // Those without a pass cannot take the places of the others.
+    const crowded = att.stranger && this.strangers >= Math.floor(this.limits.connections / 4);
+    if (crowded || this.waitingByRoomKey.size >= roomLimit) {
+      this.adapter.log("switch.limited", {
+        reason: crowded ? "strangers" : "room_capacity",
+        kind: reg.kind,
+      });
       this.teardown(ws, 1008, "capacity");
       return;
     }
@@ -838,7 +1052,7 @@ export class MeetingSwitchCore {
     att.phase = "waiting";
     att.roomKey = key;
     att.deadlineMs = now + (reg.kind === KIND_DATA ? DATA_WAIT_TIMEOUT_MS : JOIN_WAIT_TIMEOUT_MS);
-    this.waitingByRoomKey.set(key, ws);
+    this.startWaiting(key, ws, att);
     this.writeAttachment(ws, att, now);
 
     if (!this.safeSend(ws, ACK_REGISTERED)) {
@@ -929,6 +1143,11 @@ export class MeetingSwitchCore {
     if (bytes.byteLength === ECHO_LEN) {
       // An answer must not go back, or it would go back and forth forever.
       if (QUESTION.every((byte, at) => bytes[at] === byte)) return;
+      // An echo costs as much as any small message, but goes back in any case.
+      if (this.toll(att, bytes.byteLength, now) === "end") {
+        this.teardown(ws, 1008, "allowance");
+        return;
+      }
       // Browsers cannot send pings. Like one, this does not count as use. If it
       // fails, what this connection sent before its end still has to go on.
       if (this.hasRoom(ws, now)) this.safeSend(ws, bytes);
@@ -947,9 +1166,17 @@ export class MeetingSwitchCore {
       return;
     }
 
+    const toll = this.toll(att, bytes.byteLength, now);
+    if (toll === "end") {
+      this.teardown(ws, 1008, "allowance");
+      return;
+    }
+
     // Like any router, drop what a slow receiver has no room for. Channels send it
     // again and slow down.
-    if (this.hasRoom(peerWs, now)) {
+    if (toll === "drop") {
+      // The same for what nobody pays for.
+    } else if (this.hasRoom(peerWs, now)) {
       if (!this.safeSend(peerWs, bytes)) {
         this.teardown(ws, 1011, "peer send failed");
         return;
@@ -1039,8 +1266,11 @@ export class MeetingSwitchCore {
     for (const ws of this.socketsById.values()) {
       const att = this.getState(ws);
       const dead = typeof att?.answerByMs === "number" && att.answerByMs <= now;
-      if (!att || att.deadlineMs <= now || dead) {
-        expired.push({ ws, phase: att?.phase ?? "unknown", reason: dead ? "replaced" : "timeout" });
+      // Until it has met somebody, its own deadline is soon enough.
+      const over = att?.peerId && typeof att.untilMs === "number" && att.untilMs <= now;
+      if (!att || att.deadlineMs <= now || dead || over) {
+        const reason = dead ? "replaced" : over ? "pass" : "timeout";
+        expired.push({ ws, phase: att?.phase ?? "unknown", reason });
       }
     }
 
@@ -1056,7 +1286,7 @@ export class MeetingSwitchCore {
     let nextDeadline = null;
     for (const ws of this.socketsById.values()) {
       const att = this.getState(ws);
-      for (const due of [att?.deadlineMs, att?.answerByMs]) {
+      for (const due of [att?.deadlineMs, att?.answerByMs, att?.peerId ? att.untilMs : null]) {
         if (typeof due === "number" && (nextDeadline === null || due < nextDeadline)) {
           nextDeadline = due;
         }
@@ -1100,8 +1330,10 @@ export class MeetingSwitchCore {
         att.phase === "opening" ? -1 : 0,
         att.offering ? -1 : 0,
       );
+      if (att.holder) this.adjustHolderCount(att.holder, -1);
       if (att.roomKey && this.waitingByRoomKey.get(att.roomKey) === ws) {
         this.waitingByRoomKey.delete(att.roomKey);
+        this.strangers -= att.stranger ? 1 : 0;
       }
     }
 
@@ -1122,8 +1354,10 @@ export class MeetingSwitchCore {
             peerAtt.phase === "opening" ? -1 : 0,
             peerAtt.offering ? -1 : 0,
           );
+          if (peerAtt.holder) this.adjustHolderCount(peerAtt.holder, -1);
           if (peerAtt.roomKey && this.waitingByRoomKey.get(peerAtt.roomKey) === peerWs) {
             this.waitingByRoomKey.delete(peerAtt.roomKey);
+            this.strangers -= peerAtt.stranger ? 1 : 0;
           }
         }
         this.safeClose(peerWs, code, reason);

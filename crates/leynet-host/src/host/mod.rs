@@ -23,6 +23,7 @@ use leynet_core::config::{AddressPlan, DEFAULT_MESH_UDP_PORT, MeshConfig, PortPl
 use leynet_core::identity::{Id, Identity, KeyHandle, format_contact_card};
 
 use leynet_core::mesh::{Access, Contact, DirectoryState, LIMIT, Layer, Mesh, Status, contact_id};
+use leynet_core::pass::MeetingPass;
 #[cfg(feature = "psk-gateway")]
 use leynet_core::psk_rpc;
 use leynet_core::rendezvous::{SelectorPolicy, validate_endpoint};
@@ -49,7 +50,7 @@ pub struct CarrierBytes {
 }
 
 use crate::invite::{DEFAULT_INVITE_TTL, Invitation, claim_invite_on};
-use crate::meeting;
+use crate::meeting::{self, Entry};
 use crate::platform::{LocalIpProvider, PacketDevice, RouteTableIpProvider};
 #[cfg(feature = "psk-gateway")]
 use crate::platform::{LocalServiceEndpoint, ServiceTransport, in_process_service_channel};
@@ -79,6 +80,11 @@ pub struct HostConfig {
     /// Independent backup meeting point for already enrolled data sessions.
     /// Configure the same pair at both ends. Invitations stay on the primary.
     pub relay_fallback: Option<String>,
+    /// Lets this device use a meeting point that does not serve everybody. Its operator
+    /// issues passes. One of two devices needs one, and whoever invites others. The
+    /// backup gets it, too. Nobody else does, and it never goes over a network without
+    /// TLS, so a meeting point that is named by address does not get it.
+    pub meeting_pass: Option<MeetingPass>,
     /// Match the meeting switch's per-leg wire budget. Direct UDP is unaffected.
     pub relay_bytes_per_second: u32,
     pub local_discovery: bool,
@@ -107,6 +113,7 @@ impl Default for HostConfig {
             app_domain: [0u8; 8],
             stun: None,
             relay_fallback: None,
+            meeting_pass: None,
             relay_bytes_per_second: crate::meeting::Limits::default().bytes_per_second,
             local_discovery: false,
             port_mapping: false,
@@ -151,6 +158,13 @@ impl HostConfig {
             return Err(Error::Configuration);
         }
         Ok(())
+    }
+
+    pub(crate) fn entry(&self) -> Entry {
+        Entry {
+            network: Network(self.network.clone()),
+            pass: self.meeting_pass.clone(),
+        }
     }
 
     pub fn mesh_config(&self, relay: bool) -> MeshConfig {
@@ -210,6 +224,16 @@ pub enum DirectoryStatus {
     Missing,
 }
 
+/// Why a meeting point turned a device away. See [`HostConfig::meeting_pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingRefusal {
+    /// Neither this device nor the other one has a pass.
+    PassMissing,
+    /// The pass is over, was withdrawn or is unknown there, or too many use it.
+    PassRefused,
+}
+
 impl From<DirectoryState> for DirectoryStatus {
     fn from(state: DirectoryState) -> Self {
         match state {
@@ -234,6 +258,10 @@ pub struct Snapshot {
     #[serde(default)]
     pub directory: DirectoryStatus,
     pub meeting: Option<String>,
+    /// Why the meeting point does not connect this device. Direct connections and
+    /// others that exist go on.
+    #[serde(default)]
+    pub meeting_refusal: Option<MeetingRefusal>,
     pub inviting: bool,
     pub switched: bool,
     pub network: String,
@@ -265,7 +293,7 @@ pub(crate) struct Offer {
     purpose: u8,
     policy: SelectorPolicy,
     identity: KeyHandle,
-    network: Network,
+    entry: Entry,
     access: Access,
     /// The network that comes into being with this invitation.
     created: Option<Profile>,
@@ -286,7 +314,7 @@ impl Offer {
             self.policy,
             (self.identity.public_key(), self.identity),
             DEFAULT_INVITE_TTL,
-            self.network,
+            self.entry,
         )?;
         let invite = ActiveMemberInvite {
             invitation,
@@ -641,6 +669,10 @@ impl Host {
             reconnecting,
             owner: self.profiles.group().map(|g| g.owner),
             meeting: self.profiles.group().map(|g| g.meeting.clone()),
+            meeting_refusal: match &self.running {
+                Some(worker) => worker.meeting_refusal()?,
+                None => None,
+            },
             inviting: self.is_inviting(),
             switched: self.running.as_ref().is_some_and(Worker::switched),
             network: self.profiles.name(),
@@ -1156,7 +1188,7 @@ impl Host {
             purpose,
             policy,
             identity,
-            network: Network(self.config.network.clone()),
+            entry: self.config.entry(),
             access,
             created,
         })

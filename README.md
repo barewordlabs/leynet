@@ -432,7 +432,9 @@ leynet create --meeting meet.example.com
 ```
 
 You can also deploy the wire-identical switch on
-[Cloudflare Workers](infra/cloudflare/README.md). Because Workers cannot answer
+[Cloudflare Workers](infra/cloudflare/README.md). It can
+[serve only your own customers](infra/README.md#only-serve-your-own-customers) and limit how
+much it forwards for each of them. Because Workers cannot answer
 UDP, configure an explicit STUN server with `--stun HOST:PORT` on `leynet create`
 and `leynet join`. Add a secondary relay with `--backup-relay` (or
 `leynet relay`) on every device for automatic data failover.

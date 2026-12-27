@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import crypto from "node:crypto";
+import crypto, { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -271,12 +271,12 @@ async function stop(child) {
 }
 
 /** A real meeting point, until the test ends. Returns its endpoint. */
-export async function startMeetingPoint(t) {
+export async function startMeetingPoint(t, args = []) {
   const program = built("LEYNET_MEET_BIN", "debug/leynet-meet", "release/leynet-meet");
   // Somebody else can take a port that was free a moment ago.
   for (let attempt = 0; attempt < 10; attempt++) {
     const endpoint = `127.0.0.1:${await freePort()}`;
-    const child = start(program, ["--listen", endpoint], { stdio: ["ignore", "ignore", "pipe"] });
+    const child = start(program, ["--listen", endpoint, ...args], { stdio: ["ignore", "ignore", "pipe"] });
     const listening = await new Promise((resolve) => {
       child.once("exit", () => resolve(false));
       readline.createInterface({ input: child.stderr }).on("line", (line) => {
@@ -291,11 +291,27 @@ export async function startMeetingPoint(t) {
   throw new Error("the meeting point did not start");
 }
 
+/** The operator of a meeting point, who issues passes. */
+export function passIssuer() {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  return {
+    key: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"),
+    issue(until) {
+      const seconds = Buffer.alloc(8);
+      seconds.writeBigUInt64BE(BigInt(until));
+      const body = Buffer.concat([Buffer.from("LNP1"), Buffer.alloc(16, 7), seconds]);
+      const signed = Buffer.concat([Buffer.from("leynet/v1/meeting-pass\0"), body]);
+      return Buffer.concat([body, sign(null, signed, privateKey)]).toString("hex");
+    },
+  };
+}
+
 /**
  * The switch of the Cloudflare Worker (`infra/cloudflare/src/switch.mjs`) behind a
- * minimal WebSocket server, until the test ends. Returns its endpoint.
+ * minimal WebSocket server, until the test ends. Returns its endpoint. With `passKeys`
+ * it only serves those with a pass.
  */
-export async function startWorker(t) {
+export async function startWorker(t, passKeys = []) {
   const switchModuleUrl = new URL(
     "../../../infra/cloudflare/src/switch.mjs",
     import.meta.url,
@@ -321,7 +337,9 @@ export async function startWorker(t) {
     newId: () => `ws-${seq++}`,
     log: () => {},
   };
-  const core = new MeetingSwitchCore(adapter);
+  const { Passes } = await import(new URL("./pass.mjs", switchModuleUrl).href);
+  const passes = passKeys.length > 0 ? new Passes(passKeys) : null;
+  const core = new MeetingSwitchCore(adapter, {}, passes);
 
   function encodeServerFrame(opcode, payload) {
     const data = payload instanceof Uint8Array ? payload : new Uint8Array(0);

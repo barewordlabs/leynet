@@ -123,7 +123,7 @@ def main():
     raw_bytes = wasm_path.read_bytes()
     gzip_bytes = gzip.compress(raw_bytes, compresslevel=9)
     print(
-        f"WASM artifact: {wasm_path.relative_to(ROOT)} — "
+        f"WASM artifact: {wasm_path} — "
         f"{len(raw_bytes):,} bytes raw ({len(raw_bytes) / 1024:.1f} KiB), "
         f"{len(gzip_bytes):,} bytes gzip ({len(gzip_bytes) / 1024:.1f} KiB)"
     )

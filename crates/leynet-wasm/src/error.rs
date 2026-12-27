@@ -118,7 +118,10 @@ impl From<CoreError> for WasmError {
             CoreError::Configuration => AbiErrorCode::Configuration,
             CoreError::Authentication | CoreError::ServiceHandshake => AbiErrorCode::Authentication,
             CoreError::Packet | CoreError::ServiceReply => AbiErrorCode::Packet,
-            CoreError::Denied | CoreError::Declined => AbiErrorCode::Denied,
+            CoreError::Denied
+            | CoreError::Declined
+            | CoreError::PassMissing
+            | CoreError::PassRefused => AbiErrorCode::Denied,
             CoreError::State
             | CoreError::Cancelled
             | CoreError::Superseded

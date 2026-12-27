@@ -33,6 +33,7 @@ use crate::{
     identity::{Id, Identity},
     meeting::Server,
     mesh::{Access, Layer, Status},
+    pass::MeetingPass,
     rendezvous::{SelectorPolicy, validate_endpoint},
 };
 pub use channels::*;
@@ -68,6 +69,7 @@ pub struct Builder {
     storage: Option<Box<dyn Storage>>,
     meeting: Option<String>,
     relay_fallback: Option<String>,
+    meeting_pass: Option<MeetingPass>,
     network_io: Option<Arc<dyn crate::NetworkIo>>,
     port_mapping: Option<bool>,
     config: HostConfig,
@@ -169,6 +171,12 @@ impl Builder {
         self.relay_fallback = Some(endpoint.into());
         self
     }
+    /// Show this pass to the meeting point and its backup. See
+    /// [`HostConfig::meeting_pass`](crate::HostConfig::meeting_pass).
+    pub fn meeting_pass(mut self, pass: MeetingPass) -> Self {
+        self.meeting_pass = Some(pass);
+        self
+    }
     /// Pin an external meeting point for both invitations and joins.
     pub fn meeting(mut self, meeting: impl Into<String>) -> Self {
         self.meeting = Some(meeting.into());
@@ -202,6 +210,9 @@ impl Builder {
         }
         if let Some(fallback) = self.relay_fallback {
             self.config.relay_fallback = Some(fallback);
+        }
+        if let Some(pass) = self.meeting_pass {
+            self.config.meeting_pass = Some(pass);
         }
         if let Some(io) = self.network_io {
             self.config.network = Some(io);

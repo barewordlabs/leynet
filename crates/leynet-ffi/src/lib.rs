@@ -27,6 +27,7 @@ use leynet_core::channel::AppScope;
 use leynet_core::config::{AddressPlan, PortPlan, app_domain_from_namespace};
 use leynet_core::identity::{Id, parse_contact_card};
 use leynet_core::mesh::{Contact, Layer};
+use leynet_host::pass::MeetingPass;
 use leynet_host::{ChannelHandle, ChannelInbound, Error, Host, HostConfig, Options, Profiles};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -141,7 +142,9 @@ impl From<Error> for LeyNetStatus {
             | Error::ServiceUnavailable
             | Error::CodeUnavailable => Self::Unavailable,
             Error::State | Error::Interface => Self::State,
-            Error::Denied | Error::Declined => Self::Denied,
+            Error::Denied | Error::Declined | Error::PassMissing | Error::PassRefused => {
+                Self::Denied
+            }
             Error::Capacity => Self::Capacity,
             Error::NoRoute => Self::NoRoute,
             Error::Packet | Error::ServiceHandshake | Error::ServiceReply => Self::Packet,
@@ -182,6 +185,7 @@ struct FfiHostConfig {
     #[serde(default)]
     stun: Option<String>,
     relay_fallback: Option<String>,
+    meeting_pass: Option<MeetingPass>,
     #[serde(default)]
     local_discovery: bool,
     #[serde(default)]
@@ -219,6 +223,7 @@ unsafe fn parse_host_config(
         }
         cfg.stun = parsed.stun;
         cfg.relay_fallback = parsed.relay_fallback;
+        cfg.meeting_pass = parsed.meeting_pass;
         cfg.local_discovery = parsed.local_discovery;
         cfg.port_mapping = parsed.port_mapping;
         if let Some(seconds) = parsed.offline_window_seconds {

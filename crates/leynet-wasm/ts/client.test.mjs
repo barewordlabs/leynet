@@ -10,6 +10,7 @@ import {
   LeyNetWebClient,
   WebRTCDataChannelCarrier,
   WebRTCSignaling,
+  endpointToWebSocketUrl,
   generateIdentity,
 } from "../dist/index.js";
 import {
@@ -17,6 +18,7 @@ import {
   connectedPair,
   content,
   loadWasm,
+  passIssuer,
   pause,
   same,
   startMeetingPoint,
@@ -625,4 +627,62 @@ test("A connection that dies without a word is replaced, whether it is in use or
   await until(() => alice.sockets.length === 3, 15_000);
   await one.send("back");
   assert.equal(text(await two.receive()), "back");
+});
+
+test("Only an address that can have several servers gets a door", () => {
+  const url = endpointToWebSocketUrl;
+  assert.equal(url("meet.example.com", 7), "wss://meet.example.com/v1/meet/07");
+  assert.equal(url("wss://meet.example.com", 0xa7), "wss://meet.example.com/v1/meet/a7");
+  assert.equal(url("wss://a.example/v1/meet", 0), "wss://a.example/v1/meet/00");
+  assert.equal(url("meet.example.com"), "wss://meet.example.com/v1/meet");
+  assert.equal(url("127.0.0.1:48774", 7), "ws://127.0.0.1:48774/v1/meet");
+  assert.equal(url("ws://127.0.0.1:1", 7), "ws://127.0.0.1:1/v1/meet");
+  // Somebody runs a proxy there and knows what it expects.
+  assert.equal(url("wss://a.example/meeting?x=1", 7), "wss://a.example/meeting?x=1");
+});
+
+test("A meeting point that asks for a pass serves those with one", async (t) => {
+  const wasm = await loadWasm();
+  const issuer = passIssuer();
+  const now = Math.floor(Date.now() / 1000);
+  const [good, over] = [issuer.issue(now + 1000), issuer.issue(now - 1)];
+  const strange = passIssuer().issue(now + 1000);
+  for (const text of ["", "x".repeat(184), good.slice(2), `${good}00`]) {
+    if (!text) continue;
+    const wrong = () => LeyNetWebClient.create({ wasm, meetingPass: text });
+    assert.throws(wrong, (error) => !error.message.includes(text));
+  }
+  for (const meetingEndpoint of [
+    await startMeetingPoint(t, ["--pass-key", issuer.key]),
+    await startWorker(t, [issuer.key]),
+  ]) {
+    const client = (meetingPass) => {
+      const made = LeyNetWebClient.create({ wasm, meetingEndpoint, meetingPass });
+      t.after(() => made.close());
+      return made;
+    };
+    const refused = async (pass, machineCode) =>
+      assert.rejects(client(pass).offerPairing(), (error) => error.machineCode === machineCode);
+    await refused(undefined, "pass_missing");
+    await refused(over, "pass_refused");
+    await refused(strange, "pass_refused");
+
+    const [owner, guest] = [client(good), client()];
+    const offer = await owner.offerPairing();
+    await Promise.all([offer.waitForJoiner(), guest.joinPairing(offer.pairCode)]);
+    owner.connectPeer(guest.id);
+    guest.connectPeer(owner.id);
+    await Promise.all([owner.waitForPeerOnline(guest.id), guest.waitForPeerOnline(owner.id)]);
+    assert.deepEqual([owner.meetingRefusal, guest.meetingRefusal], [null, null]);
+
+    // Two without a pass hear about it, whoever comes first.
+    const [one, other] = [client(), client()];
+    one.addContact({ name: "other", card: other.card });
+    other.addContact({ name: "one", card: one.card });
+    one.connectPeer(other.id);
+    other.connectPeer(one.id);
+    await until(() => one.meetingRefusal && other.meetingRefusal);
+    assert.deepEqual([one.meetingRefusal, other.meetingRefusal], ["pass_missing", "pass_missing"]);
+    await assert.rejects(one.waitForPeerOnline(other.id, 50), /has a pass/);
+  }
 });

@@ -2,9 +2,10 @@
  * Deterministic stdin/stdout JSON script runner driving `MeetingSwitchCore`
  * for differential conformance tests against Rust `leynet_host::meeting::Switch`.
  *
- * Reads a JSON object `{ limits?: {...}, ops: [...] }` from stdin and writes
+ * Reads a JSON object `{ limits?: {...}, passKeys?: [...], ops: [...] }` from stdin and writes
  * `{ results: [...] }` to stdout.
  */
+import { Passes } from "../src/pass.mjs";
 import { MeetingSwitchCore } from "../src/switch.mjs";
 
 class FakeWs {
@@ -52,7 +53,8 @@ const adapter = {
   log: () => {},
 };
 
-const core = new MeetingSwitchCore(adapter, input.limits ?? {});
+const passes = input.passKeys?.length > 0 ? new Passes(input.passKeys) : null;
+const core = new MeetingSwitchCore(adapter, input.limits ?? {}, passes);
 const results = [];
 
 for (const op of input.ops) {

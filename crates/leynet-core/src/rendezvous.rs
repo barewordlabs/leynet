@@ -7,8 +7,11 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use zeroize::Zeroizing;
+
 use crate::join::CODE;
 use crate::mesh::validate_endpoint as validate_socket_endpoint;
+use crate::pass::{MeetingPass, PASS_LEN};
 use crate::{Error, Result};
 
 /// Exact WebSocket upgrade path on meeting-point switches.
@@ -29,8 +32,26 @@ pub const ROLE_JOINER: u8 = 0;
 pub const ROLE_OFFERER: u8 = 1;
 pub const ROLE_RESERVE: u8 = 2;
 
-/// Fixed byte length of an `LNR1` registration message (`4+1+1+1+1+8+32`).
+/// Fixed byte length of an `LNR1` registration message (`4+1+1+1+1+8+32`). A pass can
+/// follow in the same message.
 pub const REGISTRATION_LEN: usize = 48;
+
+/// What a meeting point sends instead of a confirmation before it closes a connection
+/// that has no valid pass, with one of the reasons below.
+pub const REFUSED: u8 = 3;
+/// This needs a pass, and nobody has shown one.
+pub const PASS_MISSING: u8 = 1;
+/// The pass is not valid here, or not any more.
+pub const PASS_REFUSED: u8 = 2;
+
+/// Why a meeting point refuses a connection, if this message says so.
+pub fn refusal(message: &[u8]) -> Option<Error> {
+    match message {
+        [REFUSED, PASS_MISSING] => Some(Error::PassMissing),
+        [REFUSED, _] => Some(Error::PassRefused),
+        _ => None,
+    }
+}
 
 /// On a matched data leg, the switch sends a message of this length straight back.
 /// Every `LNM1` frame is longer.
@@ -204,12 +225,58 @@ impl Registration {
         Ok(reg)
     }
 
+    /// The first message to a meeting point, with a pass if there is one.
+    pub fn encode_with(&self, pass: Option<&MeetingPass>) -> Result<Zeroizing<Vec<u8>>> {
+        let pass = pass.map_or(&[][..], |pass| pass.as_bytes());
+        Ok(Zeroizing::new([&self.encode()?, pass].concat()))
+    }
+
+    /// The same in reverse. Nobody has checked the pass then.
+    pub fn decode_with(bytes: &[u8]) -> Result<(Self, Option<MeetingPass>)> {
+        let (registration, pass) = bytes
+            .split_at_checked(REGISTRATION_LEN)
+            .ok_or(Error::Packet)?;
+        let pass = match pass.len() {
+            0 => None,
+            PASS_LEN => Some(MeetingPass::decode(pass)?),
+            _ => return Err(Error::Packet),
+        };
+        Ok((Self::decode(registration)?, pass))
+    }
+
+    /// One byte that both sides of a room share. A meeting point that runs as several
+    /// instances picks one by it.
+    pub fn door(&self) -> u8 {
+        match self.kind {
+            KIND_DATA => self.room[0],
+            _ => self.app_domain[0].wrapping_add(self.purpose),
+        }
+    }
+
     pub fn selector_policy(&self) -> Result<SelectorPolicy> {
         if self.kind != KIND_RENDEZVOUS || self.role != ROLE_RESERVE {
             return Err(Error::Packet);
         }
         SelectorPolicy::decode_bytes([self.room[2], self.room[3], self.room[4]])
     }
+}
+
+/// The path to ask for at a meeting point with a host name. See
+/// [`Registration::door`].
+pub fn path(door: u8) -> String {
+    format!("{PATH}/{door:02x}")
+}
+
+/// Whether a request is for a meeting point: its path and query, exactly as sent.
+pub fn is_path(path: &str) -> bool {
+    let door = path.strip_prefix(PATH);
+    door.is_some_and(|door| match door.as_bytes() {
+        [] => true,
+        [b'/', door @ ..] => {
+            door.len() == 2 && door.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        _ => false,
+    })
 }
 
 /// Validate a meeting-point endpoint (`hostname` for `wss://:443`, or private
@@ -284,6 +351,84 @@ mod tests {
         assert!(validate_endpoint("203.0.113.10").is_err());
         assert!(validate_endpoint("").is_err());
         assert!(validate_endpoint("https://meet.example.org").is_err());
+    }
+
+    #[test]
+    fn a_pass_follows_a_registration() -> Result<()> {
+        let reg = Registration {
+            kind: KIND_DATA,
+            role: ROLE_JOINER,
+            purpose: 0,
+            app_domain: [3; 8],
+            room: [0xa7; 32],
+        };
+        let pass = MeetingPass::new([1; 16], 2, &[3; 64]);
+        assert_eq!(*reg.encode_with(None)?, reg.encode()?);
+        assert_eq!(Registration::decode_with(&reg.encode()?)?, (reg, None));
+        let both = reg.encode_with(Some(&pass))?;
+        assert_eq!(both.len(), 140);
+        assert_eq!(Registration::decode_with(&both)?, (reg, Some(pass)));
+        assert!(matches!(refusal(&[3, 1]), Some(Error::PassMissing)));
+        assert!(matches!(refusal(&[3, 2]), Some(Error::PassRefused)));
+        assert!(
+            [&[1][..], &[2], &[3], &[1, 1], &[3, 1, 1], &[]]
+                .iter()
+                .all(|m| refusal(m).is_none())
+        );
+        // Whoever does not know passes must not take this for a registration.
+        assert!(Registration::decode(&both).is_err());
+        let mut damaged = both.clone();
+        damaged[48] ^= 1;
+        for bad in [
+            &both[..139],
+            &both[..47],
+            &[&both[..], &[0]].concat(),
+            &damaged,
+        ] {
+            assert!(Registration::decode_with(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_sides_find_the_same_door() {
+        let data = |role| Registration {
+            kind: KIND_DATA,
+            role,
+            purpose: 0,
+            app_domain: [3; 8],
+            room: [0xa7; 32],
+        };
+        assert_eq!(data(ROLE_JOINER).door(), 0xa7);
+        assert_eq!(data(ROLE_OFFERER).door(), 0xa7);
+        let code = |role, first| Registration {
+            kind: KIND_RENDEZVOUS,
+            role,
+            purpose: 9,
+            app_domain: [0xff; 8],
+            room: [first; 32],
+        };
+        // Whoever reserves a room does not know yet which one it gets.
+        assert_eq!(code(ROLE_RESERVE, b'0').door(), 8);
+        assert_eq!(code(ROLE_JOINER, b'9').door(), 8);
+        assert_eq!(path(8), "/v1/meet/08");
+        assert!((0..=255).all(|door| is_path(&path(door))) && is_path(PATH));
+        for bad in [
+            "",
+            "/",
+            "/v1/mee",
+            "/v1/meet/",
+            "/v1/meet?",
+            "/v1/meet/0",
+            "/v1/meet/0A",
+            "/v1/meet/008",
+            "/v1/meet/08/",
+            "/v1/meet/08?",
+            "/v1/meet08",
+            "/v1/meet/g0",
+        ] {
+            assert!(!is_path(bad), "{bad}");
+        }
     }
 
     #[test]

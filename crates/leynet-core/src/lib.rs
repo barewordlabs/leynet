@@ -46,6 +46,7 @@ pub mod identity;
 pub use clock::Instant;
 pub mod join;
 pub mod mesh;
+pub mod pass;
 #[cfg(feature = "psk-rpc")]
 pub mod psk_rpc;
 pub mod rendezvous;
@@ -74,6 +75,10 @@ pub enum Error {
     Declined,
     #[error("Could not reach or validate the meeting point.")]
     Meeting,
+    #[error("The meeting point only connects devices if one of them has a pass.")]
+    PassMissing,
+    #[error("The meeting point does not accept this device's pass.")]
+    PassRefused,
     #[error("Invalid network configuration or peer address.")]
     Configuration,
     #[error("Could not obtain secure random entropy.")]
@@ -119,6 +124,8 @@ impl Error {
             Self::WrongCode => "wrong_code",
             Self::Declined => "declined",
             Self::Meeting => "meeting",
+            Self::PassMissing => "pass_missing",
+            Self::PassRefused => "pass_refused",
             Self::Configuration => "configuration",
             Self::Entropy => "entropy",
             Self::Authentication => "authentication",
@@ -175,6 +182,12 @@ impl Error {
             Self::Declined => "Ask for a new code, and for an approval as soon as you use it.",
             Self::Meeting => {
                 "Verify network connectivity, TLS trust roots, and the meeting point address."
+            }
+            Self::PassMissing => {
+                "Give one of the devices a pass from the operator of the meeting point."
+            }
+            Self::PassRefused => {
+                "The pass is over, was withdrawn, belongs to another meeting point, or is in use too often. Ask the operator."
             }
             Self::Configuration => {
                 "Inspect addresses, namespace, limits, and options for invalid values."

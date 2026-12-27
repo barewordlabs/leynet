@@ -7,7 +7,7 @@
 
 use super::pacer::RelayPacer;
 use super::rooms::{Rooms, Stage};
-use super::{HostConfig, HostPolicy};
+use super::{HostConfig, HostPolicy, MeetingRefusal};
 use crate::network::Network;
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
@@ -22,10 +22,11 @@ use zeroize::Zeroizing;
 
 use leynet_core::identity::{Id, KeyHandle};
 use leynet_core::mesh::{Contact, Mesh, contact_id, packet_addressed_to, packet_destination};
+use leynet_core::pass::MeetingPass;
 use leynet_core::{Error, Result};
 
 use crate::Fence;
-use crate::meeting::{QUESTION, data};
+use crate::meeting::{Entry, QUESTION, data};
 use crate::platform::LocalIpProvider;
 
 pub(super) struct Channels {
@@ -42,6 +43,7 @@ pub(super) struct Channels {
     app_domain: [u8; 8],
     meeting: String,
     fallback: Option<String>,
+    pass: Option<MeetingPass>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) direct_task: Option<tokio::task::JoinHandle<()>>,
     /// Wakes the direct task to notice `stop`.
@@ -69,9 +71,23 @@ struct Crowd {
     check: tokio::sync::Notify,
     /// When the last of the refused legs tries again.
     turn: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Why it lets a leg to the owner, or to a member of this owner, not in.
+    pass: std::sync::Mutex<Option<MeetingRefusal>>,
 }
 
 impl Crowd {
+    /// What this leg has learned about the pass from an attempt to get in.
+    fn note(&self, result: std::result::Result<(), &Error>) {
+        // Whoever held this only copied a value.
+        let mut pass = self.pass.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(()) => *pass = None,
+            Err(Error::PassMissing) => *pass = Some(MeetingRefusal::PassMissing),
+            Err(Error::PassRefused) => *pass = Some(MeetingRefusal::PassRefused),
+            Err(_) => {}
+        }
+    }
+
     /// How long a refused leg waits before it tries again. An owner has a leg for
     /// each member, and a meeting point also limits how often one address calls.
     /// So all of them together try twice a second at most.
@@ -164,7 +180,9 @@ struct Leg {
     waiting: Arc<AtomicBool>,
     crowd: Arc<Crowd>,
     fence: Fence,
-    network: Network,
+    entry: Entry,
+    /// The meeting point, or its backup, did not let it in because of a pass.
+    turned_away: AtomicBool,
     policy: HostPolicy,
     scope_closed: Arc<AtomicBool>,
     relay_tx: Arc<AtomicU64>,
@@ -177,6 +195,9 @@ struct Leg {
 const PRIMARY_ONLY: Duration = Duration::from_secs(6);
 /// For so long, a refused leg tries again quickly. Room is often made at once.
 const EAGER: Duration = Duration::from_secs(30);
+
+/// How long to stay away without a valid pass. Nobody gets one in a moment.
+const LATER: Duration = Duration::from_secs(60);
 
 /// A leg looks after its connection this often. The limits below count these looks
 /// and not the time, so that a process that was stopped hears what has arrived.
@@ -192,7 +213,7 @@ const LAST: (usize, Duration) = (1024, Duration::from_secs(1));
 
 impl Leg {
     fn valid(&self) -> bool {
-        self.fence.valid() && self.network.valid() && !self.receive.is_closed()
+        self.fence.valid() && self.entry.network.valid() && !self.receive.is_closed()
     }
 
     // Reset is a fence, never a droppable datagram. Avoid blocking a shared executor.
@@ -343,16 +364,24 @@ impl Leg {
     ) -> Result<data::Socket> {
         let offerer = self.local < self.peer;
         let endpoint = endpoint.to_owned();
-        let mut socket = data::register(endpoint, domain, offerer, label, &self.network)
-            .await
-            .inspect_err(|e| {
-                if matches!(e, Error::Capacity) {
-                    self.crowd.refused.store(true, Ordering::Release);
-                }
-            })?;
-        self.waiting.store(true, Ordering::Release);
-        data::matched(&mut socket, &self.network).await?;
-        Ok(socket)
+        let result = async {
+            let mut socket = data::register(endpoint, domain, offerer, label, &self.entry).await?;
+            self.waiting.store(true, Ordering::Release);
+            data::matched(&mut socket, &self.entry.network).await?;
+            Ok(socket)
+        }
+        .await;
+        if let Err(Error::Capacity) = result {
+            self.crowd.refused.store(true, Ordering::Release);
+        }
+        if result.as_ref().is_err_and(data::needs_pass) {
+            self.turned_away.store(true, Ordering::Release);
+        }
+        // Two members can lack a pass while each of them reaches the owner.
+        if self.fenced {
+            self.crowd.note(result.as_ref().map(|_| ()));
+        }
+        result
     }
 
     /// Meet on the primary relay whenever both sides can reach it. Each side
@@ -439,6 +468,7 @@ impl Leg {
         let mut refused: Option<Instant> = None;
         while self.valid() {
             let start = Instant::now();
+            self.turned_away.store(false, Ordering::Release);
             let socket = tokio::select! {
                 socket = self.meet(&endpoint, fallback.as_deref(), domain, &label) => socket,
                 // This may wait for long on a network that is gone.
@@ -470,6 +500,9 @@ impl Leg {
             let step = if eager { 1 } else { delay };
             let spread = crate::random::<1>().map_or(0, |b| u32::from(b[0]) % (step * 4 + 1));
             let mut pause = Duration::from_millis(u64::from(step * 10 + spread) * 100);
+            if !paired && self.turned_away.load(Ordering::Acquire) {
+                pause = LATER + pause;
+            }
             if full {
                 pause = self.crowd.wait(pause);
             }
@@ -542,6 +575,7 @@ impl Channels {
             port_mapping: config.port_mapping,
             local_ip_provider: config.local_ip_provider.clone(),
             network: Network(config.network.clone()),
+            pass: config.meeting_pass.clone(),
             policy: config.policy,
             relay_tx: Arc::new(AtomicU64::new(0)),
             scope_closed: Arc::new(AtomicBool::new(false)),
@@ -593,7 +627,11 @@ impl Channels {
             receive,
             relay_budget: self.relay_budget,
             fence: self.fence.clone(),
-            network: self.network.clone(),
+            entry: Entry {
+                network: self.network.clone(),
+                pass: self.pass.clone(),
+            },
+            turned_away: AtomicBool::new(false),
             policy: self.policy,
             scope_closed: self.scope_closed.clone(),
             relay_tx: self.relay_tx.clone(),
@@ -638,6 +676,10 @@ impl Channels {
             self.crowd.check.notify_one();
         }
         Ok(())
+    }
+
+    pub(super) fn refusal(&self) -> Option<MeetingRefusal> {
+        *self.crowd.pass.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn channel(&self, id: Id) -> Option<&Channel> {
@@ -774,7 +816,8 @@ mod tests {
             waiting: Default::default(),
             crowd: Default::default(),
             fence: Fence::default(),
-            network: Network(None),
+            entry: Entry::default(),
+            turned_away: AtomicBool::new(false),
             policy: HostPolicy::Standard,
             scope_closed: Default::default(),
             relay_tx: Default::default(),
@@ -1066,8 +1109,7 @@ mod tests {
         assert!(!channels.crowd.refused.load(Ordering::Acquire));
 
         // Without room it stays where it is, and the device learns about that.
-        let network = Network(None);
-        let _other = data::register(endpoint, [9; 8], true, &[9; 32], &network).await?;
+        let _other = data::register(endpoint, [9; 8], true, &[9; 32], &Entry::default()).await?;
         until("another one is there", || count(&traffic.waiting) == 2).await;
         channels.crowd.check.notify_one();
         until("it is refused", || {

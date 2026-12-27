@@ -242,6 +242,18 @@ impl Monitor {
                 t.limited_total.load(Relaxed)
             );
             metric_line!(
+                "leynet_relay_unpassed_total",
+                "counter",
+                "Total connections refused without a valid pass.",
+                t.unpassed_total.load(Relaxed)
+            );
+            metric_line!(
+                "leynet_relay_dropped_total",
+                "counter",
+                "Total frames dropped because a relay allowance was used up.",
+                t.dropped_total.load(Relaxed)
+            );
+            metric_line!(
                 "leynet_relay_pairs_total",
                 "counter",
                 "Total matched pairs formed by the relay.",

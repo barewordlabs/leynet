@@ -677,6 +677,11 @@ impl Worker {
         Ok((peers, core.node.forwarded, core.errors))
     }
 
+    pub fn meeting_refusal(&self) -> Result<Option<super::MeetingRefusal>> {
+        let core = self.core()?;
+        Ok(core.channels.as_ref().and_then(Channels::refusal))
+    }
+
     pub fn directory(&self) -> Result<(DirectoryState, Option<Vec<u8>>)> {
         let core = self.core()?;
         let now = core.now();

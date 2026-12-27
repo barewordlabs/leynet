@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 
 use leynet_core::identity::Identity;
 use leynet_core::join::{CODE, Exchange, Role};
+use leynet_core::pass::MeetingPass;
 use leynet_core::rendezvous::{JOIN_MAGIC, SelectorPolicy};
 use leynet_core::{Error, Result};
 use zeroize::Zeroizing;
 
-use crate::meeting::Wire;
+use crate::meeting::data::needs_pass;
+use crate::meeting::{Entry, Wire};
 
 const STEP: Duration = Duration::from_secs(9);
 /// How long a joiner waits for the answer. A person may have to give it. The
@@ -196,8 +198,9 @@ pub(crate) fn claim_invite_on(
     if !code.iter().all(u8::is_ascii_digit) {
         return Err(Error::WrongCode);
     }
-    let mut wire =
-        Wire::register_rendezvous_on(endpoint, app_domain, purpose, false, code, network)?;
+    // Whoever enters a code needs no pass.
+    let entry = network.into();
+    let mut wire = Wire::register_rendezvous_on(endpoint, app_domain, purpose, false, code, entry)?;
     wire.matched(Instant::now() + STEP, &AtomicBool::new(false))?;
     wire.send(JOIN_MAGIC.to_vec())?;
     let input = wire.next::<66>(STEP)?;
@@ -246,6 +249,8 @@ pub struct Invitation<K = Identity> {
 }
 
 impl Invitation {
+    /// Some meeting points only serve those with a `pass`. See
+    /// [`HostConfig::meeting_pass`](crate::HostConfig::meeting_pass).
     pub fn start(
         endpoint: String,
         app_domain: [u8; 8],
@@ -253,6 +258,7 @@ impl Invitation {
         policy: SelectorPolicy,
         identity: Identity,
         ttl: Duration,
+        pass: Option<MeetingPass>,
     ) -> Result<(Self, String)> {
         Self::start_on(
             endpoint,
@@ -261,7 +267,10 @@ impl Invitation {
             policy,
             (identity.public_key(), identity),
             ttl,
-            Network::default(),
+            Entry {
+                pass,
+                ..Entry::default()
+            },
         )
     }
 }
@@ -274,7 +283,7 @@ impl<K> Invitation<K> {
         policy: SelectorPolicy,
         (key, identity): ([u8; 32], K),
         ttl: Duration,
-        network: Network,
+        entry: Entry,
     ) -> Result<(Self, String)> {
         if !(Duration::from_secs(5)..=Duration::from_secs(300)).contains(&ttl) {
             return Err(Error::Configuration);
@@ -286,7 +295,7 @@ impl<K> Invitation<K> {
             purpose,
             policy,
             &mut code,
-            network.clone(),
+            entry.clone(),
         )?;
         let text = String::from_utf8(code.to_vec()).map_err(|_| Error::Entropy)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -302,14 +311,15 @@ impl<K> Invitation<K> {
                     if flag.load(Ordering::Acquire) || Instant::now() >= end {
                         return Err(Error::CodeExpired);
                     }
-                    let (server, secret, network) = (server.clone(), code.clone(), network.clone());
+                    let (server, secret, entry) = (server.clone(), code.clone(), entry.clone());
                     let joined = tokio::task::spawn_blocking(move || {
                         Wire::register_rendezvous_on(
-                            &server, app_domain, purpose, true, &secret, network,
+                            &server, app_domain, purpose, true, &secret, entry,
                         )
                     });
                     match joined.await.map_err(|_| Error::State)? {
                         Ok(wire) => return Ok(wire),
+                        Err(e) if needs_pass(&e) => return Err(e),
                         Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
                     }
                 }
@@ -424,6 +434,7 @@ mod tests {
                 SelectorPolicy::unrestricted(),
                 owner,
                 Duration::from_secs(60),
+                None,
             )
         })
         .await

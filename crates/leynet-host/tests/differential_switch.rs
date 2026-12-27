@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use leynet_host::Result;
 use leynet_host::config::app_domain_from_namespace;
-use leynet_host::meeting::{Limits, Server, Wire};
+use leynet_host::meeting::{Limits, PassIssuer, Passes, Server, Switch, Wire, holder_of};
+use leynet_host::pass::MeetingPass;
 use leynet_host::rendezvous::{
     JOIN_MAGIC, KIND_DATA, KIND_RENDEZVOUS, ROLE_JOINER, ROLE_OFFERER, ROLE_RESERVE, Registration,
     SelectorParity, SelectorPolicy, join_room, reserve_room,
@@ -48,7 +49,11 @@ struct DrainOutcome {
     closed: bool,
 }
 
-fn run_cloudflare(limits: Limits, ops: &[Op]) -> Vec<Option<DrainOutcome>> {
+fn run_cloudflare(
+    limits: Limits,
+    issuer: Option<&PassIssuer>,
+    ops: &[Op],
+) -> Vec<Option<DrainOutcome>> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let runner = manifest_dir.join("../../infra/cloudflare/test/differential_runner.mjs");
     assert!(runner.exists(), "missing runner at {}", runner.display());
@@ -74,7 +79,11 @@ fn run_cloudflare(limits: Limits, ops: &[Op]) -> Vec<Option<DrainOutcome>> {
             "attemptsPerMinute": limits.attempts_per_minute,
             "offersPerSource": limits.offers_per_source,
             "bytesPerSecond": limits.bytes_per_second,
+            "perPass": limits.per_pass,
+            "relayAllowance": limits.relay_allowance,
+            "relayAllowancePerSecond": limits.relay_allowance_per_second,
         },
+        "passKeys": issuer.map(|i| hex::encode(i.public_key())).as_slice(),
         "ops": json_ops,
     });
 
@@ -152,10 +161,13 @@ fn read_all(clients: &mut BTreeMap<&'static str, Client>, last: &mut Instant) {
 /// drain goes on until it has seen what is expected, or for 10 s at most.
 fn run_rust(
     limits: Limits,
+    issuer: Option<&PassIssuer>,
     ops: &[Op],
     expected: Option<&[Option<DrainOutcome>]>,
 ) -> Result<Vec<Option<DrainOutcome>>> {
-    let server = Server::bind_with_limits(([127, 0, 0, 1], 0).into(), limits)?;
+    let passes = issuer.map(|i| Passes::new([i.public_key()], []));
+    let switch = Switch::with_passes(limits, passes.transpose()?)?;
+    let server = Server::bind_with(([127, 0, 0, 1], 0).into(), switch)?;
     let ep = server.address().to_string();
     let mut clients: BTreeMap<&'static str, Client> = BTreeMap::new();
     let mut outcomes = Vec::with_capacity(ops.len());
@@ -230,14 +242,24 @@ fn lnm1_dummy(from: u8, to: u8, kind: u8, len: usize) -> Vec<u8> {
 }
 
 fn assert_parity(name: &str, limits: Limits, ops: &[Op]) -> Result<()> {
+    assert_parity_with(name, limits, None, ops)
+}
+
+/// The same for a meeting point that only serves those with a pass of this issuer.
+fn assert_parity_with(
+    name: &str,
+    limits: Limits,
+    issuer: Option<&PassIssuer>,
+    ops: &[Op],
+) -> Result<()> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let runner = manifest_dir.join("../../infra/cloudflare/test/differential_runner.mjs");
     if !runner.exists() && !manifest_dir.join("../../Cargo.toml").exists() {
-        let _ = run_rust(limits, ops, None)?;
+        let _ = run_rust(limits, issuer, ops, None)?;
         return Ok(());
     }
-    let cf = run_cloudflare(limits, ops);
-    let rs = run_rust(limits, ops, Some(&cf))?;
+    let cf = run_cloudflare(limits, issuer, ops);
+    let rs = run_rust(limits, issuer, ops, Some(&cf))?;
     assert_eq!(cf.len(), rs.len(), "{name}: outcome count mismatch");
     for (i, (c, r)) in cf.iter().zip(rs.iter()).enumerate() {
         assert_eq!(
@@ -735,4 +757,164 @@ fn differential_an_exchange_ends_when_the_side_that_waits_leaves_or_speaks() -> 
         ops.push(drain(speaks));
     }
     assert_parity("leaves_or_speaks", Limits::default(), &ops)
+}
+
+#[test]
+fn differential_passes_decide_who_gets_in() -> Result<()> {
+    const LATER: u64 = 1 << 40;
+    let app = app_domain_from_namespace("diff-pass.example/v1");
+    let [ours, other] = [1, 2].map(|n| PassIssuer::from_secret(&[n; 32]));
+    let (ours, other) = (ours?, other?);
+    let good = ours.issue(holder_of("one"), LATER)?;
+    let bad = [
+        ours.issue(holder_of("one"), 1)?,
+        other.issue(holder_of("one"), LATER)?,
+    ];
+    let enter = |client, registration: Registration, pass: Option<&MeetingPass>| {
+        let bytes = registration.encode_with(pass).unwrap().to_vec();
+        [
+            Op::Connect { client },
+            Op::Send { client, bytes },
+            Op::Drain { client },
+        ]
+    };
+    let data = |role, room| Registration {
+        kind: KIND_DATA,
+        role,
+        purpose: 0,
+        app_domain: app,
+        room: [room; 32],
+    };
+    let code = |role, room| Registration {
+        kind: KIND_RENDEZVOUS,
+        role,
+        purpose: 4,
+        app_domain: app,
+        room,
+    };
+    let send = |client, bytes: Vec<u8>| Op::Send { client, bytes };
+    let drain = |client| Op::Drain { client };
+    let limits = Limits {
+        connections: 32,
+        handshakes: 32,
+        per_source: 32,
+        per_pass: 6,
+        ..Limits::default()
+    };
+    let mut ops: Vec<Op> = vec![];
+
+    // One pass is enough, on either side. Then both can talk.
+    for (room, [a, b], passes) in [
+        (1, ["a1", "b1"], [Some(&good), None]),
+        (2, ["a2", "b2"], [None, Some(&good)]),
+        (3, ["a3", "b3"], [Some(&good), Some(&good)]),
+    ] {
+        ops.extend(enter(a, data(ROLE_OFFERER, room), passes[0]));
+        ops.extend(enter(b, data(ROLE_JOINER, room), passes[1]));
+        ops.extend([drain(a), send(b, lnm1_dummy(1, 2, 2, 80)), drain(a)]);
+    }
+    // Without any, both hear why. A bad one is worse than none.
+    ops.extend(enter("a4", data(ROLE_OFFERER, 4), None));
+    ops.extend(enter("b4", data(ROLE_JOINER, 4), None));
+    ops.push(drain("a4"));
+    for (client, pass) in ["a5", "b5"].into_iter().zip(&bad) {
+        ops.extend(enter(client, data(ROLE_JOINER, 5), Some(pass)));
+    }
+    // Whoever offers a code needs one.
+    let policy = SelectorPolicy::unrestricted();
+    let reserve = code(ROLE_RESERVE, reserve_room(b"42123456", policy)?);
+    ops.extend(enter("a6", reserve, None));
+    ops.extend(enter(
+        "b6",
+        code(ROLE_OFFERER, join_room(b"42123456")?),
+        None,
+    ));
+    ops.extend(enter("c6", reserve, Some(&good)));
+    ops.extend(enter(
+        "d6",
+        code(ROLE_JOINER, join_room(b"42123456")?),
+        None,
+    ));
+    ops.push(drain("c6"));
+    // Six connections have this pass by now: 1 + 1 + 2 for data, and one for the code.
+    ops.extend(enter("a7", data(ROLE_OFFERER, 7), Some(&good)));
+    ops.extend(enter("b7", data(ROLE_OFFERER, 8), Some(&good)));
+    ops.push(Op::Close { client: "a7" });
+    ops.extend(enter("c7", data(ROLE_OFFERER, 8), Some(&good)));
+    // A quarter of all connections can wait without one.
+    let strangers = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
+    for (room, client) in (20..).zip(strangers) {
+        ops.extend(enter(client, data(ROLE_OFFERER, room), None));
+    }
+    // What is no pass ends the connection without a word.
+    let whole = data(ROLE_JOINER, 9).encode_with(Some(&good))?;
+    for (client, length) in [("x1", 47), ("x2", 49), ("x3", 139)] {
+        let bytes = whole[..length].to_vec();
+        ops.extend([Op::Connect { client }, send(client, bytes), drain(client)]);
+    }
+    assert_parity_with("passes", limits, Some(&ours), &ops)?;
+
+    // Whoever asks for none takes no notice of them, not even of bad ones.
+    let mut open: Vec<Op> = vec![];
+    for (room, pass) in (1..).zip([Some(&good), Some(&bad[0]), Some(&bad[1]), None]) {
+        let [a, b] = [["a1", "b1"], ["a2", "b2"], ["a3", "b3"], ["a4", "b4"]][room as usize - 1];
+        open.extend(enter(a, data(ROLE_OFFERER, room), pass));
+        open.extend(enter(b, data(ROLE_JOINER, room), None));
+        open.push(drain(a));
+    }
+    assert_parity("passes_ignored", Limits::default(), &open)
+}
+
+#[test]
+fn differential_an_allowance_drops_the_same_messages() -> Result<()> {
+    let app = app_domain_from_namespace("diff-allowance.example/v1");
+    let limits = Limits {
+        relay_allowance: 262_144,
+        // So little that it makes no difference while this runs.
+        relay_allowance_per_second: 1024,
+        ..Limits::default()
+    };
+    let mut ops: Vec<Op> = vec![];
+    for (client, role) in [("a", ROLE_OFFERER), ("b", ROLE_JOINER)] {
+        let registration = Registration {
+            kind: KIND_DATA,
+            role,
+            purpose: 0,
+            app_domain: app,
+            room: [7; 32],
+        };
+        let bytes = registration.encode()?.to_vec();
+        ops.extend([
+            Op::Connect { client },
+            Op::Send { client, bytes },
+            Op::Drain { client },
+        ]);
+    }
+    ops.push(Op::Drain { client: "a" });
+    // 155 of these fit. A small one goes through even after that.
+    for _ in 0..180 {
+        ops.push(Op::Send {
+            client: "a",
+            bytes: lnm1_dummy(1, 2, 2, 1690),
+        });
+    }
+    let small = lnm1_dummy(1, 2, 2, 80);
+    ops.push(Op::Send {
+        client: "a",
+        bytes: small.clone(),
+    });
+    ops.push(Op::Drain { client: "b" });
+    let cf = run_cloudflare(limits, None, &ops);
+    let rs = run_rust(limits, None, &ops, Some(&cf))?;
+    let arrived = |all: &[Option<DrainOutcome>]| {
+        let last = all.last().and_then(Option::as_ref).unwrap();
+        assert!(!last.closed);
+        assert_eq!(last.frames.last(), Some(&small));
+        last.frames.len()
+    };
+    let (cf, rs) = (arrived(&cf), arrived(&rs));
+    // The time that this takes is worth a few more for the switch with a real clock.
+    assert_eq!(cf, 156);
+    assert!((cf..cf + 20).contains(&rs), "{rs}");
+    Ok(())
 }
