@@ -27,7 +27,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 hex = "0.4"
 hkdf = "0.12"
-hmac = "0.12"
+hmac = "0.13"
 leynet-core = { version = "0.1.0", path = "crates/leynet-core", default-features = false }
 leynet-host = { version = "0.1.0", path = "crates/leynet-host", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
