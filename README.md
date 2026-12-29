@@ -207,7 +207,10 @@ why. Folders without files are not synced.
   transfers, and grants, and for issuing/approving invites, renaming or revoking
   devices, and cancelling transfers. Open the address that `leynet up` prints. It
   contains a key, since every program on the computer can reach the page. Without
-  the key, `http://localhost:<port>/` only shows the state.
+  the key, `http://localhost:<port>/` only shows the state. If a refresh stalls for
+  six seconds, the page labels its last snapshot and retries when auto-refresh
+  is on. After a restart, open the new address to manage the device. If an
+  action times out, refresh to check the result before trying it again.
 - **Resumable file recovery:** inspect queued and incoming transfers with
   `leynet transfers`, continue outgoing transfers with `leynet resume ID`, or
   discard either side with `leynet cancel ID` (incoming IDs start with `in-`).

@@ -922,6 +922,8 @@ const DASHBOARD_JS: &str = r#"(function () {
   var autoRefresh = true;
   var timer = null;
   var inFlight = false;
+  var pendingRefresh = false;
+  var instance = document.body.getAttribute("data-instance");
   var currentRole = "member";
   var lastInviteSecret = null;
 
@@ -981,11 +983,29 @@ const DASHBOARD_JS: &str = r#"(function () {
     box.appendChild(dismiss);
   }
 
+  // Cover the body as well as the headers. Never repeat a control operation
+  // on timeout, since the daemon may have committed it before disconnecting.
+  async function request(path, options, timeout, consume) {
+    var controller = new AbortController();
+    var timerId = window.setTimeout(function () { controller.abort(); }, timeout);
+    try {
+      options.signal = controller.signal;
+      return await consume(await fetch(path, options));
+    } catch (err) {
+      if (controller.signal.aborted && options.method === "POST") {
+        throw new Error("No confirmation from LeyNet. Refresh to check the result before trying again.");
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timerId);
+    }
+  }
+
   function postControl(path, payload) {
     if (!csrfToken) {
       return Promise.reject(new Error("Open the address that leynet up printed when it started."));
     }
-    return fetch(path, {
+    return request(path, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -993,7 +1013,7 @@ const DASHBOARD_JS: &str = r#"(function () {
         Accept: "application/json",
       },
       body: JSON.stringify(payload || {}),
-    }).then(function (res) {
+    }, 15000, function (res) {
       return res.text().then(function (txt) {
         var parsed = null;
         try {
@@ -1452,29 +1472,50 @@ const DASHBOARD_JS: &str = r#"(function () {
   }
 
   function refresh() {
-    if (inFlight) return;
+    if (inFlight) {
+      pendingRefresh = true;
+      return;
+    }
     inFlight = true;
-    fetch("/_leynet/api/overview", { headers: { Accept: "application/json" } })
-      .then(function (res) {
+    request("/_leynet/api/overview", { headers: { Accept: "application/json" } }, 6000,
+      function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
       .then(function (data) {
+        if (csrfToken && data.instance !== instance) {
+          // The page key and pending invitations belong to one daemon lifetime.
+          csrfToken = "";
+          lastInviteSecret = null;
+          csrfMeta.remove();
+          if (usedKey && stored() === usedKey) stored(null);
+          document.getElementById("toggle-invite").classList.add("hidden");
+          clear(document.getElementById("invite-live-status"));
+          showToast("LeyNet restarted. Open the latest address from leynet up to manage this device.", true);
+        }
         renderOverview(data);
       })
       .catch(function () {
         var updated = document.getElementById("last-updated");
-        if (updated) updated.textContent = "Disconnected — retrying...";
+        if (updated) updated.textContent = autoRefresh
+          ? "Disconnected. Showing the last snapshot. Retrying..."
+          : "Disconnected. Choose Refresh to try again.";
       })
       .finally(function () {
         inFlight = false;
+        if (pendingRefresh) {
+          pendingRefresh = false;
+          refresh();
+        }
       });
   }
 
   function schedule() {
     if (timer) window.clearInterval(timer);
     if (autoRefresh) {
-      timer = window.setInterval(refresh, POLL_MS);
+      timer = window.setInterval(function () {
+        if (!inFlight) refresh();
+      }, POLL_MS);
     }
   }
 
@@ -1598,6 +1639,7 @@ struct DashboardInviteStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct DashboardOverview {
+    instance: String,
     /// None until the first invitation, which gives the owner its ID.
     self_id: Option<String>,
     self_name: Option<String>,
@@ -1692,6 +1734,8 @@ impl Page {
 }
 
 struct DashboardControl {
+    // Public UI generation marker, independent of both management credentials.
+    instance: String,
     page: Page,
     csrf_token: Zeroizing<String>,
     invite_op: AsyncMutex<()>,
@@ -1703,6 +1747,7 @@ impl DashboardControl {
     fn new(page: Page) -> Result<Self> {
         Ok(Self {
             page,
+            instance: hex::encode(getrandom::u64().map_err(|_| Error::Entropy)?.to_be_bytes()),
             csrf_token: random_secret()?,
             invite_op: AsyncMutex::new(()),
             invite_seq: AtomicU64::new(0),
@@ -2055,8 +2100,11 @@ async fn build_dashboard_overview(
                 .collect(),
         },
         Err(_) => DashboardHealth {
-            summary: "Connected".into(),
-            notices: Vec::new(),
+            summary: "Health unavailable".into(),
+            notices: vec![DashboardNotice {
+                title: "Could not read health".into(),
+                detail: "Refresh or run leynet doctor on this device.".into(),
+            }],
         },
     };
     let names: BTreeMap<String, String> = snapshot
@@ -2160,6 +2208,7 @@ async fn build_dashboard_overview(
     let invite = control.invite_status().await;
 
     Ok(DashboardOverview {
+        instance: control.instance.clone(),
         self_id: joined.then(|| sanitize_text(&snapshot.id, 64)),
         self_name: node.grants.own_name(&snapshot.id),
         role,
@@ -2198,6 +2247,7 @@ fn render_dashboard_html(
         "pill pill-warn"
     };
 
+    let instance = escape_html(&overview.instance);
     let mut html = String::with_capacity(4096);
     let csrf_meta = match csrf_token {
         Some(tok) => format!(
@@ -2222,7 +2272,7 @@ fn render_dashboard_html(
          <title>LeyNet Mesh Dashboard</title>\n\
          <link rel=\"stylesheet\" href=\"/_leynet/app.css\">\n\
          </head>\n\
-         <body>\n\
+         <body data-instance=\"{instance}\">\n\
          <div class=\"wrap\">\n\
          <header>\n\
          <div class=\"brand\">\n\
@@ -2467,6 +2517,7 @@ fn render_dashboard_html(
 #[cfg(test)]
 fn render_landing_html(entries: &[DiscoveredEntry], listen_port: u16) -> String {
     let overview = DashboardOverview {
+        instance: "0000000000000000".into(),
         self_id: Some("self".into()),
         self_name: Some("<b>me".into()),
         role: "member",

@@ -881,6 +881,36 @@ fn dashboard_control_plane_enforces_csrf_and_drives_invite_rename_revoke() -> Re
     Ok(())
 }
 
+#[test]
+fn dashboard_refresh_detects_replacement_even_on_the_same_port() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Device(root.path().join("owner"));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let web = port()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], web));
+    let instance = || -> Result<String> {
+        let running = owner.up(&["--http", &addr.to_string()])?;
+        let get = |path: &str| {
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost:{web}\r\nConnection: close\r\n\r\n"
+            );
+            send_http_request(addr, request.as_bytes())
+        };
+        let page = get(&format!("/?key={}", running.1))?;
+        let html = String::from_utf8_lossy(&page.body);
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&get("/_leynet/api/overview")?.body)?;
+        let marker = snapshot["instance"]
+            .as_str()
+            .ok_or(Error::other("instance"))?;
+        assert!(!marker.is_empty() && marker != running.1 && marker != extract_csrf_token(&html)?);
+        assert!(html.contains(&format!("data-instance=\"{marker}\"")));
+        Ok(marker.to_owned())
+    };
+    assert_ne!(instance()?, instance()?);
+    Ok(())
+}
+
 /// The owner of an empty network can add its first device from the dashboard,
 /// and an approval that is cancelled halfway never loosens the limits.
 #[test]
