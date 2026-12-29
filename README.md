@@ -190,6 +190,11 @@ later version keeps the name and the other one stays next to it as
 file. `leynet status` and the dashboard list these conflicts, and what is not synced and
 why. Folders without files are not synced.
 
+On macOS, LeyNet can enable persistent APFS directory statistics on large
+sync folders you own. This helps it notice edits without keeping every file
+open. Set `LEYNET_SYNC_APFS_STATS=0` before starting `leynet up` to prevent
+that change. See [macOS sync watching and resource limits](specs/sync-recovery.md).
+
 <details>
 <summary><b>Day-to-day CLI capabilities (grants, dashboard, profiles, encrypted keys, services)</b></summary>
 
