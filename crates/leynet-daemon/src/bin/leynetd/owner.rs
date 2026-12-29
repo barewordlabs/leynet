@@ -1,4 +1,7 @@
+mod topics;
+
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -15,13 +18,14 @@ use crate::control::{Job, Monitor};
 use crate::identity::{Owner, Vault};
 use crate::store::Store;
 use crate::{Command, Failure, Result};
+pub use topics::TopicPlan;
 
 pub struct Resident {
     profile: Owner,
     vault: Vault,
     host: Host,
     invite_purpose: u8,
-    topic: Option<(String, String)>,
+    topics: Option<TopicPlan>,
     epoch: i64,
     revision: i64,
     fence: Fence,
@@ -84,23 +88,14 @@ impl Resident {
         profile: Owner,
         vault: Vault,
         service: &Service,
+        topics: Option<TopicPlan>,
         fence: Fence,
         db: Arc<Store>,
         monitor: Arc<Monitor>,
     ) -> Result<Self> {
-        let Service::Owner {
-            gateway,
-            broadcast,
-            app_namespace,
-            ..
-        } = service
-        else {
+        let Service::Owner { gateway, .. } = service else {
             return Err(Failure::Config);
         };
-        let topic = broadcast.clone().zip(app_namespace.clone());
-        if profile.topic.is_some() && topic.is_none() {
-            return Err(Failure::Config);
-        }
         let host_cfg = service.owner_host_config()?;
         let invite_purpose = service.invite_purpose();
         let mut host = Host::resident(
@@ -119,13 +114,17 @@ impl Resident {
             vault,
             host,
             invite_purpose,
-            topic,
+            topics,
             fence,
             db,
             revision: monitor.revision.load(Relaxed),
             epoch: monitor.epoch.load(Relaxed),
             monitor,
         })
+    }
+
+    pub fn topic_readiness(&self) -> Option<Arc<AtomicBool>> {
+        self.topics.as_ref().map(|plan| plan.ready.clone())
     }
 
     fn command(&mut self, cmd: Command) -> Result<Value> {
@@ -245,8 +244,8 @@ impl Resident {
     }
 
     pub fn run(mut self, mut inbox: mpsc::Receiver<Job>) -> Result<()> {
-        if let Some((name, namespace)) = self.topic.take() {
-            return self.serve_topic(name, namespace, inbox);
+        if let Some(plan) = self.topics.take() {
+            return self.serve_topics(plan, inbox);
         }
         let mut next = Instant::now();
         let mut inviting = false;
@@ -284,126 +283,5 @@ impl Resident {
         }
         self.host.stop();
         Ok(())
-    }
-}
-
-// The ordinary lease, revision CAS and encrypted resident image cover the
-// topic too. No second leader election or independent local journal.
-struct TopicStore {
-    profile: Owner,
-    vault: Vault,
-    capacity: usize,
-    epoch: i64,
-    revision: i64,
-    fence: Fence,
-    db: Arc<Store>,
-    monitor: Arc<Monitor>,
-}
-impl leynet_host::Storage for TopicStore {
-    fn capacity(&self) -> usize {
-        self.capacity
-    }
-    fn load(&mut self) -> leynet_core::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
-        if !self.fence.valid() {
-            return Err(leynet_core::Error::State);
-        }
-        Ok(self.profile.topic.take())
-    }
-    fn commit(&mut self, data: &[u8]) -> leynet_core::Result<()> {
-        if data.len() > self.capacity {
-            return Err(leynet_core::Error::Capacity);
-        }
-        self.profile.topic = Some(zeroize::Zeroizing::new(data.to_vec()));
-        let mut ctx = PersistCtx {
-            vault: &self.vault,
-            profile: &self.profile,
-            db: &self.db,
-            fence: &self.fence,
-            monitor: &self.monitor,
-            epoch: self.epoch,
-            revision: &mut self.revision,
-        };
-        ctx.save(&self.profile.profiles)
-    }
-}
-impl Resident {
-    fn serve_topic(
-        self,
-        name: String,
-        namespace: String,
-        mut inbox: mpsc::Receiver<Job>,
-    ) -> Result<()> {
-        let ids = self
-            .profile
-            .profiles
-            .peers()
-            .iter()
-            .map(|c| {
-                if !c.access.service() {
-                    return Err(Failure::Config);
-                }
-                leynet_core::mesh::contact_id(c).ok_or(Failure::Config)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let capacity = self
-            .vault
-            .capacity()
-            .checked_sub(self.profile.profiles.encode()?.len())
-            .ok_or(Failure::Full)?;
-        let store = TopicStore {
-            profile: self.profile,
-            vault: self.vault,
-            capacity,
-            epoch: self.epoch,
-            revision: self.revision,
-            fence: self.fence.clone(),
-            db: self.db,
-            monitor: self.monitor.clone(),
-        };
-        let net = leynet_host::LeyNet::resident(self.host, namespace)?;
-        Handle::current().block_on(async move {
-            let topic = net.broadcast(&name, ids, store).await?;
-            let serving = topic.run();
-            tokio::pin!(serving);
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
-            while self.fence.valid() {
-                tokio::select! {
-                    result = &mut serving => {
-                        result?;
-                        return Err(Failure::Fenced);
-                    }
-                    _ = tick.tick() => {
-                        let snapshot = net.snapshot()?;
-                        if !snapshot.running {
-                            return Err(Failure::Fenced);
-                        }
-                        let online = snapshot.peers.iter().filter(|peer| peer.online).count();
-                        self.monitor.members.store(snapshot.peers.len() as u64, Relaxed);
-                        self.monitor.online.store(online as u64, Relaxed);
-                    }
-                    job = inbox.recv() => {
-                        let Some((cmd, reply)) = job else { break };
-                        let result = if matches!(cmd, Command::Status) && self.fence.valid() {
-                            let snapshot = net.snapshot()?;
-                            let (position, lag) = topic.lag()?;
-                            Ok(json!({
-                                "ready": true,
-                                "epoch": self.epoch,
-                                "revision": self.monitor.revision.load(Relaxed),
-                                "network": snapshot.network,
-                                "id": snapshot.id,
-                                "members": snapshot.peers,
-                                "position": position,
-                                "max_lag": lag.values().max(),
-                            }))
-                        } else {
-                            Err(Failure::Refused)
-                        };
-                        let _ = reply.send(result);
-                    }
-                }
-            }
-            Ok(())
-        })
     }
 }

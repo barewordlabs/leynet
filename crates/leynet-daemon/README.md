@@ -34,8 +34,8 @@ Prometheus alerts.
 
 ## Ordered topic service
 
-An owner with a fixed service-enabled roster can host one ordered topic.
-Provision the roster before starting topic mode. Use the existing offline
+An owner can host several ordered topics for its fixed service-enabled
+roster. Provision the roster before starting topic mode. Use the offline
 `move-owner` command with a dedicated owner profile, the original meeting
 point and the matching application namespace. Keep the meeting service
 independent of the voters. Set these fields in the owner service object.
@@ -45,28 +45,38 @@ independent of the voters. Set these fields in the owner service object.
   "role": "owner",
   "key_file": "/private/owner.key",
   "app_namespace": "com.example.workspace",
-  "broadcast": "changes"
+  "topics": ["changes", "events"]
 }
 ```
 
+Use either `topics` or the original `"broadcast": "changes"` setting for one
+topic. Existing single-topic stores also open with `"topics": ["changes"]`.
+Topic names must be unique and contain 1 to 96 printable ASCII characters,
+excluding spaces. Hosts reserve up to 96 topic listeners per member and 256
+topic-member pairs in total.
+
 Use the normal standalone, PostgreSQL or Raft deployment procedure. For
-Raft, provision identical owner keys and topic configuration on every
-voter. Seed from the same offline, unstarted SAC image. Only
-the leased leader serves the original owner identity. Removing the topic configuration
-or changing its roster, name or namespace prevents serving that image.
+Raft, provision identical owner keys and the same topic names and application
+namespace on every voter. Seed from the same offline, unstarted SAC image.
+The leased leader restores all topics before serving the original owner identity.
+After the first topic checkpoint, the roster, application namespace and topic
+name set are fixed for that image. The ordering of names in the list can change.
 
-Clients use `owner.broadcast_client("changes").await?`. After a leadership
-change, reconnect and retry the same pending writer key and payload.
-Every append and acknowledgement updates the encrypted resident image
-through the existing epoch and revision check. Ambiguous storage failure
-withdraws the grant. A new leader must restore committed state before
-serving requests. Local client jobs remain on their originating devices.
+Clients use `owner.broadcast_client("changes").await?` or open `"events"`
+independently. Every topic has its own positions, writer receipts and reader
+acknowledgements. After a leadership change, reconnect to the same topic
+and retry the same pending writer key and payload. Every append and
+acknowledgement updates the encrypted resident image through the existing
+epoch and revision check. Ambiguous storage failure withdraws the grant.
+Local client jobs remain on their originating devices.
 
-The encoded roster, topic metadata and unread rows share one budget of 12 MiB,
-or 256 KiB with Raft. Use `status` to monitor `position` and
-`max_lag`. All participants must acknowledge before a row is reclaimed.
-Use an application-hosted log for larger retention or coordinated
-membership changes. Topic mode refuses roster mutations and invitations.
+The encoded roster and topic metadata share a 12 MiB budget, or 256 KiB with
+Raft. Each topic receives an equal share of the space remaining after the
+roster and topic index. Its checkpoint and unread rows occupy that share.
+All participants must acknowledge a row on its topic before it is reclaimed.
+Use `status` to see each topic's `position` and `max_lag` under `topics`.
+Single-topic owners also report the original top-level fields. Topic mode
+refuses roster mutations and invitations.
 
 ## License
 

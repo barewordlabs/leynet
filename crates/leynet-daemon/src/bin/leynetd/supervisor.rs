@@ -15,12 +15,12 @@ use tokio::time::{sleep, timeout};
 use crate::config::{Config, ReloadableCertResolver, Service};
 use crate::control::{Active, Monitor};
 use crate::identity::{Owner, Vault};
-use crate::owner::Resident;
+use crate::owner::{Resident, TopicPlan};
 use crate::store::{Grant, State, Store};
 use crate::{Failure, Result};
 
 enum Prepared {
-    Owner(Vault, Owner),
+    Owner(Vault, Owner, Option<Box<TopicPlan>>),
     Relay(
         Switch,
         Option<(Arc<rustls::ServerConfig>, Arc<ReloadableCertResolver>)>,
@@ -35,6 +35,7 @@ fn prepare(cfg: &Config, state: &State) -> Result<Prepared> {
         Service::Owner { gateway, .. } => {
             let vault = Vault::open(cfg)?;
             let owner = vault.unseal(state)?;
+            let topics = TopicPlan::prepare(&vault, &owner, &cfg.service)?.map(Box::new);
             let host_cfg = cfg.service.owner_host_config()?;
             let _host = Host::resident(
                 *owner.key,
@@ -51,7 +52,7 @@ fn prepare(cfg: &Config, state: &State) -> Result<Prepared> {
             }) {
                 return Err(Failure::Config);
             }
-            Ok(Prepared::Owner(vault, owner))
+            Ok(Prepared::Owner(vault, owner, topics))
         }
         Service::Relay {
             tls,
@@ -88,19 +89,22 @@ fn start(
     monitor: Arc<Monitor>,
 ) -> Result<Process> {
     let fence = grant.fence.clone();
-    let (task, drain, admin, traffic, tls_resolver) = match prepared {
-        Prepared::Owner(vault, profile) => {
+    let (task, initialized, drain, admin, traffic, tls_resolver) = match prepared {
+        Prepared::Owner(vault, profile, topics) => {
             let owner = Resident::prepare(
                 profile,
                 vault,
                 &cfg.service,
+                topics.map(|plan| *plan),
                 fence.clone(),
                 db,
                 monitor.clone(),
             )?;
+            let initialized = owner.topic_readiness();
             let (tx, rx) = mpsc::channel(8);
             (
                 tokio::task::spawn_blocking(move || owner.run(rx)),
+                initialized,
                 None,
                 Some(tx),
                 None,
@@ -137,6 +141,7 @@ fn start(
                     }
                     Ok(runner.serve(listener, tls_cfg, guard).await?)
                 }),
+                None,
                 Some(switch),
                 None,
                 Some(traffic),
@@ -148,6 +153,7 @@ fn start(
     drop(tls_resolver);
     monitor.publish(Some(Active {
         fence,
+        initialized,
         admin,
         traffic,
         #[cfg(unix)]
@@ -178,7 +184,10 @@ async fn lead(
         tokio::select! {
             _ = stop.changed() => break Ok(()),
             _ = tick.tick() => if let Err(e) = db.renew(&grant).await { break Err(e) },
-            _ = &mut process.task => break Err(Failure::Fenced),
+            result = &mut process.task => break Err(match result {
+                Ok(Err(error @ (Failure::Topics | Failure::Full))) => error,
+                _ => Failure::Fenced,
+            }),
         }
     };
     monitor.publish(None)?;

@@ -5,7 +5,10 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU64,
+    Ordering::{Acquire, Relaxed},
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,6 +32,7 @@ pub type Job = (Command, oneshot::Sender<Result<Value>>);
 #[derive(Clone)]
 pub struct Active {
     pub fence: Fence,
+    pub initialized: Option<Arc<AtomicBool>>,
     pub admin: Option<mpsc::Sender<Job>>,
     pub traffic: Option<Arc<Traffic>>,
     #[cfg(unix)]
@@ -57,7 +61,12 @@ impl Monitor {
     }
 
     fn current(&self) -> Option<Active> {
-        self.active.lock().ok()?.clone().filter(|a| a.fence.valid())
+        self.active.lock().ok()?.clone().filter(|a| {
+            a.fence.valid()
+                && a.initialized
+                    .as_ref()
+                    .is_none_or(|ready| ready.load(Acquire))
+        })
     }
 
     #[cfg(unix)]
@@ -89,7 +98,7 @@ impl Monitor {
                 "# HELP leynet_epoch Monotonic cluster lease epoch observed by this instance.\n",
                 "# TYPE leynet_epoch gauge\n",
                 "leynet_epoch {}\n",
-                "# HELP leynet_revision Committed owner roster revision.\n",
+                "# HELP leynet_revision Committed owner state revision.\n",
                 "# TYPE leynet_revision gauge\n",
                 "leynet_revision {}\n",
             ),

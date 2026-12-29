@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{Config, Service, private_file};
 use crate::store::{State, Store};
+use crate::topic_state::{NAMED_SECTION, TopicState};
 use crate::{Failure, Result};
 
 // Key and move fingerprint, then the length of the optional topic log.
@@ -28,7 +29,7 @@ pub struct Vault {
 }
 
 pub struct Owner {
-    pub topic: Option<Zeroizing<Vec<u8>>>,
+    pub topics: TopicState,
     pub key: Zeroizing<[u8; 32]>,
     pub profiles: Profiles,
     moved: [u8; 32],
@@ -76,15 +77,14 @@ impl Vault {
     pub fn seal(&self, revision: i64, owner: &Owner, profiles: &Profiles) -> Result<Vec<u8>> {
         let nonce = random::<24>()?;
         let profile = profiles.encode()?;
-        let topic = owner.topic.as_deref().map_or(&[][..], |log| log);
-        if profile.len() + topic.len() > self.capacity {
+        let topic_len = owner.topics.len();
+        if profile.len() + topic_len > self.capacity {
             return Err(Failure::Full);
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(HEADER + topic.len() + profile.len()));
+        let mut body = Zeroizing::new(Vec::with_capacity(HEADER + topic_len + profile.len()));
         body.extend_from_slice(owner.key.as_slice());
         body.extend_from_slice(&owner.moved);
-        body.extend_from_slice(&(topic.len() as u32).to_be_bytes());
-        body.extend_from_slice(topic);
+        owner.topics.encode(&mut body);
         body.extend_from_slice(&profile);
         let encrypted = XChaCha20Poly1305::new((&*self.key).into())
             .encrypt(
@@ -116,11 +116,15 @@ impl Vault {
         );
         let (header, rest) = body.split_first_chunk::<64>().ok_or(Failure::Seal)?;
         let (len, rest) = rest.split_first_chunk::<4>().ok_or(Failure::Seal)?;
+        let len = u32::from_be_bytes(*len);
+        if rest.len() > self.capacity {
+            return Err(Failure::Full);
+        }
         let (topic, profile) = rest
-            .split_at_checked(u32::from_be_bytes(*len) as usize)
+            .split_at_checked((len & !NAMED_SECTION) as usize)
             .ok_or(Failure::Seal)?;
         Ok(Owner {
-            topic: (!topic.is_empty()).then(|| Zeroizing::new(topic.to_vec())),
+            topics: TopicState::decode(len & NAMED_SECTION != 0, topic)?,
             key: exact(&header[..32])?,
             moved: header[32..].try_into().map_err(|_| Failure::Seal)?,
             profiles: Profiles::decode(profile)?,
@@ -141,7 +145,7 @@ pub async fn initialize(
                 meeting.ok_or(Failure::Config)?,
             )?;
             let owner = Owner {
-                topic: None,
+                topics: TopicState::Empty,
                 key: Identity::generate()?.storage_key(),
                 profiles,
                 moved: [0; 32],
@@ -209,7 +213,7 @@ pub async fn move_owner(cfg: &Config, db: &Store, dir: &Path, name: String) -> R
             let (key, selected) = profiles.take_owner(name.clone(), &root, &mesh_cfg)?;
             let moved = fingerprint(&root, &name, &profiles.encode()?)?;
             let owner = Owner {
-                topic: None,
+                topics: TopicState::Empty,
                 key,
                 profiles: selected,
                 moved,
@@ -275,7 +279,7 @@ mod tests {
             capacity: leynet_host::RESIDENT_BYTES,
         };
         let mut owner = Owner {
-            topic: None,
+            topics: TopicState::Empty,
             key: Identity::generate()?.storage_key(),
             profiles: Profiles::resident("Workspace".into(), "meet.example.com".into())?,
             moved: [0; 32],
@@ -311,7 +315,7 @@ mod tests {
             capacity: leynet_host::RESIDENT_BYTES,
         };
         let owner = Owner {
-            topic: None,
+            topics: TopicState::Empty,
             key: Identity::generate()?.storage_key(),
             profiles: Profiles::resident("Private".into(), "127.0.0.1:4321".into())?,
             moved: [0; 32],

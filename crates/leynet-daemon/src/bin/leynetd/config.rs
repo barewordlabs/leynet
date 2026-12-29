@@ -8,8 +8,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use leynet_core::config::{AddressPlan, PortPlan, app_domain_from_namespace};
-use leynet_host::HostConfig;
 use leynet_host::meeting::Limits;
+use leynet_host::{DeploymentProfile, HostConfig};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -43,8 +43,7 @@ pub struct Config {
     pub service: Service,
 }
 
-// Explicit null must never silently select standalone storage.
-#[cfg(any(feature = "postgres", feature = "raft"))]
+// Explicit null must never silently select an omitted setting's default.
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -78,9 +77,12 @@ pub enum Service {
     Owner {
         key_file: PathBuf,
         gateway: Option<SocketAddr>,
-        /// Freeze the confirmed roster as one ordered topic.
+        /// Legacy spelling for a single ordered topic.
         #[serde(default)]
         broadcast: Option<String>,
+        /// Ordered topics over the fixed service-enabled roster.
+        #[serde(default, deserialize_with = "present")]
+        topics: Option<Vec<String>>,
         /// Defaults to the meeting point on UDP 3478. Empty means local only.
         stun: Option<String>,
         relay_fallback: Option<String>,
@@ -132,6 +134,34 @@ pub struct Tls {
 }
 
 impl Service {
+    pub fn owner_topics(&self) -> Result<Option<(String, Vec<String>)>> {
+        let Service::Owner {
+            broadcast,
+            topics,
+            app_namespace,
+            ..
+        } = self
+        else {
+            return Err(Failure::Config);
+        };
+        let mut names = match (broadcast, topics) {
+            (None, None) => return Ok(None),
+            (Some(name), None) => vec![name.clone()],
+            (None, Some(names)) if (1..=max_topics()).contains(&names.len()) => names.clone(),
+            _ => return Err(Failure::Config),
+        };
+        let namespace = app_namespace
+            .as_ref()
+            .filter(|ns| (1..=160).contains(&ns.len()) && ns.bytes().all(|b| b.is_ascii_graphic()));
+        names.sort_unstable();
+        if !names.iter().all(|name| valid_topic_name(name))
+            || names.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(Failure::Config);
+        }
+        Ok(Some((namespace.ok_or(Failure::Config)?.clone(), names)))
+    }
+
     pub fn owner_host_config(&self) -> Result<HostConfig> {
         let Service::Owner {
             stun,
@@ -178,6 +208,14 @@ impl Service {
             Service::Relay { .. } => DEFAULT_INVITE_PURPOSE,
         }
     }
+}
+
+pub fn max_topics() -> usize {
+    DeploymentProfile::Server.budget().channels_per_peer
+}
+
+pub fn valid_topic_name(name: &str) -> bool {
+    (1..=96).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic())
 }
 
 pub fn private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -335,18 +373,8 @@ impl Config {
             return Err(Failure::Config);
         }
         match &config.service {
-            Service::Owner {
-                broadcast,
-                app_namespace,
-                ..
-            } => {
-                if let Some(name) = broadcast
-                    && (app_namespace.is_none()
-                        || !(1..=96).contains(&name.len())
-                        || !name.bytes().all(|b| b.is_ascii_graphic()))
-                {
-                    return Err(Failure::Config);
-                }
+            Service::Owner { .. } => {
+                config.service.owner_topics()?;
                 config.service.owner_host_config()?;
             }
             Service::Relay {
@@ -402,5 +430,54 @@ impl Config {
         {
             Ok(self.run_dir.join("control.json"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn topic_configuration_accepts_legacy_and_unordered_names() {
+        let mut value = json!({
+            "role": "owner",
+            "key_file": "owner.key",
+            "app_namespace": "example.workspace",
+            "broadcast": "changes"
+        });
+        let read = |value: &serde_json::Value| {
+            serde_json::from_value::<Service>(value.clone())
+                .unwrap()
+                .owner_topics()
+        };
+        assert_eq!(
+            read(&value).unwrap(),
+            Some(("example.workspace".into(), vec!["changes".into()]))
+        );
+        value["topics"] = json!(["events", "changes"]);
+        assert!(matches!(read(&value), Err(Failure::Config)));
+        value.as_object_mut().unwrap().remove("broadcast");
+        assert_eq!(
+            read(&value).unwrap(),
+            Some((
+                "example.workspace".into(),
+                vec!["changes".into(), "events".into()]
+            ))
+        );
+        for invalid in [
+            json!([]),
+            json!(["changes", "changes"]),
+            json!(["contains space"]),
+            json!(["a".repeat(97)]),
+        ] {
+            value["topics"] = invalid;
+            assert!(matches!(read(&value), Err(Failure::Config)));
+        }
+        value["topics"] = json!(["changes"]);
+        value["app_namespace"] = serde_json::Value::Null;
+        assert!(matches!(read(&value), Err(Failure::Config)));
+        value["topics"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Service>(value).is_err());
     }
 }

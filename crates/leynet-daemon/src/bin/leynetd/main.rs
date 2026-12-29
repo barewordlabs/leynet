@@ -9,6 +9,7 @@ mod owner;
 mod postgres_tests;
 mod store;
 mod supervisor;
+mod topic_state;
 #[cfg(windows)]
 mod windows;
 
@@ -29,6 +30,10 @@ enum Failure {
         "Invalid service configuration. Check the service role, paths, cluster, network name and ports."
     )]
     Config,
+    #[error(
+        "The topic names, application namespace or roster do not match the stored topic checkpoints."
+    )]
+    Topics,
     #[error("Invalid configuration file: {0}.")]
     Parse(serde_json::Error),
     #[error(

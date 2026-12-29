@@ -519,11 +519,12 @@ mod operations {
     }
 }
 
-/// Provision a paired workspace, move it offline, then kill the elected
-/// sequencer between publication and receipt. No client-side fixture journal.
+/// Move a paired workspace offline, then kill its elected owner after
+/// concurrent topic writes and before one writer saves its receipt.
 #[cfg(all(unix, feature = "raft"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::Error>> {
+async fn ordered_topics_survive_leader_loss_independently() -> Result<(), Box<dyn std::error::Error>>
+{
     use leynet_host::{Error, FileStorage, LeyNet, Storage, identity::Identity, meeting::Server};
     // The sequencer has committed the row when the writer tries to replace
     // its pending reservation with a compact checkpoint. Lose just this write.
@@ -607,7 +608,7 @@ async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::
                 "key_file": wrapping,
                 "offline_window_seconds": 3600,
                 "app_namespace": ns,
-                "broadcast": "changes"
+                "topics": if i % 2 == 0 { ["changes", "events"] } else { ["events", "changes"] }
             },
             "raft": { "id": i + 1, "peers": &addrs[..3], "key_file": group }
         });
@@ -640,19 +641,41 @@ async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::
     let leader = wait_for(&mut nodes, 1).unwrap();
     let first =
         tokio::time::timeout(Duration::from_secs(30), peer.broadcast_client("changes")).await??;
-    assert!(matches!(
-        first.send("writer", b"committed").await,
-        Err(Error::DeliveryUncertain)
-    ));
+    let events =
+        tokio::time::timeout(Duration::from_secs(30), peer.broadcast_client("events")).await??;
+    assert_eq!(events.publish(1, b"already read").await?, 1);
+    events.acknowledge(1).await?;
+    let (pending_write, event_write) = tokio::join!(
+        first.send("writer", b"committed"),
+        events.publish(2, b"unread event")
+    );
+    assert!(matches!(pending_write, Err(Error::DeliveryUncertain)));
+    assert_eq!(event_write?, 2);
     assert!(matches!(
         member.recovery().unresolved().await,
         Err(Error::DeliveryUncertain)
     ));
+    let status = |node: &Replica| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let output = node.command("status").stdout(Stdio::piped()).output()?;
+        assert!(output.status.success());
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let before = status(&nodes[leader])?;
+    assert_eq!(
+        before["topics"],
+        json!({
+            "changes": { "position": 1, "max_lag": 1 },
+            "events": { "position": 2, "max_lag": 1 }
+        })
+    );
     let owner_id = peer.id();
     drop(first);
+    drop(events);
     member.shutdown().await?;
     nodes[leader].stop();
-    assert_ne!(wait_for(&mut nodes, 1), Some(leader));
+    let successor = wait_for(&mut nodes, 1).unwrap();
+    assert_ne!(successor, leader);
+    assert_eq!(status(&nodes[successor])?["topics"], before["topics"]);
     let member = LeyNet::builder()
         .identity(Identity::from_secret(*writer_key)?)
         .namespace(ns)
@@ -666,6 +689,8 @@ async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::
     let peer = member.peer(owner_id)?;
     let second =
         tokio::time::timeout(Duration::from_secs(30), peer.broadcast_client("changes")).await??;
+    let events =
+        tokio::time::timeout(Duration::from_secs(30), peer.broadcast_client("events")).await??;
     assert!(matches!(
         second.send("writer", b"conflict").await,
         Err(Error::DeliveryUncertain)
@@ -677,10 +702,32 @@ async fn ordered_topic_survives_leader_loss() -> Result<(), Box<dyn std::error::
     assert_eq!(row.payload, b"committed");
     second.acknowledge(1).await?;
     assert!(second.next().await?.is_none());
+    let event = events.next().await?.unwrap();
+    assert_eq!((event.position, event.sequence), (2, 2));
+    assert_eq!(event.payload, b"unread event");
+    assert_eq!(
+        status(&nodes[successor])?["topics"],
+        json!({
+            "changes": { "position": 1, "max_lag": 0 },
+            "events": { "position": 2, "max_lag": 1 }
+        })
+    );
+    events.acknowledge(2).await?;
+    assert!(events.next().await?.is_none());
     member.recovery().retire("writer").await?;
     assert_eq!(second.send("rotated", b"continued").await?, 2);
     assert_eq!(member.pressure()?.writer_streams, 1);
     assert_eq!(second.next().await?.unwrap().sequence, 2);
     second.acknowledge(2).await?;
+    assert_eq!(events.publish(2, b"unread event").await?, 2);
+    assert!(events.next().await?.is_none());
+    assert_eq!(events.publish(3, b"continued event").await?, 3);
+
+    // This voter's durable copy contains both names. A known topic plus a
+    // replacement must be rejected before a new lease can start serving.
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&nodes[leader].config)?)?;
+    changed["service"]["topics"] = json!(["changes", "replacement"]);
+    fs::write(&nodes[leader].config, changed.to_string())?;
+    assert!(!nodes[leader].command("check").status()?.success());
     Ok(())
 }
