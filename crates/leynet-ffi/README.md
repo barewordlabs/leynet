@@ -34,29 +34,65 @@ val peer = network.pairPeer(code)
 peer.channel("documents").use { it.sendAsync(document) }
 ```
 
-```c
-LeyNetOptions options = {.size = sizeof options, .secret32 = key,
-    .app_namespace = "com.example.workspace", .directory = path,
-    .meeting = "meet.example.com"};
-LeyNetNetwork *network = NULL;
-if (leynet_network_create(&options, &network) != LEYNET_OK) return;
+The C example sends one document and then shuts down. Its receiver reads the
+document on stream 1 and replies on that stream with one byte of value 1
+after processing it. Both sides must agree on this application receipt.
 
-char *peer = NULL;
-if (leynet_network_pair(network, code, &peer) == LEYNET_OK) {
-    LeyNetChannelOptions open = {.size = sizeof open, .peer = peer,
-        .name = "documents"};
-    LeyNetMessages *channel = NULL;
-    if (leynet_messages_open(network, &open, &channel) == LEYNET_OK)
-        leynet_messages_send(channel, 1, data, length, 0);
+```c
+#include "leynet.h"
+
+LeyNetStatus send_document(const uint8_t key[32], const char *path,
+                           const char *meeting, const char *code,
+                           const uint8_t *data, size_t length) {
+    LeyNetOptions options = {.size = sizeof options, .secret32 = key,
+        .app_namespace = "com.example.workspace", .directory = path,
+        .meeting = meeting};
+    LeyNetNetwork *network = NULL;
+    LeyNetStatus result = leynet_network_create(&options, &network);
+    if (result != LEYNET_OK) return result;
+
+    char *peer = NULL;
+    result = leynet_network_pair(network, code, &peer);
+    if (result == LEYNET_OK) {
+        LeyNetChannelOptions open = {.size = sizeof open, .peer = peer,
+            .name = "documents", .timeout_ms = 30000};
+        LeyNetMessages *channel = NULL;
+        result = leynet_messages_open(network, &open, &channel);
+        leynet_string_free(peer);
+        if (result == LEYNET_OK) {
+            result = leynet_messages_send(channel, 1, data, length, 30000);
+            if (result == LEYNET_OK) {
+                uint32_t stream;
+                uint8_t *reply = NULL;
+                size_t size;
+                result = leynet_messages_receive(channel, 30000, &stream, &reply, &size);
+                if (result == LEYNET_OK) {
+                    if (stream != 1 || size != 1 || reply[0] != 1) result = LEYNET_PACKET;
+                    leynet_bytes_free(reply, size);
+                }
+            }
+            leynet_messages_free(channel);
+        }
+    }
+    LeyNetStatus shutdown = leynet_network_shutdown(network);
+    leynet_network_free(network);
+    return result == LEYNET_OK ? shutdown : result;
 }
 ```
+
+In C, check the returned status with `leynet_status_name`. The function
+preserves the first error. If you need its detailed explanation, copy
+`leynet_last_error()` before cleanup calls can replace it.
 
 The receiving device opens the same name, or listens for it with
 `network.listen("documents", allow: [id])` in Swift and
 `network.listen("documents", listOf(id))` in Kotlin. Leave the list out, or
 pass nil or `NULL`, to accept every member. Waiting devices use no channel.
 
-`send` returns when the other device has the message. To move many, call
+`send` on an ordered channel waits for the other device's transport to
+acknowledge the bytes. Its application may still be waiting to read them.
+Shutting down can invalidate unread data. Wait for an application receipt
+before disconnecting when processing matters. To move many, call
 `queue` for each and `flush` once at the end, so that you do not wait a round
 trip per message. In C these are `leynet_messages_queue` and
 `leynet_messages_flush`.

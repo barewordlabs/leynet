@@ -34,6 +34,7 @@ import tempfile
 import tomllib
 
 import notices
+import package
 
 ROOT = Path(__file__).resolve().parents[2]
 NODE_DIR = ROOT / "crates/leynet-ffi/node"
@@ -321,13 +322,19 @@ def main() -> None:
         pkg_json["files"] = files_field
 
         native = f"package/build/{PLATFORMS[target]}"
+        addon, library = addon_path.read_bytes(), staged_lib.read_bytes()
+        for binary in (addon, library):
+            if package.built_for(binary) != (package.system(target), target.split("-")[0]):
+                raise SystemExit(f"FAIL: Node binary does not match {target}")
+            if target.endswith("-linux-gnu") and args.profile == "release":
+                package.glibc_minor(binary, maximum=35)
         files: dict[str, tuple[bytes, bool]] = {
             "package/package.json": ((json.dumps(pkg_json, indent=2) + "\n").encode("utf-8"), False),
             "package/README.md": ((NODE_DIR / "README.md").read_bytes(), False),
             "package/LICENSE": ((ROOT / "LICENSE").read_bytes(), False),
             "package/build.py": ((NODE_DIR / "build.py").read_bytes(), True),
-            f"{native}/leynet_node.node": (addon_path.read_bytes(), True),
-            f"{native}/{lib_name}": (staged_lib.read_bytes(), True),
+            f"{native}/leynet_node.node": (addon, True),
+            f"{native}/{lib_name}": (library, True),
         }
 
         for path in sorted((NODE_DIR / "src").glob("*.[ch]")):

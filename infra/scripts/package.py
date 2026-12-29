@@ -16,9 +16,13 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
+import shutil
 import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import zipfile
 
@@ -52,6 +56,25 @@ def built_for(data):
             machine = struct.unpack_from("<H", data, header + 4)[0]
             return "windows", {0x8664: "x86_64", 0xAA64: "aarch64"}.get(machine)
     raise ValueError("not a 64-bit program or shared library")
+
+
+def glibc_minor(data, *, maximum=None):
+    """Read the version requirements of the exact ELF bytes going into the archive."""
+    tool = shutil.which("readelf") or shutil.which("llvm-readelf")
+    if not tool:
+        raise ValueError("Linux packages require readelf or llvm-readelf on PATH")
+    with tempfile.TemporaryDirectory() as tmp:
+        library = Path(tmp) / "library.so"
+        library.write_bytes(data)
+        report = subprocess.check_output([tool, "--version-info", "--wide", library],
+                                         env={**os.environ, "LC_ALL": "C"}, text=True, timeout=30)
+    names = set(re.findall(r"\bName:\s+GLIBC_(\S+)", report))
+    if not names or any(not re.fullmatch(r"2\.\d+(?:\.\d+)?", name) for name in names):
+        raise ValueError("could not establish the required glibc version")
+    minor = max(int(name.split(".")[1]) for name in names)
+    if maximum is not None and minor > maximum:
+        raise ValueError(f"binary requires glibc 2.{minor}, package promises compatibility with 2.{maximum}")
+    return minor
 
 
 def version():

@@ -25,6 +25,7 @@ import tomllib
 import zipfile
 
 import notices
+import package
 
 ROOT = Path(__file__).resolve().parents[2]
 PY_DIR = ROOT / "crates/leynet-ffi/python"
@@ -32,11 +33,21 @@ PY_DIR = ROOT / "crates/leynet-ffi/python"
 TARGET_TO_WHEEL_TAG = {
     "aarch64-apple-darwin": ("macosx_12_0_arm64", "libleynet_ffi.dylib"),
     "x86_64-apple-darwin": ("macosx_12_0_x86_64", "libleynet_ffi.dylib"),
-    "x86_64-unknown-linux-gnu": ("manylinux_2_28_x86_64", "libleynet_ffi.so"),
-    "aarch64-unknown-linux-gnu": ("manylinux_2_28_aarch64", "libleynet_ffi.so"),
+    "x86_64-unknown-linux-gnu": ("manylinux_2_{minor}_x86_64", "libleynet_ffi.so"),
+    "aarch64-unknown-linux-gnu": ("manylinux_2_{minor}_aarch64", "libleynet_ffi.so"),
     "x86_64-pc-windows-msvc": ("win_amd64", "leynet_ffi.dll"),
     "aarch64-pc-windows-msvc": ("win_arm64", "leynet_ffi.dll"),
 }
+
+
+def wheel_platform(target: str, library: bytes) -> str:
+    if package.built_for(library) != (package.system(target), target.split("-")[0]):
+        raise ValueError(f"library does not match {target}")
+    tag = TARGET_TO_WHEEL_TAG[target][0]
+    if target.endswith("-linux-gnu"):
+        # A newer build host can introduce requirements beyond the supported floor.
+        return tag.format(minor=max(28, package.glibc_minor(library)))
+    return tag
 
 
 def detect_host_target() -> str:
@@ -204,9 +215,11 @@ def main() -> None:
     target = args.target or detect_host_target()
     if target not in TARGET_TO_WHEEL_TAG:
         raise SystemExit(f"FAIL: unsupported wheel target `{target}`")
-    platform_tag, lib_name = TARGET_TO_WHEEL_TAG[target]
+    _, lib_name = TARGET_TO_WHEEL_TAG[target]
     ver = workspace_version()
     lib_path = locate_library(target, lib_name, args.lib_dir, args.profile)
+    library = lib_path.read_bytes()
+    platform_tag = wheel_platform(target, library)
 
     dist_info = f"leynet-{ver}.dist-info"
     entries: dict[str, tuple[bytes, int]] = {}
@@ -217,7 +230,7 @@ def main() -> None:
         if path.is_file() and "__pycache__" not in rel.parts and path.suffix not in (".pyc", ".pyo"):
             entries[rel.as_posix()] = (path.read_bytes(), 0o644)
 
-    entries[f"leynet/lib/{lib_name}"] = (lib_path.read_bytes(), 0o755)
+    entries[f"leynet/lib/{lib_name}"] = (library, 0o755)
     entries[f"{dist_info}/METADATA"] = (build_metadata(ver), 0o644)
     entries[f"{dist_info}/WHEEL"] = (build_wheel_file(platform_tag), 0o644)
     entries[f"{dist_info}/licenses/LICENSE"] = ((ROOT / "LICENSE").read_bytes(), 0o644)

@@ -16,6 +16,7 @@ Steps:
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
@@ -27,12 +28,12 @@ import sys
 import tempfile
 import threading
 
+from process_line import exchange
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[2]
 FFI_DIR = ROOT / "crates" / "leynet-ffi"
-PY_DIR = FFI_DIR / "python"
-NODE_DIR = FFI_DIR / "node"
 SOCKETS = ROOT / "infra" / "scripts" / "fixtures" / "sockets.c"
 
 NODE_INTEROP_SCRIPT = r"""
@@ -186,9 +187,9 @@ def shared_lib_name() -> str:
     return "libleynet_ffi.so"
 
 
-def build_sockets(node_bin: str, out: Path) -> None:
+def build_sockets(node_bin: str, out: Path, node_dir: Path) -> None:
     """The native code that an application needs for `networkIo` in Node.js."""
-    sys.path.insert(0, str(NODE_DIR))
+    sys.path.insert(0, str(node_dir))
     import build  # noqa: PLC0415
 
     kind = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
@@ -203,11 +204,12 @@ def run_live_py_node_interop(
     addon_path: Path,
     dist_entry: Path,
     work_dir: Path,
+    py_dir: Path,
 ) -> None:
     """Exercise live Python owner <-> Node.js guest interop across processes."""
     os.environ["LEYNET_LIB_PATH"] = str(lib_path)
-    if str(PY_DIR) not in sys.path:
-        sys.path.insert(0, str(PY_DIR))
+    if str(py_dir) not in sys.path:
+        sys.path.insert(0, str(py_dir))
 
     from leynet import Access, Network, TransferReceipt  # noqa: PLC0415
 
@@ -219,23 +221,19 @@ def run_live_py_node_interop(
         [node_bin, "--input-type=module", "-e", NODE_INTEROP_SCRIPT],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         env=child_env,
         cwd=ROOT,
     )
-    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-
     def send_cmd(payload: dict[str, object]) -> dict[str, object]:
-        proc.stdin.write(json.dumps(payload) + "\n")
-        proc.stdin.flush()
-        line = proc.stdout.readline()
-        if not line:
-            err_output = proc.stderr.read()
-            raise RuntimeError(f"Node interop worker exited early: {err_output}")
-        resp = json.loads(line)
-        if not resp.get("ok"):
-            raise RuntimeError(f"Node interop worker failed: {resp}")
+        line = exchange(proc, json.dumps(payload))
+        try:
+            resp = json.loads(line)
+        except ValueError:
+            raise RuntimeError("Invalid Node interop reply") from None
+        if not isinstance(resp, dict) or resp.get("ok") is not True:
+            raise RuntimeError(f"Node interop worker failed during {payload['cmd']}")
         return resp
 
     namespace = "com.example.leynet.interop.scripting"
@@ -435,25 +433,36 @@ def run_live_py_node_interop(
             # 5. Clean shutdown on both sides.
             send_cmd({"cmd": "shutdown"})
             owner.shutdown()
-    finally:
-        if proc.stdin and not proc.stdin.closed:
+        if proc.stdin:
             proc.stdin.close()
-        stderr_tail = proc.stderr.read()
-        rc = proc.wait(timeout=15.0)
-        if rc != 0:
-            raise RuntimeError(f"Node interop worker exited with status {rc}:\n{stderr_tail}")
+        if proc.wait(timeout=15.0) != 0:
+            raise RuntimeError("Node interop worker exited unsuccessfully")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
 
 
 def main() -> None:
     node_bin = find_tool("node")
     tsc_bin = find_tool("tsc")
 
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-    lib_dir = target_dir / "debug"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk", type=Path, help="test bindings and library from this unpacked SDK")
+    args = parser.parse_args()
+    sdk = args.sdk.resolve() if args.sdk else FFI_DIR
+    py_dir, node_dir = sdk / "python", sdk / "node"
+    if args.sdk:
+        lib_dir = sdk / "lib"
+        print(f"==> 1. Use unpacked SDK {sdk}", flush=True)
+    else:
+        lib_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "debug"
+        run(["cargo", "build", "--locked", "-p", "leynet-ffi", "--lib"])
     lib_path = lib_dir / shared_lib_name()
-
-    print("==> 1. Build leynet-ffi (cargo build --locked -p leynet-ffi)", flush=True)
-    run(["cargo", "build", "--locked", "-p", "leynet-ffi"])
     if not lib_path.is_file():
         raise SystemExit(f"FAIL: expected native library missing at {lib_path}")
 
@@ -469,7 +478,7 @@ def main() -> None:
             [
                 sys.executable,
                 "-B",
-                NODE_DIR / "build.py",
+                node_dir / "build.py",
                 "--out",
                 addon_path,
                 "--lib-dir",
@@ -484,7 +493,7 @@ def main() -> None:
             [
                 tsc_bin,
                 "-p",
-                NODE_DIR / "tsconfig.json",
+                node_dir / "tsconfig.json",
                 "--strict",
                 "--outDir",
                 dist_dir,
@@ -499,10 +508,10 @@ def main() -> None:
 
         print("==> 4. Run Python ctypes unittest suite", flush=True)
         py_env = os.environ.copy()
-        py_env["PYTHONPATH"] = str(PY_DIR)
+        py_env["PYTHONPATH"] = str(py_dir)
         py_env["LEYNET_LIB_PATH"] = str(lib_path)
         run(
-            [sys.executable, "-B", "-m", "unittest", "discover", "-s", PY_DIR / "tests", "-v"],
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", py_dir / "tests", "-v"],
             env=py_env,
         )
 
@@ -511,9 +520,9 @@ def main() -> None:
         node_env["LEYNET_NODE_ADDON"] = str(addon_path)
         node_env["LEYNET_NODE_MODULE"] = str(dist_entry)
         node_env["LEYNET_TEST_SOCKETS"] = str(tmp_dir / "sockets.node")
-        build_sockets(node_bin, tmp_dir / "sockets.node")
+        build_sockets(node_bin, tmp_dir / "sockets.node", node_dir)
         run(
-            [node_bin, "--test", NODE_DIR / "test.mjs", NODE_DIR / "adversarial.test.mjs"],
+            [node_bin, "--test", node_dir / "test.mjs", node_dir / "adversarial.test.mjs"],
             env=node_env,
         )
 
@@ -524,6 +533,7 @@ def main() -> None:
             addon_path=addon_path,
             dist_entry=dist_entry,
             work_dir=interop_dir,
+            py_dir=py_dir,
         )
 
     print(

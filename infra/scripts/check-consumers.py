@@ -31,7 +31,8 @@ def build(profile):
 
 
 class Consumers:
-    def __init__(self, tmp, library, sanitize=False):
+    def __init__(self, tmp, library, sanitize=False, sdk=FFI):
+        self.sdk = sdk
         self.tmp = tmp
         self.library = library
         self.sanitize = sanitize
@@ -44,10 +45,17 @@ class Consumers:
             else []
         )
         sp.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", *san_flags,
-                *flags, "-I", FFI / "include", FIXTURES / f"{name}.c", "-L", self.library, "-lleynet_ffi",
+                *flags, "-I", self.sdk / "include", FIXTURES / f"{name}.c", "-L", self.library, "-lleynet_ffi",
                 # GNU ld only looks in libraries that come after their users.
                 *libraries, "-Wl,-rpath," + str(self.library), "-o", binary], check=True)
         return binary
+
+    def guide(self):
+        # Compile the exact first C block from the SDK the consumer received.
+        readme = (self.sdk / "README.md").read_text(encoding="utf-8")
+        code = readme.split("```c\n", 1)[1].split("\n```", 1)[0]
+        (self.tmp / "send_document.h").write_text(code + "\n", encoding="utf-8")
+        sp.run([self.compile("guide", "-I", self.tmp)], check=True, timeout=100)
 
     def messages(self):
         sp.run([self.compile("messages")], check=True, timeout=75)
@@ -128,13 +136,25 @@ class Consumers:
                     child.kill()
                 child.wait()
 
-    def swift(self):
-        """Check the Swift client, then pass a file from Swift to C and back."""
-        source = FFI / "swift/Sources"
-        client = self.tmp / "swift-consumer"
+    def swift_client(self, fixture, output):
+        source = self.sdk / "swift/Sources"
         sp.run(["swiftc", "-I", source / "CLeyNet", "-L", self.library, "-lleynet_ffi", "-Xlinker", "-rpath",
                 "-Xlinker", self.library, *sorted((source / "LeyNet").glob("*.swift")),
-                FIXTURES / "main.swift", "-o", client], check=True)
+                FIXTURES / fixture, "-o", output], check=True)
+
+    def secure_enclave(self):
+        """Run the mobile lifecycle client on a physical Mac with transient wrapping keys."""
+        client = self.tmp / "wrapped-consumer"
+        stores = self.tmp / "mobile"
+        stores.mkdir(mode=0o700)
+        self.swift_client("Mobile.swift", client)
+        for step in ("stage", "resume"):
+            sp.run([client, step, stores], check=True, timeout=90)
+
+    def swift(self):
+        """Check the Swift client, then pass a file from Swift to C and back."""
+        client = self.tmp / "swift-consumer"
+        self.swift_client("main.swift", client)
         sp.run([client], check=True, timeout=75)
         owner = self.compile("messages", output="transfer-owner")
         for n in range(5):
@@ -163,23 +183,38 @@ class Consumers:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=["debug", "release"], default="debug")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--profile", choices=["debug", "release"], default="debug")
+    source.add_argument("--sdk", type=Path, help="use only this unpacked SDK for headers, bindings and library")
+    parser.add_argument("--secure-enclave", action="store_true", help="also test wrapping on a physical Mac")
     parser.add_argument("--pkcs11", action="store_true", help="needs p11-kit and OpenSSL headers")
     parser.add_argument("--sanitize", action="store_true", help="compile and run C consumers under ASan + UBSan")
     parser.add_argument("--extended-topics", action="store_true", help="2,048 writer generations")
     parser.add_argument("--round-trips", type=int, default=512)
     args = parser.parse_args()
+    if args.secure_enclave and sys.platform != "darwin":
+        parser.error("--secure-enclave needs a physical Mac")
     os.umask(0o077)
     if args.sanitize:
         os.environ.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
         os.environ.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
     with tempfile.TemporaryDirectory(prefix="leynet-consumers-") as folder:
-        run = Consumers(Path(folder), build(args.profile), sanitize=args.sanitize)
+        if args.sdk:
+            sdk = args.sdk.resolve()
+            library = sdk / "lib"
+            for required in (sdk / "include/leynet.h", library / LIBRARY):
+                if not required.is_file():
+                    parser.error(f"missing SDK file {required}")
+        else:
+            sdk, library = FFI, build(args.profile)
+        run = Consumers(Path(folder), library, sanitize=args.sanitize, sdk=sdk)
         checks = [
-            (run.messages,), (run.inventory,), (run.isolation,),
+            (run.guide,), (run.messages,), (run.inventory,), (run.isolation,),
             (run.fanout, [], 3, 5, 2), (run.fanout, ["-DCONSTRAINED"], 9, 2, 4),
             (run.lifecycle, 2048 if args.extended_topics else 132), (run.host, args.round_trips),
         ]
+        if args.secure_enclave:
+            checks.append((run.secure_enclave,))
         if args.pkcs11:
             checks.append((run.pkcs11,))
         if sys.platform == "darwin" and not args.sanitize:
@@ -192,6 +227,8 @@ def main():
             print(f"FAIL {name}: {error}", file=sys.stderr)
         if failed:
             sys.exit(1)
+        for name, _ in jobs:
+            print(f"Consumer passed {name}")
         print("All", len(jobs), "consumer checks passed")
 
 
