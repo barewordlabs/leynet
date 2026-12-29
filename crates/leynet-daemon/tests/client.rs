@@ -1760,7 +1760,8 @@ fn inbox_rejects_leynet_homes_and_blocks_remote_state_injection() -> Result<()> 
     owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
     join(&owner, &laptop, "laptop")?;
 
-    // 1. Pointing `--inbox` directly at (or inside) a LeyNet home fails at startup.
+    // 1. Pointing `--inbox` directly at (or inside) a LeyNet home fails at startup,
+    //    including `..` traversals over non-existent directories or the platform default home.
     owner.refused(
         &["up", "--inbox", &owner.0.to_string_lossy()],
         "LeyNet's own folder",
@@ -1773,6 +1774,52 @@ fn inbox_rejects_leynet_homes_and_blocks_remote_state_injection() -> Result<()> 
         ],
         "LeyNet's own folder",
     )?;
+    let trav_inbox = root.path().join("missing/../owner-home/injected_inbox");
+    owner.refused(
+        &["up", "--inbox", &trav_inbox.to_string_lossy()],
+        "LeyNet's own folder",
+    )?;
+    assert!(
+        !owner.0.join("injected_inbox").exists(),
+        "`..` traversal must fail before creating directories inside owner-home"
+    );
+    let fake_user = path("fakeuser");
+    std::fs::create_dir_all(&fake_user)?;
+    let (variable, folder) = if cfg!(windows) {
+        ("LOCALAPPDATA", "leynet")
+    } else {
+        ("HOME", ".leynet")
+    };
+    let fake_home_trav = fake_user.join("missing/..").join(folder).join("sub");
+    let mut attempt = Running(
+        owner
+            .command(&["up", "--inbox", &fake_home_trav.to_string_lossy()])
+            .env(variable, &fake_user)
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    wait("default home refusal", || {
+        Ok(attempt.0.try_wait()?.is_some())
+    })?;
+    assert!(
+        !attempt.0.wait()?.success(),
+        "default home traversal must fail closed"
+    );
+    let mut stderr = String::new();
+    attempt
+        .0
+        .stderr
+        .take()
+        .ok_or(Error::other("stderr"))?
+        .read_to_string(&mut stderr)?;
+    assert!(
+        stderr.contains("LeyNet's own folder"),
+        "expected LeyNet home refusal for default home traversal, got: {stderr}"
+    );
+    assert!(
+        !fake_user.join(folder).exists(),
+        "traversal must not create directories inside the default home"
+    );
 
     // 2. Even if `--inbox` is an ancestor of `owner-home`, a remote peer cannot
     //    inject `grants.json` (or any file) into `owner-home/`.

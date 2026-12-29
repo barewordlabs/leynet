@@ -179,6 +179,7 @@ impl Folder {
     }
 
     fn carry_out(&self, mut work: Vec<Ready>, from: Device) -> Result<Vec<Result<Outcome>>> {
+        self.ensure_not_home()?;
         let (known, writer) = {
             let state = self.state.blocking_lock();
             match state.store.seen() {

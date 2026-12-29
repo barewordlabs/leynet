@@ -107,7 +107,7 @@ impl Index {
         self.entries.len()
     }
     /// Files that exist.
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     pub fn live(&self) -> usize {
         self.live
     }

@@ -133,16 +133,32 @@ fn port() -> Result<u16> {
     Err(Error::other("no free local test port"))
 }
 
+/// Windows refuses to look at a file or folder that is on its way to another name or
+/// about to go. That is over in a moment.
+fn is_moving(error: &Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let code = error.raw_os_error();
+    cfg!(windows) && matches!(code, Some(ACCESS_DENIED | SHARING_VIOLATION))
+}
+
 fn wait(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     // Far more than it takes, because the computer may be busy.
     let end = Instant::now() + Duration::from_secs(120);
-    while !ready()? {
+    loop {
+        let problem = match ready() {
+            Ok(true) => return Ok(()),
+            Ok(false) => String::new(),
+            Err(e) if is_moving(&e) => format!(" ({e})"),
+            Err(e) => return Err(e),
+        };
         if Instant::now() > end {
-            return Err(Error::other(format!("timed out waiting for: {what}")));
+            return Err(Error::other(format!(
+                "timed out waiting for: {what}{problem}"
+            )));
         }
         thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 fn conflict_files(dir: &Path, prefix: &str) -> Result<Vec<String>> {
@@ -1254,4 +1270,165 @@ fn preserved_mtime_local_edits_preserve_both_versions_everywhere() -> Result<()>
             && versions(&dir_a, "atomic")? == want_atomic
             && versions(&dir_b, "atomic")? == want_atomic)
     })
+}
+
+/// `--sync` must fail closed before creating any directory or `.leynet-sync.json`
+/// whenever the target path resolves into a LeyNet home via `..` over non-existent
+/// segments or via a directory that only becomes writable/linked after startup.
+#[cfg(unix)]
+#[test]
+fn sync_rejects_dotdot_and_delayed_symlink_traversal_into_leynet_home() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+
+    // 1. Direct `..` over a missing segment into `owner/injected_sync`.
+    let trav = root.path().join("missing/../owner/injected_sync");
+    let out = owner
+        .command(&["up", "--sync", &format!("evil={}", trav.display())])
+        .output()?;
+    assert!(!out.status.success(), "`..` sync into home must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LeyNet's own folder"),
+        "expected LeyNet home refusal, got: {stderr}"
+    );
+    assert!(
+        !owner.0.join("injected_sync").exists(),
+        "`..` sync traversal must not create directories inside owner home"
+    );
+
+    // 2. Read-only directory + `..` traversal into `owner/network`: must fail at
+    //    startup before entering `wait_for` and never write `.leynet-sync.json`.
+    let ro = path("ro");
+    std::fs::create_dir(&ro)?;
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500))?;
+    let delayed_trav = ro.join("missing/../../owner/network");
+    let out = owner
+        .command(&["up", "--sync", &format!("evil={}", delayed_trav.display())])
+        .output()?;
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700))?;
+    assert!(
+        !out.status.success(),
+        "read-only `..` sync into owner/network must fail at startup"
+    );
+    assert!(
+        !owner.0.join("network/.leynet-sync.json").exists(),
+        "must never create .leynet-sync.json inside owner/network"
+    );
+
+    // 3. Delayed symlink created after `leynet up` starts waiting for an unwritable
+    //    root: when the symlink points into `owner/network`, `open()` must refuse it
+    //    and never sync `network.json` to a peer.
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500))?;
+    let late_link = ro.join("late");
+    let peer_dir = path("peer_evil");
+    let a = owner.up(&["--sync", &format!("evil={}", late_link.display())])?;
+    let _b = laptop.up(&["--sync", &format!("evil={}", peer_dir.display())])?;
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700))?;
+    symlink(owner.0.join("network"), &late_link)?;
+    wait("delayed symlink refusal", || {
+        Ok(a.said().contains("LeyNet's own folder"))
+    })?;
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        !owner.0.join("network/.leynet-sync.json").exists(),
+        "delayed symlink must never initialize .leynet-sync.json in owner/network"
+    );
+    assert!(
+        !peer_dir.join("network.json").exists(),
+        "delayed symlink must never sync network.json to peer"
+    );
+    Ok(())
+}
+
+/// Creating a LeyNet home inside or above an active `--sync` folder must
+/// immediately halt commits & serves, prevent leaking nested key filenames,
+/// and report a live `problem` in `leynet status --json`.
+#[cfg(unix)]
+#[test]
+fn runtime_leynet_home_halts_live_sync_blocks_io_and_reports_problem() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan])?;
+    join(&owner, &laptop, "laptop")?;
+
+    let ancestor = path("ancestor");
+    let dir_a = ancestor.join("sub/dir_a");
+    let dir_b = path("dir_b");
+    std::fs::create_dir_all(&dir_a)?;
+    std::fs::create_dir_all(&dir_b)?;
+    std::fs::write(dir_a.join("seed.txt"), b"seed-content")?;
+
+    let sync_a = format!("docs={}", dir_a.display());
+    let sync_b = format!("docs={}", dir_b.display());
+    let a = owner.up(&["--sync", &sync_a])?;
+    let b = laptop.up(&["--sync", &sync_b])?;
+    wait("initial seed sync", || {
+        Ok(text(&dir_b.join("seed.txt")) == "seed-content")
+    })?;
+
+    // 1. Creating a nested LeyNet home inside `dir_a` must exclude it cleanly
+    //    without leaking `runtimehome/identity.key` warnings.
+    let nested = Device(dir_a.join("runtimehome"));
+    nested.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    std::fs::write(dir_a.join("good2.txt"), b"still-good")?;
+    wait("good2 syncs while nested home is excluded", || {
+        Ok(text(&dir_b.join("good2.txt")) == "still-good")
+    })?;
+    assert!(!dir_b.join("runtimehome").exists());
+    let said_before = a.said();
+    assert!(
+        !said_before.contains("it can be the key of a device"),
+        "nested LeyNet home leaked key filename warning:\n{said_before}"
+    );
+
+    // 2. Making an ancestor of `dir_a` a real LeyNet home must halt live sync
+    //    immediately and surface `problem` in `leynet status --json`.
+    std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700))?;
+    let ancestor_home = Device(ancestor.clone());
+    ancestor_home.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+
+    wait("status --json surfaces sync problem", || {
+        let raw = owner.ok(&["status", "--json"])?;
+        let json: serde_json::Value = serde_json::from_str(&raw).map_err(Error::other)?;
+        let problem = json["sync"]["docs"]["problem"].as_str().unwrap_or("");
+        Ok(problem.contains("LeyNet's own keys") || problem.contains("LeyNet's own folder"))
+    })?;
+
+    // 3. Remote writes from `laptop` must NEVER land inside the compromised home.
+    std::fs::write(dir_b.join("injected_after_home.txt"), b"pwned")?;
+    std::fs::write(dir_b.join("grants.json"), b"{\"pwned\":true}")?;
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        !dir_a.join("injected_after_home.txt").exists(),
+        "remote file was written inside compromised LeyNet home"
+    );
+    assert!(
+        !dir_a.join("grants.json").exists(),
+        "remote grants.json was written inside compromised LeyNet home"
+    );
+
+    // 4. A fresh peer reconnecting must NEVER be served `seed.txt` from inside it.
+    drop(b);
+    std::fs::remove_dir_all(&dir_b)?;
+    std::fs::create_dir_all(&dir_b)?;
+    let _b2 = laptop.up(&["--sync", &sync_b])?;
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        !dir_b.join("seed.txt").exists(),
+        "compromised LeyNet home served seed.txt to peer"
+    );
+    assert!(
+        !dir_b.join("good2.txt").exists(),
+        "compromised LeyNet home served good2.txt to peer"
+    );
+    Ok(())
 }

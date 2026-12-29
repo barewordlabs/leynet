@@ -64,6 +64,9 @@ pub fn verify_root_unchanged(root: &Path) -> Result<()> {
     if is_link_or_reparse(&meta) || !meta.is_dir() {
         return Err("A synced folder is no longer a directory.".into());
     }
+    if root.ancestors().any(own::is_home) {
+        return Err(super::ROOT_IS_HOME.into());
+    }
     Ok(())
 }
 
@@ -161,6 +164,9 @@ impl<'a> Finder<'a> {
         if is_link_or_reparse(&meta) || !(meta.is_file() || meta.is_dir()) {
             return Ok(Spot::Taken);
         }
+        if meta.is_dir() && (self.own.is(&meta) || own::is_home(&path)) {
+            return Ok(Spot::LeftOut);
+        }
         let stored = match named_exactly(&path, name, &meta)? {
             true if meta.is_dir() => Some(rel_path.to_owned()),
             true if own::is_key(name, meta.len()) => return Ok(Spot::LeftOut),
@@ -215,6 +221,9 @@ impl<'a> Finder<'a> {
     /// The last folder on the way to a file that is there already. What cannot
     /// have its place yet can wait in it.
     pub fn nearest_folder(&mut self, rel_path: &str) -> Result<PathBuf> {
+        if self.root.ancestors().any(own::is_home) {
+            return Err(super::ROOT_IS_HOME.into());
+        }
         let (folder, _) = split(rel_path)?;
         let mut path = self.root.to_path_buf();
         for part in folder.split('/').filter(|part| !part.is_empty()) {
@@ -223,7 +232,11 @@ impl<'a> Finder<'a> {
                 break;
             };
             let folder = !is_link_or_reparse(&meta) && meta.is_dir();
-            if !folder || !named_exactly(&next, part, &meta)? {
+            if !folder
+                || self.own.is(&meta)
+                || own::is_home(&next)
+                || !named_exactly(&next, part, &meta)?
+            {
                 break;
             }
             path = next;
@@ -291,6 +304,8 @@ impl<'a> Finder<'a> {
         let direct = last.is_some() && fs::canonicalize(&path).is_ok_and(|real| real == path);
         if !direct {
             verify_root_unchanged(self.root)?;
+        } else if self.root.ancestors().any(own::is_home) {
+            return Err(super::ROOT_IS_HOME.into());
         }
         if !direct || !cfg!(any(windows, target_vendor = "apple")) {
             let (mut path, mut rel) = (self.root.to_path_buf(), String::new());
@@ -304,7 +319,7 @@ impl<'a> Finder<'a> {
                 if is_link_or_reparse(&meta) || !(meta.is_dir() || meta.is_file()) {
                     return Err("A file or symlink blocks a synced subfolder.".into());
                 }
-                if self.own.is(&meta) {
+                if self.own.is(&meta) || (meta.is_dir() && own::is_home(&path)) {
                     return Ok(Way::LeftOut);
                 }
                 let exact = named_exactly(&path, part, &meta)?;
@@ -316,6 +331,19 @@ impl<'a> Finder<'a> {
                     Some(file) if meta.is_file() => return Ok(Way::Blocked(file)),
                     Some(folder) if exact => rel = folder,
                     stored => return Ok(Way::OtherCase(stored)),
+                }
+                last = Some(meta);
+            }
+        } else {
+            // Even when `direct == true` on macOS/Windows, check every traversed
+            // ancestor below `self.root` for renamed LeyNet-home inodes or runtime
+            // `.leynet-home` creation.
+            let mut cur = self.root.to_path_buf();
+            for part in parts() {
+                cur.push(part);
+                let meta = cur.symlink_metadata()?;
+                if self.own.is(&meta) || own::is_home(&cur) {
+                    return Ok(Way::LeftOut);
                 }
                 last = Some(meta);
             }
@@ -653,6 +681,58 @@ mod tests {
         assert!(matches!(spot, Spot::LeftOut) && !spot.is_absent());
         assert!(finder.open("sub/identity.key")?.is_none());
         assert!(finder.open("sub/identity.enc")?.is_some());
+
+        // Renamed LeyNet home (known only by inode in `Own`) and runtime-created
+        // nested `.leynet-home` must be blocked even on the `direct == true` path.
+        let nested_old = root.join("sub/old_home");
+        fs::create_dir_all(nested_old.join("deep"))?;
+        let own_by_inode = super::super::own::Homes::new(vec![nested_old.clone()]).inside(&root);
+        let nested_renamed = root.join("sub/renamed_home");
+        fs::rename(&nested_old, &nested_renamed)?;
+        fs::write(nested_renamed.join("deep/secret.txt"), b"x")?;
+
+        let runtime_home = root.join("sub/runtime_home");
+        fs::create_dir_all(runtime_home.join("deep"))?;
+        fs::write(runtime_home.join(crate::home::MARK), b"")?;
+        fs::write(runtime_home.join("deep/secret.txt"), b"x")?;
+
+        let mut finder = Finder::new(&root, Arc::new(own_by_inode));
+        for blocked in [
+            "sub/renamed_home",
+            "sub/renamed_home/deep/secret.txt",
+            "sub/renamed_home/deep/new.txt",
+            "sub/runtime_home",
+            "sub/runtime_home/deep/secret.txt",
+            "sub/runtime_home/deep/new.txt",
+        ] {
+            let spot = finder.look(blocked)?;
+            assert!(
+                matches!(spot, Spot::LeftOut) && !spot.is_absent(),
+                "expected LeftOut for {blocked}, got {spot:?}"
+            );
+            assert!(finder.open(blocked)?.is_none(), "{blocked}");
+        }
+        assert!(finder.make_folder("sub/renamed_home/deep/new.txt").is_err());
+        assert!(finder.make_folder("sub/runtime_home/deep/new.txt").is_err());
+        assert_eq!(
+            finder.nearest_folder("sub/runtime_home/deep/x")?,
+            root.join("sub")
+        );
+        assert_eq!(
+            finder.nearest_folder("sub/renamed_home/deep/x")?,
+            root.join("sub")
+        );
+
+        // If an ancestor of `root` becomes a LeyNet home, every lookup fails closed.
+        let child_root = init_sync_root(&root.join("child_sync"))?;
+        fs::write(child_root.join("note.txt"), b"ok")?;
+        let mut child_finder = Finder::new(&child_root, Arc::default());
+        assert!(child_finder.open("note.txt")?.is_some());
+        fs::write(root.join(crate::home::MARK), b"")?;
+        child_finder.start_over();
+        assert!(verify_root_unchanged(&child_root).is_err());
+        assert!(child_finder.look("note.txt").is_err());
+        assert!(child_finder.nearest_folder("sub/x").is_err());
         Ok(())
     }
 }

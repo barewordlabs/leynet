@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 use super::commit::went_away;
-use super::disk::{self, Found, Listing, Safe};
+use super::disk::{self, DiskStamp, Found, Listing, Safe};
 use super::entry::{Clock, Device, Sha, SyncEntry};
-use super::find::Finder;
+use super::find::{Finder, Spot};
 use super::index::{Index, Record, Update};
+use super::notices::{Notices, Pending};
 use super::plan::is_second;
 use super::rights::{Agreed, Rights};
 use super::store::Seen;
@@ -26,6 +27,8 @@ const LONGEST: Duration = Duration::from_secs(30);
 const PAUSE: Duration = Duration::from_secs(2);
 /// How long the folder counts as being worked on after a change.
 const BUSY: Duration = Duration::from_secs(30);
+/// Coalesces the events emitted together for a single write.
+const NOTICE_BATCH: Duration = Duration::from_millis(25);
 /// Larger files are read on the side, so that others do not wait for them.
 const LARGE: u64 = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 /// How long such a file has to be left alone first. Reading one that a program
@@ -444,6 +447,7 @@ impl Folder {
     }
 
     fn look(&self) -> Result<(Differences, u64)> {
+        self.ensure_not_home()?;
         let recheck = self.take_recheck();
         let before = self.state.blocking_lock().index.revision();
         let mut own = self.homes.inside(&self.root);
@@ -500,6 +504,54 @@ impl Folder {
             self.say_left_out("hidden files and folders never are", count, &path);
         }
         Ok((differences, before))
+    }
+
+    /// Re-reads paths already in the index. A notification only supplies a
+    /// name. The same path checks and content verification as a scan apply.
+    pub(super) fn look_changed(&self, paths: HashSet<String>) -> Result<()> {
+        self.ensure_not_home()?;
+        let (before, paths) = {
+            let state = self.state.blocking_lock();
+            state.store.check()?;
+            let index = &state.index;
+            let named = paths.into_iter().filter_map(|path| {
+                if index.is_live(&path) {
+                    Some(path)
+                } else {
+                    index.other_form(&path).map(|name| name.to_string())
+                }
+            });
+            (index.revision(), named.collect::<HashSet<_>>())
+        };
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let own = Arc::new(self.homes.inside(&self.root));
+        let drive = self.drive.load(Ordering::Relaxed);
+        let mut finder = Finder::new(&self.root, own).on_drive(drive);
+        let mut read = Vec::new();
+        for path in paths {
+            let Ok(Spot::File(file, meta)) = finder.look(&path) else {
+                continue;
+            };
+            // The full scan handles large files once they have gone quiet.
+            if meta.len() >= LARGE {
+                continue;
+            }
+            let mut stamp = DiskStamp::of_path(&file, &meta);
+            stamp.rights = stamp.rights.filter(|_| self.usual.is_some());
+            let found = Found {
+                path: path.into(),
+                stamp,
+                usual: None,
+            };
+            let result = disk::read_found(&mut finder, &found);
+            if let Some(data) = self.readable(&found, result) {
+                read.push(Read::new(found, data));
+            }
+        }
+        self.save_scan(read, Vec::new(), before)?;
+        Ok(())
     }
 
     fn say_left_out(&self, why: &str, count: usize, example: &str) {
@@ -640,6 +692,23 @@ impl Folder {
     /// a large folder, so a quiet one gets it less often. New and removed files
     /// show in the folders at once.
     pub async fn watch(self: Arc<Self>) -> Result<()> {
+        let notices = Arc::new(Notices::default());
+        let _watcher = {
+            let (folder, notices) = (self.clone(), notices.clone());
+            blocking(move || Ok(notices.watch(&folder.root))).await?
+        };
+        self.watch_with(notices, true).await
+    }
+
+    async fn watch_with(self: Arc<Self>, notices: Arc<Notices>, _direct: bool) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let mut vnodes = if _direct {
+            super::vnodes::Vnodes::new(&self)
+        } else {
+            super::vnodes::Vnodes::default()
+        };
+        #[cfg(target_os = "macos")]
+        let mut stats = tokio::task::JoinSet::new();
         let mut busy_until = Instant::now();
         loop {
             let mut cost = TICK;
@@ -650,32 +719,92 @@ impl Folder {
                     if changed {
                         busy_until = Instant::now() + BUSY;
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        vnodes.refresh(&self).await;
+                        if _direct
+                            && vnodes.uncovered()
+                            && self.state.lock().await.index.live() > super::vnodes::DEFAULT_FILES
+                        {
+                            // Keep a completed attempt in the set on unsupported volumes.
+                            if stats.is_empty() {
+                                stats.spawn(super::apfs::watch(self.clone()));
+                            }
+                        } else if !stats.is_empty() {
+                            stats.shutdown().await;
+                        }
+                    }
                 }
                 Err(_) if self.state.lock().await.store.seen() == Seen::Other => {
                     return Ok(());
                 }
-                Err(e) => self.warn_once(format!("Could not read the folder: {e}")),
+                Err(_) if self.ensure_not_home().is_err() => {
+                    return Ok(());
+                }
+                Err(e) => {
+                    #[cfg(target_os = "macos")]
+                    vnodes.clear();
+                    self.warn_once(format!("Could not read the folder: {e}"));
+                }
             }
             let now = Instant::now();
             let share = if now < busy_until { 10 } else { 50 };
             let next = now + (cost * share).clamp(TICK, LONGEST);
+            let first_check = now + (cost * 4).clamp(TICK, PAUSE);
+            let mut check = first_check;
             let wake = self.scan_wake.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
-            if self.has_recheck() {
-                continue;
-            }
-            tokio::select! {
-                () = tokio::time::sleep((cost * 4).clamp(TICK, PAUSE)) => {}
-                () = &mut wake => continue,
-            }
-            while Instant::now() < next && !self.large_is_read().await {
-                if self.has_recheck() {
+            loop {
+                if self.ensure_not_home().is_err() {
+                    return Ok(());
+                }
+                if Instant::now() >= next || self.has_recheck() || self.large_is_read().await {
+                    break;
+                }
+                let local = async {
+                    #[cfg(target_os = "macos")]
+                    return vnodes.receive(&self).await;
+                    #[cfg(not(target_os = "macos"))]
+                    std::future::pending::<Pending>().await
+                };
+                tokio::select! {
+                    () = &mut wake => break,
+                    pending = async {
+                        tokio::select! {
+                            direct = local => Some(direct),
+                            () = notices.ready.notified() => None,
+                        }
+                    } => {
+                        tokio::time::sleep(NOTICE_BATCH).await;
+                        match pending.unwrap_or_else(|| notices.take()) {
+                            Pending::Rescan => {
+                                tokio::time::sleep_until(first_check.min(next).into()).await;
+                                break;
+                            }
+                            Pending::Paths(paths) if !paths.is_empty() => {
+                                let folder = self.clone();
+                                if blocking(move || folder.look_changed(paths)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Pending::Paths(_) => {}
+                        }
+                        if Instant::now() < check {
+                            continue;
+                        }
+                    }
+                    () = tokio::time::sleep_until(check.min(next).into()) => {}
+                }
+                if Instant::now() >= next {
                     break;
                 }
                 let folder = self.clone();
                 let looked = blocking(move || {
                     let started = Instant::now();
+                    if folder.ensure_not_home().is_err() {
+                        return Ok((true, started.elapsed()));
+                    }
                     let changed = folder.folders.lock().is_ok_and(|folders| folders.changed());
                     Ok((changed, started.elapsed()))
                 });
@@ -683,10 +812,7 @@ impl Folder {
                 if changed {
                     break;
                 }
-                tokio::select! {
-                    () = tokio::time::sleep((cost * 50).clamp(TICK, PAUSE)) => {}
-                    () = &mut wake => break,
-                }
+                check = Instant::now() + (cost * 50).clamp(TICK, PAUSE);
             }
         }
     }
@@ -696,7 +822,6 @@ impl Folder {
 mod tests {
     use std::fs;
 
-    use super::super::disk::DiskStamp;
     use super::super::entry::tests::{A, B, clock, device, live};
     use super::super::find::init_sync_root;
     use super::super::index::tests::{index, set_most, update};
@@ -705,6 +830,94 @@ mod tests {
     use super::super::tests::{entry, folder, folder_with, put};
     use super::*;
     use crate::Failure;
+
+    #[tokio::test]
+    async fn a_notice_only_rechecks_its_path_even_when_the_disk_stamp_matches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = folder(dir.path())?;
+        let path = folder.root.join("edit");
+        let other = folder.root.join("other");
+        fs::write(&path, b"old")?;
+        fs::write(&other, b"old")?;
+        folder.refresh().await?;
+
+        fs::write(&path, b"new")?;
+        fs::write(&other, b"new")?;
+        let entry_before = entry(&folder, "edit").await.ok_or("missing")?;
+        let meta = path.symlink_metadata()?;
+        let mut stamp = DiskStamp::of_path(&path, &meta);
+        stamp.rights = stamp.rights.filter(|_| folder.usual.is_some());
+        // Exercise a coarse filesystem clock by making the existing stamp
+        // match the new file while keeping the old hash in the index.
+        folder.state.lock().await.index.put(Update {
+            path: "edit".into(),
+            entry: entry_before,
+            disk: Some(stamp),
+            fresh: false,
+            from: None,
+        });
+
+        let watcher = folder.clone();
+        blocking(move || watcher.look_changed(["edit".into()].into())).await?;
+        assert_eq!(
+            entry(&folder, "edit").await.map(|entry| entry.sha256),
+            Some(Sha::of(b"new"))
+        );
+        assert_eq!(
+            entry(&folder, "other").await.map(|entry| entry.sha256),
+            Some(Sha::of(b"old"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_notice_publishes_an_in_place_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = folder(dir.path())?;
+        let path = folder.root.join("edit");
+        fs::write(&path, b"old")?;
+        let mut scanned = folder.scanned.subscribe();
+        let notices = Arc::new(Notices::default());
+        let watcher = tokio::spawn(folder.clone().watch_with(notices.clone(), false));
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            scanned
+                .wait_for(|ready| *ready)
+                .await
+                .map_err(|_| "watch did not start")?;
+            let parent_time = folder.root.metadata()?.modified()?;
+            let mut latest = folder.latest.subscribe();
+            let mut state = folder.state.lock().await;
+            let old = state.index.get("edit").ok_or("missing")?.entry.clone();
+            fs::write(&path, b"new")?;
+            let mut stamp = DiskStamp::of_path(&path, &path.symlink_metadata()?);
+            stamp.rights = stamp.rights.filter(|_| folder.usual.is_some());
+            // With matching metadata and no recheck request, a poll would
+            // skip the file. The native notice must cause the publication.
+            state.index.put(Update {
+                path: "edit".into(),
+                entry: old,
+                disk: Some(stamp),
+                fresh: false,
+                from: None,
+            });
+            drop(state);
+            notices.enqueue(&folder.root, [path.as_path()]);
+            latest
+                .changed()
+                .await
+                .map_err(|_| "watch ended before publication")?;
+            assert_eq!(folder.root.metadata()?.modified()?, parent_time);
+            assert_eq!(
+                entry(&folder, "edit").await.map(|entry| entry.sha256),
+                Some(Sha::of(b"new"))
+            );
+            Ok(())
+        })
+        .await;
+        watcher.abort();
+        let _ = watcher.await;
+        result.map_err(|_| Failure::from("in-place edit was not published"))?
+    }
 
     #[tokio::test]
     async fn a_scan_finds_new_changed_touched_and_deleted_files() -> Result<()> {

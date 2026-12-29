@@ -61,9 +61,11 @@ def collect(packages):
         if package["license_file"]:
             files.add(root / package["license_file"])
         license_id = package["license"] or "see license file"
-        # These two framework crates omit the workspace license files.
+        # These objc2 workspace packages omit the shared license files.
         # Choose their Apache-2.0 option and share the full Apache text.
-        if not files and name in ("objc2-core-foundation", "objc2-system-configuration") and license_id == "Zlib OR Apache-2.0 OR MIT":
+        if (not files and name in ("dispatch2", "objc2-core-foundation", "objc2-core-services",
+                                   "objc2-system-configuration")
+                and license_id == "Zlib OR Apache-2.0 OR MIT"):
             license_id = "Apache-2.0"
             files.add(ROOT / "infra" / "licenses" / "Apache-2.0.txt")
         if not files:

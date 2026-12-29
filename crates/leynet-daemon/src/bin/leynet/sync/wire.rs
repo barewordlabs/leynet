@@ -207,6 +207,7 @@ impl Folder {
         after: Option<Cursor>,
         summary: Option<&Summary>,
     ) -> Result<Answer> {
+        self.ensure_not_home()?;
         let mut state = self.state.blocking_lock();
         let known = after.is_some_and(|c| c.epoch == self.epoch);
         // After a restart the revisions count from the start again. The other
@@ -365,6 +366,9 @@ impl Folder {
         let refused = |reason: &str| FetchHeader::Refused {
             reason: reason.into(),
         };
+        if self.ensure_not_home().is_err() {
+            return Err(refused("synced folder holds LeyNet's own keys"));
+        }
         if validate_rel_path(path).is_none() {
             return Err(refused("invalid path"));
         }

@@ -45,18 +45,76 @@ pub fn is_home(folder: &Path) -> bool {
 }
 
 /// The real path, also of a folder that does not exist yet.
-fn real(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    for above in path.ancestors() {
-        if let Ok(real) = fs::canonicalize(above) {
-            return missing
-                .iter()
-                .rev()
-                .fold(real, |path, name| path.join(name));
-        }
-        missing.extend(above.file_name());
+/// Resolves `.`, `..`, and symlinks (including dangling ones) component-by-component
+/// while canonicalizing every existing prefix, so `..` over non-existent segments or
+/// symlinks can never bypass LeyNet-home containment checks.
+/// Returns `None` if symlink resolution exhausts its hop budget (fail-closed).
+fn real(path: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    enum Seg {
+        Prefix(OsString),
+        Root(OsString),
+        Cur,
+        Parent,
+        Normal(OsString),
     }
-    path.to_owned()
+
+    fn push_front_components(queue: &mut VecDeque<Seg>, p: &Path) {
+        let segs: Vec<Seg> = p
+            .components()
+            .map(|c| match c {
+                Component::Prefix(prefix) => Seg::Prefix(prefix.as_os_str().to_os_string()),
+                Component::RootDir => Seg::Root(c.as_os_str().to_os_string()),
+                Component::CurDir => Seg::Cur,
+                Component::ParentDir => Seg::Parent,
+                Component::Normal(name) => Seg::Normal(name.to_os_string()),
+            })
+            .collect();
+        for seg in segs.into_iter().rev() {
+            queue.push_front(seg);
+        }
+    }
+
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut pending = VecDeque::new();
+    push_front_components(&mut pending, &abs);
+
+    let mut cur = PathBuf::new();
+    let mut symlinks_left = 40u8;
+    while let Some(seg) = pending.pop_front() {
+        match seg {
+            Seg::Prefix(prefix) => cur.push(prefix),
+            Seg::Root(root) => cur.push(root),
+            Seg::Cur => {}
+            Seg::Parent => {
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+                cur.pop();
+            }
+            Seg::Normal(name) => {
+                cur.push(name);
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    cur = canon;
+                } else if let Ok(target) = fs::read_link(&cur) {
+                    if symlinks_left == 0 {
+                        return None;
+                    }
+                    symlinks_left -= 1;
+                    if target.is_absolute() {
+                        cur.clear();
+                    } else {
+                        cur.pop();
+                    }
+                    push_front_components(&mut pending, &target);
+                }
+            }
+        }
+    }
+    Some(cur)
 }
 
 /// Makes paths equal that lead to the same folder here.
@@ -67,17 +125,59 @@ fn key(path: &str) -> String {
     }
 }
 
+fn path_starts_with(path: &Path, base: &Path) -> bool {
+    if !cfg!(any(windows, target_vendor = "apple")) {
+        return path.starts_with(base);
+    }
+    let mut path_it = path.components();
+    for base_comp in base.components() {
+        let Some(path_comp) = path_it.next() else {
+            return false;
+        };
+        if key(&path_comp.as_os_str().to_string_lossy())
+            != key(&base_comp.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_path_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    if !cfg!(any(windows, target_vendor = "apple")) {
+        return path.strip_prefix(base).ok().map(Path::to_owned);
+    }
+    let mut path_it = path.components();
+    for base_comp in base.components() {
+        let path_comp = path_it.next()?;
+        if key(&path_comp.as_os_str().to_string_lossy())
+            != key(&base_comp.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for rest in path_it {
+        rel.push(rest.as_os_str());
+    }
+    Some(rel)
+}
+
 impl Homes {
     pub fn new(folders: Vec<PathBuf>) -> Self {
         Self(folders)
     }
 
     /// Whether a folder is one of them or lies in one. It may not exist yet.
+    /// Fails closed (`true`) if symlink resolution exceeds its hop budget.
     pub fn hold(&self, folder: &Path) -> bool {
-        let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned());
-        let folder = real(&folder);
+        let Some(folder) = real(folder) else {
+            return true;
+        };
         let places: Vec<_> = self.places().collect();
-        self.0.iter().any(|home| folder.starts_with(real(home)))
+        self.0
+            .iter()
+            .any(|home| real(home).is_some_and(|home| path_starts_with(&folder, &home)))
             || folder.ancestors().any(|above| {
                 let place = fs::metadata(above).ok().and_then(|meta| place(&meta));
                 place.is_some_and(|place| places.contains(&place)) || is_home(above)
@@ -91,12 +191,17 @@ impl Homes {
 
     /// What of them is in a synced folder at the moment.
     pub fn inside(&self, root: &Path) -> Own {
+        let Some(root) = real(root) else {
+            return Own::default();
+        };
         let mut own = Own {
             paths: Vec::new(),
             places: self.places().collect(),
         };
         for home in &self.0 {
-            if let Ok(path) = real(home).strip_prefix(root) {
+            if let Some(home) = real(home)
+                && let Some(path) = strip_path_prefix(&home, &root)
+            {
                 let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
                 own.add(&parts.join("/"));
             }
@@ -167,11 +272,61 @@ mod tests {
             ("sync/Local/LeyNet", "sync/Local/LeyNet", true),
             ("sync/Local/LeyNet", "sync/Local", false),
             ("none", "sync/Local", false),
+            // Non-existent future home with varied casing on case-insensitive disks.
+            ("future/LeyNet", "future/leynet/inbox", blind),
+            ("future/LeyNet", "future/leynetwork/inbox", false),
+            // `..` over non-existent segments must never escape containment.
+            (
+                "sync/Local/LeyNet",
+                "sync/missing/../Local/LeyNet/sub",
+                true,
+            ),
+            (
+                "future/LeyNet",
+                "future/missing/deep/../../LeyNet/sub",
+                true,
+            ),
+            ("future/LeyNet", "future/missing/../leynet/sub", blind),
         ] {
             assert_eq!(
                 homes(root.join(home)).hold(&root.join(folder)),
                 held,
                 "{folder}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            // Symlink followed by `..` pointing into a LeyNet home must also be caught.
+            fs::create_dir_all(root.join("other/nested"))?;
+            std::os::unix::fs::symlink(root.join("other/nested"), root.join("shortcut"))?;
+            let target_home = root.join("other/target-home");
+            assert!(
+                homes(target_home.clone()).hold(&root.join("shortcut/../target-home/sub")),
+                "symlink + .. into LeyNet home must be blocked"
+            );
+            // Dangling symlink pointing inside a future LeyNet home must also be caught.
+            std::os::unix::fs::symlink(target_home.join("future_inbox"), root.join("dangling"))?;
+            assert!(
+                homes(target_home.clone()).hold(&root.join("dangling")),
+                "dangling symlink into LeyNet home must be blocked"
+            );
+            // Exhausting the symlink hop budget (e.g. 41x dangling + ..) or hitting a
+            // symlink loop must fail closed (`hold == true`).
+            let mut exhausted = root.clone();
+            for _ in 0..41 {
+                exhausted.push("dangling");
+                exhausted.push("..");
+            }
+            exhausted.push("dangling");
+            assert!(
+                homes(target_home.clone()).hold(&exhausted),
+                "exhausted symlink budget must fail closed"
+            );
+            std::os::unix::fs::symlink(root.join("loop_b"), root.join("loop_a"))?;
+            std::os::unix::fs::symlink(root.join("loop_a"), root.join("loop_b"))?;
+            assert!(
+                homes(target_home).hold(&root.join("loop_a")),
+                "symlink loop must fail closed"
             );
         }
         Ok(())

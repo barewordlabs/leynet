@@ -801,6 +801,7 @@ impl Folder {
     /// Checks that a file could be put in place, and looks for its content on
     /// this device. A copy needs no transfer.
     fn prepare(&self, action: &Action, claim: Claim) -> Result<(Need, Option<Claim>)> {
+        self.ensure_not_home()?;
         let path = action.path();
         let nothing = |got| Ok((Need::Nothing(got), None));
         let Some(entry) = action.wants() else {

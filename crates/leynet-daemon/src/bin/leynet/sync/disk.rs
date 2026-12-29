@@ -36,7 +36,7 @@ const PART_SUFFIX: &str = ".part";
 /// After this time nobody is expected to finish one any more.
 const PART_LIFE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Files and folders in one synced folder that a scan looks at.
-const MAX_LISTED: usize = 1 << 21;
+pub(super) const MAX_LISTED: usize = 1 << 21;
 const CHUNK: usize = 64 * 1024;
 
 /// Why some folders are left out with everything in them.
@@ -105,19 +105,23 @@ impl From<DiskStamp> for DiskStampSerde {
     }
 }
 
+#[cfg(unix)]
+fn unix_tag(inode: u64, seconds: i64, nanos: i64) -> u32 {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"leynet/stamp/unix/v1");
+    ctx.update(&inode.to_le_bytes());
+    ctx.update(&seconds.to_le_bytes());
+    ctx.update(&nanos.to_le_bytes());
+    let hash = ctx.finish();
+    let bytes = hash.as_ref();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(1)
+}
+
 fn meta_tag_of(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mut ctx = digest::Context::new(&digest::SHA256);
-        ctx.update(b"leynet/stamp/unix/v1");
-        ctx.update(&meta.ino().to_le_bytes());
-        ctx.update(&meta.ctime().to_le_bytes());
-        ctx.update(&meta.ctime_nsec().to_le_bytes());
-        let hash = ctx.finish();
-        let bytes = hash.as_ref();
-        let tag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if tag == 0 { 1 } else { tag }
+        unix_tag(meta.ino(), meta.ctime(), meta.ctime_nsec())
     }
     #[cfg(windows)]
     {
@@ -189,6 +193,11 @@ fn windows_path_tag(path: &Path) -> Option<u32> {
 }
 
 impl DiskStamp {
+    #[cfg(target_os = "macos")]
+    pub fn matches_change(&self, inode: u64, seconds: i64, nanos: i64) -> bool {
+        self.meta_tag == unix_tag(inode, seconds, nanos)
+    }
+
     pub fn of(meta: &fs::Metadata) -> Self {
         Self::with_tag(meta, meta_tag_of(meta))
     }
@@ -316,7 +325,10 @@ pub fn mark(file: &File) -> std::io::Result<(Mark, u64)> {
     #[cfg(unix)]
     let changed = {
         use std::os::unix::fs::MetadataExt;
-        let ms = meta.ctime() * 1000 + meta.ctime_nsec() / 1_000_000;
+        let ms = meta
+            .ctime()
+            .saturating_mul(1000)
+            .saturating_add(meta.ctime_nsec() / 1_000_000);
         u64::try_from(ms).unwrap_or(0)
     };
     #[cfg(not(unix))]
@@ -1179,6 +1191,11 @@ pub struct Listing {
 pub struct Folders(Vec<(PathBuf, Option<SystemTime>)>);
 
 impl Folders {
+    #[cfg(target_os = "macos")]
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.0.iter().map(|(path, _)| path.clone()).collect()
+    }
+
     pub fn changed(&self) -> bool {
         self.0.iter().any(|(path, time)| *time != changed_at(path))
     }
@@ -1247,18 +1264,22 @@ impl Walk<'_> {
     /// not the same.
     fn folder(&mut self, dir: &Path, prefix: &str, usual: Option<&str>, depth: usize) {
         let meta = dir.symlink_metadata().ok();
-        if let Some(meta) = meta.as_ref().filter(|_| !prefix.is_empty()) {
-            if self.own.covers(prefix) || self.own.is(meta) {
+        if !prefix.is_empty() {
+            if self.own.covers(prefix)
+                || meta.as_ref().is_some_and(|meta| self.own.is(meta))
+                || own::is_home(dir)
+            {
                 return self.stay_away(prefix, OWN);
             }
             // It can go away at any time, and its files would look deleted.
-            if drive(meta) != self.drive {
+            if meta.as_ref().is_some_and(|meta| drive(meta) != self.drive) {
                 return self.stay_away(prefix, DRIVE);
             }
         }
         // The time is from before reading, so that no change falls between the
         // two.
         let time = meta.and_then(|meta| meta.modified().ok());
+        let before_folders = self.out.folders.0.len();
         self.out.folders.0.push((dir.to_owned(), time));
         let Ok(entries) = fs::read_dir(dir) else {
             // Whatever is in there stays as it was.
@@ -1279,6 +1300,7 @@ impl Walk<'_> {
             let name = entry.file_name();
             if name == *MARK && !prefix.is_empty() && own::is_home(dir) {
                 self.out.files.truncate(before);
+                self.out.folders.0.truncate(before_folders);
                 return self.stay_away(prefix, OWN);
             }
             let text = name.to_string_lossy();
@@ -1355,7 +1377,7 @@ pub fn list_below(root: &Path, folder: &str, own: &Own, rights: bool) -> Result<
 /// `rights` tells whether the disk keeps the rights of files.
 pub fn list(root: &Path, own: &Own, rights: bool) -> Result<Listing> {
     verify_root_unchanged(root)?;
-    if own::is_home(root) {
+    if root.ancestors().any(own::is_home) {
         return Err("A synced folder holds LeyNet's own keys now.".into());
     }
     let mut out = list_below(root, "", own, rights)?;
@@ -1812,6 +1834,39 @@ pub mod tests {
         let (_part, file, _) = open(true)?.ok_or("free")?;
         assert_eq!(mode(&file)?, 0o600);
         assert_eq!(mode(&create_temp(dir.path(), true)?.1)?, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_leynet_home_is_excluded_before_entering_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = init_sync_root(dir.path())?;
+        fs::write(root.join("good.txt"), b"hello")?;
+        let nested = root.join("runtimehome");
+        fs::create_dir_all(nested.join("sub"))?;
+        fs::write(nested.join(MARK), b"")?;
+        fs::write(nested.join("identity.key"), [0u8; 32])?;
+        fs::write(nested.join("sub/private.txt"), b"secret")?;
+
+        let listing = list(&root, &Own::default(), false)?;
+        let files: Vec<_> = listing.files.iter().map(|f| &*f.path).collect();
+        assert_eq!(files, ["good.txt"]);
+        assert_eq!(listing.homes, vec!["runtimehome".to_owned()]);
+        assert!(listing.left_out.contains_key(OWN), "{:?}", listing.left_out);
+        assert!(
+            !listing.left_out.contains_key(KEY),
+            "nested LeyNet home must not leak key filenames into left_out: {:?}",
+            listing.left_out
+        );
+        assert!(
+            listing
+                .folders
+                .0
+                .iter()
+                .all(|(p, _)| !p.starts_with(&nested)),
+            "nested LeyNet home must not be entered or tracked in folders: {:?}",
+            listing.folders.0
+        );
         Ok(())
     }
 }

@@ -20,6 +20,8 @@ use tokio::task::{AbortHandle, JoinSet};
 use crate::node::Node;
 use crate::{Failure, Result};
 
+#[cfg(target_os = "macos")]
+mod apfs;
 #[cfg(target_vendor = "apple")]
 mod apple;
 mod commit;
@@ -28,6 +30,7 @@ mod entry;
 mod find;
 mod index;
 mod names;
+mod notices;
 mod own;
 mod peer;
 mod plan;
@@ -35,6 +38,8 @@ mod rights;
 mod room;
 mod scan;
 mod store;
+#[cfg(target_os = "macos")]
+mod vnodes;
 mod wire;
 
 use disk::{Folders, Parts, shown};
@@ -61,6 +66,8 @@ const AGAIN: Duration = Duration::from_secs(1);
 const LONGEST_REFUSAL: Duration = Duration::from_secs(30);
 /// Files that arrive at the same time in one folder, from all devices.
 const ARRIVING: usize = 60;
+/// Shown when an active synced folder or one of its ancestors becomes a LeyNet home.
+pub(super) const ROOT_IS_HOME: &str = "A synced folder holds LeyNet's own keys now.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncSpec {
@@ -214,6 +221,9 @@ impl Folder {
     /// The same folder with the list that is in it now. It never starts a new
     /// one, because the folder may just have lost its drive.
     fn again(&self) -> Result<Self> {
+        if self.is_home_root() {
+            return Err(Failure::Message(ROOT_IS_HOME.into()));
+        }
         if !self.root.join(STATE_FILE).is_file() {
             return Err(store::gone());
         }
@@ -222,6 +232,12 @@ impl Folder {
     }
 
     fn start(name: String, root: PathBuf, own: Device, homes: Homes) -> Result<Self> {
+        if homes.hold(&root) || root.ancestors().any(own::is_home) {
+            return Err(Failure::Message(format!(
+                "{} is in LeyNet's own folder, which holds a device's key and is never synced.",
+                root.display()
+            )));
+        }
         let (store, index) = Store::open(&root)?;
         let mut state = State {
             index,
@@ -264,6 +280,24 @@ impl Folder {
             chosen: Mutex::default(),
             warned: Mutex::default(),
         })
+    }
+
+    /// Whether this synced folder or any of its ancestors is now a LeyNet home.
+    pub(super) fn is_home_root(&self) -> bool {
+        self.root.ancestors().any(own::is_home) || self.homes.hold(&self.root)
+    }
+
+    /// Fails closed, records `problem` for `status --json`, and wakes `watch`
+    /// to tear down sync tasks if this folder or an ancestor became a LeyNet home.
+    pub(super) fn ensure_not_home(&self) -> Result<()> {
+        if self.is_home_root() {
+            self.report(|report| {
+                report.problem = Some(ROOT_IS_HOME.into());
+            });
+            self.scan_wake.notify_one();
+            return Err(Failure::Message(ROOT_IS_HOME.into()));
+        }
+        Ok(())
     }
 
     /// Notes what people should hear about this folder.
@@ -448,9 +482,13 @@ pub fn prepare(specs: &mut Vec<SyncSpec>) -> Result<()> {
         return Err(is_ours(spec));
     }
     let mut roots: Vec<(String, PathBuf)> = Vec::new();
-    specs.retain_mut(|spec| {
+    let mut kept = Vec::with_capacity(specs.len());
+    for mut spec in std::mem::take(specs) {
         // Without an answer, `keep` tries again and says what is wrong.
         if let Ok(root) = init_sync_root(spec.dir()) {
+            if homes.hold(&root) || root.ancestors().any(own::is_home) {
+                return Err(is_ours(&spec));
+            }
             spec.dir = root;
         }
         if let Some((other, _)) = roots.iter().find(|(_, root)| overlap(root, spec.dir())) {
@@ -460,11 +498,12 @@ pub fn prepare(specs: &mut Vec<SyncSpec>) -> Result<()> {
                 spec.name,
                 shown(&spec.dir().display().to_string())
             );
-            return false;
+            continue;
         }
         roots.push((spec.name.clone(), spec.dir.clone()));
-        true
-    });
+        kept.push(spec);
+    }
+    *specs = kept;
     Ok(())
 }
 
@@ -505,6 +544,9 @@ fn open(spec: &SyncSpec, own: Device, all: &Mutex<Vec<SyncSpec>>) -> Result<Fold
         return Err(is_ours(spec));
     }
     let root = init_sync_root(spec.dir())?;
+    if homes.hold(&root) || root.ancestors().any(own::is_home) {
+        return Err(is_ours(spec));
+    }
     {
         let mut all = all.lock().map_err(|_| Error::State)?;
         for other in all.iter_mut() {
@@ -570,10 +612,17 @@ async fn keep(
         }
         // Only the watch ends without an error.
         tasks.shutdown().await;
-        eprintln!(
-            "Sync {}: there are other files in the folder now.",
-            folder.name
-        );
+        if folder.is_home_root() {
+            folder.report(|report| {
+                report.problem = Some(ROOT_IS_HOME.into());
+            });
+            folder.warn_once(ROOT_IS_HOME.into());
+        } else {
+            eprintln!(
+                "Sync {}: there are other files in the folder now.",
+                folder.name
+            );
+        }
         // A step that is still running belongs to the old list.
         for _ in 0..60 {
             tokio::time::sleep(AGAIN).await;
@@ -588,7 +637,13 @@ async fn keep(
                     folder.reports = node.syncs.clone();
                     break Arc::new(folder);
                 }
-                Err(e) => folder.warn_once(format!("Could not read the folder: {e}")),
+                Err(e) => {
+                    let text = e.to_string();
+                    folder.report(|report| {
+                        report.problem = Some(text.clone());
+                    });
+                    folder.warn_once(format!("Could not read the folder: {text}"));
+                }
             }
             tokio::time::sleep(AGAIN).await;
         };
