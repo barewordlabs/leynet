@@ -133,6 +133,30 @@ fn an_operator_issues_passes_and_only_their_devices_get_in() -> Result<()> {
     drop(input);
     assert!(inviting.wait()?.success() && joining.wait()?.success());
 
+    // A joined member can reach an owner who supplies the pass. The policy
+    // probe itself has deliberately not proved registration with a credential.
+    let _owner = Running(
+        leynet(&owner, &["up"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let member_report = leynet(&member, &["doctor", "--json"]).output()?;
+    let report: serde_json::Value = serde_json::from_slice(&member_report.stdout)?;
+    let meeting = report["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|entry| entry["name"] == "meeting"))
+        .ok_or(Error::other("missing member meeting check"))?;
+    assert_eq!(meeting["ok"], true);
+    assert_eq!(meeting["outcome"], "pass_required");
+    assert_eq!(report["registration_verified"], false);
+    assert!(
+        meeting["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("other device"))
+    );
+    drop(_owner);
+
     text(leynet(&owner, &["config", "set", "--no-meeting-pass"]).output()?)?;
     let shown = text(leynet(&owner, &["config", "show", "--json"]).output()?)?;
     assert!(shown.contains("\"meeting_pass_until\": null"), "{shown}");

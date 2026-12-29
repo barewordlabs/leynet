@@ -221,10 +221,27 @@ why. Folders without files are not synced.
   STUN, offline window, and backup relay settings with `leynet config show [--json]`
   and `leynet config set`. Run `leynet status` for live paths and
   `leynet doctor [--json]` for structured health, live gateway port-map probes,
-  grants, and service checks.
+  grants, and service checks. If a running `leynet up` does not answer a local
+  status request within five seconds, Doctor reports a failed `daemon` check
+  and continues the independent checks. The deadline applies only to the
+  local status request. Doctor tries a temporary registration on the
+  primary and backup meeting points without sending your pass. A pass-required
+  response fails the check if the owner lacks a current pass or the address
+  cannot receive one safely. Members may rely on the other device's pass.
+  Doctor reports a policy note when access depends on either device's pass. Only an actual invitation tests whether the server accepts the pass.
+  In JSON, `ok` summarizes the local checks. `registration_verified` is true
+  only when every probed server accepted the temporary registration, false
+  if any did not, and null if no registration was attempted. Invalid profile
+  settings return a failed check and a nonzero exit code.
+  A `registration_closed` result means the WebSocket opened and closed
+  without confirmation. A pending invitation can use the last offer slot
+  for your address. Check the server's offer limit and retry when the
+  invitation ends.
 - **Multiple profiles & encrypted keys at rest:** pass `--profile work` (or
   `LEYNET_PROFILE=work`) for isolated networks under `~/.leynet/profiles/`
-  (`leynet profiles` lists them). Pass `--protect` on `create`/`join` or run
+  (`leynet profiles` lists them). A profile with unreadable settings shows
+  `unknown` for its role. Use `leynet profiles --json` for its `settings_error`
+  and repair guidance. Pass `--protect` on `create`/`join` or run
   `leynet key protect` / `leynet key rotate` to encrypt the device key in
   `identity.enc` (`LNK2`, hidden terminal passphrase prompt; unattended runs
   can use `LEYNET_KEY_PASSPHRASE`).

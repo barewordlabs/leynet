@@ -1050,13 +1050,22 @@ mod tests {
         Ok(())
     }
 
-    /// Nobody waits forever for a program that wants to send everything before it
-    /// reads, if the service is gone and its answer does not fit anywhere.
+    /// A program that sends before it reads hears the reset even when its receive
+    /// buffer is full.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_program_that_does_not_read_hears_that_nobody_listens() -> Result<()> {
         let (a, b, to_b, to_a) = pair().await?;
-        let ((mut left, inner_left), (mut right, inner_right)) =
-            tokio::try_join!(program(), program())?;
+        let listener = tokio::net::TcpSocket::new_v4()?;
+        listener.set_send_buffer_size(CHUNK as u32)?;
+        listener.bind(([127, 0, 0, 1], 0).into())?;
+        let listener = listener.listen(1)?;
+        let client = tokio::net::TcpSocket::new_v4()?;
+        client.set_recv_buffer_size(CHUNK as u32)?;
+        let (mut left, (inner_left, _), (mut right, inner_right)) = tokio::try_join!(
+            client.connect(listener.local_addr()?),
+            listener.accept(),
+            program(),
+        )?;
         let never = std::future::pending;
         let one =
             tokio::spawn(async move { run_tcp(to_b, SHARE, 11, inner_left, &[], never()).await });
@@ -1065,21 +1074,30 @@ mod tests {
         let work = async {
             left.write_all(b"a").await?;
             right.read_exact(&mut [0]).await?;
-            // What fits on the way depends on the system.
-            let answer = vec![1; 64 << 20];
-            let _ = tokio::time::timeout(Duration::from_secs(2), right.write_all(&answer)).await;
+            // The client socket fills long before the service's LeyNet window.
+            // This lets the service tunnel read the reset without waiting for the client.
+            right.write_all(&vec![1; WINDOW - CHUNK]).await?;
+            assert_eq!(left.peek(&mut [0]).await?, 1);
+            arrived(&right).await;
+            right.set_zero_linger()?;
             drop(right);
-            // Windows takes any amount at once while it has some room.
-            while left.write_all(&[2; CHUNK]).await.is_ok() {}
-            Ok::<_, io::Error>(())
+            loop {
+                if let Err(error) = left.write_all(&[2; CHUNK]).await {
+                    return Ok::<_, io::Error>(error.kind());
+                }
+            }
         };
-        let heard = tokio::time::timeout(Duration::from_secs(60), work).await;
-        heard.map_err(|_| Error::Expired)??;
-        // The service has ended by itself, but its answer did not arrive.
-        for (task, breaks) in [(one, true), (two, false)] {
+        let heard = tokio::time::timeout(Duration::from_secs(60), work)
+            .await
+            .map_err(|_| Error::Expired)??;
+        assert!(
+            matches!(heard, ErrorKind::ConnectionReset | ErrorKind::BrokenPipe)
+                || (cfg!(windows) && heard == ErrorKind::ConnectionAborted),
+            "client write ended with {heard:?}"
+        );
+        for task in [one, two] {
             let ended = tokio::time::timeout(Duration::from_secs(60), task).await;
-            let ended = ended.map_err(|_| Error::Expired)?;
-            assert_eq!(ended.map_err(|_| Error::State)?.is_err(), breaks);
+            assert!(matches!(ended, Ok(Ok(Err(Error::Cancelled)))), "{ended:?}");
         }
         tokio::try_join!(a.shutdown(), b.shutdown())?;
         Ok(())

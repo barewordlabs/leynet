@@ -374,9 +374,15 @@ async fn run(cli: Cli) -> Result<()> {
         let base = Home::base_dir(home_arg)?;
         return jobs::profiles(&base, json).await;
     }
-    let home = Home::locate_profile(home_arg, profile)?;
+    let home = Home::locate_profile(home_arg, profile);
+    if let Command::Doctor { json } = command {
+        return jobs::doctor(home, json).await;
+    }
+    let home = home?;
     let job = match command {
-        Command::Profiles { .. } | Command::Completions { .. } => return Ok(()),
+        Command::Profiles { .. } | Command::Completions { .. } | Command::Doctor { .. } => {
+            return Ok(());
+        }
         Command::Service { action } => return service::run(&home, action).await,
         Command::Key { action } => match action {
             KeyAction::Protect => return jobs::protect_key(&home).await,
@@ -435,7 +441,6 @@ async fn run(cli: Cli) -> Result<()> {
             .await;
         }
         Command::Relay { host, none } => return jobs::relay(&home, host, none).await,
-        Command::Doctor { json } => return jobs::doctor(&home, json).await,
         Command::Config { action } => match action {
             ConfigAction::Show { json } => return jobs::config_show(&home, json),
             ConfigAction::Set {

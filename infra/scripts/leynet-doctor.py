@@ -94,12 +94,20 @@ def diagnose(view, selected=None, channel=None):
         summary = {"running": running, "peers": len(peers), "relayed": 0, "dropped": count(view["dropped"])}
         if view.get("directory") is not None:
             state = view["directory"]["state"]
-            if DIRECTORIES[state]:
-                actions.append(DIRECTORIES[state])
+            advice = DIRECTORIES[state]
+            if advice and view.get("owner") is not True:
+                actions.append(advice)
             summary["directory"] = state
             if state == "offline":
                 summary["remaining_seconds"] = count(view["directory"]["remaining_seconds"])
-        if not running:
+        # CLI status adds application health. A fresh owner can be ready
+        # before the first invitation starts the transport worker.
+        health = view.get("health")
+        if (not peers and view.get("owner") is True and isinstance(health, dict)
+                and health.get("state") == "ready"):
+            if view.get("inviting") is not True:
+                actions.append("Invite a device to this network.")
+        elif not running:
             actions.append("Start or resume this host before opening a channel.")
         if selected is not None and not 1 <= selected <= len(peers):
             raise ValueError

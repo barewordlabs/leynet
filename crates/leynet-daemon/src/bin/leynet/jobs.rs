@@ -5,10 +5,10 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::pin::Pin;
 use std::time::Duration;
 
-use leynet_host::pass::MeetingPass;
 use leynet_host::{
     Error, FileStorage, Health, HealthState, Notice, NoticeCode, PairCode, RestartReadiness,
 };
+use leynet_host::{meeting, pass::MeetingPass};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
@@ -285,7 +285,7 @@ pub async fn perform(node: &Node, job: Job, console: &mut Console) -> Result<()>
                 console.emit(Event::Note(text)).await?;
                 if !transfers::withdraw(node, &entry).await {
                     let text = format!(
-                        "{} could not be told. If it has a part of the file, it keeps that for \
+                        "{} could not be told. Run leynet up to retry cleanup. A partial can remain for \
                          up to {} days.",
                         entry.device,
                         transfers::STALE / (24 * 3600)
@@ -688,8 +688,7 @@ async fn status(node: &Node) -> Result<String> {
     Ok(text)
 }
 
-/// Work through a list of files. One that fails stays on the list, and the
-/// others still go.
+/// A rejected file does not block the rest of the batch.
 async fn deliver(node: &Node, entries: Vec<Sending>, console: &mut Console) -> Result<()> {
     use futures_util::{StreamExt, stream};
     // `leynet up` leaves these alone until this command is through with them.
@@ -729,7 +728,7 @@ async fn deliver(node: &Node, entries: Vec<Sending>, console: &mut Console) -> R
         }
         if failed {
             Err(Failure::from(
-                "These files wait. Run leynet resume to try again, or leynet transfers and leynet cancel to drop them.",
+                "Some files were not sent. Run leynet transfers to see which can be resumed or cancelled.",
             ))
         } else {
             Ok(())
@@ -817,22 +816,10 @@ async fn meeting_point(home: &Home, settings: &Settings) -> Result<Option<String
     if let Some(status) = crate::serve::status_json(home).await? {
         return Ok(status["meeting"].as_str().map(str::to_owned));
     }
-    let node = Node::open(home).await?;
+    let node = Node::open_configured(home, settings.clone(), None).await?;
     let snapshot = node.snapshot();
     node.close().await;
     Ok(snapshot?.meeting)
-}
-
-/// Whether something accepts connections at a meeting point.
-async fn accepts(endpoint: &str) -> bool {
-    let target = match endpoint.contains(':') {
-        true => endpoint.to_owned(),
-        false => format!("{endpoint}:443"),
-    };
-    let connect = tokio::net::TcpStream::connect(target);
-    tokio::time::timeout(Duration::from_secs(5), connect)
-        .await
-        .is_ok_and(|r| r.is_ok())
 }
 
 /// How long the pass for the meeting point is still valid, in words. Fails with the same
@@ -925,7 +912,7 @@ pub async fn config_set(
                 .into(),
         );
     }
-    let before = home.settings()?;
+    let before = home.settings_for_update(offline_hours)?;
     let mut next = before.clone();
     if let Some(enabled) = port_map {
         next.port_mapping = enabled;
@@ -936,6 +923,12 @@ pub async fn config_set(
         next.stun = Some(server);
     }
     if let Some(hours) = offline_hours {
+        if hours > crate::home::MAX_OFFLINE_HOURS {
+            return Err(Failure::Message(format!(
+                "offline_hours must be at most {}.",
+                crate::home::MAX_OFFLINE_HOURS
+            )));
+        }
         next.offline_hours = hours;
     }
     if no_backup_relay {
@@ -983,39 +976,242 @@ fn others(joined: bool, online: usize, devices: usize) -> String {
     }
 }
 
-pub async fn doctor(home: &Home, json: bool) -> Result<()> {
-    #[derive(Serialize)]
-    struct DoctorCheck {
-        ok: bool,
-        name: &'static str,
-        detail: String,
-    }
-    let mut checks: Vec<DoctorCheck> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    let mut failed = false;
-    let mut report = |name: &'static str, ok: bool, text: String| {
-        failed |= !ok;
-        if !json {
-            println!("{}  {text}", if ok { "ok  " } else { "FAIL" });
-        }
-        checks.push(DoctorCheck {
+#[derive(Serialize)]
+struct DoctorCheck {
+    ok: bool,
+    name: &'static str,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<meeting::Probe>,
+}
+
+#[derive(Clone, Copy)]
+enum LocalPass {
+    Missing,
+    PeerCanSupply,
+    Expired,
+    Current,
+}
+
+struct DoctorReport {
+    json: bool,
+    checks: Vec<DoctorCheck>,
+    notes: Vec<String>,
+}
+
+impl DoctorReport {
+    fn check(&mut self, name: &'static str, ok: bool, detail: String) {
+        self.record(DoctorCheck {
             ok,
             name,
-            detail: text,
+            detail,
+            outcome: None,
         });
-    };
-    let mut note = |text: String| {
-        if !json {
+    }
+
+    fn record(&mut self, check: DoctorCheck) {
+        if !self.json {
+            let status = match (check.ok, check.outcome) {
+                (true, Some(meeting::Probe::PassRequired)) => "note",
+                (true, _) => "ok  ",
+                (false, _) => "FAIL",
+            };
+            println!("{status}  {}", check.detail);
+        }
+        self.checks.push(check);
+    }
+
+    fn note(&mut self, text: String) {
+        if !self.json {
             println!("note  {text}");
         }
-        notes.push(text);
+        self.notes.push(text);
+    }
+
+    fn notice(&mut self, refusal: bool, title: &str, detail: &str) {
+        let text = format!("{title}. {detail}");
+        if refusal {
+            self.check("meeting_access", false, text);
+        } else {
+            self.note(text);
+        }
+    }
+
+    fn endpoint(
+        &mut self,
+        name: &'static str,
+        service: &str,
+        endpoint: &str,
+        outcome: meeting::Probe,
+        pass: LocalPass,
+    ) {
+        use meeting::Probe;
+        // The probe never transmits a credential. A policy reply proves reachability
+        // even when this profile could not start an invitation.
+        let mut ok = outcome == Probe::Ready;
+        let detail = match outcome {
+            Probe::Ready => format!("The {service} {endpoint} confirmed a LeyNet registration."),
+            Probe::PassRequired => {
+                let reason = match pass {
+                    LocalPass::Missing => {
+                        "This owner has no pass. Set one with `leynet config set --meeting-pass FILE`."
+                    }
+                    LocalPass::PeerCanSupply => {
+                        ok = true;
+                        "This member relies on the other device's pass. Access was not checked."
+                    }
+                    LocalPass::Expired => {
+                        "The saved pass has expired. Replace it with `leynet config set --meeting-pass FILE`."
+                    }
+                    LocalPass::Current if !meeting::can_send_pass(endpoint) => {
+                        "This address cannot receive a pass. Use a TLS hostname."
+                    }
+                    LocalPass::Current => {
+                        ok = true;
+                        "The diagnostic confirmed the policy without checking access."
+                    }
+                };
+                format!("The {service} {endpoint} requires a meeting pass. {reason}")
+            }
+            Probe::Busy => format!(
+                "The {service} {endpoint} is temporarily unavailable. Retry or check its capacity and proxy."
+            ),
+            Probe::InvalidEndpoint => {
+                format!("The {service} address is invalid. Check the configured endpoint.")
+            }
+            Probe::Unreachable => format!(
+                "Could not connect to the {service} {endpoint}. Check its address, DNS, firewall, and listener."
+            ),
+            Probe::TlsFailed => format!(
+                "TLS failed for the {service} {endpoint}. Check its hostname and certificate chain."
+            ),
+            Probe::UpgradeRejected => format!(
+                "The {service} {endpoint} did not accept the /v1/meet WebSocket upgrade. Check the endpoint or proxy route."
+            ),
+            Probe::RegistrationClosed => format!(
+                "The {service} {endpoint} accepted the WebSocket but closed before confirming registration. Check pending invitations and offer limits, or retry if the connection was interrupted."
+            ),
+            Probe::InvalidReply => format!(
+                "The {service} {endpoint} gave no valid LeyNet registration reply. Check the meeting server and its limits."
+            ),
+            Probe::TimedOut => format!(
+                "The {service} {endpoint} did not complete a LeyNet registration within 5 seconds. Check connectivity and server load."
+            ),
+        };
+        self.record(DoctorCheck {
+            ok,
+            name,
+            detail,
+            outcome: Some(outcome),
+        });
+    }
+
+    fn directory(&mut self, available: bool) {
+        let detail = if available {
+            "The list of devices is available."
+        } else {
+            "The list of devices is unavailable. Check this device's connection to the owner."
+        };
+        self.check("directory", available, detail.into());
+    }
+
+    fn restart(&mut self, readiness: Option<RestartReadiness>) {
+        let (ok, detail) = match readiness {
+            Some(RestartReadiness::Saved) => {
+                (true, "A current list of devices is saved for restart.")
+            }
+            Some(RestartReadiness::NotApplicable) => (
+                true,
+                "This setup does not require a saved list of devices for restart.",
+            ),
+            Some(RestartReadiness::Failing) => (
+                false,
+                "Saving the list of devices failed. Check that the LeyNet folder is writable and has free space.",
+            ),
+            Some(RestartReadiness::Pending) => (
+                false,
+                "A current list of devices is still being saved. Keep this device connected to the owner.",
+            ),
+            Some(RestartReadiness::Unsupported) => (
+                false,
+                "This device cannot save the list of devices. Make sure it can reach the owner after restart.",
+            ),
+            None => (
+                false,
+                "Restart readiness is unknown. Check the running LeyNet service.",
+            ),
+        };
+        self.check("restart_readiness", ok, detail.into());
+    }
+}
+
+const DOCTOR_PROBE_LIMIT: Duration = Duration::from_secs(5);
+
+async fn probe_endpoint(endpoint: Option<&str>) -> Option<(&str, meeting::Probe)> {
+    let endpoint = endpoint?;
+    Some((endpoint, meeting::probe(endpoint, DOCTOR_PROBE_LIMIT).await))
+}
+
+pub async fn doctor(home: Result<Home>, json: bool) -> Result<()> {
+    let mut report = DoctorReport {
+        json,
+        checks: Vec::new(),
+        notes: Vec::new(),
     };
 
-    let settings = home.settings()?;
-    let running = serve::status_json(home).await?;
-    if running.is_some() && home.is_protected() {
+    match home {
+        Err(error) => report.check("profile", false, error.to_string()),
+        Ok(home) => {
+            if let Err(error) = inspect_profile(&home, &mut report).await {
+                report.check("inspection", false, error.to_string());
+            }
+        }
+    }
+    let failed = report.checks.iter().any(|check| !check.ok);
+    if json {
+        let mut probes = report
+            .checks
+            .iter()
+            .filter_map(|check| check.outcome)
+            .peekable();
+        let verified = probes
+            .peek()
+            .is_some()
+            .then(|| probes.all(|p| p == meeting::Probe::Ready));
+        let payload = serde_json::json!({
+            "registration_verified": verified,
+            "ok": !failed,
+            "checks": report.checks,
+            "notes": report.notes,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    }
+    if failed {
+        return Err("Something above needs attention.".into());
+    }
+    Ok(())
+}
+
+async fn inspect_profile(home: &Home, report: &mut DoctorReport) -> Result<()> {
+    let settings = match home.settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            report.check("settings", false, error.to_string());
+            return Ok(());
+        }
+    };
+    let status = serve::status_json(home).await;
+    let absent = matches!(status, Ok(None));
+    let running = match status {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            report.check("daemon", false, error.to_string());
+            None
+        }
+    };
+    if !absent && home.is_protected() {
         match home.check().and_then(|()| home.key_state()) {
-            Ok(state) => report(
+            Ok(state) => report.check(
                 "identity",
                 true,
                 format!(
@@ -1023,7 +1219,7 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                     home.path().display()
                 ),
             ),
-            Err(e) => report("identity", false, e.to_string()),
+            Err(e) => report.check("identity", false, e.to_string()),
         }
     } else {
         match home.identity() {
@@ -1033,21 +1229,23 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                 } else {
                     "key"
                 };
-                report(
+                report.check(
                     "identity",
                     true,
                     format!("The {kind} in {} is private.", home.path().display()),
                 );
             }
-            Err(e) => report("identity", false, e.to_string()),
+            Err(e) => report.check("identity", false, e.to_string()),
         }
     }
-    let bound = std::net::UdpSocket::bind("0.0.0.0:0");
-    report(
-        "udp",
-        bound.is_ok(),
-        "UDP sockets are available for direct paths.".into(),
-    );
+    match std::net::UdpSocket::bind("0.0.0.0:0") {
+        Ok(_) => report.check("udp", true, "A local UDP socket can bind for direct paths.".into()),
+        Err(error) => report.check(
+            "udp",
+            false,
+            format!("Could not bind a local UDP socket for direct paths ({error}). Check local networking and socket limits."),
+        ),
+    }
     if settings.port_mapping {
         let probe = leynet_host::host::portmap::probe_gateway(Duration::from_millis(900)).await;
         let detail = match (probe.gateway, probe.protocol, probe.external) {
@@ -1055,16 +1253,16 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                 "LAN gateway {gw} supports {proto} (verified external mapping {ext}; test lease released)."
             ),
             (Some(gw), _, _) => format!(
-                "LAN gateway port mapping is enabled (gateway {gw} did not advertise PCP, NAT-PMP, or UPnP-IGD; direct UDP and relay remain available)."
+                "LAN gateway port mapping is enabled (gateway {gw} did not advertise PCP, NAT-PMP, or UPnP-IGD)."
             ),
             (None, _, _) => {
                 "LAN gateway port mapping is enabled (no private LAN IPv4 gateway detected on this interface)."
                     .into()
             }
         };
-        report("port_mapping", true, detail);
+        report.check("port_mapping", true, detail);
     } else {
-        note("LAN gateway port mapping is off. Enable with `leynet config set --port-map true` if behind strict NAT.".into());
+        report.note("LAN gateway port mapping is off. Enable with `leynet config set --port-map true` if behind strict NAT.".into());
     }
     let store = crate::grants::GrantStore::open(home);
     match &store {
@@ -1077,7 +1275,7 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                     .iter()
                     .filter(|g| g.expires_at.is_some_and(|exp| now >= exp))
                     .count();
-                report(
+                report.check(
                     "grants",
                     expired == 0,
                     if expired > 0 {
@@ -1090,64 +1288,68 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                     },
                 );
             }
-            Err(e) => report("grants", false, e.to_string()),
+            Err(e) => report.check("grants", false, e.to_string()),
         },
         // A member gets them from the owner, which can still happen below.
         Ok(_) => {}
-        Err(e) => report("grants", false, e.to_string()),
+        Err(e) => report.check("grants", false, e.to_string()),
     }
     match crate::transfers::Transfers::open(home) {
         Ok(transfers) => match transfers.damage() {
-            Some(msg) => report("transfers", false, msg),
-            None => report("transfers", true, "Transfer journal is intact.".into()),
+            Some(msg) => report.check("transfers", false, msg),
+            None => report.check("transfers", true, "Transfer journal is intact.".into()),
         },
-        Err(e) => report("transfers", false, e.to_string()),
+        Err(e) => report.check("transfers", false, e.to_string()),
     }
     match crate::service::installed_path(home) {
-        Some(path) => note(format!(
+        Some(path) => report.note(format!(
             "User background service is installed at {}.",
             path.display()
         )),
-        None => note("No user background service installed. Use `leynet service install` to keep leynet up running.".into()),
+        None => report.note("No user background service installed. Use `leynet service install` to keep leynet up running.".into()),
     }
 
     let mut meeting = settings.meeting.clone();
     // Whatever else is wrong, a device without a network has nobody to ask.
     let mut joined = true;
     if let Some(snapshot) = running {
-        report("daemon", true, "leynet up is running.".into());
+        report.check("daemon", true, "leynet up is running.".into());
         meeting = meeting.or_else(|| snapshot["meeting"].as_str().map(str::to_owned));
         let devices = snapshot["peers"].as_array().map_or(0, Vec::len);
         let online = snapshot["peers"].as_array().map_or(0, |list| {
             list.iter().filter(|p| p["online"] == true).count()
         });
         let health = &snapshot["health"];
-        joined = health["state"] != "not_joined";
-        report(
+        let state = health["state"].as_str();
+        joined = matches!(
+            state,
+            Some("ready" | "working_offline" | "waiting_for_owner" | "paused")
+        );
+        report.check(
             "peers",
             others_ok(joined, online, devices),
             others(joined, online, devices),
         );
-        report(
-            "directory",
-            health["state"] != "waiting_for_owner",
-            "The list of devices is available.".into(),
-        );
-        report(
-            "restart_readiness",
-            health["offline"]["restart"] != "failing",
-            "The list of devices can be saved for a restart.".into(),
-        );
+        report.directory(matches!(state, Some("ready" | "working_offline")));
+        let restart = match health["offline"]["restart"].as_str() {
+            Some("saved") => Some(RestartReadiness::Saved),
+            Some("not_applicable") => Some(RestartReadiness::NotApplicable),
+            Some("pending") => Some(RestartReadiness::Pending),
+            Some("unsupported") => Some(RestartReadiness::Unsupported),
+            Some("failing") => Some(RestartReadiness::Failing),
+            _ => None,
+        };
+        report.restart(restart);
         if let Some(list) = health["notices"].as_array() {
             for item in list {
                 if let (Some(title), Some(detail)) =
                     (item["title"].as_str(), item["detail"].as_str())
                 {
-                    note(format!("{title}. {detail}"));
+                    report.notice(item["code"] == "meeting_refused", title, detail);
                 }
             }
         }
-    } else {
+    } else if absent {
         match Node::open(home).await {
             Ok(node) => {
                 let _ = node.settle(Duration::from_secs(8)).await;
@@ -1158,7 +1360,7 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                 let devices = node.devices()?;
                 let online = devices.iter().filter(|d| d.online).count();
                 joined = health.state != HealthState::NotJoined;
-                report(
+                report.check(
                     "peers",
                     others_ok(joined, online, devices.len()),
                     others(joined, online, devices.len()),
@@ -1166,25 +1368,24 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                 if let Some(address) = node.hosts() {
                     let problem = node.blocked().await;
                     let answer = format!("This device answers at {address}.");
-                    report("lan_station", problem.is_none(), problem.unwrap_or(answer));
+                    report.check("lan_station", problem.is_none(), problem.unwrap_or(answer));
                 }
-                report(
-                    "directory",
-                    health.state != HealthState::WaitingForOwner,
-                    "The list of devices is available.".into(),
-                );
-                report(
-                    "restart_readiness",
-                    health.offline.restart != RestartReadiness::Failing,
-                    "The list of devices can be saved for a restart.".into(),
-                );
+                report.directory(matches!(
+                    health.state,
+                    HealthState::Ready | HealthState::WorkingOffline
+                ));
+                report.restart(Some(health.offline.restart));
                 for item in &health.notices {
-                    note(format!("{}. {}", item.title, item.detail));
+                    report.notice(
+                        item.code == NoticeCode::MeetingRefused,
+                        &item.title,
+                        &item.detail,
+                    );
                 }
                 let _ = crate::grants::before_leaving(&node).await;
                 node.close().await;
             }
-            Err(e) => report("node", false, e.to_string()),
+            Err(e) => report.check("node", false, e.to_string()),
         }
     }
     if settings.meeting.is_none()
@@ -1192,7 +1393,7 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
         && let Ok(store) = &store
     {
         match store.synced_list() {
-            Ok(Some(limits)) => report(
+            Ok(Some(limits)) => report.check(
                 "grants",
                 true,
                 format!(
@@ -1200,21 +1401,28 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
                     limits.len()
                 ),
             ),
-            Ok(None) => report("grants", false, crate::grants::UNINFORMED.into()),
-            Err(e) => report("grants", false, e.to_string()),
+            Ok(None) => report.check("grants", false, crate::grants::UNINFORMED.into()),
+            Err(e) => report.check("grants", false, e.to_string()),
         }
     }
-    if let Some(meeting) = meeting.filter(|_| !settings.lan) {
-        let reached = accepts(&meeting).await;
-        report(
-            "meeting",
-            reached,
-            format!("The meeting point {meeting} accepts connections."),
-        );
+    let (primary, backup) = tokio::join!(
+        probe_endpoint(meeting.as_deref().filter(|_| !settings.lan)),
+        probe_endpoint(settings.backup_relay.as_deref()),
+    );
+    let lasts = settings.meeting_pass.as_ref().map(pass_lasts);
+    // Inviting requires the owner's own pass. Already enrolled members
+    // may use an authenticated data session paid for by their peer.
+    let current = match &lasts {
+        None if settings.meeting.is_none() => LocalPass::PeerCanSupply,
+        None => LocalPass::Missing,
+        Some(Ok(_)) => LocalPass::Current,
+        Some(Err(_)) => LocalPass::Expired,
+    };
+    if let Some((endpoint, outcome)) = primary {
+        report.endpoint("meeting", "meeting point", endpoint, outcome, current);
     }
-    if let Some(pass) = &settings.meeting_pass {
-        let lasts = pass_lasts(pass);
-        report(
+    if let Some(lasts) = lasts {
+        report.check(
             "meeting_pass",
             lasts.is_ok(),
             format!(
@@ -1223,23 +1431,8 @@ pub async fn doctor(home: &Home, json: bool) -> Result<()> {
             ),
         );
     }
-    if let Some(backup) = &settings.backup_relay {
-        report(
-            "backup_relay",
-            accepts(backup).await,
-            format!("The backup relay {backup} accepts connections."),
-        );
-    }
-    if json {
-        let payload = serde_json::json!({
-            "ok": !failed,
-            "checks": checks,
-            "notes": notes,
-        });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-    }
-    if failed {
-        return Err("Something above needs attention.".into());
+    if let Some((endpoint, outcome)) = backup {
+        report.endpoint("backup_relay", "backup relay", endpoint, outcome, current);
     }
     Ok(())
 }
@@ -1351,15 +1544,19 @@ pub async fn profiles(base: &std::path::Path, json: bool) -> Result<()> {
         key_protection: String,
         running: bool,
         meeting: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings_error: Option<String>,
         path: String,
     }
     let list = Home::list_profiles(base)?;
     let mut rows = Vec::with_capacity(list.len());
     for (name, profile_home) in list {
-        let settings = profile_home.settings().ok();
-        let role = match settings.as_ref().and_then(|s| s.meeting.as_ref()) {
-            Some(_) => "owner",
-            None => "member",
+        let (role, meeting, settings_error) = match profile_home.settings() {
+            Ok(settings) => match settings.meeting {
+                Some(meeting) => ("owner", Some(meeting), None),
+                None => ("member", None, None),
+            },
+            Err(error) => ("unknown", None, Some(error.to_string())),
         };
         let key_protection = profile_home.key_state().unwrap_or("unknown").to_owned();
         let running = serve::is_running(&profile_home).await;
@@ -1368,7 +1565,8 @@ pub async fn profiles(base: &std::path::Path, json: bool) -> Result<()> {
             role,
             key_protection,
             running,
-            meeting: settings.and_then(|s| s.meeting),
+            meeting,
+            settings_error,
             path: profile_home.path().display().to_string(),
         });
     }
@@ -1394,7 +1592,10 @@ pub async fn profiles(base: &std::path::Path, json: bool) -> Result<()> {
             row.role,
             row.key_protection,
             if row.running { "yes" } else { "no" },
-            row.meeting.as_deref().unwrap_or("-")
+            row.meeting
+                .as_deref()
+                .or(row.settings_error.as_deref())
+                .unwrap_or("-")
         );
     }
     Ok(())

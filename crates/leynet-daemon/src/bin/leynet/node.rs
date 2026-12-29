@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::grants::{self, GrantStore};
-use crate::home::{Home, LoadedIdentity};
+use crate::home::{Home, LoadedIdentity, Settings};
 use crate::serve::Call;
 use crate::transfers::Transfers;
 use crate::{Failure, Result};
@@ -220,7 +220,13 @@ impl Node {
         home: &Home,
         preloaded: Option<LoadedIdentity>,
     ) -> Result<Self> {
-        let settings = home.settings()?;
+        Self::open_configured(home, home.settings()?, preloaded).await
+    }
+    pub async fn open_configured(
+        home: &Home,
+        settings: Settings,
+        preloaded: Option<LoadedIdentity>,
+    ) -> Result<Self> {
         let loaded = match preloaded {
             Some(loaded) => loaded,
             None => home.identity()?,
@@ -250,6 +256,10 @@ impl Node {
         } else {
             builder.identity(loaded.identity)
         };
+        let offline_secs = settings
+            .offline_hours
+            .checked_mul(3600)
+            .ok_or(Error::Configuration)?;
         builder = builder
             .namespace("leynet.cli")
             .storage(storage)
@@ -261,7 +271,7 @@ impl Node {
                 ..HostConfig::default()
             })
             .profile(DeploymentProfile::Server)
-            .offline_window(Duration::from_secs(settings.offline_hours * 3600));
+            .offline_window(Duration::from_secs(offline_secs));
         if let Some(meeting) = &settings.meeting {
             builder = builder.meeting(meeting);
         }

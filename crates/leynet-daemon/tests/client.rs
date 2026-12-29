@@ -1836,3 +1836,178 @@ fn damaged_line_one_transfer_journal_quarantines_without_bricking_node() -> Resu
     assert_eq!(std::fs::read(&journal)?, broken);
     Ok(())
 }
+
+/// Out-of-range or overflowing `offline_hours` in `settings.json` must fail
+/// closed until an explicit update repairs the value.
+#[test]
+fn settings_json_out_of_range_offline_hours_fails_closed_and_can_be_repaired() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = Device(root.path().join("local profiles"));
+    let run = |args: &[&str]| {
+        owner
+            .command(&["--profile", "office"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    };
+    owner.ok(&[
+        "--profile",
+        "office",
+        "create",
+        "--lan",
+        &format!("127.0.0.1:{}", port()?),
+        "--stun",
+        "stun.example.com:3478",
+        "--port-map",
+    ])?;
+
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    let profiles = || -> Result<serde_json::Value> {
+        Ok(serde_json::from_str(&owner.ok(&["profiles", "--json"])?)?)
+    };
+    let settings_path = owner
+        .0
+        .join("profiles")
+        .join("office")
+        .join("settings.json");
+    let displayed_path = format!("{settings_path:?}");
+    let raw = std::fs::read(&settings_path)?;
+    for bad_hours in [169u64, 5_124_095_576_030_432, u64::MAX] {
+        let mut json: serde_json::Value = serde_json::from_slice(&raw)?;
+        json["offline_hours"] = serde_json::json!(bad_hours);
+        let invalid = serde_json::to_vec_pretty(&json)?;
+        std::fs::write(&settings_path, &invalid)?;
+
+        let entries = profiles()?;
+        assert_eq!(entries[0]["role"], "owner");
+        assert!(entries[0].get("settings_error").is_none());
+        assert_eq!(entries[1]["profile"], "office");
+        assert_eq!(entries[1]["role"], "unknown");
+        assert!(entries[1]["meeting"].is_null());
+        assert!(
+            entries[1]["settings_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("config set --offline-hours"))
+        );
+        let table = owner.ok(&["profiles"])?;
+        assert!(table.lines().any(|line| line.starts_with("office")
+            && line.contains("unknown")
+            && line.contains("offline_hours")));
+
+        for cmd in [
+            &["status", "--wait", "0"][..],
+            &["config", "show"][..],
+            &["config", "set", "--port-map", "false"][..],
+        ] {
+            let out = run(cmd)?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success(),
+                "{cmd:?} with offline_hours={bad_hours} must fail"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "{cmd:?} panicked on offline_hours={bad_hours}: {stderr}"
+            );
+            assert!(
+                stderr.contains("offline_hours")
+                    && stderr.contains(&displayed_path)
+                    && stderr.contains("config set --offline-hours"),
+                "expected a recovery diagnostic for {cmd:?}, got: {stderr}"
+            );
+            assert_eq!(std::fs::read(&settings_path)?, invalid);
+        }
+
+        assert!(
+            !run(&["config", "set", "--offline-hours", "169"])?
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read(&settings_path)?, invalid);
+
+        let changed = run(&["config", "set", "--offline-hours", "168"])?;
+        assert!(
+            changed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+        json["offline_hours"] = 168.into();
+        let actual: serde_json::Value = serde_json::from_slice(&std::fs::read(&settings_path)?)?;
+        assert_eq!(actual, json);
+        let shown = run(&["config", "show", "--json"])?;
+        assert!(shown.status.success());
+        let shown: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+        assert_eq!(shown["offline_hours"], 168);
+        let restored = profiles()?;
+        assert_eq!(restored[1]["role"], "owner");
+        assert!(restored[1].get("settings_error").is_none());
+    }
+
+    let mut json: serde_json::Value = serde_json::from_slice(&raw)?;
+    json["offline_hours"] = 169.into();
+    json["unknown_future_field"] = "private-test-value".into();
+    let invalid = serde_json::to_vec_pretty(&json)?;
+    std::fs::write(&settings_path, &invalid)?;
+    let changed = run(&["config", "set", "--offline-hours", "24"])?;
+    assert!(!changed.status.success());
+    let diagnostic = String::from_utf8_lossy(&changed.stderr);
+    assert!(diagnostic.contains("restore a backup"), "{diagnostic}");
+    assert!(!diagnostic.contains("private-test-value"));
+    let rows = profiles()?;
+    assert_eq!(rows[1]["role"], "unknown");
+    assert!(!rows.to_string().contains("private-test-value"));
+    assert_eq!(std::fs::read(&settings_path)?, invalid);
+    Ok(())
+}
+
+/// Cold reopen from real CLI homes, without the owner or its LAN meeting point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_members_exchange_files_after_owner_and_primary_stop()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let backup = leynet_host::meeting::Server::bind(([127, 0, 0, 1], 0).into())?;
+    let fallback = backup.address().to_string();
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let owner = Device(path("owner"));
+    let (left, right) = (Device(path("left")), Device(path("right")));
+    let lan = format!("127.0.0.1:{}", port()?);
+    owner.ok(&["create", "--lan", &lan, "--backup-relay", &fallback])?;
+    join(&owner, &left, "left")?;
+    join(&owner, &right, "right")?;
+    for device in [&left, &right] {
+        device.ok(&["relay", &fallback])?;
+    }
+    let status = |device: &Device| -> Result<serde_json::Value> {
+        Ok(serde_json::from_str(
+            &device.ok(&["status", "--json", "--wait", "0"])?,
+        )?)
+    };
+    let destination = {
+        let _owner = owner.up(&[])?;
+        let _left = left.up(&[])?;
+        let _right = right.up(&[])?;
+        for device in [&left, &right] {
+            wait("both peers and a saved directory", || {
+                let report = status(device)?;
+                Ok(report["health"]["offline"]["restart"] == "saved"
+                    && report["peers"].as_array().is_some_and(|peers| {
+                        peers.len() == 2 && peers.iter().all(|p| p["online"] == true)
+                    }))
+            })?;
+        }
+        status(&right)?["id"]
+            .as_str()
+            .ok_or(Error::other("recipient ID"))?
+            .to_owned()
+    };
+    let inbox = path("inbox");
+    let source = path("offline.bin");
+    let bytes = save(&source, 131_109)?;
+    let _receiver = right.up(&["--inbox", &inbox.to_string_lossy()])?;
+    assert_eq!(status(&right)?["health"]["state"], "working_offline");
+    left.ok(&["send", &destination, &source.to_string_lossy()])?;
+    assert_eq!(std::fs::read(inbox.join("offline.bin"))?, bytes);
+    drop(_receiver);
+    backup.shutdown().await?;
+    Ok(())
+}

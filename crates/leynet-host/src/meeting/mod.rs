@@ -33,6 +33,7 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+pub use data::{Probe, probe};
 pub use limits::{Limits, Traffic};
 pub use pass::{PassIssuer, Passes, holder_of};
 pub use reflect::Reflector;
@@ -51,13 +52,20 @@ pub(crate) struct Entry {
     pub pass: Option<MeetingPass>,
 }
 
+/// Whether a valid endpoint can receive a pass over TLS or loopback.
+/// This does not establish that the operator accepts the pass.
+pub fn can_send_pass(endpoint: &str) -> bool {
+    validate_endpoint(endpoint).is_ok()
+        && endpoint
+            .parse::<SocketAddr>()
+            .map_or(true, |address| address.ip().is_loopback())
+}
+
 impl Entry {
     /// The pass, unless others could read it on the way. A meeting point without a host
     /// name has no TLS.
     fn pass_for(&self, endpoint: &str) -> Option<&MeetingPass> {
-        let plain = endpoint.parse::<SocketAddr>();
-        let safe = plain.map_or(true, |address| address.ip().is_loopback());
-        self.pass.as_ref().filter(|_| safe)
+        self.pass.as_ref().filter(|_| can_send_pass(endpoint))
     }
 }
 

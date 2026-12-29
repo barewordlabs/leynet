@@ -18,6 +18,8 @@ use crate::keyfile;
 use crate::{Failure, Result};
 
 const VERSION: u32 = 1;
+/// Maximum allowed `offline_hours` persisted in `settings.json` (7 days, matching the CLI).
+pub const MAX_OFFLINE_HOURS: u64 = 168;
 
 pub struct LoadedIdentity {
     pub identity: Identity,
@@ -227,6 +229,29 @@ impl Home {
     pub fn socket(&self) -> PathBuf {
         self.path.join("control.sock")
     }
+    /// A Unix socket address has a much smaller byte limit than a file path.
+    /// Keep the socket in the checked home. Only the bind/connect operation
+    /// needs a short, private spelling of its parent directory.
+    #[cfg(unix)]
+    pub fn socket_address(&self) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::SocketAddr;
+
+        let path = self.socket();
+        if SocketAddr::from_pathname(&path).is_ok() {
+            return Ok((path, None));
+        }
+        self.check()?;
+        let alias = tempfile::Builder::new()
+            .prefix("leynet-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let parent = alias.path().join("home");
+        symlink(self.path.canonicalize()?, &parent)?;
+        let address = parent.join("control.sock");
+        SocketAddr::from_pathname(&address)?;
+        Ok((address, Some(alias)))
+    }
     #[cfg(not(unix))]
     pub fn control(&self) -> PathBuf {
         self.path.join("control.json")
@@ -358,7 +383,8 @@ impl Home {
                 });
             }
         }
-        self.write("settings.json", &serde_json::to_vec_pretty(settings)?)?;
+        let data = Zeroizing::new(serde_json::to_vec_pretty(settings)?);
+        self.write("settings.json", &data)?;
         Ok(loaded)
     }
     #[allow(clippy::too_many_arguments)]
@@ -418,6 +444,11 @@ impl Home {
             validate_endpoint(endpoint).map_err(|_| {
                 Failure::from("Use a host name for the meeting point, such as meet.example.com.")
             })?;
+        }
+        if offline_hours > MAX_OFFLINE_HOURS {
+            return Err(Failure::Message(format!(
+                "offline_hours must be at most {MAX_OFFLINE_HOURS}."
+            )));
         }
         self.initialize(
             &Settings {
@@ -500,24 +531,49 @@ impl Home {
     }
 
     pub fn save(&self, settings: &Settings) -> Result<()> {
-        replace(
-            &self.path.join("settings.json"),
-            &serde_json::to_vec_pretty(settings)?,
-        )
+        if settings.offline_hours > MAX_OFFLINE_HOURS {
+            return Err(Failure::Message(format!(
+                "offline_hours must be at most {MAX_OFFLINE_HOURS}."
+            )));
+        }
+        let data = Zeroizing::new(serde_json::to_vec_pretty(settings)?);
+        replace(&self.path.join("settings.json"), &data)
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let data = match fs::read(self.path.join("settings.json")) {
+        self.settings_for_update(None)
+    }
+
+    /// An explicit offline-window update can repair an out-of-range saved value.
+    pub fn settings_for_update(&self, offline_hours: Option<u64>) -> Result<Settings> {
+        let path = self.path.join("settings.json");
+        let data = match fs::read(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Err(
                     "This device has no network yet. Run leynet create or leynet join.".into(),
                 );
             }
-            other => other?,
+            Err(e) => return Err(Failure::Message(format!("Could not read {path:?}: {e}"))),
+            Ok(data) => Zeroizing::new(data),
         };
-        let settings: Settings = serde_json::from_slice(&data)?;
+        let mut settings: Settings = serde_json::from_slice(&data).map_err(|error| {
+            Failure::Message(format!(
+                "Invalid settings in {path:?} at line {}, column {}. Check the file or restore a backup of this profile's settings.",
+                error.line(),
+                error.column(),
+            ))
+        })?;
         if settings.format_version != VERSION {
             return Err("A newer version of leynet wrote these settings.".into());
+        }
+        if settings.offline_hours > MAX_OFFLINE_HOURS {
+            settings.offline_hours = offline_hours
+                .filter(|hours| *hours <= MAX_OFFLINE_HOURS)
+                .ok_or_else(|| {
+                    Failure::Message(format!(
+                        "Invalid offline_hours in {path:?}. Run leynet config set --offline-hours N for the same home and profile, with N from 0 to {MAX_OFFLINE_HOURS}."
+                    ))
+                })?;
         }
         Ok(settings)
     }

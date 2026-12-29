@@ -486,12 +486,10 @@ fn socks5_malformed_requests_and_concurrent_tunnels() -> Result<()> {
 /// The first byte of a connection, and what ended it if it did not end by itself.
 type Report = (Option<u8>, Option<ErrorKind>);
 
-/// An echo service that reports how its connections ended, and one that breaks
-/// off in the middle of its answer.
-fn start_services() -> Result<(u16, u16, std::sync::mpsc::Receiver<Report>)> {
+/// An echo service that reports how its connections ended.
+fn start_echo_service() -> Result<(u16, std::sync::mpsc::Receiver<Report>)> {
     let echo = TcpListener::bind("127.0.0.1:0")?;
-    let broken = TcpListener::bind("127.0.0.1:0")?;
-    let ports = (echo.local_addr()?.port(), broken.local_addr()?.port());
+    let port = echo.local_addr()?.port();
     let (report, reports) = std::sync::mpsc::channel();
     thread::spawn(move || {
         for mut socket in echo.incoming().flatten() {
@@ -515,18 +513,7 @@ fn start_services() -> Result<(u16, u16, std::sync::mpsc::Receiver<Report>)> {
             });
         }
     });
-    thread::spawn(move || {
-        for mut socket in broken.incoming().flatten() {
-            // The connections of a test can arrive in another order than it uses them.
-            thread::spawn(move || {
-                let _ = socket.read_exact(&mut [0]);
-                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart");
-                // The system resets a connection that is closed with bytes unread.
-                let _ = socket.peek(&mut [0]);
-            });
-        }
-    });
-    Ok((ports.0, ports.1, reports))
+    Ok((port, reports))
 }
 
 fn socks5_connect(proxy: u16, target: u16) -> Result<(TcpStream, u8)> {
@@ -545,12 +532,40 @@ fn socks5_connect(proxy: u16, target: u16) -> Result<(TcpStream, u8)> {
 /// tell half an answer from a whole one. So can the service at the other end.
 #[test]
 fn programs_on_both_ends_hear_that_a_connection_broke_off() -> Result<()> {
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: broken.owner.localhost\r\n\r\n";
+    const HEADER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n";
+    const ACKNOWLEDGED: u8 = 1;
+    const LIMIT: Option<Duration> = Some(Duration::from_secs(60));
     let root = tempfile::tempdir()?;
     let path = |n: &str| root.path().join(n);
     let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
     owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
     join(&owner, &laptop, "laptop")?;
-    let (echo, broken, reports) = start_services()?;
+    let (echo, reports) = start_echo_service()?;
+    let resets = TcpListener::bind("127.0.0.1:0")?;
+    let broken = resets.local_addr()?.port();
+    let part = Arc::new(pattern_bytes(1_500_000, 10));
+    let reset_service = thread::spawn({
+        let part = part.clone();
+        move || -> Result<()> {
+            for _ in 0..3 {
+                let (mut socket, _) = resets.accept()?;
+                socket.set_read_timeout(LIMIT)?;
+                socket.set_write_timeout(LIMIT)?;
+                let mut request = [0; REQUEST.len()];
+                socket.read_exact(&mut request)?;
+                assert_eq!(request.as_slice(), REQUEST);
+                socket.write_all(HEADER)?;
+                socket.write_all(&part)?;
+                let mut acknowledged = [0];
+                socket.read_exact(&mut acknowledged)?;
+                assert_eq!(acknowledged, [ACKNOWLEDGED]);
+                // The client has read the prefix. A reset can discard unread bytes.
+                tokio::net::TcpSocket::from_std_stream(socket).set_zero_linger()?;
+            }
+            Ok(())
+        }
+    });
     let _owner_up = owner.up(&[
         "--share",
         &format!("echo=127.0.0.1:{echo}"),
@@ -576,13 +591,15 @@ fn programs_on_both_ends_hear_that_a_connection_broke_off() -> Result<()> {
     ])?;
     let forward = |port: u16| -> Result<TcpStream> {
         let socket = TcpStream::connect(("127.0.0.1", port))?;
-        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        socket.set_read_timeout(LIMIT)?;
+        socket.set_write_timeout(LIMIT)?;
         Ok(socket)
     };
     let through_socks = |target: u16| -> Result<TcpStream> {
         let (socket, reply) = socks5_connect(socks, target)?;
         assert_eq!(reply, 0);
-        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+        socket.set_read_timeout(LIMIT)?;
+        socket.set_write_timeout(LIMIT)?;
         Ok(socket)
     };
     wait("the other device", || {
@@ -597,17 +614,30 @@ fn programs_on_both_ends_hear_that_a_connection_broke_off() -> Result<()> {
         assert_eq!(socks5_connect(proxy, echo)?.1, 0);
     }
 
-    let request = format!("GET / HTTP/1.1\r\nHost: broken.owner.localhost:{http}\r\n\r\n");
-    for (way, mut socket) in [
-        ("forward", forward(to_broken)?),
-        ("socks", through_socks(broken)?),
-        ("http", forward(http)?),
-    ] {
-        socket.write_all(request.as_bytes())?;
-        let mut got = Vec::new();
-        let end = socket.read_to_end(&mut got).map_err(|e| e.kind());
-        assert_eq!(end, Err(ErrorKind::ConnectionReset), "{way}: {got:?}");
+    for (way, target) in [("forward", to_broken), ("socks", broken), ("http", http)] {
+        let mut socket = if way == "socks" {
+            through_socks(target)?
+        } else {
+            forward(target)?
+        };
+        socket.write_all(REQUEST)?;
+        let mut header = [0; HEADER.len()];
+        socket.read_exact(&mut header)?;
+        assert_eq!(header.as_slice(), HEADER, "{way}");
+        let mut got = vec![0; part.len()];
+        socket.read_exact(&mut got)?;
+        assert!(got == *part, "{way}: corrupt response prefix");
+        socket.write_all(&[ACKNOWLEDGED])?;
+        let end = socket.read(&mut [0]).map_err(|e| e.kind());
+        assert!(
+            end == Err(ErrorKind::ConnectionReset)
+                || (cfg!(windows) && end == Err(ErrorKind::ConnectionAborted)),
+            "{way}: expected a reset, got {end:?}"
+        );
     }
+    reset_service
+        .join()
+        .map_err(|_| Error::other("reset service"))??;
 
     // How the service saw the end of a connection that began with this byte.
     let ended = |first: u8| -> Result<Option<ErrorKind>> {
@@ -664,73 +694,61 @@ fn programs_on_both_ends_hear_that_a_connection_broke_off() -> Result<()> {
     Ok(())
 }
 
-/// How the service below ends after its answer.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Ending {
-    Complete,
-    Broken,
-}
-
-/// A service that sends an answer without waiting for the whole question, and closes
-/// the connection when it is told to.
-fn start_hasty_service(
-    answer: Arc<Vec<u8>>,
-    ending: Ending,
-) -> Result<(
-    u16,
-    std::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::Sender<()>,
-)> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let (sent, all_sent) = std::sync::mpsc::channel();
-    let (close, closing) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        for mut socket in listener.incoming().flatten() {
-            let _ = socket.read(&mut [0; 4096]);
-            let _ = socket.write_all(&answer);
-            if ending == Ending::Complete {
-                let _ = socket.shutdown(Shutdown::Write);
-            }
-            let _ = sent.send(());
-            // What the client sends in the meantime is unread, and then the system
-            // does not end the connection in the ordinary way.
-            let _ = closing.recv();
-        }
-    });
-    Ok((port, all_sent, close))
-}
-
-/// A service can answer and leave while its client is still sending. The client gets
-/// the whole answer on every way, and then the end that the connection really had.
+/// A service can finish its answer before reading the whole request. Both programs
+/// receive every byte and see clean EOF after the other half-closes.
 #[test]
 fn a_client_that_still_sends_gets_the_whole_answer() -> Result<()> {
+    const FIRST: usize = 4096;
+    const LIMIT: Option<Duration> = Some(Duration::from_secs(60));
+    const TAIL: u8 = 17;
     let root = tempfile::tempdir()?;
     let path = |n: &str| root.path().join(n);
     let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
     owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
     join(&owner, &laptop, "laptop")?;
-    // Larger than what the systems on the way take. The broken one has to leave the
-    // service before that breaks off, so it fits into what one device reads ahead.
-    let whole = Arc::new(pattern_bytes(3_000_000, 9));
-    let part = Arc::new(pattern_bytes(1_500_000, 10));
-    let complete = start_hasty_service(whole.clone(), Ending::Complete)?;
-    let broken = start_hasty_service(part.clone(), Ending::Broken)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let target = listener.local_addr()?.port();
+    let answer = Arc::new(pattern_bytes(3_000_000, 9));
+    let body = Arc::new(pattern_bytes(65536, 10));
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: complete.owner.localhost\r\nContent-Length: {}\r\n\r\n",
+        body.len() + 1
+    );
+    let service = thread::spawn({
+        let (answer, body, head) = (answer.clone(), body.clone(), head.clone());
+        move || -> Result<()> {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(LIMIT)?;
+                socket.set_write_timeout(LIMIT)?;
+                let mut request = vec![0; head.len()];
+                socket.read_exact(&mut request)?;
+                assert_eq!(request.as_slice(), head.as_bytes());
+                socket.write_all(&answer[..FIRST])?;
+                let mut got = vec![0; body.len()];
+                socket.read_exact(&mut got)?;
+                assert!(got == *body, "service received a corrupt request body");
+                socket.write_all(&answer[FIRST..])?;
+                socket.shutdown(Shutdown::Write)?;
+                let mut tail = [0];
+                socket.read_exact(&mut tail)?;
+                assert_eq!(tail, [TAIL]);
+                assert_eq!(socket.read(&mut [0])?, 0);
+            }
+            Ok(())
+        }
+    });
     let _owner_up = owner.up(&[
         "--share",
-        &format!("complete=127.0.0.1:{}", complete.0),
-        "--share",
-        &format!("broken=127.0.0.1:{}", broken.0),
+        &format!("complete=127.0.0.1:{target}"),
         "--share-proxy",
         "--proxy-egress",
         "any",
     ])?;
-    let [to_complete, to_broken, http, socks] = [port()?, port()?, port()?, port()?];
+    let [to_complete, http, socks] = [port()?, port()?, port()?];
     let _laptop_up = laptop.up(&[
         "--forward",
         &format!("{to_complete}=owner/complete"),
-        "--forward",
-        &format!("{to_broken}=owner/broken"),
         "--socks",
         &format!("{socks}=owner"),
         "--http",
@@ -741,43 +759,27 @@ fn a_client_that_still_sends_gets_the_whole_answer() -> Result<()> {
         Ok(status.lines().any(|l| l.contains("online")))
     })?;
 
-    for (ending, answer, local, (target, all_sent, close)) in [
-        (Ending::Complete, whole, to_complete, complete),
-        (Ending::Broken, part, to_broken, broken),
-    ] {
-        let name = format!("{ending:?}").to_lowercase();
-        for way in ["forward", "socks", "http"] {
-            let mut socket = match way {
-                "forward" => TcpStream::connect(("127.0.0.1", local))?,
-                "socks" => socks5_connect(socks, target)?.0,
-                _ => TcpStream::connect(("127.0.0.1", http))?,
-            };
-            let limit = Some(Duration::from_secs(60));
-            socket.set_read_timeout(limit)?;
-            socket.set_write_timeout(limit)?;
-            let head = format!("POST / HTTP/1.1\r\nHost: {name}.owner.localhost\r\n\r\n");
-            socket.write_all(head.as_bytes())?;
-            // The answer is on its way, but the client does not look at it yet.
-            all_sent
-                .recv_timeout(Duration::from_secs(60))
-                .map_err(Error::other)?;
-            thread::sleep(Duration::from_millis(300));
-            socket.write_all(&[1; 1000])?;
-            thread::sleep(Duration::from_millis(100));
-            close.send(()).map_err(Error::other)?;
-            for _ in 0..30 {
-                socket.write_all(&[2; 1000])?;
-                thread::sleep(Duration::from_millis(10));
-            }
-            let mut got = Vec::new();
-            let end = socket.read_to_end(&mut got).map_err(|e| e.kind());
-            assert!(got == *answer, "{way}: {} bytes, then {end:?}", got.len());
-            match ending {
-                Ending::Complete => assert_eq!(end, Ok(answer.len()), "{way}"),
-                Ending::Broken => assert_eq!(end, Err(ErrorKind::ConnectionReset), "{way}"),
-            }
-        }
+    for (way, local) in [("forward", to_complete), ("socks", socks), ("http", http)] {
+        let mut socket = if way == "socks" {
+            let (socket, reply) = socks5_connect(local, target)?;
+            assert_eq!(reply, 0);
+            socket
+        } else {
+            TcpStream::connect(("127.0.0.1", local))?
+        };
+        socket.set_read_timeout(LIMIT)?;
+        socket.set_write_timeout(LIMIT)?;
+        socket.write_all(head.as_bytes())?;
+        let mut got = vec![0; answer.len()];
+        socket.read_exact(&mut got[..FIRST])?;
+        socket.write_all(&body)?;
+        socket.read_exact(&mut got[FIRST..])?;
+        assert!(got == *answer, "{way}: corrupt answer");
+        assert_eq!(socket.read(&mut [0])?, 0, "{way}: expected EOF");
+        socket.write_all(&[TAIL])?;
+        socket.shutdown(Shutdown::Write)?;
     }
+    service.join().map_err(|_| Error::other("service"))??;
     Ok(())
 }
 
@@ -791,7 +793,7 @@ fn connections_beyond_the_limit_are_refused_instead_of_hanging() -> Result<()> {
     let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
     owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
     join(&owner, &laptop, "laptop")?;
-    let (echo, _, _reports) = start_services()?;
+    let (echo, _reports) = start_echo_service()?;
     let share = format!("echo=127.0.0.1:{echo}");
     let _owner_up = owner.up(&["--share", &share, "--share-proxy", "--proxy-egress", "any"])?;
     let [local, socks, http] = [port()?, port()?, port()?];

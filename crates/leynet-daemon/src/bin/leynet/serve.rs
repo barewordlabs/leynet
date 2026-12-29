@@ -30,6 +30,8 @@ const REQUEST: usize = 4096;
 /// can need some time for that.
 const ANSWER: Duration = Duration::from_secs(15);
 const SAVING: Duration = Duration::from_secs(120);
+/// Allow for local control I/O in addition to the requested discovery wait.
+const LOCAL_STATUS_LIMIT: Duration = Duration::from_secs(5);
 /// Requests with small files that are saved at the same time.
 const UNPACKING: usize = 4;
 
@@ -747,7 +749,8 @@ pub async fn up(home: &Home, mut up: Up) -> Result<()> {
         let path = home.socket();
         // This process holds the network's lock, so an old socket is stale.
         let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path)
+        let (address, _alias) = home.socket_address()?;
+        let listener = UnixListener::bind(address)
             .map_err(|e| Failure::Message(format!("Could not create {}: {e}", path.display())))?;
         tasks.spawn(server.clone().listen(listener));
     }
@@ -1029,6 +1032,23 @@ pub type Connection = (
     Box<dyn AsyncWrite + Send + Unpin>,
 );
 
+#[cfg(unix)]
+async fn control_stream(home: &Home) -> Result<Option<UnixStream>> {
+    let (address, _alias) = home.socket_address()?;
+    match UnixStream::connect(address).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Give a job to a running `leynet up`. None when none is running.
 pub async fn hand_over(home: &Home, job: &Job) -> Result<Option<Connection>> {
     if !home.exists() {
@@ -1037,7 +1057,7 @@ pub async fn hand_over(home: &Home, job: &Job) -> Result<Option<Connection>> {
     home.check()?;
     #[cfg(unix)]
     let (stream, mut line) = {
-        let Ok(stream) = UnixStream::connect(home.socket()).await else {
+        let Some(stream) = control_stream(home).await? else {
             return Ok(None);
         };
         (stream, Zeroizing::new(serde_json::to_vec(job)?))
@@ -1071,7 +1091,7 @@ pub async fn is_running(home: &Home) -> bool {
     }
     #[cfg(unix)]
     {
-        UnixStream::connect(home.socket()).await.is_ok()
+        matches!(control_stream(home).await, Ok(Some(_)))
     }
     #[cfg(not(unix))]
     {
@@ -1100,6 +1120,20 @@ pub async fn delegate(home: &Home, job: &Job) -> Result<bool> {
 }
 
 async fn dispatch(home: &Home, job: &Job, interactive: bool) -> Result<Option<String>> {
+    let request = exchange(home, job, interactive);
+    let Job::Status { wait, .. } = job else {
+        return request.await;
+    };
+    let limit = LOCAL_STATUS_LIMIT.saturating_add(Duration::from_secs(*wait));
+    tokio::time::timeout(limit, request).await.map_err(|_| {
+        Failure::Message(format!(
+            "leynet up did not answer the local status request within {} seconds. Resume or restart leynet up and try again.",
+            limit.as_secs()
+        ))
+    })?
+}
+
+async fn exchange(home: &Home, job: &Job, interactive: bool) -> Result<Option<String>> {
     let Some((read, mut write)) = hand_over(home, job).await? else {
         return Ok(None);
     };
