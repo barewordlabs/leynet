@@ -474,6 +474,12 @@ Run the full verification gate before opening a pull request:
 ./infra/scripts/check-boundaries.sh
 ```
 
+The live terminal tests use Bash and Python 3 on Unix. The boundary script
+runs the Fish, PowerShell (`pwsh`) and Zsh tests when installed and lists
+missing interpreters. Use `LEYNET_REQUIRE_SHELLS=1` to require all three,
+as the Linux CI job does. For a focused run with all shells installed, use
+`cargo test --locked -p leynet-daemon --test shell_values -- --include-ignored`.
+
 | Check | Command |
 |---|---|
 | Boundaries, clippy (`-D warnings`), rustdoc, Rust tests, PG tests, Cloudflare switch | `./infra/scripts/check-boundaries.sh` |

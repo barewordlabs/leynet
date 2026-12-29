@@ -9,6 +9,22 @@ cd "$root"
 echo "==> 1. Formatting"
 cargo fmt --check
 
+# Rust's harness cannot mark a test ignored at runtime. Select installed
+# interpreters here and let each requested live test fail on launch errors.
+shell_tests=()
+missing_shells=()
+for program in fish pwsh zsh; do
+    if command -v "$program" >/dev/null 2>&1; then
+        shell_tests+=("$program")
+    else
+        missing_shells+=("$program")
+        echo "NOT RUN: $program is unavailable for live completion checks" >&2
+    fi
+done
+if (( ${#missing_shells[@]} )) && [[ ${LEYNET_REQUIRE_SHELLS:-0} == 1 ]]; then
+    exit 1
+fi
+
 echo "==> 2. Crate license parity"
 for crate_dir in crates/*/; do
     if ! cmp -s LICENSE "${crate_dir}LICENSE"; then
@@ -81,6 +97,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-featur
 
 echo "==> 8. Rust unit, integration, differential, FFI, and doc tests"
 cargo test --workspace --all-features --locked --lib --bins --tests
+if (( ${#shell_tests[@]} )); then
+    python3 -B infra/scripts/required_tests.py shells "${shell_tests[@]}"
+fi
 cargo test --workspace --all-features --locked --doc
 
 echo "==> 9. PostgreSQL daemon integration tests"
@@ -97,4 +116,8 @@ if command -v promtool >/dev/null 2>&1; then
     promtool test rules infra/monitoring/alerts.test.yml
 fi
 
-echo "OK: all LeyNet boundary, purity, and verification gates passed."
+if (( ${#missing_shells[@]} )); then
+    echo "Local checks passed. NOT RUN: ${missing_shells[*]} completion tests."
+else
+    echo "OK: all LeyNet boundary, purity, and verification gates passed."
+fi

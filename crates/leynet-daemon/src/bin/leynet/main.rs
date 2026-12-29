@@ -74,7 +74,7 @@ fn path() -> impl TypedValueParser<Value = PathBuf> {
 #[command(name = "leynet", version)]
 struct Cli {
     /// Where this device keeps its key and network. Defaults to ~/.leynet.
-    #[arg(long, global = true, env = "LEYNET_HOME", value_parser = path())]
+    #[arg(long, global = true, env = "LEYNET_HOME", value_parser = path(), value_hint = clap::ValueHint::DirPath)]
     home: Option<PathBuf>,
     /// Use a named profile under the LeyNet folder (e.g. --profile work).
     #[arg(long, global = true, env = "LEYNET_PROFILE", value_name = "NAME")]
@@ -138,7 +138,7 @@ enum Command {
     /// Send files or folders to a device that is running `leynet up --inbox`.
     Send {
         peer: String,
-        #[arg(required = true, value_parser = path())]
+        #[arg(required = true, value_parser = path(), value_hint = clap::ValueHint::AnyPath)]
         files: Vec<PathBuf>,
     },
     /// List files that have not arrived yet.
@@ -259,7 +259,7 @@ enum ConfigAction {
         #[arg(long, conflicts_with = "stun")]
         no_stun: bool,
         /// Hours that other devices stay connected after losing the owner (0..=168).
-        #[arg(long, value_parser = clap::value_parser!(u64).range(..=168))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(..=home::MAX_OFFLINE_HOURS))]
         offline_hours: Option<u64>,
         /// Set the backup relay hostname.
         #[arg(long, value_name = "HOST")]
@@ -268,7 +268,7 @@ enum ConfigAction {
         #[arg(long, conflicts_with = "backup_relay")]
         no_backup_relay: bool,
         /// Show the pass in this file to the meeting point.
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", value_parser = path(), value_hint = clap::ValueHint::FilePath)]
         meeting_pass: Option<PathBuf>,
         /// Forget the pass for the meeting point.
         #[arg(long, conflicts_with = "meeting_pass")]
@@ -302,7 +302,7 @@ struct Create {
     meeting: Option<String>,
     /// A file with a pass, if the meeting point asks for one. The other devices
     /// need none.
-    #[arg(long, value_name = "FILE", conflicts_with = "lan")]
+    #[arg(long, value_name = "FILE", value_parser = path(), value_hint = clap::ValueHint::FilePath, conflicts_with = "lan")]
     meeting_pass: Option<PathBuf>,
     /// This device's private address and optional port, such as
     /// 192.168.1.20:48774. Omit the address to use the detected private IPv4
@@ -316,7 +316,7 @@ struct Create {
     )]
     lan: Option<String>,
     /// Hours that other devices stay connected after losing the owner.
-    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u64).range(..=168))]
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u64).range(..=home::MAX_OFFLINE_HOURS))]
     offline_hours: u64,
     /// Encrypt the saved device key at rest with a passphrase.
     #[arg(long)]
@@ -326,7 +326,7 @@ struct Create {
 #[derive(Args)]
 pub struct UpArgs {
     /// Save incoming files in this folder.
-    #[arg(long, value_parser = path())]
+    #[arg(long, value_parser = path(), value_hint = clap::ValueHint::DirPath)]
     pub inbox: Option<PathBuf>,
     /// Refuse larger incoming files.
     #[arg(long, default_value_t = 10_240, requires = "inbox")]
@@ -367,7 +367,7 @@ async fn run(cli: Cli) -> Result<()> {
         command,
     } = cli;
     if let Command::Completions { shell } = command {
-        print!("{}", completions::generate(shell));
+        completions::write(shell, &mut std::io::stdout().lock())?;
         return Ok(());
     }
     if let Command::Profiles { json } = command {

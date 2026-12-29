@@ -32,6 +32,13 @@ See [infra/README.md](https://github.com/barewordlabs/leynet/blob/main/infra/REA
 for deployment guides, PostgreSQL RLS schema, `systemd` / `launchd` units, and
 Prometheus alerts.
 
+## PowerShell path completion
+
+For a relative filename beginning with `-`, start the path with `./` when
+completing it in PowerShell. This spelling reaches LeyNet's native completer
+even after `--`. For example, type `leynet send owner -- ./-n` and press Tab
+to complete `./-notes.txt`.
+
 ## Ordered topic service
 
 An owner can host several ordered topics for its fixed service-enabled

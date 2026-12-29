@@ -681,8 +681,175 @@ fn resume_delivers_to_a_second_device_while_the_first_is_offline() -> Result<()>
     Ok(())
 }
 
+fn optional_shell_missing(program: &str, error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        && (program == "fish" || std::env::var_os("LEYNET_REQUIRE_WINDOWS_SHELLS").is_none())
+}
+
 #[test]
-fn folders_profiles_protected_keys_service_and_completions() -> Result<()> {
+fn bash_completions_respect_directory_hints() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let device = Device(directory.path().join("leynet-home"));
+    std::fs::create_dir(directory.path().join("path-work space"))?;
+    std::fs::write(directory.path().join("path-file"), b"")?;
+    std::fs::write(directory.path().join("file-only space"), b"")?;
+    let mut script = device.ok(&["completions", "bash"])?;
+    script.push_str(
+        r#"
+set -e
+
+check_paths() {
+    local expected="$1" current="$2" previous="$3"
+    shift 3
+    COMP_WORDS=("$@")
+    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+    _leynet leynet "$current" "$previous"
+    if [[ -n "$expected" ]]; then
+        if [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == "$expected" ]]; then
+            return
+        fi
+    elif [[ ${#COMPREPLY[@]} -eq 0 ]]; then
+        return
+    fi
+    printf '%s\n' "Completion for [$*]: expected [$expected], got [${COMPREPLY[*]}]" >&2
+    return 1
+}
+
+check_paths 'path-work space/' path- --home leynet --home path-
+check_paths 'path-work space/' path- leynet leynet --home=path-
+check_paths 'path-work space/' path- = leynet --home = path-
+check_paths 'path-work space/' path- --inbox leynet up --inbox path-
+check_paths 'path-work space/' path- --inbox leynet service print --inbox path-
+check_paths '' file-only --home leynet --home file-only
+check_paths '' file-only --inbox leynet up --inbox file-only
+check_paths 'file-only space' file-only owner leynet send owner file-only
+check_paths 'file-only space' file-only --meeting-pass leynet config set --meeting-pass file-only
+COMP_WORDS=(leynet up --inbox=path-)
+COMP_CWORD=2
+_leynet_readline leynet --inbox=path- up
+[[ "${COMPREPLY[0]}" == '--inbox=path-work\ space/' ]]
+COMP_WORDS=(leynet config set --port-map=tr)
+COMP_CWORD=3
+_leynet_readline leynet --port-map=tr set
+[[ "${COMPREPLY[0]}" == '--port-map=true ' ]]
+registration=$(complete -p leynet)
+if [[ "$registration" == *" -o default "* || "$registration" == *" -o bashdefault "* ]]; then
+    printf '%s\n' "Readline fallback is still enabled: $registration" >&2
+    exit 1
+fi
+"#,
+    );
+    let path = directory.path().join("completions.sh");
+    std::fs::write(&path, script)?;
+    let output = match Command::new("bash")
+        .args(["--noprofile", "--norc"])
+        .arg(path)
+        .current_dir(directory.path())
+        .output()
+    {
+        Err(error) if optional_shell_missing("bash", &error) => {
+            eprintln!("Skipping live Bash directory completion checks (bash is unavailable)");
+            return Ok(());
+        }
+        result => result?,
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn shell_completions_keep_command_context() -> Result<()> {
+    use std::fmt::Write as _;
+
+    let cases = [
+        ("leynet invite --t", "--ttl", ""),
+        ("leynet --home create invite --t", "--ttl", ""),
+        ("leynet --home 'dir with spaces' invite --t", "--ttl", ""),
+        ("leynet --home=create invite --t", "--ttl", ""),
+        ("leynet --profile create invite --t", "--ttl", ""),
+        ("leynet config set --po", "--port-map", ""),
+        ("leynet config --profile show set --po", "--port-map", ""),
+        ("leynet config --profile=set show --j", "--json", ""),
+        ("leynet config --profile set show --po", "", "--port-map"),
+        (
+            "leynet --profile service config --home set show --j",
+            "--json",
+            "",
+        ),
+    ];
+    let directory = tempfile::tempdir()?;
+    let device = Device(directory.path().join("leynet-home"));
+    for (shell, program, args, suffix) in [
+        ("bash", "bash", &["--noprofile", "--norc"][..], "sh"),
+        ("fish", "fish", &["--no-config"][..], "fish"),
+        (
+            "powershell",
+            "pwsh",
+            &["-NoProfile", "-NonInteractive", "-File"][..],
+            "ps1",
+        ),
+    ] {
+        let mut script = device.ok(&["completions", shell])?;
+        for (line, _, _) in cases {
+            match shell {
+                "bash" => writeln!(
+                    script,
+                    r#"COMP_WORDS=({line})
+COMP_CWORD=$((${{#COMP_WORDS[@]}} - 1))
+_leynet leynet "${{COMP_WORDS[COMP_CWORD]}}" "${{COMP_WORDS[COMP_CWORD-1]}}"
+printf '%s\n' "${{COMPREPLY[*]}}""#,
+                ),
+                "fish" => writeln!(
+                    script,
+                    r#"echo (complete -C "{line}" | string replace -r '\t.*' '')"#,
+                ),
+                _ => writeln!(
+                    script,
+                    r#"$line = "{line}"
+(TabExpansion2 $line $line.Length).CompletionMatches.CompletionText -join ' '"#,
+                ),
+            }
+            .map_err(Error::other)?;
+        }
+        let path = directory.path().join(format!("completions.{suffix}"));
+        std::fs::write(&path, script)?;
+        let output = match Command::new(program).args(args).arg(path).output() {
+            Err(error) if optional_shell_missing(program, &error) => {
+                eprintln!("Skipping live {shell} completion checks ({program} is unavailable)");
+                continue;
+            }
+            result => result?,
+        };
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && errors.is_empty(),
+            "{shell}: {errors}"
+        );
+        let results = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(results.lines().count(), cases.len(), "{shell}: {results:?}");
+        for ((line, expected, forbidden), result) in cases.into_iter().zip(results.lines()) {
+            let mut candidates = result.split_whitespace();
+            assert!(
+                expected.is_empty() || candidates.any(|candidate| candidate == expected),
+                "{shell} {line:?}: {result:?} missing {expected:?}"
+            );
+            assert!(
+                !result
+                    .split_whitespace()
+                    .any(|candidate| candidate == forbidden),
+                "{shell} {line:?}: unexpected {forbidden:?} in {result:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn folders_profiles_protected_keys_and_service() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = |n: &str| root.path().join(n);
     let pass = "correct-horse-battery-staple";
@@ -881,7 +1048,7 @@ fn folders_profiles_protected_keys_service_and_completions() -> Result<()> {
         assert_eq!(std::fs::read_dir(&arrived)?.count(), 3);
     }
 
-    // 3. Service definition printing and shell completions.
+    // 3. Service definition printing.
     let plist = base.ok(&[
         "--profile",
         "work",
@@ -915,17 +1082,6 @@ fn folders_profiles_protected_keys_service_and_completions() -> Result<()> {
         "windows",
     ])?;
     assert!(win.contains("Register-ScheduledTask") && win.contains("LeyNet-work"));
-
-    for shell in ["bash", "zsh", "fish", "powershell"] {
-        let script = base.ok(&["completions", shell])?;
-        assert!(
-            script.contains("profiles")
-                && script.contains("service")
-                && script.contains("config")
-                && script.contains("completions"),
-            "{shell}"
-        );
-    }
 
     // 4. `leynet config show/set` and upgraded `leynet doctor --json`.
     let cfg_before: serde_json::Value =
