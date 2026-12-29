@@ -1,6 +1,8 @@
 // A separate SwiftPM client. Two processes share only the disposable stores.
 import Foundation
+#if !os(macOS)
 import LeyNet
+#endif
 import Security
 
 @main
@@ -8,7 +10,7 @@ struct Mobile {
     #if !targetEnvironment(simulator)
     // Exercise the Apple wrapping API with a transient Secure Enclave key.
     // This protects a software root at rest. It is not a static X25519 slot.
-    static func verifyWrapping(_ root: URL) throws {
+    static func verifyWrapping(_ root: URL) async throws {
         let attrs: [CFString: Any] = [
             kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
@@ -27,12 +29,21 @@ struct Mobile {
         let view = try wrapped.snapshotJSON()
         let expected = try plain.snapshotJSON()
         precondition(view == expected)
-        print("Verified Secure Enclave wrapping")
+        let protection = try await wrapped.health().keyProtection
+        precondition(protection == .wrapped)
+        await wrapped.shutdown()
+        let reopened = try LeyNetNetworkHandle(wrappedIdentity: box as Data, wrappingKey: key,
+            namespace: "org.example.wrapping", directory: root.appendingPathComponent("wrapped").path)
+        let restored = try reopened.snapshotJSON()
+        precondition(restored == expected)
+        await reopened.shutdown()
+        await plain.shutdown()
+        print("Verified Secure Enclave wrapping and reopen")
     }
     #endif
 
     static func main() async throws {
-        #if targetEnvironment(simulator)
+        #if targetEnvironment(simulator) || os(macOS)
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
         #else
         let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -64,7 +75,7 @@ struct Mobile {
             let deferred = try await mobile.resumeSafe()
             precondition(deferred.count == 1 && deferred[0].outcome == .deferred)
             #if !targetEnvironment(simulator)
-            try verifyWrapping(root)
+            try await verifyWrapping(root)
             #endif
             print("Staged 65536 bytes during suspension")
         case "resume":

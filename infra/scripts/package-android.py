@@ -36,7 +36,7 @@ KEEP = """-keep class com.sun.jna.** { *; }
 -keep class dev.bareword.leynet.** { *; }
 -dontwarn java.awt.**
 """
-DEPENDENCIES = [("net.java.dev.jna", "jna", "5.16.0", "aar"),
+DEPENDENCIES = [("net.java.dev.jna", "jna", kotlin.JNA_VERSION, "aar"),
                 ("org.jetbrains.kotlin", "kotlin-stdlib", "2.0.21", "jar"),
                 ("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm", "1.6.4", "jar")]
 

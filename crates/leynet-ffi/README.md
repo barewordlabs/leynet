@@ -214,7 +214,7 @@ pinning discovery JSON. Keep the service alive through its calls. Consume
 each call serially. Distinct calls can run concurrently. End of stream
 returns `LEYNET_EMPTY`, Swift `nil` or Kotlin `null`. An empty chunk is data.
 
-On a desktop JVM, Kotlin needs JNA 5.16.0, kotlinx-coroutines-core-jvm 1.6.4,
+On a desktop JVM, Kotlin needs JNA 5.17.0, kotlinx-coroutines-core-jvm 1.6.4,
 org.json:json:20250517, a 64-bit JVM and the native library on
 `jna.library.path`. Run blocking operations on IO threads. Use `use` to close
 handles in reverse order. The client does not configure an Android VPN or

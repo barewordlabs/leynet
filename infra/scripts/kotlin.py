@@ -6,6 +6,10 @@ import subprocess
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+# JNA 5.17 includes the follow-up jnidispatch fix for 16 KiB Android pages.
+JNA_VERSION = "5.17.0"
+JNA = f"net.java.dev.jna:jna:{JNA_VERSION}"
+JNA_AAR_SHA256 = "4dbeffffa665d97ad5aa7eee297531d3c841a86716ab7f774fd6956422b3cf38"
 # Kotlin 2.0.21 embeddable compiler, its runtime dependencies, and JNA.
 ARTIFACTS = {
     "org.json:json:20250517": "3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796",
@@ -17,23 +21,27 @@ ARTIFACTS = {
     "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.6.4": "c24c8bb27bb320c4a93871501a7e5e0c61607638907b197aef675513d4c820be",
     "org.jetbrains.intellij.deps:trove4j:1.0.20200330": "c5fd725bffab51846bf3c77db1383c60aaaebfe1b7fe2f00d23fe1b7df0a439d",
     "org.jetbrains:annotations:13.0": "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478",
-    "net.java.dev.jna:jna:5.16.0": "3f5233589a799eb66dc2969afa3433fb56859d3d787c58b9bc7dd9e86f0a250c",
+    JNA: "b3a9408e7c51e08ef0e3bfcc08f443f6ec0f6191ba8cd7c18d53d2b22e5bdbc0",
 }
 
 
-def artifact(work, key, digest):
+def artifact(work, key, digest, extension="jar"):
     group, artifact_id, version = key.split(":")
-    name = f"{artifact_id}-{version}.jar"
+    name = f"{artifact_id}-{version}.{extension}"
     cache = Path.home() / ".gradle/caches/modules-2/files-2.1" / group / artifact_id / version
-    jar = next(cache.glob(f"*/{name}"), work / name)
-    if not jar.exists():
+    # An explicit offline directory must contain the complete pinned set.
+    offline = os.environ.get("LEYNET_KOTLIN_OFFLINE")
+    path = Path(offline) / name if offline else next(cache.glob(f"*/{name}"), work / name)
+    if offline and not path.is_file():
+        raise FileNotFoundError(f"Missing offline dependency {name} in {offline}")
+    if not path.exists():
         prefix = "https://repo.maven.apache.org/maven2"
         url = f"{prefix}/{group.replace('.', '/')}/{artifact_id}/{version}/{name}"
         with urllib.request.urlopen(url, timeout=60) as response:
-            jar.write_bytes(response.read())
-    if hashlib.sha256(jar.read_bytes()).hexdigest() != digest:
+            path.write_bytes(response.read())
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise RuntimeError(f"Wrong checksum for {name}")
-    return str(jar)
+    return str(path)
 
 
 def classpath(work):
@@ -48,5 +56,5 @@ def build(cp, output, source, *extra):
                    check=True, timeout=180)
 
 
-def client(cp, output):
-    build(cp, output, sorted((ROOT / "crates/leynet-ffi/kotlin").glob("*.kt")))
+def client(cp, output, sdk=ROOT / "crates/leynet-ffi"):
+    build(cp, output, sorted((sdk / "kotlin").glob("*.kt")))
