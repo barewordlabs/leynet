@@ -23,7 +23,7 @@ raft = ["dep:raft", "dep:prost", "dep:slog", "dep:snow"]
 [dependencies]
 sac = { git = "https://github.com/barewordlabs/sac", rev = "fe3630fde433c91c95d6a37bbfaf8c8f03ceea3a", default-features = false, features = ["native"] }
 raft = { package = "hydra-raft", version = "=0.7.0-hydra.1", default-features = false, features = ["prost-codec"], optional = true }
-prost = { version = "0.11", optional = true }
+prost = { version = "0.14", optional = true }
 slog = { version = "2", optional = true }
 snow = { workspace = true, optional = true }
 chacha20poly1305.workspace = true
