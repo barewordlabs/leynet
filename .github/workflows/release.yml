@@ -41,10 +41,12 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, kinds: sdk }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, kinds: sdk }
           - { target: aarch64-apple-darwin, os: macos-latest, kinds: tools sdk }
-          - { target: x86_64-apple-darwin, os: macos-latest, kinds: tools sdk }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, kinds: tools sdk }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, kinds: tools sdk }
     runs-on: ${{ matrix.os }}
     environment: release
+    env:
+      PACKAGE_KINDS: ${{ matrix.kinds }}
     defaults:
       run:
         shell: bash
@@ -77,10 +79,10 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
-          if [[ "${{ matrix.kinds }}" == *tools* ]]; then
+          if [[ $PACKAGE_KINDS == *tools* ]]; then
             cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
           fi
-          if [[ "${{ matrix.kinds }}" == *sdk* ]]; then
+          if [[ $PACKAGE_KINDS == *sdk* ]]; then
             cargo build --release --locked --target ${{ matrix.target }} -p leynet-ffi
           fi
 
@@ -112,16 +114,16 @@ jobs:
 
       - name: Package and verify
         run: |
-          for kind in ${{ matrix.kinds }}; do
+          archives=()
+          for kind in $PACKAGE_KINDS; do
             archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind "$kind")
-            python infra/scripts/check-package.py "$archive"
+            if [[ $kind == sdk ]]; then archives+=(--sdk); fi
+            archives+=("$archive")
           done
-          if [[ "${{ matrix.kinds }}" == *sdk* ]]; then
-            verify_flag=""
-            if [[ "${{ matrix.target }}" != "x86_64-apple-darwin" ]]; then
-              verify_flag="--verify"
-            fi
-            python infra/scripts/package-python-wheel.py --target ${{ matrix.target }} --profile release $verify_flag --out dist
+          python infra/scripts/check-native.py "${{ matrix.target }}" "${archives[@]}" --release --repeat 3 --report native.json
+          sed 's/^/    /' native.json >> "$GITHUB_STEP_SUMMARY"
+          if [[ $PACKAGE_KINDS == *sdk* ]]; then
+            python infra/scripts/package-python-wheel.py --target ${{ matrix.target }} --profile release --verify --out dist
             if [[ "${{ runner.os }}" != "Windows" && "${{ matrix.target }}" != "x86_64-apple-darwin" ]]; then
               MACOSX_DEPLOYMENT_TARGET=12.0 python infra/scripts/package-node.py --target ${{ matrix.target }} --profile release --verify --out node-part
             fi
@@ -227,33 +229,10 @@ jobs:
           path: dist/*
 
   android:
-    name: Android library
     needs: version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.97"
-          targets: aarch64-linux-android, x86_64-linux-android
-
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Build the AAR
-        run: |
-          ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" \
-            python3 infra/scripts/package-android.py "$RUNNER_TEMP/maven"
-          mkdir dist
-          find "$RUNNER_TEMP/maven" -type f -exec cp {} dist/ \;
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android
-          path: dist/*
+    uses: ./.github/workflows/android.yml
+    with:
+      release: true
 
   wasm:
     name: WebAssembly SDK

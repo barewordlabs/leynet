@@ -51,8 +51,10 @@ profile jobs. For independently pinned carriers, `Multipath` ranks available lin
 
 ## Install
 
+From a Rust application next to your LeyNet checkout, run
+
 ```sh
-cargo add leynet-host
+cargo add leynet-host --path ../leynet/crates/leynet-host
 ```
 
 ## Feature Flags

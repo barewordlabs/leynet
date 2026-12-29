@@ -71,61 +71,38 @@ invariants:
 
 ## Install
 
-### CLI & daemons (`leynet`, `leynetd`, `leynet-meet`)
+LeyNet 0.1.0 is in development. Build from a checkout until the first
+[release](https://github.com/barewordlabs/leynet/releases). The examples below
+use local builds. Registry packages, Homebrew and Scoop are planned distribution
+channels.
 
-```sh
-# macOS & Linux (Homebrew — prebuilt binaries + shell completions)
-brew install barewordlabs/tap/leynet
+### CLI and daemons
 
-# Windows (Scoop)
-scoop bucket add barewordlabs https://github.com/barewordlabs/scoop-bucket
-scoop install leynet
-```
-
-Prebuilt archives for macOS (Apple Silicon and Intel, signed and notarized),
-Linux (static musl x86-64 and ARM64), and Windows (x86-64) — along with `.sha256`
-digests, SLSA build attestations, and SDK packages — are published on
-[GitHub Releases](https://github.com/barewordlabs/leynet/releases).
-
-### Rust crates (crates.io)
-
-Add the embeddable application runtime to a Rust project:
-
-```sh
-cargo add leynet-host
-```
-
-Or pick the exact layer you need in `Cargo.toml`:
-
-```toml
-[dependencies]
-leynet-host = "0.1"   # application runtime, profiles, and /v1/meet switch
-# leynet-core = "0.1" # pure sans-I/O protocol core (custom transports)
-# leynet-ffi  = "0.1" # C99/C11 ABI + Swift, Kotlin, Python, and Node.js bindings
-# leynet-wasm = "0.1" # wasm32-unknown-unknown protocol core
-```
-
-For Swift/iOS, Kotlin/Android, Python, Node.js (`@barewordlabs/leynet`), and
-WebAssembly (`@barewordlabs/leynet-wasm`), see the
-[bindings guide](crates/leynet-ffi/README.md) and
-[WebAssembly SDK guide](crates/leynet-wasm/README.md).
-
-<details>
-<summary><b>Build CLI & daemons from source</b></summary>
-
-Requires Rust **1.97+** (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
-
-```sh
-cargo install --locked --git https://github.com/barewordlabs/leynet leynet-daemon
-```
-
-Or from a local checkout (executables land in `target/release`):
+Install the [build prerequisites](CONTRIBUTING.md) and use the pinned Rust
+toolchain. From the repository root, run
 
 ```sh
 cargo build --release --locked -p leynet-daemon --bins
+export PATH="$PWD/target/release:$PATH"
+leynet --version
 ```
 
-</details>
+In PowerShell use `$env:Path = "$PWD\target\release;$env:Path"` after building.
+This gives the current shell access to `leynet`, `leynet-meet` and `leynetd`.
+Add `--features postgres,raft` to the build for the optional HA backends.
+
+### Rust applications
+
+In your application's project directory, point Cargo at your checkout.
+For example, if the two repositories are siblings, run
+
+```sh
+cargo add leynet-host --path ../leynet/crates/leynet-host
+```
+
+For custom transports, use `leynet-core` from the same checkout. For Swift,
+Kotlin, Python, C and Node.js see the [bindings guide](crates/leynet-ffi/README.md).
+For TypeScript and WebAssembly see the [browser SDK guide](crates/leynet-wasm/README.md).
 
 ## Quick start
 
@@ -261,7 +238,7 @@ that change. See [macOS sync watching and resource limits](specs/sync-recovery.m
 ## Use it in an app
 
 Every application runs inside its own isolated 8-byte `app_domain` derived from
-a caller-supplied namespace. Add `leynet-host` from crates.io (`cargo add leynet-host`),
+a caller-supplied namespace. [Add the local `leynet-host` crate](#rust-applications),
 then give a host an identity, a namespace, a meeting point, and persistent storage:
 
 ```rust
@@ -550,9 +527,11 @@ On a direct path without added delay, two devices on one computer exchanged
 small files to the second device in under 20 s. One new file then follows within a
 second, and a moved folder is moved there too, not sent again.
 
-CI covers Linux, macOS, Windows, iOS Simulator, WebAssembly, Python, Node.js,
-and Android AAR assembly. Android AAR builds have not been verified on physical
-hardware yet.
+The CI workflow covers Linux, macOS, Windows, iOS Simulator, WebAssembly,
+Python, Node.js and the packaged AAR on an Android emulator. The [qualification guide](specs/qualification.md#qualify-one-candidate)
+covers repeated native package checks, interrupted sync, packaged SDKs,
+physical phones and independent WAN sites. Physical device and WAN runs
+require operator-selected hardware.
 
 ## Documentation
 

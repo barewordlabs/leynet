@@ -10,11 +10,11 @@ Zero-npm-dependency native Node.js C Node-API (`NAPI_VERSION 8`) addon + strict 
 
 ## Install
 
-```bash
-npm install @barewordlabs/leynet
-```
+Use Node.js 20 or newer. For development, [build from the checkout](#build)
+and run `npm install /path/to/leynet/crates/leynet-ffi/node` in the consuming
+project. Keep the checkout and its native build in place.
 
-The package has prebuilt native code for these platforms and needs Node.js 20 or newer:
+Release builds target these platforms for prebuilt native code:
 
 | Platform | Processors |
 |---|---|

@@ -56,7 +56,12 @@ jobs:
           fi
           command -v promtool
 
+      - name: Install Fish and Zsh for native shell completion tests
+        run: sudo apt-get install -y fish zsh
+
       - name: Run full boundary, purity, feature matrix, and test gate
+        env:
+          LEYNET_REQUIRE_SHELLS: "1"
         run: ./infra/scripts/check-boundaries.sh
 
   clients:
@@ -133,6 +138,11 @@ jobs:
           python3 infra/scripts/package-node.py --profile debug --verify --out "$RUNNER_TEMP/dist-node"
           python3 infra/scripts/test-package-node.py
           python3 infra/scripts/test-release.py
+          python3 infra/scripts/test-qualification.py
+          python3 infra/scripts/test-mobile-lab.py
+          python3 infra/scripts/test-sdk-matrix.py
+          python3 infra/scripts/test-sync-recovery.py
+          python3 infra/scripts/test-wan.py
 
       - name: Run the loopback examples
         if: "!cancelled()"
@@ -141,6 +151,7 @@ jobs:
           ./target/debug/examples/documents
           ./target/debug/examples/recovery
           python3 infra/scripts/check-qualification.py --seconds 15 --min-mib 0.10 --p99-ms 1500
+          python3 infra/scripts/check-wan.py loopback --field target/debug/examples/field --seconds 3 --min-mib 0.10 --p99-ms 1500 --receipt "$RUNNER_TEMP/loopback.json"
           destination="$(mktemp -d)/copy"
           ./target/debug/examples/file_transfer Cargo.lock "$destination"
           cmp Cargo.lock "$destination"
@@ -179,8 +190,14 @@ jobs:
       - name: Run workspace unit, integration, differential, FFI, and doc tests
         # PowerShell would only fail for the last command.
         shell: bash
+        # One run shows everything that fails.
         run: |
-          cargo test --workspace --all-features --locked --lib --bins --tests
+          cargo test --workspace --all-features --locked --lib --bins --tests --no-fail-fast
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python infra/scripts/required_tests.py shells pwsh
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            python infra/scripts/required_tests.py shells zsh
+          fi
           cargo test --workspace --all-features --locked --doc
 
       - name: Run release-mode adversarial and OS-seam tests
@@ -190,6 +207,34 @@ jobs:
           cargo test --release --locked -p leynet-core --all-features --test adversarial_simulation
           cargo test --release --locked -p leynet-ffi --test adversarial_ffi
           cargo test --release --locked -p leynet-daemon --bin leynet
+          python infra/scripts/required_tests.py transport
+
+      - name: Exercise generated PowerShell completions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD/target/release;" + $env:PATH
+          $script = leynet completions powershell | Out-String
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          . ([scriptblock]::Create($script))
+          $cases = @(
+            'leynet create --meeting-pass'
+            'leynet config set --no-meeting-pass'
+            'leynet invite --ttl'
+            'leynet invite --only'
+            'leynet completions powershell'
+            'leynet service print --target systemd'
+            'leynet up --proxy-egress internet'
+            'leynet --home create invite --ttl'
+            'leynet --profile invite config set --no-meeting-pass'
+            'leynet config --profile show set --meeting-pass'
+          )
+          foreach ($line in $cases) {
+            $expected = $line.Split(' ')[-1]
+            $inputLine = $line.Substring(0, $line.Length - 1)
+            $result = [System.Management.Automation.CommandCompletion]::CompleteInput($inputLine, $inputLine.Length, $null)
+            if ($expected -notin $result.CompletionMatches.CompletionText) { throw "Missing completion for $line" }
+          }
 
       - name: Check Cloudflare switch unit tests
         working-directory: infra/cloudflare
@@ -229,9 +274,12 @@ jobs:
       matrix:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     runs-on: ${{ matrix.os }}
+    env:
+      LEYNET_TARGET: ${{ matrix.target }}
     defaults:
       run:
         shell: bash
@@ -249,6 +297,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: actions/setup-node@v7
+        if: "!endsWith(matrix.target, '-musl') && runner.os != 'Windows'"
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v6
+        if: "!endsWith(matrix.target, '-musl')"
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install TypeScript for the packaged Node consumer
+        if: "!endsWith(matrix.target, '-musl') && runner.os != 'Windows'"
+        run: npm install -g typescript@6.0
+
       - name: Install the static C library
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -256,50 +319,49 @@ jobs:
       - name: Build
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p leynet-daemon --all-features --bins
-          if [[ "${{ matrix.target }}" != *-musl ]]; then
+          if [[ "$LEYNET_TARGET" != *-musl ]]; then
             cargo build --release --locked --target ${{ matrix.target }} -p leynet-ffi
           fi
 
       - name: Package and verify
         run: |
           archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind tools)
-          python infra/scripts/check-package.py "$archive"
-          if [[ "${{ matrix.target }}" != *-musl ]]; then
+          options=()
+          if [[ "$LEYNET_TARGET" != *-musl ]]; then
             sdk_archive=$(python infra/scripts/package.py ${{ matrix.target }} --kind sdk)
-            python infra/scripts/check-package.py "$sdk_archive"
+            options+=(--sdk "$sdk_archive")
             python infra/scripts/package-python-wheel.py --target ${{ matrix.target }} --profile release --verify --out dist
           fi
+
+          python infra/scripts/check-native.py "$LEYNET_TARGET" "$archive" "${options[@]}" --repeat 3 --report native.json
+
+      - name: Verify staged SDK consumers
+        if: "!endsWith(matrix.target, '-musl')"
+        run: |
+          shopt -s nullglob
+          python infra/scripts/check-sdk-matrix.py dist/leynet-sdk-*"$LEYNET_TARGET".{zip,tar.gz} --report sdk.json
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-${{ matrix.target }}
+          path: |
+            native.json
+            sdk.json
+          if-no-files-found: error
+
+      - name: Recover an interrupted folder transfer
+        if: endsWith(matrix.target, '-musl')
+        run: python infra/scripts/check-sync-recovery.py target/${{ matrix.target }}/release/leynet
 
       - name: Connect two devices behind separate routers
         if: endsWith(matrix.target, '-musl')
         run: python infra/scripts/check-nat.py target/${{ matrix.target }}/release
 
   android:
-    name: Android Library (Linux)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.97"
-          targets: aarch64-linux-android, x86_64-linux-android
-
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Build and verify Android AAR
-        run: |
-          ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" \
-            python3 infra/scripts/package-android.py "$RUNNER_TEMP/maven"
+    uses: ./.github/workflows/android.yml
+    with:
+      release: false
 
   crates:
     name: Registry crates

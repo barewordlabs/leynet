@@ -23,8 +23,10 @@ unsupported.
 
 ## Install
 
+From a Rust application next to your LeyNet checkout, run
+
 ```sh
-cargo add leynet-core
+cargo add leynet-core --path ../leynet/crates/leynet-core
 ```
 
 ## Feature Flags

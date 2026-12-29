@@ -5,16 +5,53 @@ All notable changes to LeyNet will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] - Unreleased
 
-## [0.1.0] - 2026-12-24
+### Fixed
 
-Initial public release of LeyNet v1.
+- The C guide waits for a receiver's application receipt before disconnecting.
+  The SDK matrix runs the packaged example and checks that every consumer ran.
+- Linux Python wheels account for the bundled library's glibc requirements.
+  Node release packaging rejects binaries that need a newer glibc than advertised.
+
+- Android and Kotlin consumers use JNA 5.17.0 for 16 KiB Android compatibility.
+- Both meeting-pass options expand a quoted home directory after completion.
+  An explicit `config set --offline-hours` can repair an out-of-range value
+  in an otherwise valid profile.
+- Idle roster links allocate large connection state on demand. A channel
+  can reuse eight outgoing payload buffers and releases them after an idle interval.
+- Package, router and cross-language verification bound the wait for a
+  response from a stalled child. Forced-relay examples disable automatic
+  STUN discovery even for named meeting points.
+
+- Doctor reports a stalled local service after five seconds and still returns
+  the other diagnostic checks in one report.
+- Bash completes attached option values such as `--port-map=tr` even when
+  the shell treats `=` as part of the word. It completes nested paths containing
+  literal `=`, `:` and spaces in both options and positional arguments.
+- The dashboard marks stale snapshots when the service stalls, resumes polling,
+  and retires controls and pending invitation codes when the service restarts.
+- The Windows package check retries cleanup when the system briefly keeps
+  a finished program open.
+- Android uses advisory file locks for persistent profiles and incoming
+  transfers on platforms where the standard Rust file locks are unavailable.
+- Doctor checks for a LeyNet registration on both meeting points and reports
+  when a pass is required but access has not been verified. Missing or
+  expired passes fail the check. Invalid settings produce a JSON error report.
+- A resumed send withdraws a previously offered file if its contents changed,
+  including across a sender restart.
+- Android releases test the staged AAR in the emulator before upload.
+- Shell completions now follow the CLI parser, including meeting passes and guest restrictions.
+- The installation guides use the local checkout while 0.1.0 is in development.
+- The throughput report includes allocated bytes for echo traffic and distinguishes
+  unmeasured allocations from zero allocations.
 
 ### Changed since earlier commits
+- Ordered channels reuse completed message storage and avoid an extra
+  allocation when queueing a message without a deadline.
 - All wire protocols and core, host, and `leynetd` stored formats are now
-  version 1 (while the CLI transfer journal `transfers.json` is version 3,
-  reading v1/v2, and folder sync `.leynet-sync.json` is version 2, reading v1),
+  version 1 (while the CLI transfer journal `transfers.json` is version 4,
+  reading v1 through v3, and folder sync `.leynet-sync.json` is version 2, reading v1),
   without support for the formats of earlier commits. Devices and `leynetd`
   stores from those commits must be set up again. Their files are refused and
   left as they are.
