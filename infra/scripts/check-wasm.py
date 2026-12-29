@@ -159,6 +159,7 @@ def main():
         "leynet_wasm_offerer_create",
         "leynet_wasm_joiner_create",
         "leynet_wasm_mesh_create",
+        "leynet_wasm_mesh_pin_owner",
         "leynet_wasm_mesh_ingest_datagram",
         "leynet_wasm_mesh_tick",
         "leynet_wasm_mesh_open_channel",

@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use leynet_host::{
     Error, HostConfig, LeyNet, MemoryStorage, MessageChannel, PairCode, Peer, Request, Result,
-    TransferControl, TransferReceipt, identity::Identity,
+    TransferControl, TransferReceipt,
+    identity::{Id, Identity},
+    mesh::Access,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
@@ -29,6 +31,7 @@ async fn main() -> Result<()> {
         .identity(Identity::generate()?)
         .namespace(namespace)
         .meeting(endpoint)
+        .offline_window(Duration::ZERO)
         .storage(MemoryStorage::default())
         .config(HostConfig {
             stun: Some(String::new()),
@@ -112,9 +115,33 @@ impl App {
                 Ok(id)
             }
             ["peer"] => Ok(self.peer().await?.id().text()),
+            ["id"] => Ok(self.network.snapshot()?.id),
+            ["status", id] => {
+                let peer = self.network.peer(Id::parse(id)?)?;
+                Ok(if peer.status()?.online {
+                    "online"
+                } else {
+                    "waiting"
+                }
+                .into())
+            }
+            ["revoke", id] => self
+                .network
+                .revoke(Id::parse(id)?)
+                .await
+                .map(|()| String::new()),
+            ["packets-only", id] => self
+                .network
+                .set_member(Id::parse(id)?, "Packets", Access::Packets)
+                .await
+                .map(|()| String::new()),
 
             // Channels. This side opens them like the other one, or listens.
             ["echo", kind, name] => echo(self.open(kind, name).await?).await,
+            ["echo-peer", id, name] => {
+                let peer = self.network.peer(Id::parse(id)?)?;
+                echo(peer.channel(name).open().await?).await
+            }
             ["listen", name] => {
                 let id = self.peer().await?.id();
                 let mut listener = self.network.listen(name).allow([id]);

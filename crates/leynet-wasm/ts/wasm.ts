@@ -60,6 +60,7 @@ export interface LeyNetWasmExports extends WebAssembly.Exports {
   leynet_wasm_mesh_export_state(handle: number, includeSecret: number): number;
   leynet_wasm_mesh_destroy(handle: number): number;
   leynet_wasm_mesh_add_contact(handle: number, jsonPtr: number, jsonLen: number): number;
+  leynet_wasm_mesh_pin_owner(handle: number, jsonPtr: number, jsonLen: number): number;
   leynet_wasm_mesh_remove_contact(handle: number, peerPtr: number, peerLen: number): number;
   leynet_wasm_mesh_data_registration(handle: number, peerPtr: number, peerLen: number): number;
   leynet_wasm_mesh_status(handle: number, nowMs: bigint): number;

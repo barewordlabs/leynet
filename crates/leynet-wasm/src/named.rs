@@ -71,14 +71,14 @@ impl Named {
     }
 
     fn confirm(&mut self, messages: usize, now: Instant) {
-        for bytes in self
-            .unconfirmed
-            .drain(..messages.min(self.unconfirmed.len()))
-        {
-            let session = self.channel.session();
-            let rtt = session.and_then(ChannelSession::smoothed_rtt);
-            self.window.delivered(bytes as u64, rtt, now);
+        let count = messages.min(self.unconfirmed.len());
+        if count == 0 {
+            return;
         }
+        let bytes: u64 = self.unconfirmed.drain(..count).map(|n| n as u64).sum();
+        let session = self.channel.session();
+        let rtt = session.and_then(ChannelSession::smoothed_rtt);
+        self.window.delivered(bytes, rtt, now);
     }
 
     /// Go on after the path or the peer's end changed. That fails if a message is
@@ -225,7 +225,7 @@ impl WasmMesh {
             MAX_WINDOW,
             config.passive,
         )?;
-        self.mesh.grant_app_scope(peer, scope)?;
+        self.grant_channel_scope(peer, scope)?;
         let channel_id = self.named.insert(Named {
             peer,
             channel,
@@ -296,6 +296,9 @@ impl WasmMesh {
             }
             let out = &mut self.named.out;
             named.channel.send(stream_id, payload, now, out)?;
+            if named.unconfirmed.is_empty() {
+                named.window.note_active(now);
+            }
             named.unconfirmed.push_back(payload.len());
             named.transmit(out, packet, now, &mut send)?;
         }
@@ -369,6 +372,18 @@ impl WasmMesh {
         let numbers: Vec<u32> = of_peer.map(|(&number, _)| number).collect();
         for number in numbers {
             self.remove_named(number);
+        }
+    }
+
+    pub(crate) fn revoke_named(&mut self, peer: Id, events: &mut Vec<MeshEvent>) {
+        let numbers: Vec<u32> = self
+            .named
+            .open
+            .iter()
+            .filter_map(|(&number, named)| (named.peer == peer).then_some(number))
+            .collect();
+        for number in numbers {
+            self.end_named(number, End::Failed(Error::Denied), events);
         }
     }
 

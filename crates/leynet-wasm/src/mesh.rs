@@ -14,8 +14,8 @@ use leynet_core::channel::{
 use leynet_core::config::{AddressPlan, MeshConfig, PortPlan, app_domain_from_namespace};
 use leynet_core::identity::{Id, Identity, parse_contact_card};
 use leynet_core::mesh::{
-    Access, Contact, DATAGRAM, Mesh, ReceivedAction, Status, packet_addressed_to,
-    packet_destination,
+    Access, Contact, DATAGRAM, Datagram, DirectoryState, Mesh, ReceivedAction, Status,
+    packet_addressed_to, packet_destination,
 };
 use leynet_core::rendezvous::{KIND_DATA, ROLE_JOINER, ROLE_OFFERER, Registration};
 use serde::{Deserialize, Serialize};
@@ -216,6 +216,9 @@ pub struct ExportedMeshState {
     pub default_channel_profile: ChannelProfileConfig,
     /// Pinned contacts.
     pub contacts: Vec<WasmContactInput>,
+    /// Managed owner pin. The live directory is acquired again after import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_owner: Option<String>,
     /// Explicitly granted `AppScope` tags keyed by peer ID hex.
     #[serde(default)]
     pub app_scopes: BTreeMap<String, Vec<u8>>,
@@ -350,6 +353,24 @@ pub struct StepSummary {
     pub inbound_messages: usize,
     /// Events produced during this step.
     pub events: Vec<MeshEvent>,
+    /// Managed rooms to hold while the owner is offline, reported on ticks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting_peers: Option<Vec<String>>,
+}
+
+/// State of a managed member's authenticated directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ManagedDirectory {
+    /// No authenticated directory is available.
+    Missing,
+    /// The owner is connected and has published the directory.
+    Current,
+    /// The owner is away and the directory remains valid for this time.
+    Offline {
+        /// Milliseconds until the directory expires.
+        remaining_ms: u64,
+    },
 }
 
 /// Summary returned by [`WasmMesh::status`].
@@ -363,6 +384,12 @@ pub struct MeshStatusJson {
     pub app_domain_hex: String,
     /// Per-peer live status entries.
     pub peers: Vec<Status>,
+    /// The pinned managed owner, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_owner: Option<String>,
+    /// State of the directory published by this owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<ManagedDirectory>,
 }
 
 /// Summary returned by [`WasmMesh::send_message`].
@@ -454,6 +481,8 @@ pub struct WasmMesh {
     default_profile_cfg: ChannelProfileConfig,
     default_profile: ChannelProfile,
     contacts: BTreeMap<Id, WasmContactInput>,
+    managed_owner: Option<Id>,
+    channel_members: BTreeSet<Id>,
     /// What the application granted. The mesh also holds the scopes of the
     /// named channels that are open.
     app_scopes: BTreeMap<Id, BTreeSet<AppScope>>,
@@ -555,6 +584,8 @@ impl WasmMesh {
             default_profile_cfg,
             default_profile,
             contacts: contact_map,
+            managed_owner: None,
+            channel_members: BTreeSet::new(),
             app_scopes: BTreeMap::new(),
             mesh,
             channels: BTreeMap::new(),
@@ -598,6 +629,11 @@ impl WasmMesh {
         if mesh.identity_card != state.card || mesh.identity_id.text() != state.id {
             return Err(WasmError::from(leynet_core::Error::Configuration));
         }
+        if let Some(owner) = state.managed_owner {
+            let id = Id::parse(&owner)?;
+            mesh.mesh.set_managed_member(id)?;
+            mesh.managed_owner = Some(id);
+        }
         for (peer_hex, scopes) in state.app_scopes {
             let peer_id = Id::parse(&peer_hex)?;
             for raw_scope in scopes {
@@ -614,6 +650,7 @@ impl WasmMesh {
         let app_scopes = self
             .app_scopes
             .iter()
+            .filter(|_| self.managed_owner.is_none())
             .map(|(id, scopes)| {
                 (
                     id.text(),
@@ -633,6 +670,7 @@ impl WasmMesh {
             address_plan: self.config.address_plan.clone(),
             default_channel_profile: self.default_profile_cfg,
             contacts: self.contacts.values().cloned().collect(),
+            managed_owner: self.managed_owner.map(|id| id.text()),
             app_scopes,
         };
         let encoded = serde_json::to_string(&state)
@@ -655,9 +693,29 @@ impl WasmMesh {
         self.config.app_domain
     }
 
+    /// Enter a managed network by pinning an authenticated owner on a fresh mesh.
+    pub fn pin_owner(&mut self, input: WasmContactInput) -> WasmResult<Id> {
+        if !self.contacts.is_empty() || self.managed_owner.is_some() {
+            return Err(WasmError::from(leynet_core::Error::Denied));
+        }
+        let mut owner = normalize_contact_input(input)?;
+        owner.access = Access::Services;
+        let id = Id::of_public_key(&parse_contact_card(&owner.card)?);
+        let contacts = BTreeMap::from([(id, owner)]);
+        let mut mesh = build_core_mesh(*self.secret, &self.config, &contacts, &BTreeMap::new())?;
+        mesh.set_managed_member(id)?;
+        self.mesh = mesh;
+        self.contacts = contacts;
+        self.managed_owner = Some(id);
+        Ok(id)
+    }
+
     /// Add or update a pinned contact in the roster in place without disrupting
     /// live Noise sessions or open `LNC1` channels for other peers.
     pub fn add_contact(&mut self, input: WasmContactInput) -> WasmResult<Id> {
+        if self.managed_owner.is_some() {
+            return Err(WasmError::from(leynet_core::Error::Denied));
+        }
         let normalized = normalize_contact_input(input)?;
         let pk = parse_contact_card(&normalized.card)?;
         let peer_id = Id::of_public_key(&pk);
@@ -688,6 +746,9 @@ impl WasmMesh {
     /// Remove a contact from the roster in place, revoking its app scopes and
     /// closing its channels without disrupting other peers.
     pub fn remove_contact(&mut self, peer_id: Id) -> WasmResult<bool> {
+        if self.managed_owner.is_some() {
+            return Err(WasmError::from(leynet_core::Error::Denied));
+        }
         if !self.contacts.contains_key(&peer_id) {
             return Ok(false);
         }
@@ -711,12 +772,7 @@ impl WasmMesh {
     /// with numerically lower [`Id`] registers as `ROLE_OFFERER` (`1`); the peer
     /// with higher [`Id`] registers as `ROLE_JOINER` (`0`).
     pub fn data_registration(&self, peer_id: Id) -> WasmResult<DataRegistrationInfo> {
-        let contact = self
-            .contacts
-            .get(&peer_id)
-            .ok_or_else(|| WasmError::from(leynet_core::Error::NoRoute))?;
-        let identity = Identity::from_secret(*self.secret)?;
-        let room = identity.channel_room(&contact.card, self.config.app_domain)?;
+        let room = self.mesh.meeting_room(peer_id)?;
         let is_offerer = self.identity_id < peer_id;
         let role = if is_offerer {
             ROLE_OFFERER
@@ -728,23 +784,70 @@ impl WasmMesh {
             role,
             purpose: 0,
             app_domain: self.config.app_domain,
-            room,
+            room: *room,
         };
         let frame = reg.encode()?;
         Ok(DataRegistrationInfo {
             peer_id: peer_id.text(),
             role,
             is_offerer,
-            room_hex: hex::encode(room),
+            room_hex: hex::encode(room.as_slice()),
             frame_hex: hex::encode(frame),
         })
     }
 
     /// Grant an explicit non-zero [`AppScope`] for `peer_id`.
     pub fn grant_app_scope(&mut self, peer_id: Id, scope: AppScope) -> WasmResult<()> {
-        self.mesh.grant_app_scope(peer_id, scope)?;
+        self.grant_channel_scope(peer_id, scope)?;
         self.app_scopes.entry(peer_id).or_default().insert(scope);
         Ok(())
+    }
+
+    /// Pin a scope only for a managed member with service access. The core
+    /// separately requires a current directory before any frame can use it.
+    pub(crate) fn grant_channel_scope(&mut self, peer: Id, scope: AppScope) -> WasmResult<()> {
+        if self.managed_owner.is_some() && !self.mesh.peer_access(peer).is_some_and(Access::service)
+        {
+            return Err(WasmError::from(leynet_core::Error::Denied));
+        }
+        self.mesh.grant_app_scope(peer, scope)?;
+        if self.managed_owner.is_some() {
+            self.channel_members.insert(peer);
+        }
+        Ok(())
+    }
+
+    fn prune_channel_members(&mut self, now: Instant, events: &mut Vec<MeshEvent>) {
+        let authorized = self.mesh.is_authorized(now);
+        let mut members = std::mem::take(&mut self.channel_members);
+        members.retain(|peer| {
+            if authorized && self.mesh.peer_access(*peer).is_some_and(Access::service) {
+                return true;
+            }
+            if let Some(scopes) = self.app_scopes.remove(peer) {
+                for scope in scopes {
+                    self.mesh.revoke_app_scope(*peer, scope);
+                }
+            }
+            self.channels.retain(|&(id, scope, channel_id), _| {
+                if id != *peer {
+                    return true;
+                }
+                events.push(MeshEvent::ChannelFailed {
+                    peer_id: id.text(),
+                    scope: scope.wire_tag(),
+                    channel_id,
+                    error: leynet_core::Error::Denied.code(),
+                });
+                false
+            });
+            self.revoke_named(*peer, events);
+            self.inbound_messages
+                .retain(|message| message.peer_id != *peer);
+            self.pending_outbound.clear();
+            false
+        });
+        self.channel_members = members;
     }
 
     /// Whether the application granted `scope` to `peer_id`. A scope that only a
@@ -796,6 +899,16 @@ impl WasmMesh {
             card: self.identity_card.clone(),
             app_domain_hex: hex::encode(self.config.app_domain),
             peers,
+            managed_owner: self.managed_owner.map(|id| id.text()),
+            directory: self
+                .managed_owner
+                .map(|_| match self.mesh.directory_state(now) {
+                    DirectoryState::Missing => ManagedDirectory::Missing,
+                    DirectoryState::Current => ManagedDirectory::Current,
+                    DirectoryState::Offline { remaining } => ManagedDirectory::Offline {
+                        remaining_ms: remaining.as_millis() as u64,
+                    },
+                }),
         }
     }
 
@@ -836,14 +949,17 @@ impl WasmMesh {
                 .mesh
                 .receive_into(switch_marker, bytes, now, &mut rx_body)?;
             let mut events = Vec::new();
+            if !matches!(action, ReceivedAction::Channel { .. }) {
+                self.prune_channel_members(now, &mut events);
+            }
 
             match action {
                 ReceivedAction::Send(datagram) => {
-                    queue_packet(&mut self.pending_outbound, datagram.1);
+                    self.queue_datagram(datagram);
                 }
                 ReceivedAction::Introduce(first, second) => {
-                    queue_packet(&mut self.pending_outbound, first.1);
-                    queue_packet(&mut self.pending_outbound, second.1);
+                    self.queue_datagram(first);
+                    self.queue_datagram(second);
                 }
                 ReceivedAction::Channel {
                     from,
@@ -880,7 +996,7 @@ impl WasmMesh {
             // the next periodic tick timer.
             if is_handshake_response {
                 for datagram in self.mesh.tick(now) {
-                    queue_packet(&mut self.pending_outbound, datagram.1);
+                    self.queue_datagram(datagram);
                 }
             }
 
@@ -895,6 +1011,7 @@ impl WasmMesh {
             outbound_count: self.pending_outbound.len(),
             inbound_messages: self.inbound_messages.len(),
             events,
+            meeting_peers: None,
         })
     }
 
@@ -904,8 +1021,10 @@ impl WasmMesh {
         let now = instant_from_ms(now_ms);
         let mut events = Vec::new();
 
-        for datagram in self.mesh.tick(now) {
-            queue_packet(&mut self.pending_outbound, datagram.1);
+        let output = self.mesh.tick(now);
+        self.prune_channel_members(now, &mut events);
+        for datagram in output {
+            self.queue_datagram(datagram);
         }
 
         let keys: Vec<ChannelKey> = self.channels.keys().copied().collect();
@@ -998,6 +1117,14 @@ impl WasmMesh {
             outbound_count: self.pending_outbound.len(),
             inbound_messages: self.inbound_messages.len(),
             events,
+            meeting_peers: self.managed_owner.map(|_| {
+                self.mesh
+                    .meeting_peers(now)
+                    .into_iter()
+                    .take(4)
+                    .map(|id| id.text())
+                    .collect()
+            }),
         })
     }
 
@@ -1208,6 +1335,7 @@ impl WasmMesh {
         self.mesh.reset_peer_path_at(peer_id, now);
         let new_rev = self.effective_path_revision(peer_id).unwrap_or(0);
         let mut events = Vec::new();
+        self.prune_channel_members(now, &mut events);
         let keys: Vec<ChannelKey> = self
             .channels
             .keys()
@@ -1230,7 +1358,7 @@ impl WasmMesh {
         let now = instant_from_ms(now_ms);
         self.close_all_named(now_ms);
         for datagram in self.mesh.farewell(now) {
-            queue_packet(&mut self.pending_outbound, datagram.1);
+            self.queue_datagram(datagram);
         }
         self.channels.clear();
         Ok(self.pending_outbound.len())
@@ -1239,6 +1367,14 @@ impl WasmMesh {
     /// Drain all pending outbound encrypted `LNM1` datagrams.
     pub fn drain_outbound(&mut self) -> Vec<OutboundDatagram> {
         self.pending_outbound.drain(..).collect()
+    }
+
+    fn queue_datagram(&mut self, Datagram(address, bytes): Datagram) {
+        // Managed UDP probes have no browser route. Only the mesh's designated
+        // meeting datagrams can travel on a WebSocket leg.
+        if self.managed_owner.is_none() || address == self.config.port_plan.switch_marker() {
+            queue_packet(&mut self.pending_outbound, bytes);
+        }
     }
 
     /// Number of currently queued outbound datagrams.

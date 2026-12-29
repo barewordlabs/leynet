@@ -342,6 +342,8 @@ export interface LeyNetWebClientOptions {
   meetingPass?: string;
   /** Initial pinned contacts. */
   contacts?: ContactInput[];
+  /** Resume managed membership with the saved owner card, existing secret and meeting endpoint. */
+  managedOwnerCard?: string;
   /** Default `LNC1` channel profile for auto-accepted inbound channels. */
   defaultChannelProfile?: ChannelProfileOptions;
   /** Periodic protocol tick interval in milliseconds (default `100ms`). */
@@ -416,6 +418,14 @@ export interface JoinPairingOptions {
   access?: AccessMode;
   /** Optional `AppScope` tags to grant to the newly paired peer immediately. */
   grantScopes?: number[];
+  /** Join timeout in milliseconds (default `30_000`). */
+  timeoutMs?: number;
+}
+
+/** Options for joining a native managed application network. */
+export interface JoinManagedNetworkOptions {
+  /** A browser-facing WebSocket proxy for the meeting point named by the invitation. */
+  meetingEndpoint?: string;
   /** Join timeout in milliseconds (default `30_000`). */
   timeoutMs?: number;
 }
@@ -550,6 +560,8 @@ export class LeyNetWebClient {
   readonly mesh: LeyNetMesh;
   readonly publicKeyHex: string;
   private meetingEndpoint?: string;
+  private managedOwnerId?: string;
+  private joiningManaged = false;
   private readonly wsFactory: WebSocketFactory;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
@@ -628,6 +640,9 @@ export class LeyNetWebClient {
 
   /** Create a new {@link LeyNetWebClient} (generating a fresh identity if `secretHex` is omitted). */
   static create(options: LeyNetWebClientOptions): LeyNetWebClient {
+    if (options.managedOwnerCard && (!options.secretHex || !options.meetingEndpoint)) {
+      throw new Error("managedOwnerCard requires a saved secret and meetingEndpoint");
+    }
     const mesh = LeyNetMesh.create(options.wasm, {
       secretHex: options.secretHex || generateIdentity(options.wasm).secret_hex,
       appNamespace: options.appNamespace,
@@ -635,10 +650,18 @@ export class LeyNetWebClient {
       contacts: options.contacts,
       defaultChannelProfile: options.defaultChannelProfile,
     });
+    let client: LeyNetWebClient | undefined;
     try {
-      return new LeyNetWebClient(options.wasm, mesh, mesh.card.slice("lyn1-".length), options);
+      const owner = options.managedOwnerCard
+        ? mesh.pinOwner({ name: "Owner", card: options.managedOwnerCard })
+        : undefined;
+      client = new LeyNetWebClient(options.wasm, mesh, mesh.card.slice("lyn1-".length), options);
+      client.managedOwnerId = owner;
+      if (owner) client.connectPeer(owner);
+      return client;
     } catch (err) {
-      mesh.destroy();
+      if (client) client.close();
+      else mesh.destroy();
       throw err;
     }
   }
@@ -665,6 +688,7 @@ export class LeyNetWebClient {
 
   /** Register a direct datagram carrier (e.g. {@link WebRTCDataChannelCarrier}). */
   registerCarrier(carrier: DatagramCarrier): () => void {
+    this.requireBilateralMode();
     const unsub = carrier.onDatagram((peerId, datagram) => {
       if (this.closed) return;
       const leg = this.legs.get(peerId);
@@ -683,11 +707,13 @@ export class LeyNetWebClient {
 
   /** Add a pinned peer contact to the underlying mesh. */
   addContact(contact: ContactInput): { readonly id: string; readonly card: string } {
+    this.requireBilateralMode();
     return this.mesh.addContact(contact);
   }
 
   /** Remove a peer contact, end its channels and close any active relay leg for it. */
   removeContact(peerId: string): boolean {
+    this.requireBilateralMode();
     this.disconnectPeer(peerId);
     const prefix = `${peerId}:`;
     for (const key of this.nextStreamByChannel.keys()) {
@@ -769,6 +795,7 @@ export class LeyNetWebClient {
    * drive the 4-step `LNJ1` SPAKE2 exchange.
    */
   async offerPairing(options: OfferPairingOptions = {}): Promise<ActivePairingOffer> {
+    this.requireBilateralMode();
     const endpoint = options.meetingEndpoint ?? this.meetingEndpoint;
     if (!endpoint) {
       throw new Error("offerPairing requires meetingEndpoint");
@@ -865,7 +892,7 @@ export class LeyNetWebClient {
               }
               const proof = offerer.confirm();
               if (options.autoAddContact !== false) {
-                this.mesh.addContact({
+                this.addContact({
                   name: options.contactName ?? `Peer ${result.peerId.slice(-4)}`,
                   card: result.peerCard,
                   access: options.access ?? "full",
@@ -918,23 +945,81 @@ export class LeyNetWebClient {
     codeOrDeepLink: string,
     options: JoinPairingOptions = {},
   ): Promise<PairingResult> {
+    this.requireBilateralMode();
     const parsed = parsePairCode(this.wasm, codeOrDeepLink);
-    const timeoutMs = options.timeoutMs ?? 30_000;
+    const result = await this.claimPairing(
+      parsed,
+      parsed.endpoint,
+      options.purpose ?? 0,
+      options.timeoutMs,
+    );
+    this.requireBilateralMode();
+    this.meetingEndpoint ??= parsed.endpoint;
+    if (options.autoAddContact !== false) {
+      this.addContact({
+        name: options.contactName ?? `Peer ${result.peerId.slice(-4)}`,
+        card: result.peerCard,
+        access: options.access ?? "full",
+      });
+      for (const scope of options.grantScopes ?? []) this.mesh.grantScope(result.peerId, scope);
+    }
+    return result;
+  }
+
+  /** Claim an invitation from a native application owner and start following its roster. */
+  async joinManagedNetwork(
+    codeOrDeepLink: string,
+    options: JoinManagedNetworkOptions = {},
+  ): Promise<PairingResult> {
+    this.requireBilateralMode();
+    if (this.legs.size || this.carriers.size || this.status().peers.length) {
+      throw new Error("managed enrollment requires a fresh client");
+    }
+    const parsed = parsePairCode(this.wasm, codeOrDeepLink);
+    const endpoint = options.meetingEndpoint ?? this.meetingEndpoint ?? parsed.endpoint;
+    this.joiningManaged = true;
+    try {
+      // Native application enrollment uses purpose 2.
+      const result = await this.claimPairing(parsed, endpoint, 2, options.timeoutMs);
+      this.managedOwnerId = this.mesh.pinOwner({ name: "Owner", card: result.peerCard });
+      this.meetingEndpoint = endpoint;
+      this.connectPeer(result.peerId);
+      return result;
+    } finally {
+      this.joiningManaged = false;
+    }
+  }
+
+  private requireBilateralMode(): void {
+    if (this.closed) throw new Error("LeyNetWebClient is closed");
+    if (this.managedOwnerId || this.joiningManaged) {
+      throw new Error("the managed owner controls the roster and transport");
+    }
+  }
+
+  private async claimPairing(
+    parsed: ReturnType<typeof parsePairCode>,
+    endpoint: string,
+    purpose: number,
+    timeoutMs = 30_000,
+  ): Promise<PairingResult> {
     const deadline = Date.now() + timeoutMs;
 
     const joiner = PairingJoiner.create(this.wasm, {
       localPublicKeyHex: this.publicKeyHex,
       appDomainHex: this.appDomainHex,
-      purpose: options.purpose ?? 0,
+      purpose,
       code: parsed.digits,
     });
 
     const { registrationFrame } = joiner;
-    const ws = this.wsFactory(endpointToWebSocketUrl(parsed.endpoint, doorOf(registrationFrame)));
-    ws.binaryType = "arraybuffer";
-    const queue = createBinarySocketQueue(ws);
+    let ws: WebSocketLike | undefined;
+    let queue: BinarySocketQueue | undefined;
 
     try {
+      ws = this.wsFactory(endpointToWebSocketUrl(endpoint, doorOf(registrationFrame)));
+      ws.binaryType = "arraybuffer";
+      queue = createBinarySocketQueue(ws);
       await queue.waitOpen(Math.min(timeoutMs, 10_000));
       // Whoever enters a code needs no pass.
       ws.send(registrationFrame);
@@ -949,32 +1034,18 @@ export class LeyNetWebClient {
         if (step.status === "send") {
           ws.send(step.outbound);
         } else if (step.status === "complete") {
-          const result: PairingResult = {
+          return {
             peerCard: step.peerCard,
             peerId: step.peerId,
             peerPublicKeyHex: step.peerPublicKeyHex,
             appSecretHex: step.appSecretHex,
           };
-          if (!this.meetingEndpoint) {
-            this.meetingEndpoint = parsed.endpoint;
-          }
-          if (options.autoAddContact !== false) {
-            this.mesh.addContact({
-              name: options.contactName ?? `Peer ${result.peerId.slice(-4)}`,
-              card: result.peerCard,
-              access: options.access ?? "full",
-            });
-            for (const scope of options.grantScopes ?? []) {
-              this.mesh.grantScope(result.peerId, scope);
-            }
-          }
-          return result;
         }
       }
     } finally {
-      queue.close();
+      queue?.close();
       try {
-        ws.close(1000, "done");
+        ws?.close(1000, "done");
       } catch {
         // Ignore close errors.
       }
@@ -990,10 +1061,17 @@ export class LeyNetWebClient {
     if (this.closed) {
       throw new Error("LeyNetWebClient is closed");
     }
+    if ((this.managedOwnerId || this.joiningManaged) && peerId !== this.managedOwnerId) {
+      throw new Error("use the managed owner's connection to reach members");
+    }
     const endpoint = endpointOverride ?? this.meetingEndpoint;
     if (!endpoint) {
       throw new Error("connectPeer requires a meetingEndpoint");
     }
+    this.connectRelayLeg(peerId, endpoint);
+  }
+
+  private connectRelayLeg(peerId: string, endpoint: string): void {
     const existing = this.legs.get(peerId);
     if (existing && !existing.stopped && existing.endpoint === endpoint) {
       return;
@@ -1062,8 +1140,27 @@ export class LeyNetWebClient {
     this.lastTick = performance.now();
     const summary = this.mesh.tick(nowMs);
     this.emitEvents(summary.events);
+    if (summary.meeting_peers) this.syncMeetingPeers(summary.meeting_peers);
     this.flushOutbound();
     this.drainInboundMessages();
+  }
+
+  private syncMeetingPeers(peers: string[]): void {
+    const owner = this.managedOwnerId;
+    if (!owner) return;
+    const endpoint = this.legs.get(owner)?.endpoint;
+    if (!endpoint) return;
+    const wanted = new Set(peers);
+    for (const peerId of this.legs.keys()) {
+      if (peerId !== owner && !wanted.has(peerId)) this.disconnectPeer(peerId);
+    }
+    for (const peerId of wanted) {
+      try {
+        this.connectRelayLeg(peerId, endpoint);
+      } catch (err) {
+        reportHandlerError(err);
+      }
+    }
   }
 
   /** Wait until `peerId` completes the Noise KK handshake (`isPeerLive === true`). */
@@ -1505,6 +1602,9 @@ export class LeyNetWebClient {
     leg.ws = null;
     leg.pacer.clear();
     leg.preForwardQueue.length = 0;
+    if (this.managedOwnerId && ws && leg.phase === "forwarding") {
+      this.emitEvents(this.mesh.resetPeerPath(leg.peerId));
+    }
     if (!leg.stopped && !this.closed) {
       leg.phase = "connecting";
       this.scheduleReconnect(leg, pauseMs);
@@ -1688,6 +1788,11 @@ export class LeyNetWebClient {
         this.receipts.get(event.channel_id)?.confirm(event.count);
         continue;
       } else if (event.type !== "stream_cancelled") {
+        if (event.type === "channel_failed" && event.error === "denied") {
+          this.purgeUnread((msg) =>
+            msg.peerId === event.peer_id && msg.scope === event.scope && msg.channelId === event.channel_id,
+          );
+        }
         this.openChannels.delete(key);
         this.nextStreamByChannel.delete(key);
         if (event.scope === 0) this.endReceipts(event.channel_id);

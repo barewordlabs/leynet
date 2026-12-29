@@ -10,6 +10,20 @@ Programs and saved networks from commits before this contract used other
 formats. They cannot connect to this version, and it refuses to open their
 files without changing them. Pair those devices again.
 
+## Choosing compatible endpoints
+
+| Endpoints at wire v1 | What to use | What survives an outage |
+|---|---|---|
+| CLI to CLI | CLI invitations and CLI services for files, folders, pipes and forwarding | Members with saved directories can reconnect through their configured backup within the owner-offline window. The owner must return for enrollment and changes to grants. |
+| Native application to native application | The same application namespace, named channel kind and service formats in Rust, C, Swift, Kotlin, Python or Node.js | Reopen the same durable profile with its original identity. Check receipts before repeating work. |
+| Browser to native application | Join a native owner's managed network through an origin-aware WebSocket proxy. Use named channels, files and RPC with the owner and other members that the authenticated roster authorizes. | A running browser can use bilateral meeting rooms during the owner's offline window. On reload, reuse the original identity and owner pin to reacquire the directory. |
+| Browser to browser | Named channels through the meeting point, with an optional WebRTC path | An established web client can fall back to the relay when its direct channel closes. |
+
+CLI file offers and folder sync have their own service protocols. A matching
+wire version alone does not make an application client a CLI peer. See the
+[browser transport guide](../crates/leynet-wasm/README.md#who-it-can-talk-to)
+and [application API](application-api.md) for endpoint examples.
+
 ## Rules
 
 - Never change the length, byte order or meaning of a published format.

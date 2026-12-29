@@ -337,6 +337,11 @@ await ch.send(document);
 
 **WebAssembly / TypeScript (`@barewordlabs/leynet-wasm`, zero npm dependencies)**
 
+This Node.js example opens a channel to the owner. Choose another authorized
+member from `client.status().peers` to reach that member after the directory
+arrives. In a web page, set `meetingEndpoint` to the
+[origin-allowlisting proxy](crates/leynet-wasm/README.md#security-notes).
+
 ```ts
 import { readFile } from "node:fs/promises";
 import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
@@ -344,8 +349,7 @@ import { LeyNetWebClient, loadLeyNetWasm } from "@barewordlabs/leynet-wasm";
 const file = new URL(import.meta.resolve("@barewordlabs/leynet-wasm/leynet_wasm.wasm"));
 const wasm = await loadLeyNetWasm(await readFile(file)); // in a browser: loadLeyNetWasm(fetch(url))
 const client = LeyNetWebClient.create({ wasm, appNamespace: "com.example.workspace", meetingEndpoint: "meet.example.com" });
-const { peerId } = await client.joinPairing(code, { purpose: 2 }); // a code from a native application
-client.connectPeer(peerId);
+const { peerId } = await client.joinManagedNetwork(code); // invitation from the native owner
 const channel = await client.peer(peerId).channel("documents");
 await channel.send(document);
 ```
@@ -363,7 +367,7 @@ await channel.send(document);
   device that cannot reach the owner retains access to other members that also
   cannot reach the owner for up to that window. Set the window to zero when
   immediate revocation outweighs offline availability.
-- **Paths upgrade on their own.** Traffic starts over the encrypted relay, then
+- **Native paths upgrade on their own.** Traffic starts over the encrypted relay, then
   promotes to a direct UDP path when STUN / hole-punching succeeds (typically
   within a few seconds). Open channels stay live across path switches and
   backup-relay failover.
@@ -496,7 +500,7 @@ CLI upgrades older transfer lists on their next mutation. Review
 | Folder sync | `100,000` files per folder, each up to `1 TiB`, in up to `32` folders inside each other. Hidden files, LeyNet's own folder and folders on another drive are never synced. `leynet up` says what it leaves out and why. Files stay executable or private where the disk can store that; permissions of folders are not carried. If names differ only in case and one device's disk ignores case, one of them gets a conflict name, or two folders become one, on every device |
 | Simultaneous open channels | `8` to `256` by [deployment profile](specs/application-api.md#deployment-profiles) (any number of devices may be authorized) |
 | Symmetric NATs | Pairs behind endpoint-dependent port-mapping routers stay on the relay unless both have direct IPv6 |
-| Browser package | Exchanges messages, files, calls and updates with [native applications and other browser clients](crates/leynet-wasm/README.md#who-it-can-talk-to), but not with the commands of the CLI. It reaches only the native device whose code it used, always through the meeting point, and a web page needs a proxy in front of that |
+| Browser package | Exchanges messages, files, calls and updates with [native applications and other browser clients](crates/leynet-wasm/README.md#who-it-can-talk-to). Managed enrollment reaches members authorized by the native owner through the meeting point. Bilateral pairing reaches the paired device. Web pages need an origin-allowlisting proxy. CLI commands use separate protocols. |
 
 Loopback throughput measured on one busy laptop under simulated RTT with zero
 loss (the 2 ms row is CPU-bound and varied by ~50%; run

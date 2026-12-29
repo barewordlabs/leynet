@@ -25,10 +25,12 @@ Pairing and connecting work with every LeyNet peer: browser, Node.js or native. 
 
 With a native application, keep in mind:
 
-- **The native side issues the code.** Join with `purpose: 2` and the same namespace. A native application cannot join with a code from this package, because whoever issues the code also manages the network, and this package cannot do that.
-- **You reach the device that issued the code.** The other devices in its network are not reachable from here.
-- **Everything passes through the meeting point,** encrypted from end to end. WebRTC connects only two `leynet-wasm` clients.
+- **The native owner issues the code.** Call `joinManagedNetwork` with the same namespace as the owner. The browser authenticates the owner, connects automatically, and learns the peers the owner admits to its directory.
+- **Use `client.status().peers` to find members.** Pass a peer ID to `client.peer(id)` to open a named channel. The owner's directory controls which peers have service access. The client ends affected channels when it receives a withdrawal or the directory expires.
+- **Managed traffic travels through the meeting point.** The owner relays encrypted traffic between members while connected. If the owner publishes an offline window, a running browser client can use bilateral meeting rooms within that window. WebRTC is available between bilateral web clients.
 - **A web page needs a proxy in front of the meeting point,** because meeting points refuse browsers. See [Security Notes](#security-notes). Node.js, Deno and Bun do not need one.
+
+Pass the browser-facing proxy as `meetingEndpoint` when joining. For membership that survives a page reload, use `generateIdentity` before creating the first client and pass in its `secret_hex` as `secretHex`. Store that secret securely along with the enrolled `peerCard` and meeting endpoint. On reload, create the client with the same namespace and `secretHex`, pass the saved card as `managedOwnerCard`, and supply `meetingEndpoint`. The client reacquires the current directory using its existing membership.
 
 ## Building & Verifying
 
@@ -93,9 +95,9 @@ for await (const message of chat) {
 `client.peer(id)` offers what the native application API offers. Both sides choose the same name and the same kind of channel. A name has 1 to 128 printable ASCII characters without spaces.
 
 ```ts
-// The native application shows this code. See the table below.
-const { peerId } = await client.joinPairing(code, { purpose: 2 });
-client.connectPeer(peerId);
+// The native owner shows this code.
+const { peerId } = await client.joinManagedNetwork(code);
+await client.waitForPeerOnline(peerId);
 const peer = client.peer(peerId);
 
 // Messages of up to 64 KiB. `send` resolves when the other device has the message.
@@ -122,7 +124,7 @@ await cursor.send(`${x},${y}`);
 
 | Here | In the native application, for example in Rust |
 |---|---|
-| `client.joinPairing(code, { purpose: 2 })` | `network.invite()`, then `network.accept()` |
+| `client.joinManagedNetwork(code)` | `network.invite()`, then `network.accept()` |
 | `peer.channel(name)` | `peer.channel(name).open()`, or `network.listen(name)` |
 | `peer.channel(name, { kind: "service" })` | `peer.service(name).open()` |
 | `peer.channel(name, { kind: "stream", stream: 3 })` | `peer.open_stream(name, 3)` |

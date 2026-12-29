@@ -830,6 +830,32 @@ struct ContactRemovedJson {
     removed: bool,
 }
 
+/// Pin the sole owner of a managed network on a fresh mesh handle.
+///
+/// # Safety
+///
+/// `json_ptr` must be valid for reads of `json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leynet_wasm_mesh_pin_owner(
+    handle: i32,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> i32 {
+    run_abi(|| {
+        // SAFETY: Validated inside `read_utf8`.
+        let json = unsafe { read_utf8(json_ptr, json_len, MAX_JSON_INPUT_LEN)? };
+        let input: WasmContactInput = serde_json::from_str(json)
+            .map_err(|_| WasmError::invalid_arg("invalid owner contact JSON"))?;
+        let id = {
+            let mut table = MESHES
+                .lock()
+                .map_err(|_| WasmError::internal("mesh table lock poisoned"))?;
+            table.get_mut(handle)?.pin_owner(input)?
+        };
+        store_result_json(&id.text())
+    })
+}
+
 /// Remove a contact (16-char hex peer ID) from a mesh handle.
 ///
 /// # Safety

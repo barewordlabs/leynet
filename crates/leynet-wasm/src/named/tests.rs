@@ -919,3 +919,66 @@ fn damaged_packets_never_reach_the_application_or_grow_the_memory() {
     }
     assert!(ended > 0, "no damage was ever noticed");
 }
+
+#[test]
+fn idle_gaps_between_bursts_do_not_collapse_named_send_window() {
+    let (mut pair, numbers) = Pair::open(MESSAGES, "documents");
+    let payload = vec![5u8; MAX_MESSAGE];
+
+    // Sit idle for 10 seconds after opening before the first burst. Without
+    // `note_active`, that 10s idle period would be divided into the first
+    // throughput sample and collapse `bytes_per_second` to ~6.5 KiB/s.
+    pair.run(10_000);
+    let mut sent = 0;
+    for _ in 0..4 {
+        for _ in 0..4 {
+            if pair.send(0, numbers[0], &payload).is_ok() {
+                sent += 1;
+            }
+        }
+        pair.run(30);
+    }
+    pair.run(200);
+    assert_eq!(pair.delivered(0), sent);
+    let named = pair.peers[0].named.open.get(&numbers[0]).unwrap();
+    let warm_bw = named.window.bytes_per_second();
+    assert!(
+        warm_bw >= 3_000_000,
+        "initial idle gap collapsed Wasm send window bandwidth to {warm_bw} B/s"
+    );
+    assert!(
+        named.window.limit() >= 3 * MAX_MESSAGE,
+        "initial idle gap collapsed Wasm send window limit to {} B",
+        named.window.limit()
+    );
+
+    // Leave a tiny message tail, sit idle for another 10 seconds, then send
+    // another burst; bandwidth and pipeline depth must remain healthy.
+    pair.send(0, numbers[0], b"ping").unwrap();
+    pair.run(100);
+    pair.run(10_000);
+    let mut burst = 0;
+    for _ in 0..8 {
+        if pair.send(0, numbers[0], &payload).is_ok() {
+            burst += 1;
+        }
+    }
+    assert!(
+        burst >= 3,
+        "expected pipeline window after idle gap, got only {burst} queued messages"
+    );
+    pair.run(200);
+    assert_eq!(pair.delivered(0), sent + 1 + burst);
+    assert_eq!(pair.received(1).len(), sent + 1 + burst);
+    let after_bw = pair.peers[0]
+        .named
+        .open
+        .get(&numbers[0])
+        .unwrap()
+        .window
+        .bytes_per_second();
+    assert!(
+        after_bw >= 3_000_000,
+        "post-idle burst collapsed Wasm bandwidth to {after_bw} B/s"
+    );
+}

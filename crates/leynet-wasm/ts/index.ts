@@ -62,6 +62,7 @@ export {
 export type {
   ActivePairingOffer,
   DatagramCarrier,
+  JoinManagedNetworkOptions,
   JoinPairingOptions,
   LeyNetWebClientOptions,
   OfferPairingOptions,

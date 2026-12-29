@@ -146,6 +146,10 @@ export interface MeshStatus {
   readonly card: string;
   readonly app_domain_hex: string;
   readonly peers: PeerStatus[];
+  readonly managed_owner?: string;
+  readonly directory?:
+    | { readonly state: "missing" | "current" }
+    | { readonly state: "offline"; readonly remaining_ms: number };
 }
 
 /** In-flight stream summary reported on channel reset. */
@@ -245,6 +249,7 @@ export interface StepSummary {
   readonly outbound_count: number;
   readonly inbound_messages: number;
   readonly events: MeshEvent[];
+  readonly meeting_peers?: string[];
 }
 
 /** Options for {@link LeyNetMesh.openChannel}. */
@@ -663,6 +668,15 @@ export class LeyNetMesh {
       this.wasm.checkStatus(this.wasm.exports.leynet_wasm_mesh_add_contact(this.handle, ptr, len));
     });
     return this.wasm.takeResultJson<{ id: string; card: string }>();
+  }
+
+  /** Pin the authenticated owner of a managed network on a fresh mesh. */
+  pinOwner(owner: { name: string; card: string }): string {
+    this.ensureOpen();
+    this.wasm.withJson(owner, (ptr, len) => {
+      this.wasm.checkStatus(this.wasm.exports.leynet_wasm_mesh_pin_owner(this.handle, ptr, len));
+    });
+    return this.wasm.takeResultJson<string>();
   }
 
   /** Remove a contact by 16-char hex peer ID. */

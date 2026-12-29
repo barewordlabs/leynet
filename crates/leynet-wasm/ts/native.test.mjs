@@ -5,8 +5,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { LeyNetWebClient } from "../dist/index.js";
-import { NativeApplication, content, loadWasm, pause, same, startMeetingPoint, text } from "./harness.mjs";
+import { LeyNetMesh, LeyNetWebClient, generateIdentity } from "../dist/index.js";
+import { NativeApplication, content, loadWasm, pause, same, startMeetingPoint, startProxy, text } from "./harness.mjs";
 
 test("A browser client and a native application exchange everything", async (t) => {
   const endpoint = await startMeetingPoint(t);
@@ -235,4 +235,127 @@ test("A browser client and a native application exchange everything", async (t) 
     await assert.rejects(channel.send("late"), /closed/);
   });
   assert.deepEqual(overheard, []);
+});
+
+test("A browser enrolls once, reaches a native member, and loses access on revocation", async (t) => {
+  const endpoint = await startMeetingPoint(t);
+  const proxy = await startProxy(t, endpoint);
+  const namespace = "org.example.browser-managed";
+  const owner = new NativeApplication(t, endpoint, namespace);
+  const member = new NativeApplication(t, endpoint, namespace);
+  const ownerId = await member.run("pair", await owner.run("invite"));
+  const memberId = await member.run("id");
+  assert.equal(await owner.run("peer"), memberId);
+
+  const wasm = await loadWasm();
+  const identity = generateIdentity(wasm);
+  const options = { wasm, appNamespace: namespace, secretHex: identity.secret_hex };
+  const first = LeyNetWebClient.create(options);
+  t.after(() => first.close());
+  assert.throws(() => first.grantScope(memberId, 7), /denied/);
+  const { peerId, peerCard } = await first.joinManagedNetwork(await owner.run("invite"), {
+    meetingEndpoint: proxy.endpoint,
+  });
+  assert.equal(peerId, ownerId);
+  assert.ok(proxy.received > 0, "managed pairing should use the browser-facing proxy");
+  assert.throws(() => first.connectPeer(memberId), /managed owner/);
+  const stranger = generateIdentity(wasm);
+  assert.throws(() => first.addContact({ name: "Stranger", card: stranger.card }), /managed owner/);
+  assert.throws(() => first.grantScope(stranger.id, 7), /denied/);
+  await assert.rejects(first.peer(stranger.id).channel("managed"), /no_route|denied/);
+
+  const open = async (client, name) => {
+    await client.waitForPeerOnline(memberId, 30_000);
+    const snapshot = client.status();
+    assert.equal(snapshot.managed_owner, ownerId);
+    assert.equal(snapshot.directory.state, "current");
+    assert.equal(snapshot.peers.find(({ id }) => id === memberId)?.access, "services");
+    const echo = member.run("echo-peer", client.id, name);
+    echo.catch(() => {});
+    const channel = await client.peer(memberId).channel(name);
+    await channel.send("through the owner");
+    assert.equal(text(await channel.receive()), "through the owner");
+    return { channel, echo };
+  };
+
+  const before = await open(first, "first-connection");
+  assert.equal(await owner.run("status", first.id), "online");
+  before.channel.close();
+  assert.equal(await before.echo, "1");
+  first.close();
+
+  const restored = LeyNetWebClient.create({
+    ...options,
+    managedOwnerCard: peerCard,
+    meetingEndpoint: proxy.endpoint,
+  });
+  t.after(() => restored.close());
+  assert.equal(restored.id, identity.id);
+  assert.equal(restored.status().peers.find(({ id }) => id === memberId), undefined);
+  const restoredSession = await open(restored, "restored-connection");
+  const ownerLost = assert.rejects(restoredSession.channel.receive(15_000), /has ended: denied/);
+  await owner.run("suspend");
+  await ownerLost;
+  assert.equal(restored.status().directory.state, "missing");
+  assert.throws(() => restored.grantScope(memberId, 7), /denied/);
+  await owner.run("resume");
+
+  const live = await open(restored, "owner-returned");
+
+  const ended = assert.rejects(live.channel.receive(15_000), /has ended: denied/);
+  await owner.run("revoke", restored.id);
+  await ended;
+  await assert.rejects(live.channel.send("after revocation"), /has ended: denied/);
+  assert.equal(restored.status().directory.state, "missing");
+  assert.equal(restored.status().peers.find(({ id }) => id === memberId), undefined);
+  assert.throws(() => restored.grantScope(memberId, 7), /denied/);
+  await assert.rejects(restored.peer(memberId).channel("after-revocation"), /no_route|denied/);
+  await assert.rejects(owner.run("status", restored.id));
+  restored.close();
+
+  const retry = LeyNetWebClient.create(options);
+  t.after(() => retry.close());
+  await assert.rejects(retry.joinManagedNetwork(await owner.run("invite"), { timeoutMs: 10_000 }));
+  assert.equal(retry.status().managed_owner, undefined);
+  await assert.rejects(owner.run("status", retry.id));
+});
+
+test("A native owner can withdraw services from the browser without re-pairing", async (t) => {
+  const endpoint = await startMeetingPoint(t);
+  const namespace = "org.example.browser-restrictions";
+  const owner = new NativeApplication(t, endpoint, namespace);
+  const member = new NativeApplication(t, endpoint, namespace);
+  await member.run("pair", await owner.run("invite"));
+  const memberId = await member.run("id");
+  const client = LeyNetWebClient.create({ wasm: await loadWasm(), appNamespace: namespace });
+  t.after(() => client.close());
+  const { peerId } = await client.joinManagedNetwork(await owner.run("invite"));
+  await client.waitForPeerOnline(memberId, 30_000);
+  client.grantScope(memberId, 7);
+  const echo = member.run("echo-peer", client.id, "before-downgrade");
+  echo.catch(() => {});
+  const channel = await client.peer(memberId).channel("before-downgrade");
+  const ended = assert.rejects(channel.receive(15_000), /has ended: denied/);
+  await owner.run("packets-only", client.id);
+  await ended;
+  assert.equal(client.status().peers.find(({ id }) => id === peerId)?.access, "packets");
+  assert.throws(() => client.grantScope(memberId, 7), /denied/);
+  await assert.rejects(client.peer(peerId).channel("forbidden"), /denied/);
+});
+
+test("A managed mesh snapshot retains only the owner pin and waits for a live directory", async (t) => {
+  const wasm = await loadWasm();
+  const { secret_hex: secretHex } = generateIdentity(wasm);
+  const owner = generateIdentity(wasm);
+  const mesh = LeyNetMesh.create(wasm, { secretHex });
+  t.after(() => mesh.destroy());
+  assert.equal(mesh.pinOwner({ name: "Owner", card: owner.card }), owner.id);
+  assert.equal(mesh.status().directory.state, "missing");
+  const restored = LeyNetMesh.importState(wasm, mesh.exportState(true));
+  t.after(() => restored.destroy());
+  assert.equal(restored.id, mesh.id);
+  assert.equal(restored.status().managed_owner, owner.id);
+  assert.equal(restored.status().directory.state, "missing");
+  assert.throws(() => restored.removeContact(owner.id), /denied/);
+  assert.throws(() => restored.addContact({ name: "Other", card: generateIdentity(wasm).card }), /denied/);
 });
