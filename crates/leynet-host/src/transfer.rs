@@ -771,7 +771,7 @@ impl Peer {
         };
         let file = file.into_std().await;
         let file = blocking(move || {
-            crate::profiles::lock_now(|| file.try_lock())?;
+            crate::profiles::lock_file(&file, true)?;
             Ok(file)
         });
         Ok((file.await?, Some(stage)))

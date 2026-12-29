@@ -441,7 +441,7 @@ impl Profile {
     }
 }
 
-/// Cross-platform profile directory lock using stdlib `File::try_lock*`.
+/// Cross-platform profile directory lock.
 /// Local sessions acquire a shared lock; offline owner moves require exclusive
 /// ownership across every local process.
 pub fn lock_profiles(directory: &std::path::Path, moving: bool) -> Result<std::fs::File> {
@@ -451,17 +451,14 @@ pub fn lock_profiles(directory: &std::path::Path, moving: bool) -> Result<std::f
         .create(true)
         .truncate(false)
         .open(directory.join(".profiles.lock"))?;
-    lock_now(|| match moving {
-        true => lock.try_lock(),
-        false => lock.try_lock_shared(),
-    })?;
+    lock_file(&lock, moving)?;
     Ok(lock)
 }
 
 /// Locks a file, unless somebody else has it. A program that is just being started
 /// holds all locks of the one that starts it for a moment, even those that this one
 /// has already given up. So one refusal does not count.
-pub(crate) fn lock_now(
+fn lock_now(
     mut attempt: impl FnMut() -> std::result::Result<(), std::fs::TryLockError>,
 ) -> Result<()> {
     for pause in [5, 20, 75] {
@@ -473,6 +470,43 @@ pub(crate) fn lock_now(
         }
     }
     attempt().map_err(|_| Error::State)
+}
+
+pub(crate) fn lock_file(file: &std::fs::File, exclusive: bool) -> Result<()> {
+    lock_now(|| try_file_lock(file, exclusive))
+}
+
+#[cfg(not(target_os = "android"))]
+fn try_file_lock(
+    file: &std::fs::File,
+    exclusive: bool,
+) -> std::result::Result<(), std::fs::TryLockError> {
+    if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    }
+}
+
+#[cfg(target_os = "android")]
+fn try_file_lock(
+    file: &std::fs::File,
+    exclusive: bool,
+) -> std::result::Result<(), std::fs::TryLockError> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::fs::TryLockError;
+
+    // std's File locks are unsupported on Android. Hold a nonblocking
+    // advisory lock on this same open file until the last handle closes.
+    let mode = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    flock(file, mode).map_err(|error| match error {
+        rustix::io::Errno::WOULDBLOCK => TryLockError::WouldBlock,
+        other => TryLockError::Error(other.into()),
+    })
 }
 
 #[cfg(all(test, feature = "resident"))]

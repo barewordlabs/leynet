@@ -1274,6 +1274,7 @@ dependencies = [
  "hex",
  "leynet-core",
  "qrcode",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",

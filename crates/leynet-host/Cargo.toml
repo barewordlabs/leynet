@@ -47,6 +47,9 @@ tungstenite.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [[example]]
 name = "managed_group"
 required-features = ["psk-gateway"]
