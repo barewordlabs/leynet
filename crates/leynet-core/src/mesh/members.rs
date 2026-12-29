@@ -5,7 +5,7 @@
 //! after 24 seconds without renewal.
 
 use crate::Instant;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use super::{Access, Addresses, Contact, Datagram, Entry, LIMIT, Mesh, Peer, ReceivedAction};
@@ -78,19 +78,306 @@ impl Mesh {
         Ok(())
     }
 }
-type View = BTreeMap<Id, ([u8; 32], Access)>;
+type Card = ([u8; 32], Access);
+type View = BTreeMap<Id, Card>;
+type Generation = [u8; 8];
+type Projection = Vec<(Id, u8, [u8; 32])>;
+type Bases = u16;
+
+// A normal renewal and the early retry can alternate up to ten times in
+// a lease. Cap forced publications too. A base holds at most one delta page.
+const DELTA_BASES: usize = 10;
+const FRAME_BUDGET: usize = 2048;
+// Smaller cohorts can try every base. Large cohorts advance the newest
+// candidate first and spend at most one more frame per recipient on repairs.
+const REPAIR_FRAME_LIMIT: usize = 12 * FRAME_BUDGET;
+const RECOVERY_PAGE_BUDGET: usize = 256;
+const _: () = assert!(DELTA_BASES + 1 < Bases::BITS as usize);
 
 #[derive(Default)]
 pub(super) struct Publication {
-    pub(super) current: Option<[u8; 8]>,
+    pub(super) current: Option<Generation>,
     previous: View,
-    acknowledged: BTreeSet<Id>,
+    history: VecDeque<Base>,
+    deliveries: BTreeMap<Id, Delivery>,
+    repair_round: usize,
+    last_recovery: Option<Id>,
     // Resend early, once, if a connected member has not confirmed by then.
     retry: Option<Instant>,
     // One sorted projection per permission class. A cursor skips the
     // recipient's own entry without allocating another directory.
-    views: [Vec<(Id, u8, [u8; 32])>; 3],
-    pending: std::collections::VecDeque<Cursor>,
+    views: [Projection; 3],
+    deltas: VecDeque<DeltaCursor>,
+    pending: VecDeque<SnapshotCursor>,
+}
+
+#[derive(Clone, Copy)]
+struct Change {
+    before: Option<Card>,
+    after: Option<Card>,
+}
+
+impl Change {
+    fn withdraws_access(&self) -> bool {
+        self.before.is_some_and(|(_, before)| {
+            self.after.is_none_or(|(_, after)| {
+                (before.packets() && !after.packets()) || (before.service() && !after.service())
+            })
+        })
+    }
+}
+
+struct Base {
+    generation: Generation,
+    published_at: Instant,
+    changes: BTreeMap<Id, Change>,
+}
+
+struct Delivery {
+    // Bit positions correspond to history, with the newest generation at bit 0.
+    // Only generations sent to this member remain possible. An ACK fences older ones.
+    possible: Bases,
+    confirmed_current: bool,
+    needs_recovery: bool,
+}
+
+struct DeltaCursor {
+    target: Id,
+    access: Access,
+    bases: Bases,
+}
+
+struct SnapshotCursor {
+    sparse: Option<Projection>,
+    target: Id,
+    role: u8,
+    skip: usize,
+    page: usize,
+}
+
+impl Publication {
+    fn queue(
+        &mut self,
+        generation: Generation,
+        now: Instant,
+        online: View,
+        connected: &[(Id, Access)],
+        interests: Option<&Interests>,
+    ) {
+        self.advance(generation, online, now);
+        // A holder of any live base must receive a revocation even when a
+        // publication has enough candidates to use the limited repair path.
+        let limited = connected.len() * self.history.len().saturating_sub(1) > REPAIR_FRAME_LIMIT
+            && !self
+                .history
+                .iter()
+                .any(|base| base.changes.values().any(Change::withdraws_access));
+        let first = connected.partition_point(|(id, _)| Some(*id) <= self.last_recovery);
+        let (before, after) = connected.split_at(first);
+        let mut recovery_count = connected.len().div_ceil(8);
+        let mut recovery_pages = RECOVERY_PAGE_BUDGET;
+        for &(target, access) in after.iter().chain(before) {
+            let bases = self.bases(target);
+            let recover = recovery_count > 0
+                && recovery_pages > 0
+                && self
+                    .deliveries
+                    .get(&target)
+                    .is_some_and(|d| d.needs_recovery);
+            if (bases.is_none() || recover)
+                && let Some((snapshot, pages)) = self.snapshot(target, access, interests)
+            {
+                if bases.is_none()
+                    || pages <= recovery_pages
+                    || recovery_pages == RECOVERY_PAGE_BUDGET
+                {
+                    self.pending.push_back(snapshot);
+                    if bases.is_some() {
+                        self.last_recovery = Some(target);
+                        recovery_count -= 1;
+                        recovery_pages = recovery_pages.saturating_sub(pages);
+                    } else {
+                        self.deliveries.remove(&target);
+                    }
+                    continue;
+                }
+                // Start the next round after the last admitted ID. Stopping
+                // here gives a large snapshot its turn even among sparse views.
+                recovery_pages = 0;
+            }
+            if let Some(mut bases) = bases {
+                if limited {
+                    bases = self.limit_bases(bases);
+                }
+                self.deltas.push_back(DeltaCursor {
+                    target,
+                    access,
+                    bases,
+                });
+            }
+        }
+    }
+
+    fn snapshot(
+        &mut self,
+        target: Id,
+        access: Access,
+        interests: Option<&Interests>,
+    ) -> Option<(SnapshotCursor, usize)> {
+        let role = code(access);
+        let sparse: Option<Projection> = interests.map(|edges| {
+            edges
+                .edges
+                .get(&target)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| {
+                    let (key, mode) = self.previous.get(id)?;
+                    Some((*id, scope(access, *mode)?, *key))
+                })
+                .collect()
+        });
+        // A dense view includes the recipient. A sparse one never does.
+        let (skip, count) =
+            if let Some(sparse) = &sparse {
+                (usize::MAX, sparse.len())
+            } else {
+                let view = &mut self.views[role as usize];
+                if view.is_empty() {
+                    view.extend(self.previous.iter().filter_map(|(&id, &(key, mode))| {
+                        scope(access, mode).map(|a| (id, a, key))
+                    }));
+                }
+                (
+                    view.binary_search_by_key(&target, |r| r.0).ok()?,
+                    view.len() - 1,
+                )
+            };
+        Some((
+            SnapshotCursor {
+                sparse,
+                target,
+                role,
+                skip,
+                page: 0,
+            },
+            count.div_ceil(PAGE).max(1),
+        ))
+    }
+
+    fn advance(&mut self, generation: Generation, online: View, now: Instant) {
+        let changes = changes(&self.previous, &online);
+        let age_retained = self
+            .history
+            .iter()
+            .take_while(|base| now.saturating_duration_since(base.published_at) < LEASE)
+            .count();
+        self.history.truncate(age_retained.min(DELTA_BASES));
+        if changes.len() > PAGE {
+            self.history.clear();
+        } else {
+            let mut retained = 0;
+            for base in &mut self.history {
+                for (&id, &change) in &changes {
+                    base.changes
+                        .entry(id)
+                        .and_modify(|prior| prior.after = change.after)
+                        .or_insert(change);
+                }
+                base.changes
+                    .retain(|_, change| change.before != change.after);
+                // An ID whose key changed cannot be updated by a v1 delta.
+                if base.changes.len() > PAGE
+                    || base.changes.values().any(|change| {
+                        matches!((change.before, change.after), (Some(a), Some(b)) if a.0 != b.0)
+                    })
+                {
+                    break;
+                }
+                retained += 1;
+            }
+            self.history.truncate(retained);
+        }
+        self.history.push_front(Base {
+            generation,
+            published_at: now,
+            changes: BTreeMap::new(),
+        });
+        self.deliveries.retain(|id, delivery| {
+            let shifted = delivery.possible << 1;
+            delivery.possible = shifted & ((1 << (age_retained + 1)) - 1);
+            delivery.needs_recovery |= delivery.possible != shifted;
+            delivery.confirmed_current = false;
+            // Time-only eviction permits paced recovery while a valid candidate
+            // remains. An unrepresentable base still forces a snapshot now.
+            delivery.possible != 0
+                && delivery.possible < (1 << self.history.len())
+                && online.contains_key(id)
+        });
+        self.previous = online;
+        self.current = Some(generation);
+        self.repair_round = self.repair_round.wrapping_add(1);
+    }
+
+    fn clear_queue(&mut self) {
+        self.pending.clear();
+        self.deltas.clear();
+        self.views = Default::default();
+    }
+
+    fn queued(&self) -> bool {
+        !self.deltas.is_empty() || !self.pending.is_empty()
+    }
+
+    fn sent(&mut self, target: Id) {
+        self.deliveries
+            .entry(target)
+            .or_insert(Delivery {
+                possible: 0,
+                confirmed_current: false,
+                needs_recovery: false,
+            })
+            .possible |= 1;
+    }
+
+    fn bases(&self, target: Id) -> Option<Bases> {
+        let bases = self.deliveries.get(&target)?.possible;
+        // A member's own grant is in the snapshot header, outside the delta records.
+        self.history
+            .iter()
+            .enumerate()
+            .all(|(index, base)| bases & (1 << index) == 0 || !base.changes.contains_key(&target))
+            .then_some(bases)
+    }
+
+    fn limit_bases(&self, bases: Bases) -> Bases {
+        let latest = 1 << bases.trailing_zeros();
+        let mut older = bases & !latest;
+        if older == 0 {
+            return latest;
+        }
+        let index = self.repair_round % older.count_ones() as usize;
+        for _ in 0..index {
+            older &= older - 1;
+        }
+        latest | (1 << older.trailing_zeros())
+    }
+
+    fn confirm(&mut self, from: Id, generation: &[u8]) -> Option<()> {
+        let index = self
+            .history
+            .iter()
+            .position(|base| base.generation == generation)?;
+        let delivery = self.deliveries.get_mut(&from)?;
+        let confirmed = 1 << index;
+        if delivery.possible & confirmed == 0 {
+            return None;
+        }
+        delivery.possible &= (confirmed << 1) - 1;
+        delivery.confirmed_current = index == 0;
+        delivery.needs_recovery = false;
+        Some(())
+    }
 }
 #[cfg(test)]
 impl Publication {
@@ -102,7 +389,7 @@ impl Publication {
         let skip = self.views[0]
             .binary_search_by_key(&target, |r| r.0)
             .unwrap();
-        self.pending.push_back(Cursor {
+        self.pending.push_back(SnapshotCursor {
             sparse: None,
             target,
             role: 0,
@@ -110,13 +397,6 @@ impl Publication {
             page: 0,
         });
     }
-}
-struct Cursor {
-    sparse: Option<Vec<(Id, u8, [u8; 32])>>,
-    target: Id,
-    role: u8,
-    skip: usize,
-    page: usize,
 }
 
 fn code(access: Access) -> u8 {
@@ -140,15 +420,36 @@ fn append(body: &mut Vec<u8>, mode: u8, key: &[u8; 32]) {
     body.extend_from_slice(key);
 }
 
-// Only changed contacts can affect a recipient whose own access is unchanged.
-// The publication retains one global view, never a quadratic set of per-peer copies.
-fn changes(previous: &View, current: &View) -> Vec<Id> {
+fn learned_contact(owner: Id, id: Id, key: &[u8; 32], access: Access) -> Contact {
+    Contact {
+        name: format!("Peer {}", &id.text()[12..]),
+        card: format_contact_card(key),
+        endpoint: None,
+        access,
+        automatic: false,
+        via: Some(owner.text()),
+        meet: None,
+    }
+}
+
+fn changes(previous: &View, current: &View) -> BTreeMap<Id, Change> {
     previous
-        .keys()
-        .chain(current.keys().filter(|id| !previous.contains_key(id)))
-        .filter(|id| previous.get(id) != current.get(id))
+        .iter()
+        .filter_map(|(&id, &card)| {
+            let before = Some(card);
+            let after = current.get(&id).copied();
+            (before != after).then_some((id, Change { before, after }))
+        })
+        .chain(current.iter().filter_map(|(&id, &card)| {
+            (!previous.contains_key(&id)).then_some((
+                id,
+                Change {
+                    before: None,
+                    after: Some(card),
+                },
+            ))
+        }))
         .take(PAGE + 1)
-        .copied()
         .collect()
 }
 
@@ -167,6 +468,13 @@ pub(super) struct Assembly {
 
 const _: () = assert!(LIMIT <= u16::MAX as usize);
 const LEASE: Duration = Duration::from_secs(24);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DELTA_CONTACT_VISITS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
 
 #[derive(Default)]
 pub(super) enum Directory {
@@ -294,7 +602,7 @@ impl Mesh {
                 entry.learned = None;
             }
         }
-        self.publication.acknowledged.remove(&id);
+        self.publication.deliveries.remove(&id);
         self.requests.retain(|(a, b), _| *a != id && *b != id);
         self.relay_requests.retain(|(a, b), _| *a != id && *b != id);
         match &mut self.directory {
@@ -484,7 +792,7 @@ impl Mesh {
                 entry.path_revision = self.admissions;
             }
         }
-        self.publication.pending.clear();
+        self.publication.clear_queue();
         self.peers = next.peers;
         self.rebuild_address_indexes();
         self.prune_authorizations();
@@ -656,12 +964,10 @@ impl Mesh {
     }
     pub(super) fn applied(&mut self, from: Id, body: &[u8]) -> Result<ReceivedAction> {
         if !matches!(self.directory, Directory::Owner { .. })
-            || !self.publication.previous.contains_key(&from)
-            || !self.publication.current.is_some_and(|id| id == body)
+            || self.publication.confirm(from, body).is_none()
         {
             return Err(Error::Denied);
         }
-        self.publication.acknowledged.insert(from);
         Ok(ReceivedAction::None)
     }
 
@@ -691,58 +997,119 @@ impl Mesh {
             return Err(Error::Denied);
         }
         let generation = header[8..].try_into().map_err(|_| Error::Packet)?;
-        if updates.is_empty() {
-            self.directory = Directory::Member {
-                owner,
-                window,
-                until: Some(now + window.max(LEASE)),
-            };
-        } else {
-            let role = self
-                .peers
-                .get(&owner)
-                .ok_or(Error::Denied)?
-                .peer
-                .contact
-                .access;
-            let mut view: View = self
-                .peers
-                .iter()
-                .filter(|(id, _)| **id != owner)
-                .map(|(&id, p)| (id, (p.peer.key, p.peer.contact.access)))
-                .collect();
-            let mut touched = BTreeSet::new();
-            for record in updates.chunks_exact(33) {
-                let key = record[1..].try_into().map_err(|_| Error::Packet)?;
-                let id = Id::of_public_key(&key);
-                if id == owner
-                    || id == self.id()
-                    || !touched.insert(id)
-                    || view.get(&id).is_some_and(|(old, _)| *old != key)
-                {
-                    return Err(Error::Denied);
-                }
-                if record[0] == 3 {
-                    view.remove(&id).ok_or(Error::Denied)?;
-                } else {
-                    let access = grant(record[0])?;
-                    if scope(role, access) != Some(record[0]) {
-                        return Err(Error::Denied);
-                    }
-                    view.insert(id, (key, access));
-                }
-            }
-            if view.len() >= LIMIT {
-                return Err(Error::Packet);
-            }
-            let mut data = vec![code(role)];
-            for (key, mode) in view.values() {
-                append(&mut data, code(*mode), key);
-            }
-            self.roster(owner, &data, window, now)?;
+        if !updates.is_empty() {
+            self.apply_delta(owner, updates, now)?;
         }
+        self.directory = Directory::Member {
+            owner,
+            window,
+            until: Some(now + window.max(LEASE)),
+        };
         self.pending_roster = None;
         Ok(self.acknowledge(owner, generation, now))
+    }
+
+    fn apply_delta(&mut self, owner: Id, updates: &[u8], now: Instant) -> Result<()> {
+        #[cfg(test)]
+        DELTA_CONTACT_VISITS.set(1);
+        let owner_entry = self.peers.get(&owner).ok_or(Error::Denied)?;
+        let role = owner_entry.peer.contact.access;
+        let defer = self.on_demand && owner_entry.selected(now).permits(INTEREST, now);
+        let mut touched = BTreeSet::new();
+        let mut changes = BTreeMap::new();
+        let mut size = self.peers.len();
+        for record in updates.chunks_exact(33) {
+            let key = record[1..].try_into().map_err(|_| Error::Packet)?;
+            let id = Id::of_public_key(&key);
+            #[cfg(test)]
+            DELTA_CONTACT_VISITS.set(DELTA_CONTACT_VISITS.get() + 1);
+            let existing = self.peers.get(&id).map(|entry| &entry.peer);
+            if id == owner
+                || id == self.id()
+                || !touched.insert(id)
+                || existing.is_some_and(|peer| peer.key != key)
+            {
+                return Err(Error::Denied);
+            }
+            if record[0] == 3 {
+                existing.ok_or(Error::Denied)?;
+                size -= 1;
+                changes.insert(id, None);
+                continue;
+            }
+            let access = grant(record[0])?;
+            if scope(role, access) != Some(record[0]) {
+                return Err(Error::Denied);
+            }
+            size += usize::from(existing.is_none());
+            if existing.is_none_or(|peer| peer.contact.access != access) {
+                let peer = Peer::parse(learned_contact(owner, id, &key, access))?;
+                changes.insert(id, Some(peer));
+            }
+        }
+        if size > LIMIT {
+            return Err(Error::Packet);
+        }
+
+        // Preflight both indexes against the final state. A removal or access
+        // downgrade can release an address for a different member in this delta.
+        let plan = &self.config.address_plan;
+        let mut claims = Addresses::default();
+        for (&id, peer) in &changes {
+            let Some(peer) = peer.as_ref().filter(|peer| peer.contact.access.packets()) else {
+                continue;
+            };
+            let taken = |occupant: Option<&Id>| {
+                occupant.is_some_and(|other| {
+                    *other != id
+                        && changes.get(other).is_none_or(|next| {
+                            next.as_ref().is_some_and(|p| p.contact.access.packets())
+                        })
+                })
+            };
+            if taken(self.addresses.ipv4.get(&plan.ipv4_of(id)))
+                || taken(self.addresses.mac.get(&plan.mac_of(id)))
+            {
+                return Err(Error::Configuration);
+            }
+            claims.claim(plan, id, peer.contact.access)?;
+        }
+
+        if self.on_demand && !defer && self.active_peers.len() < self.peers.len() {
+            #[cfg(test)]
+            DELTA_CONTACT_VISITS.set(DELTA_CONTACT_VISITS.get() + self.peers.len());
+            for (&id, entry) in &mut self.peers {
+                entry.dormant = false;
+                self.active_peers.insert(id);
+            }
+        }
+        for (id, peer) in changes {
+            #[cfg(test)]
+            DELTA_CONTACT_VISITS.set(DELTA_CONTACT_VISITS.get() + 1);
+            self.addresses.release(plan, id);
+            self.active_peers.remove(&id);
+            if let Some(peer) = peer {
+                let mut entry = Box::new(Entry::new(peer));
+                entry.dormant = defer;
+                entry.renew_shortcut();
+                self.admissions = self.admissions.wrapping_add(1);
+                entry.path_revision = self.admissions;
+                if !defer {
+                    self.active_peers.insert(id);
+                }
+                self.peers.insert(id, entry);
+                self.next_hints = None;
+            } else {
+                self.peers.remove(&id);
+                #[cfg(feature = "channel")]
+                self.app_scopes.remove(&id);
+                // Managed members cannot relay or introduce learned peers.
+            }
+        }
+        self.addresses.ipv4.extend(claims.ipv4);
+        self.addresses.mac.extend(claims.mac);
+        self.withdraw_invalid_grant();
+        Ok(())
     }
 
     pub(super) fn roster(
@@ -782,17 +1149,8 @@ impl Mesh {
             if id == self.id() || id == owner || keys.contains_key(&id) {
                 return Err(Error::Denied);
             }
-            let contact = Contact {
-                name: format!("Peer {}", &id.text()[12..]),
-                card: format_contact_card(&key),
-                endpoint: None,
-                access,
-                automatic: false,
-                via: Some(owner.text()),
-                meet: None,
-            };
             addresses.claim(plan, id, access)?;
-            keys.insert(id, contact);
+            keys.insert(id, learned_contact(owner, id, &key, access));
         }
         let mut incoming = Vec::new();
         for (&id, c) in &keys {
@@ -851,8 +1209,8 @@ impl Mesh {
     }
 
     pub(super) fn refresh_roster(&mut self, now: Instant, output: &mut Vec<Datagram>) {
-        if !self.publication.pending.is_empty() {
-            self.flush_snapshots(now, output);
+        if self.publication.queued() {
+            self.flush_publication(now, output);
             return;
         }
         let window = self.config.offline_window;
@@ -871,7 +1229,12 @@ impl Mesh {
                 let retry = self.peers.len() <= SETTLE_LIMIT
                     && self.publication.retry.take_if(|at| now >= *at).is_some()
                     && self.peers.iter().any(|(id, p)| {
-                        p.selected(now).live(now) && !self.publication.acknowledged.contains(id)
+                        p.selected(now).live(now)
+                            && self
+                                .publication
+                                .deliveries
+                                .get(id)
+                                .is_none_or(|delivery| !delivery.confirmed_current)
                     });
                 if !retry && next.is_some_and(|t| now < t) {
                     return;
@@ -882,7 +1245,7 @@ impl Mesh {
             }
         };
         let everyone = settling && !window.is_zero() && self.peers.len() <= SETTLE_LIMIT;
-        let mut connected = BTreeSet::new();
+        let mut connected = Vec::new();
         let online: View = self
             .peers
             .iter_mut()
@@ -890,7 +1253,7 @@ impl Mesh {
                 let live = p.selected(now).live(now);
                 if live {
                     p.present = Some(now);
-                    connected.insert(id);
+                    connected.push((id, p.peer.contact.access));
                 }
                 // Members use a zero window to require live presence.
                 let recent = !window.is_zero()
@@ -900,103 +1263,96 @@ impl Mesh {
             })
             .collect();
         let generation = super::link::stamp(&mut self.published, now).to_be_bytes();
-        let previous = std::mem::take(&mut self.publication);
-        // Both modes retain the same acknowledged base. Graph replacement
-        // clears the base so no delta can cross an interest-policy boundary.
-        let interests = self.interests.clone();
-        let changed = changes(&previous.previous, &online);
-        let views = [Access::Full, Access::Services, Access::Packets].map(|role| {
-            if interests.is_some() {
-                return Vec::new();
-            }
-            online
-                .iter()
-                .filter_map(|(&id, &(key, mode))| scope(role, mode).map(|a| (id, a, key)))
-                .collect::<Vec<_>>()
-        });
-        for (&target, &(_, access)) in online.iter().filter(|(id, _)| connected.contains(id)) {
-            let role = code(access);
-            let sparse = interests.as_ref().map(|edges| {
-                edges
-                    .edges
-                    .get(&target)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| {
-                        let (key, mode) = online.get(id)?;
-                        Some((*id, scope(access, *mode)?, *key))
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let projection = sparse.as_ref().unwrap_or(&views[role as usize]);
-            if let Some(base) = previous.current
-                && previous.acknowledged.contains(&target)
-                && previous.previous.get(&target) == online.get(&target)
-                && changed.len() <= PAGE
-            {
-                let mut delta = Vec::with_capacity(16 + changed.len() * 33);
-                delta.extend_from_slice(&base);
-                delta.extend_from_slice(&generation);
-                for id in &changed {
-                    if interests
-                        .as_ref()
-                        .is_some_and(|edges| !edges.contains(target, *id))
-                    {
-                        continue;
-                    }
-                    let old = previous
-                        .previous
-                        .get(id)
-                        .and_then(|(k, m)| scope(*m, access).map(|a| (k, a)));
-                    let new = online
-                        .get(id)
-                        .and_then(|(k, m)| scope(*m, access).map(|a| (k, a)));
-                    if old != new {
-                        if let Some((k, a)) = new {
-                            append(&mut delta, a, k);
-                        } else if let Some((k, _)) = old {
-                            append(&mut delta, 3, k);
-                        }
-                    }
-                }
-                if let Ok(packet) = self.envelope(target, DELTA, &delta, now) {
-                    output.push(packet);
-                }
-                continue;
-            }
-            // A dense view includes the recipient. A sparse one never does.
-            let skip = if sparse.is_some() {
-                usize::MAX
-            } else if let Ok(skip) = projection.binary_search_by_key(&target, |r| r.0) {
-                skip
-            } else {
-                continue;
-            };
-            self.publication.pending.push_back(Cursor {
-                sparse,
-                target,
-                role,
-                skip,
-                page: 0,
-            });
-        }
-        self.publication.previous = online;
-        self.publication.views = views;
-        self.publication.current = Some(generation);
-        self.publication.retry = again.then(|| now + RESEND);
-        self.flush_snapshots(now, output);
+        let publication = &mut self.publication;
+        publication.queue(
+            generation,
+            now,
+            online,
+            &connected,
+            self.interests.as_deref(),
+        );
+        publication.retry = again.then(|| now + RESEND);
+        self.flush_publication(now, output);
     }
 
-    fn flush_snapshots(&mut self, now: Instant, output: &mut Vec<Datagram>) {
+    fn flush_publication(&mut self, now: Instant, output: &mut Vec<Datagram>) {
         let Some(generation) = self.publication.current else {
             return;
         };
+        let mut body = Vec::with_capacity(PAGE_HEADER + PAGE * 33);
+        let budget = self.flush_deltas(generation, now, output, &mut body);
+        self.flush_snapshots(generation, now, output, &mut body, budget);
+    }
+
+    fn flush_deltas(
+        &mut self,
+        generation: Generation,
+        now: Instant,
+        output: &mut Vec<Datagram>,
+        body: &mut Vec<u8>,
+    ) -> usize {
+        let mut budget = FRAME_BUDGET;
+        while budget > 0
+            && let Some(mut cursor) = self.publication.deltas.pop_front()
+        {
+            budget -= 1;
+            // A late ACK can narrow the candidates while this publication is queued.
+            let Some(delivery) = self.publication.deliveries.get_mut(&cursor.target) else {
+                continue;
+            };
+            cursor.bases &= delivery.possible;
+            let index = cursor.bases.trailing_zeros() as usize;
+            let Some(base) = self.publication.history.get(index) else {
+                continue;
+            };
+            cursor.bases &= !(1 << index);
+            body.clear();
+            body.extend_from_slice(&base.generation);
+            body.extend_from_slice(&generation);
+            for (&id, change) in &base.changes {
+                if self
+                    .interests
+                    .as_ref()
+                    .is_some_and(|edges| !edges.contains(cursor.target, id))
+                {
+                    continue;
+                }
+                let project = |card: Card| scope(cursor.access, card.1).map(|mode| (mode, card.0));
+                let before = change.before.and_then(project);
+                let after = change.after.and_then(project);
+                if before == after {
+                    continue;
+                }
+                if let Some((mode, key)) = after {
+                    append(body, mode, &key);
+                } else if let Some((_, key)) = before {
+                    append(body, 3, &key);
+                }
+            }
+            let Ok(packet) = self.envelope(cursor.target, DELTA, body, now) else {
+                continue;
+            };
+            self.publication.sent(cursor.target);
+            output.push(packet);
+            if cursor.bases != 0 {
+                self.publication.deltas.push_back(cursor);
+            }
+        }
+        budget
+    }
+
+    fn flush_snapshots(
+        &mut self,
+        generation: Generation,
+        now: Instant,
+        output: &mut Vec<Datagram>,
+        body: &mut Vec<u8>,
+        mut budget: usize,
+    ) {
         // A switched leg has 64 queue slots. Reserve half for other traffic.
         // Bound temporary ciphertext independently of the number of members.
-        let mut budget = 2048;
         let mut active = Vec::new();
         let window = self.config.offline_window.as_secs() as u32;
-        let mut body = Vec::with_capacity(PAGE_HEADER + PAGE * 33);
         while budget > 0
             && let Some(mut cursor) = self.publication.pending.pop_front()
         {
@@ -1017,16 +1373,18 @@ impl Mesh {
                 body.push(cursor.role);
                 for i in start..end {
                     let (_, mode, key) = &view[i + usize::from(i >= cursor.skip)];
-                    append(&mut body, *mode, key);
+                    append(body, *mode, key);
                 }
                 budget -= 1;
-                let Ok(packet) = self.envelope(cursor.target, DIRECTORY, &body, now) else {
+                let Ok(packet) = self.envelope(cursor.target, DIRECTORY, body, now) else {
                     resume = false;
                     break;
                 };
                 output.push(packet);
                 cursor.page += 1;
                 if end == count {
+                    self.publication.deliveries.remove(&cursor.target);
+                    self.publication.sent(cursor.target);
                     resume = false;
                     break;
                 }
@@ -1041,5 +1399,197 @@ impl Mesh {
         if self.publication.pending.is_empty() {
             self.publication.views = Default::default();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_directory_repairs_scale_with_recipients_and_churn() {
+        let id = |index: u64| Id::from_bytes(index.to_be_bytes());
+        let generation = |index: u64| index.to_be_bytes();
+        let start = Instant::now();
+        let at = |index: u64| start + Duration::from_secs((index - 1) * 4);
+        for size in [64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+            let connected = (0..size).map(|i| (id(i), Access::Full)).collect::<Vec<_>>();
+            let mut online = (0..size + 6)
+                .map(|i| (id(i), ([i as u8; 32], Access::Full)))
+                .collect::<View>();
+            let mut publication = Publication::default();
+            publication.queue(generation(1), at(1), online.clone(), &connected, None);
+            assert_eq!(publication.pending.len() as u64, size);
+            while let Some(snapshot) = publication.pending.pop_front() {
+                publication.sent(snapshot.target);
+                assert_eq!(
+                    publication.confirm(snapshot.target, &generation(1)),
+                    Some(())
+                );
+            }
+            publication.clear_queue();
+
+            for round in 2..=6 {
+                // Remove one known roster contact per round and drop every ACK.
+                online.remove(&id(size + round - 2));
+                publication.queue(
+                    generation(round),
+                    at(round),
+                    online.clone(),
+                    &connected,
+                    None,
+                );
+                assert!(publication.pending.is_empty());
+                assert!(publication.views.iter().all(Vec::is_empty));
+                assert_eq!(publication.deltas.len() as u64, size);
+                let mut frames = 0;
+                let mut records = 0;
+                while let Some(delta) = publication.deltas.pop_front() {
+                    for (index, base) in publication.history.iter().enumerate() {
+                        if delta.bases & (1 << index) != 0 {
+                            frames += 1;
+                            records += base.changes.len() as u64;
+                        }
+                    }
+                    publication.sent(delta.target);
+                }
+                assert_eq!(frames, size * (round - 1));
+                assert_eq!(records, size * (round - 1) * round / 2);
+            }
+
+            // Accept a delayed acknowledgement from a known base. It protects
+            // that member after the oldest possible generation falls out of history.
+            assert_eq!(publication.confirm(id(0), &generation(2)), Some(()));
+            assert_eq!(publication.confirm(id(0), &generation(1)), None);
+            assert_eq!(publication.confirm(id(0), &generation(7)), None);
+            assert_eq!(publication.confirm(id(1), &generation(6)), Some(()));
+            assert_eq!(publication.confirm(id(1), &generation(5)), None);
+            assert!(publication.deliveries[&id(1)].confirmed_current);
+            publication.queue(generation(7), at(7), online.clone(), &connected, None);
+            let page_count = (size as usize).div_ceil(PAGE);
+            let recovery_count = size
+                .div_ceil(8)
+                .min((RECOVERY_PAGE_BUDGET / page_count).max(1) as u64);
+            assert_eq!(publication.pending.len() as u64, recovery_count);
+            assert_eq!(publication.deltas.len() as u64, size - recovery_count);
+            assert_eq!(publication.deltas[0].target, id(0));
+            assert_eq!(publication.deltas[1].target, id(1));
+            assert_eq!(publication.deltas[1].bases.count_ones(), 1);
+
+            // Keep publishing through later lease intervals with one contact
+            // joining or leaving each round. A member that missed updates can
+            // still receive a full view while everyone else gets new deltas.
+            let mut recovered = BTreeSet::new();
+            let missed_every_update = id(size - 1);
+            for round in 7..=19 {
+                while let Some(snapshot) = publication.pending.pop_front() {
+                    publication.deliveries.remove(&snapshot.target);
+                    publication.sent(snapshot.target);
+                    recovered.insert(snapshot.target);
+                    if snapshot.target == missed_every_update {
+                        assert_eq!(
+                            publication.confirm(snapshot.target, &generation(round)),
+                            Some(())
+                        );
+                    }
+                }
+                while let Some(delta) = publication.deltas.pop_front() {
+                    publication.sent(delta.target);
+                }
+                publication.clear_queue();
+                if online.remove(&id(size + 5)).is_none() {
+                    online.insert(id(size + 5), ([(size + 5) as u8; 32], Access::Full));
+                }
+                publication.queue(
+                    generation(round + 1),
+                    at(round + 1),
+                    online.clone(),
+                    &connected,
+                    None,
+                );
+                assert_ne!(publication.pending.len(), 0);
+                assert!(
+                    publication.pending.len() as u64 <= recovery_count + 1,
+                    "size {size}, round {round}, snapshots {}",
+                    publication.pending.len()
+                );
+                assert_eq!(
+                    (publication.pending.len() + publication.deltas.len()) as u64,
+                    size
+                );
+            }
+            if size == 64 {
+                assert_eq!(recovered.len() as u64, size);
+                assert!(recovered.contains(&missed_every_update));
+            }
+        }
+    }
+
+    #[test]
+    fn paced_recovery_gives_sparse_and_large_snapshots_a_turn() -> Result<()> {
+        let id = |i: u64| Id::from_bytes(i.to_be_bytes());
+        let start = Instant::now();
+        let mut connected = (0..16).map(|i| (id(i), Access::Full)).collect::<Vec<_>>();
+        let mut online = (0..8002)
+            .map(|i| (id(i), ([0; 32], Access::Full)))
+            .collect::<View>();
+        let mut graph = Interests::default();
+        for peer in (0..8002).filter(|i| *i != 1) {
+            graph.connect(id(1), id(peer))?;
+        }
+        let mut publication = Publication::default();
+        publication.advance([1; 8], online.clone(), start);
+        for &(target, _) in &connected {
+            publication.sent(target);
+        }
+        publication.advance([2; 8], online.clone(), start + PERIOD);
+        for &(target, _) in &connected {
+            publication.sent(target);
+        }
+
+        // The first sparse recovery fits. The next recipient needs more pages
+        // than remain, preserving its place at the front of the next round.
+        connected[2].1 = Access::Services;
+        online.get_mut(&id(2)).unwrap().1 = Access::Services;
+        publication.queue(
+            [3; 8],
+            start + LEASE,
+            online.clone(),
+            &connected,
+            Some(&graph),
+        );
+        assert_eq!(
+            publication
+                .pending
+                .iter()
+                .map(|s| s.target)
+                .collect::<Vec<_>>(),
+            vec![id(0), id(2)]
+        );
+        assert_eq!(publication.pending[1].role, code(Access::Services));
+        assert_eq!(publication.last_recovery, Some(id(0)));
+        for snapshot in publication.pending.drain(..).collect::<Vec<_>>() {
+            publication.deliveries.remove(&snapshot.target);
+            publication.sent(snapshot.target);
+            assert_eq!(publication.confirm(snapshot.target, &[3; 8]), Some(()));
+        }
+        while let Some(delta) = publication.deltas.pop_front() {
+            publication.sent(delta.target);
+        }
+        publication.clear_queue();
+        publication.queue(
+            [4; 8],
+            start + LEASE + PERIOD,
+            online,
+            &connected,
+            Some(&graph),
+        );
+        assert_eq!(publication.pending.len(), 1);
+        assert_eq!(publication.pending[0].target, id(1));
+        assert_eq!(publication.last_recovery, Some(id(1)));
+        assert!(
+            publication.pending[0].sparse.as_ref().unwrap().len() > PAGE * RECOVERY_PAGE_BUDGET
+        );
+        Ok(())
     }
 }

@@ -122,12 +122,16 @@ impl Traffic {
             Self::Scope(crate::Priority::Background) => 80,
         }
     }
-    fn enqueue(self, queue: &queue::Sender<Outgoing>, packet: Vec<u8>) -> Result<()> {
+    fn enqueue(
+        self,
+        queue: &queue::Sender<Outgoing>,
+        packet: impl FnOnce() -> bytes::Bytes,
+    ) -> Result<()> {
         let permit = queue.try_reserve().map_err(|_| Error::Capacity)?;
         if queue.capacity() < self.reserve() {
             return Err(Error::Capacity);
         }
-        permit.send(Outgoing::Data(packet, self));
+        permit.send(Outgoing::Data(packet(), self));
         Ok(())
     }
     fn permitted(&self, policy: HostPolicy, closed: &AtomicBool) -> bool {
@@ -140,7 +144,7 @@ impl Traffic {
 }
 
 enum Outgoing {
-    Data(Vec<u8>, Traffic),
+    Data(bytes::Bytes, Traffic),
     Drain(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -309,7 +313,7 @@ impl Leg {
                     if !self.valid(){break;}
                     if !traffic.permitted(self.policy,&self.scope_closed){continue;}
                     let bytes=packet.len();
-                    data::send(wire,Message::Binary(packet.into())).await?;
+                    data::send(wire,Message::Binary(packet)).await?;
                     let now=tokio::time::Instant::now();
                     pacer.charge(now,bytes);
                     if let Traffic::Ip(bytes)=traffic {self.relay_tx.fetch_add(bytes,Ordering::Relaxed);}
@@ -515,19 +519,34 @@ impl Leg {
     }
 }
 
-/// Copies received packets into shared blocks. A block is used again once
-/// nobody holds a packet from it, so a steady stream allocates next to nothing.
+/// Each writer owns a small ring of blocks. Queued packets keep immutable
+/// views alive. Reuse only a block with room or one whose views have drained.
 #[derive(Default)]
-pub(super) struct Arrivals(bytes::BytesMut);
-impl Arrivals {
-    const BLOCK: usize = 32 * 1024;
+pub(super) struct PacketBlocks<const BLOCK: usize> {
+    slabs: [bytes::BytesMut; 4],
+    current: usize,
+}
+pub(super) type Arrivals = PacketBlocks<{ 32 * 1024 }>;
+pub(super) type Departures = PacketBlocks<{ 8 * 1024 }>;
 
+impl<const BLOCK: usize> PacketBlocks<BLOCK> {
     pub(super) fn keep(&mut self, packet: &[u8]) -> bytes::Bytes {
-        if self.0.capacity() < packet.len() {
-            self.0.reserve(Self::BLOCK.max(packet.len()));
+        if self.slabs[self.current].capacity() < packet.len() {
+            let count = self.slabs.len();
+            let next = (self.current + 1) % count;
+            // Try every drained slab before replacing one. Never wait on the
+            // socket task or overwrite bytes that are still in its FIFO.
+            self.current = (0..count)
+                .map(|i| (next + i) % count)
+                .find(|&i| self.slabs[i].try_reclaim(packet.len()))
+                .unwrap_or_else(|| {
+                    self.slabs[next].reserve(BLOCK.max(packet.len()));
+                    next
+                });
         }
-        self.0.extend_from_slice(packet);
-        self.0.split().freeze()
+        let slab = &mut self.slabs[self.current];
+        slab.extend_from_slice(packet);
+        slab.split().freeze()
     }
 }
 
@@ -718,7 +737,12 @@ impl Channels {
         }
     }
 
-    pub fn send(&self, bytes: Vec<u8>, traffic: Traffic) -> Result<()> {
+    pub(super) fn send(
+        &self,
+        bytes: std::borrow::Cow<'_, [u8]>,
+        traffic: Traffic,
+        blocks: &mut Departures,
+    ) -> Result<()> {
         if !traffic.permitted(self.policy, &self.scope_closed) {
             return Err(Error::Denied);
         }
@@ -728,7 +752,10 @@ impl Channels {
         if !channel.online.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
-        traffic.enqueue(&channel.send, bytes)
+        traffic.enqueue(&channel.send, || match bytes {
+            std::borrow::Cow::Borrowed(packet) => blocks.keep(packet),
+            std::borrow::Cow::Owned(packet) => packet.into(),
+        })
     }
 }
 
@@ -754,6 +781,21 @@ mod tests {
     use futures_util::SinkExt;
 
     #[test]
+    fn packet_views_survive_rotation_and_drained_blocks_are_reused() {
+        let mut blocks = PacketBlocks::<64>::default();
+        let held: Vec<_> = (0..8).map(|n| blocks.keep(&[n; 64])).collect();
+        let reusable = held.last().unwrap().as_ptr();
+        for (n, view) in held.into_iter().enumerate() {
+            assert_eq!(view[..], [n as u8; 64]);
+        }
+        for _ in 0..3 {
+            drop(blocks.keep(&[0; 64]));
+        }
+        assert_eq!(blocks.keep(&[2; 64]).as_ptr(), reusable);
+        assert_eq!(blocks.keep(&[3; 65])[..], [3; 65]);
+    }
+
+    #[test]
     fn continuity_relay_reserves_control_and_ack_slots_without_reordering() -> Result<()> {
         use crate::Priority::*;
         let (tx, mut rx) = queue::channel(LEG);
@@ -766,23 +808,23 @@ mod tests {
         ] {
             let traffic = || class.map_or(Traffic::Protocol, Traffic::Scope);
             while sent < limit {
-                traffic().enqueue(&tx, vec![sent as u8])?;
+                traffic().enqueue(&tx, || vec![sent as u8].into())?;
                 sent += 1;
             }
             assert!(matches!(
-                traffic().enqueue(&tx, vec![]),
+                traffic().enqueue(&tx, || vec![].into()),
                 Err(Error::Capacity)
             ));
         }
         for n in sent..LEG {
-            Traffic::Control.enqueue(&tx, vec![n as u8])?;
+            Traffic::Control.enqueue(&tx, || vec![n as u8].into())?;
         }
         assert!(matches!(
-            Traffic::Control.enqueue(&tx, vec![]),
+            Traffic::Control.enqueue(&tx, || vec![].into()),
             Err(Error::Capacity)
         ));
         for n in 0..LEG {
-            assert!(matches!(rx.try_recv(),Ok(Outgoing::Data(v,_)) if v==[n as u8]));
+            assert!(matches!(rx.try_recv(),Ok(Outgoing::Data(v,_)) if v[..]==[n as u8]));
         }
         assert!(!Traffic::Protocol.permitted(HostPolicy::Standard, &AtomicBool::new(true)));
         Ok(())
@@ -852,7 +894,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         tokio::spawn(async move {
-            let packet = || Outgoing::Data(vec![7; 1400], Traffic::Protocol);
+            let packet = || Outgoing::Data(vec![7; 1400].into(), Traffic::Protocol);
             while send.send(packet()).await.is_ok() {}
         });
 
@@ -908,7 +950,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             if writes == "a packet" {
-                let _ = send.try_send(Outgoing::Data(vec![7; 100], Traffic::Protocol));
+                let _ = send.try_send(Outgoing::Data(vec![7; 100].into(), Traffic::Protocol));
             }
             let mut arrived = vec![];
             while let Some(event) = events.recv().await {
@@ -1014,7 +1056,7 @@ mod tests {
         let pump = tokio::spawn(async move { leg.pump(wire, &mut moves).await });
         // Always more than the leg may send.
         tokio::spawn(async move {
-            let packet = || Outgoing::Data(vec![7; 1400], Traffic::Protocol);
+            let packet = || Outgoing::Data(vec![7; 1400].into(), Traffic::Protocol);
             while send.send(packet()).await.is_ok() {}
         });
         for round in 0..20 {

@@ -319,19 +319,36 @@ directory only when every page has arrived and every key, access and derived
 address is valid. Then send its generation as `APPLIED`.
 
 The owner publishes every 4 s and once more after 1 s if a connected member has
-not confirmed. It sends at most 32 pages for each member and 2,048 in total per
+not confirmed and the roster has at most 1,023 members. It sends at most
+32 snapshot pages for each member and 2,048 directory frames in total per
 tick. Membership changes cancel what is still queued. For 30 s after it starts,
 an owner of up to 1,023 members lists all of them, and it keeps listing a
 member for 30 s after losing it, so that others keep their direct paths.
 
-A member that confirmed the previous generation, and whose own access has not
-changed, receives a delta instead. Operations 0, 1 and 2 add or update a
-contact with full, services or packets access, and 3 removes one. No changes
-renew the directory. Accept a delta only while the directory is valid, when
-the previous generation matches and the new one is larger. Refuse repeated
-keys, the owner, the member itself, unknown removals and access outside the
-member's own. A refused delta changes nothing. More than 31 changes need a
-full directory.
+A member whose own access has not changed can receive a delta from its
+confirmed generation. If a member might have applied a newer generation,
+the owner can send a separate delta from each possible base to the same new
+generation. It retains up to ten bases published in the preceding 24 s. An
+`APPLIED` for a sent generation rules out older bases. When the number of
+connected members times the number of retained bases exceeds 24,576, and
+no retained change withdraws access, the owner tries the newest candidate
+and one rotating older candidate per member. A revocation tries all
+retained alternatives, starting with the newest candidate for each member.
+A member with an expired candidate and remaining usable bases enters paced
+snapshot recovery while it continues receiving deltas. An ACK for a retained
+base clears the need to schedule recovery. The owner rotates through
+recipients, admitting up to one eighth of connected members rounded up and
+up to 256 pages per publication.
+A larger first snapshot can use the whole recovery turn. An unencodable
+base, member grant change, or lack of usable bases requires a full
+directory without waiting for that rotation. Operations 0, 1 and 2 add or
+update a contact with full, services or packets access, and 3 removes one.
+A delta without changes renews the directory. Accept a delta only while
+the directory is valid, when the previous generation matches and the new one
+is larger. Refuse repeated keys,
+the owner, the member itself, unknown removals and access outside the
+member's own. Validate access and addresses against the final set of
+changes before applying any. A refused delta changes nothing.
 
 #### Working without the owner
 

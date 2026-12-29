@@ -28,7 +28,7 @@ pub struct ChannelHandle {
 }
 
 /// How many processed buffers wait for the next frames of a channel.
-pub(super) const SPENT: usize = 64;
+pub(super) const SPENT: usize = 512;
 
 /// A received frame. Its buffer returns to the inbox after use.
 pub(crate) struct Body<'a>(Vec<u8>, &'a mpsc::SyncSender<Vec<u8>>);
@@ -263,10 +263,10 @@ impl ChannelHandle {
         };
         let mut last = Error::NoRoute;
         for route in choices.into_iter().flatten() {
-            if route == ChannelRoute::Automatic {
+            if route != ChannelRoute::Carrier {
                 let (addr, len) = match core
                     .node
-                    .send_channel_frame_into(self.peer, self.scope, frame, now, wire_buf)
+                    .channel_route_into(self.peer, self.scope, frame, now, route, wire_buf)
                 {
                     Ok((addr, _, len)) => (addr, len),
                     Err(Error::Unavailable) => continue,
@@ -294,8 +294,7 @@ impl ChannelHandle {
                     continue;
                 }
                 let traffic = priority.map_or(Traffic::Protocol, Traffic::Scope);
-                core.tx_buf[..len].copy_from_slice(&wire_buf[..len]);
-                let result = core.send_tx_buf(addr, len, traffic);
+                let result = core.send_wire(addr, wire_buf[..len].into(), traffic);
                 match result {
                     Err(e @ (Error::Capacity | Error::NoRoute | Error::Unavailable)) => last = e,
                     done => return done,
@@ -310,23 +309,18 @@ impl ChannelHandle {
                 Err(Error::Unavailable) => continue,
                 Err(e) => return Err(e),
             };
-            let result = if route == ChannelRoute::Carrier {
-                let port = core
-                    .paths
-                    .as_ref()
-                    .and_then(|p| p.port.as_ref())
-                    .ok_or(Error::State)?;
-                port.try_send(datagram.0, datagram.1)
-            } else {
-                core.send_traffic(datagram, priority.map_or(Traffic::Protocol, Traffic::Scope))
-            };
+            let port = core
+                .paths
+                .as_ref()
+                .and_then(|p| p.port.as_ref())
+                .ok_or(Error::State)?;
+            let result = port.try_send(datagram.0, datagram.1);
             match result {
                 Err(e @ (Error::Capacity | Error::NoRoute | Error::Unavailable)) => {
-                    if route == ChannelRoute::Carrier
-                        && let Some(r) = core
-                            .paths
-                            .as_mut()
-                            .and_then(|p| p.routes.get_mut(&self.peer))
+                    if let Some(r) = core
+                        .paths
+                        .as_mut()
+                        .and_then(|p| p.routes.get_mut(&self.peer))
                     {
                         r.carrier_retry =
                             Some(now + Duration::from_millis(250 << r.refusals.min(5)));
@@ -335,7 +329,7 @@ impl ChannelHandle {
                     }
                     last = e;
                 }
-                Ok(()) if route == ChannelRoute::Carrier => {
+                Ok(()) => {
                     if let Some(r) = core
                         .paths
                         .as_mut()

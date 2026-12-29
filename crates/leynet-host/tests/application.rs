@@ -4508,6 +4508,27 @@ async fn lab_channel(
     lab.run_until(Duration::from_secs(10), both).await
 }
 
+#[cfg(feature = "simulation")]
+#[tokio::test(start_paused = true)]
+async fn cancelling_an_untimed_send_withdraws_its_write() -> Result<()> {
+    let mut lab = lab(33, 2)?;
+    let (near, far) = lab_channel(&mut lab, "withdrawal", Default::default()).await?;
+    {
+        // Let send put its write in the queue without giving the pump a turn.
+        let mut send = std::pin::pin!(near.send(b"withdrawn"));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert_eq!(near.stats()?.waiting_writes, 1);
+    }
+    drop(near.queue(b"queued").await?);
+    let last = near.queue(b"last").await?;
+    lab.run_until(Duration::from_secs(2), last.delivered())
+        .await?;
+    assert_eq!(far.receive().await?, b"queued");
+    assert_eq!(far.receive().await?, b"last");
+    assert_eq!(far.stats()?.received, 2);
+    Ok(())
+}
+
 /// Eight messages, room for about four of them, and a device that is gone.
 #[cfg(feature = "simulation")]
 #[tokio::test(start_paused = true)]
@@ -4986,7 +5007,10 @@ async fn taking_away_access_ends_what_is_open() -> Result<()> {
         }
     });
     let ask = async |client: &leynet_host::ServiceClient, limit| {
-        client.call([], limit).await?.next().await
+        let mut stream = client.call([], limit).await?;
+        let reply = stream.next().await?;
+        assert_eq!(stream.next().await?, None);
+        Ok::<_, Error>(reply)
     };
     let limit = Duration::from_secs(30);
     let work = async {

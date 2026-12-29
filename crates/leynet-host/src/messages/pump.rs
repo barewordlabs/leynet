@@ -11,7 +11,7 @@ pub(super) struct Pump {
     pub(super) latest: Arc<AtomicU64>,
     pub(super) epoch: u64,
     pub(super) replacement: Arc<StdMutex<Option<Delivery>>>,
-    pub(super) spare_payloads: Arc<StdMutex<Vec<Vec<u8>>>>,
+    pub(super) spare_payloads: Arc<StdMutex<PayloadPool>>,
     pub(super) binding: Binding,
     pub(super) peer: Peer,
     /// Messages that wait for the next path. They go before all in `writes`.
@@ -151,10 +151,7 @@ impl Pump {
     /// Put back a message that nothing has left of.
     fn hold(&mut self, mut write: Write) {
         write.permit.park();
-        if let Some(state) = &write.state {
-            // Fails if its time has run out. Then nobody sends it any more.
-            let _ = state.compare_exchange(SUBMITTED, WAITING, Ordering::AcqRel, Ordering::Acquire);
-        }
+        write.done.park();
         self.held.push_front(write);
     }
     /// The next message for a channel that is `open`, or else one to hold.
@@ -488,8 +485,7 @@ impl Pump {
                         if !channel.paired(){continue}
                         if !self.paced.is_empty(){continue}
                         if self.pending.is_empty() && let Ok(mut pool) = self.spare_payloads.lock() {
-                            pool.clear();
-                            pool.shrink_to_fit();
+                            pool.idle_tick();
                         }
                         let before=channel.retries();
                         let open=channel.tick(tick_now,&mut out)?;
@@ -607,24 +603,23 @@ impl Pump {
         channel: &mut Channel,
         out: &mut Output,
         buffers: &mut Buffers,
-        write: Write,
+        mut write: Write,
     ) -> Result<()> {
-        if write.withdraw && write.done.is_closed() {
+        if write.done.withdrawn() {
+            self.recycle_payload(write.message.payload);
             return Ok(());
         }
         if self.kind == ChannelKind::Latest && self.latest.load(Ordering::Acquire) != write.ticket {
-            let _ = write.done.send(Err(Error::Superseded));
+            self.recycle_payload(write.message.payload);
+            write.done.send(Err(Error::Superseded));
             return Ok(());
         }
         if write.expires != 0 && write.expires <= self.peer.network.runtime.unix_ms()? {
-            let _ = write.done.send(Err(Error::Expired));
+            self.recycle_payload(write.message.payload);
+            write.done.send(Err(Error::Expired));
             return Ok(());
         }
-        if let Some(state) = &write.state
-            && state
-                .compare_exchange(WAITING, SUBMITTED, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if !write.done.submit() {
             self.recycle_payload(write.message.payload);
             return Ok(());
         }
@@ -639,7 +634,7 @@ impl Pump {
                     self.recycle_payload(write.message.payload);
                     if let Err(e) = result {
                         self.stats.lock().map_err(|_| Error::State)?.dropped += 1;
-                        let _ = write.done.send(Err(e));
+                        write.done.send(Err(e));
                     } else {
                         self.completed(len, write.done)?;
                     }
@@ -661,14 +656,9 @@ impl Pump {
         Ok(())
     }
 
-    fn recycle_payload(&self, mut payload: Vec<u8>) {
-        if payload.capacity() > 0
-            && payload.capacity() <= MAX_MESSAGE * 2
-            && let Ok(mut pool) = self.spare_payloads.lock()
-            && pool.len() < 2
-        {
-            payload.clear();
-            pool.push(payload);
+    fn recycle_payload(&self, payload: Vec<u8>) {
+        if let Ok(mut pool) = self.spare_payloads.lock() {
+            pool.recycle(payload);
         }
     }
 
@@ -682,11 +672,11 @@ impl Pump {
         }
     }
 
-    fn completed(&self, len: u64, done: oneshot::Sender<Result<()>>) -> Result<()> {
+    fn completed(&self, len: u64, done: Completion) -> Result<()> {
         let mut stats = self.stats.lock().map_err(|_| Error::State)?;
         stats.sent += 1;
         stats.bytes_sent += len;
-        let _ = done.send(Ok(()));
+        done.send(Ok(()));
         Ok(())
     }
     fn deliver(

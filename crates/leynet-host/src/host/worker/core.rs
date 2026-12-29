@@ -60,7 +60,7 @@ pub(super) struct Core {
     pub(super) waiting: Vec<PendingPsk>,
     pub(super) channel_inboxes: BTreeMap<InboxKey, ChannelInbox>,
     pub(super) listeners: BTreeMap<(AppScope, Route), Listening>,
-    pub(super) tx_buf: Box<[u8; DATAGRAM]>,
+    departures: super::super::channels::Departures,
     // The payload of the packet in hand.
     body: Vec<u8>,
 }
@@ -323,7 +323,7 @@ impl Core {
         }
         let (tx, rx) = mpsc::sync_channel(depth);
         let moved = Arc::new(AtomicBool::new(false));
-        let (spend, spent) = mpsc::sync_channel(SPENT);
+        let (spend, spent) = mpsc::sync_channel(depth.min(SPENT));
         let inbox = ChannelInbox {
             revision,
             tx,
@@ -392,7 +392,7 @@ impl Core {
             waiting: Vec::new(),
             channel_inboxes: BTreeMap::new(),
             listeners: BTreeMap::new(),
-            tx_buf: Box::new([0u8; DATAGRAM]),
+            departures: Default::default(),
             body: Vec::new(),
         }
     }
@@ -450,53 +450,27 @@ impl Core {
         }
     }
 
-    pub(super) fn send_tx_buf(
-        &mut self,
-        to: SocketAddr,
-        len: usize,
-        traffic: Traffic,
-    ) -> Result<()> {
-        if !self.authorized() {
-            return Err(Error::State);
-        }
-        let bytes = &self.tx_buf[..len];
-        if let Some(channels) = &self.channels
-            && to == self.switch_marker
-        {
-            return channels.send(bytes.to_vec(), traffic);
-        }
-        match &self.socket {
-            Port::Udp(socket) => {
-                let socket = match &self.ipv6 {
-                    Some(ipv6) if to.is_ipv6() => ipv6,
-                    _ => socket,
-                };
-                if !matches!(socket.send_to(bytes, to), Ok(n) if n == bytes.len()) {
-                    self.errors = self.errors.saturating_add(1);
-                    return Err(Error::Unavailable);
-                }
-            }
-            Port::External(port) => port.try_send(to, bytes.to_vec())?,
-            Port::Closed => return Err(Error::State),
-        }
-        if let Traffic::Ip(n) = traffic {
-            self.bytes.direct_tx = self.bytes.direct_tx.saturating_add(n);
-        }
-        Ok(())
-    }
-
     pub(super) fn send_traffic(
         &mut self,
         Datagram(to, bytes): Datagram,
         traffic: Traffic,
     ) -> Result<()> {
+        self.send_wire(to, bytes.into(), traffic)
+    }
+
+    pub(super) fn send_wire(
+        &mut self,
+        to: SocketAddr,
+        bytes: std::borrow::Cow<'_, [u8]>,
+        traffic: Traffic,
+    ) -> Result<()> {
         if !self.authorized() {
             return Err(Error::State);
         }
         if let Some(channels) = &self.channels
             && to == self.switch_marker
         {
-            return channels.send(bytes, traffic);
+            return channels.send(bytes, traffic, &mut self.departures);
         }
         match &self.socket {
             Port::Udp(socket) => {
@@ -509,7 +483,7 @@ impl Core {
                     return Err(Error::Unavailable);
                 }
             }
-            Port::External(port) => port.try_send(to, bytes)?,
+            Port::External(port) => port.try_send(to, bytes.into_owned())?,
             Port::Closed => return Err(Error::State),
         }
         if let Traffic::Ip(n) = traffic {
@@ -622,6 +596,18 @@ impl Core {
                         }
                     }
                 }
+            }
+            ReceivedAction::Send(Datagram(address, mut packet))
+                if !matches!(self.socket, Port::External(_)) =>
+            {
+                // The relay can return our receive allocation. Keep the larger
+                // buffer once UDP or the outbound queue has taken the bytes.
+                let sent = self.send_wire(address, packet.as_slice().into(), Traffic::Control);
+                if packet.capacity() > body.capacity() {
+                    packet.clear();
+                    *body = packet;
+                }
+                sent?;
             }
             ReceivedAction::Send(packet) => self.send(packet)?,
             ReceivedAction::Introduce(a, b) => {
@@ -742,18 +728,19 @@ impl Core {
                     if !granted {
                         self.node.grant_app_scope(from, scope)?;
                     }
+                    let mut response = [0; DATAGRAM];
                     let sealed = self.node.send_channel_frame_into(
                         from,
                         scope,
                         &unknown,
                         now,
-                        &mut self.tx_buf,
+                        &mut response,
                     );
                     if !granted {
                         self.node.revoke_app_scope(from, scope);
                     }
                     let (to, _, len) = sealed?;
-                    self.send_tx_buf(to, len, Traffic::Protocol)?;
+                    self.send_wire(to, response[..len].into(), Traffic::Protocol)?;
                 }
             }
             ReceivedAction::None => {}

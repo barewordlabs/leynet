@@ -7,8 +7,10 @@ use crate::Instant;
 
 /// Room before the first measurement.
 const START: usize = 256 * 1024;
-/// Timers wake a millisecond or two late, so no path counts as faster than that.
-const TIMER: Duration = Duration::from_millis(2);
+/// Scheduling, batching, and timer wake floor across async hops so fast
+/// sub-millisecond paths keep multiple full messages in flight without
+/// collapsing into a two-message starvation trap.
+const TIMER: Duration = Duration::from_millis(8);
 
 /// A limit for unconfirmed bytes that follows the path. Only admit a message
 /// while they are below it.
@@ -49,6 +51,14 @@ impl SendWindow {
         *self = Self::new(self.maximum, self.ceiling, now);
     }
 
+    /// Anchor a fresh delivery sample when a peer transitions out of idle so
+    /// idle time before a burst (or after an incomplete `< 20 ms` tail) is not
+    /// divided into the next bandwidth sample.
+    pub fn note_active(&mut self, now: Instant) {
+        self.sampled = now;
+        self.delivered = 0;
+    }
+
     /// The peer has confirmed a message of so many bytes.
     pub fn delivered(&mut self, bytes: u64, rtt: Option<Duration>, now: Instant) {
         self.delivered = self.delivered.saturating_add(bytes);
@@ -74,10 +84,12 @@ impl SendWindow {
             return;
         }
         // Two delay products, and room for one whole message. The time that a
-        // message spent in a queue does not count, or the queue would keep itself.
+        // message spent in a queue does not count, or the queue would keep itself,
+        // and sub-millisecond paths still keep at least `TIMER` of pipeline depth.
         let trip = self
             .minimum_rtt
-            .map_or(rtt, |least| rtt.min(2 * least.max(TIMER)));
+            .map_or(rtt, |least| rtt.min(2 * least.max(TIMER)))
+            .max(TIMER);
         let products = 2.0 * self.bytes_per_second as f64 * trip.as_secs_f64();
         let target = MAX_MESSAGE
             .saturating_add(products as usize)
@@ -188,5 +200,75 @@ mod tests {
         // Time that goes backwards measures nothing.
         small.delivered(1000, None, start);
         assert_eq!(small.bytes_per_second(), 1000);
+    }
+
+    #[test]
+    fn a_submillisecond_fast_path_keeps_pipeline_filled() {
+        let start = Instant::now();
+        let mut window = SendWindow::new(MAXIMUM, u32::MAX, start);
+        // Simulate 10 seconds idle before first message enters.
+        let burst = start + Duration::from_secs(10);
+        window.note_active(burst);
+        // Sub-millisecond LAN/loopback frame RTT (300 us) at 32 MiB/s.
+        let mut now = burst;
+        for _ in 0..40 {
+            now += Duration::from_millis(2);
+            window.delivered(MAX_MESSAGE as u64, Some(Duration::from_micros(300)), now);
+        }
+        assert!(
+            window.limit() >= 4 * MAX_MESSAGE,
+            "sub-ms fast path collapsed window to {} bytes (bw={} B/s)",
+            window.limit(),
+            window.bytes_per_second()
+        );
+        // Verify full simulation at 32 MiB/s with 300 us base latency stays saturated.
+        let (longest, used) = fill(f64::from(32 << 20), Duration::from_micros(300), 2000);
+        assert!(longest < Duration::from_millis(100), "{longest:?}");
+        assert!(used > 0.9, "used {used}");
+    }
+
+    #[test]
+    fn sub_20ms_tail_before_idle_does_not_collapse_bandwidth() {
+        let start = Instant::now();
+        let mut window = SendWindow::new(MAXIMUM, u32::MAX, start);
+        // Scenario A: a small 1 KiB message finishes in 1 ms (leaving delivered > 0),
+        // then the link sits idle for 10s, then a 64 KiB burst starts.
+        window.note_active(start);
+        window.delivered(
+            1024,
+            Some(Duration::from_millis(1)),
+            start + Duration::from_millis(1),
+        );
+        let burst = start + Duration::from_secs(10);
+        window.note_active(burst);
+        let mut now = burst;
+        for _ in 0..20 {
+            now += Duration::from_millis(2);
+            window.delivered(MAX_MESSAGE as u64, Some(Duration::from_millis(1)), now);
+        }
+        assert!(
+            window.bytes_per_second() > (20 << 20),
+            "bw collapsed after idle tail: {} B/s",
+            window.bytes_per_second()
+        );
+        assert!(
+            window.limit() >= 4 * MAX_MESSAGE,
+            "window collapsed after idle tail: {} B",
+            window.limit()
+        );
+
+        // Scenario B: warm 32 MiB/s link followed by 10x 1s-spaced 1 KiB pings
+        // must not decay the warm bandwidth estimate during idle gaps.
+        let warm_bw = window.bytes_per_second();
+        for n in 1..=10u64 {
+            let at = now + Duration::from_secs(n);
+            window.note_active(at);
+            window.delivered(
+                1024,
+                Some(Duration::from_millis(1)),
+                at + Duration::from_millis(1),
+            );
+        }
+        assert_eq!(window.bytes_per_second(), warm_bw);
     }
 }

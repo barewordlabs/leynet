@@ -515,12 +515,27 @@ fn noise_kk_seal_and_receive_into_are_strictly_zero_alloc_direct_and_relayed() {
     mesh_x.grant_app_scope(id_y.id, scope).unwrap();
     mesh_y.grant_app_scope(id_x.id, scope).unwrap();
 
+    let mut relay_buf = Vec::with_capacity(DATAGRAM);
     let (allocs, reallocs, bytes) = measure_allocs(|| {
         for _ in 0..100 {
-            let (dest, _, _) = mesh_x
+            let (dest, _, len) = mesh_x
                 .send_channel_frame_into(id_y.id, scope, &frame, tr, &mut wire_buf)
                 .unwrap();
             assert_eq!(dest, addr_r);
+            let ReceivedAction::Send(packet) = mesh_r
+                .receive_into(addr_x, &wire_buf[..len], tr, &mut relay_buf)
+                .unwrap()
+            else {
+                panic!("missing forwarded packet")
+            };
+            assert_eq!(packet.0, addr_y);
+            assert!(relay_buf.is_empty());
+            let delivered = mesh_y
+                .receive_into(addr_r, &packet.1, tr, &mut recv_buf)
+                .unwrap();
+            assert!(matches!(delivered, ReceivedAction::Channel { from, .. } if from == id_x.id));
+            assert_eq!(recv_buf, frame);
+            relay_buf = packet.1;
         }
     });
     assert_eq!(
@@ -862,14 +877,18 @@ fn a_named_channel_allocates_only_the_delivered_messages() {
     let mut pair = NamedPair::ready(ChannelKind::Messages);
     let message = vec![0x5A; MAX_MESSAGE];
     let mut ready = Vec::with_capacity(2048);
-    let mut deliver = |count: usize| {
+    let mut deliver = |count: usize, reorder: bool| {
         let now = pair.now;
         let [sender, receiver] = &mut pair.ends;
         let (out, packet) = (&mut pair.out, &mut pair.packet);
         let mut delivered = 0;
+        let mut received = 0;
         for _ in 0..count {
             sender.send(1, &message, now, out).unwrap();
             ready.append(&mut out.frames);
+            if !reorder {
+                ready.reverse();
+            }
             while let Some((sequence, _)) = ready.pop() {
                 let length = sender.transmit_into(sequence, now, packet).unwrap();
                 let step = receiver.receive(
@@ -889,6 +908,7 @@ fn a_named_channel_allocates_only_the_delivered_messages() {
                 ));
                 for done in out.messages.drain(..) {
                     assert_eq!(done.payload, message);
+                    received += 1;
                 }
                 let length = receiver.acknowledge_into(packet).unwrap();
                 let step = sender.receive(&packet[..length], 1, now, || Ok(0), usize::MAX, out);
@@ -900,18 +920,24 @@ fn a_named_channel_allocates_only_the_delivered_messages() {
                 };
                 delivered += done;
                 ready.append(&mut out.frames);
-                // In order, so that nothing waits for a gap.
+                // After the initial packet, deliver the rest in order.
                 ready.sort_unstable_by(|a, b| b.cmp(a));
             }
         }
-        assert_eq!((delivered, sender.uncertain()), (count, 0));
+        assert_eq!((received, delivered, sender.uncertain()), (count, count, 0));
     };
-    deliver(8);
-    let (allocs, reallocs, bytes) = measure_allocs(|| deliver(50));
-    // The message itself, the list it arrives in and its open assembly.
+    deliver(8, false);
+    assert_eq!(
+        measure_allocs(|| deliver(50, false)),
+        (50, 0, 50 * MAX_MESSAGE as u64),
+        "only the owned payload should allocate in order"
+    );
+    deliver(8, true);
+    let (allocs, reallocs, bytes) = measure_allocs(|| deliver(50, true));
+    let tail = MAX_MESSAGE % MAX_FRAME_PAYLOAD;
     assert!(
-        reallocs == 0 && allocs <= 50 * 3 && bytes < 50 * (65536 + 1024),
-        "{allocs} allocations, {reallocs} reallocations, {bytes} bytes for 50 messages"
+        reallocs == 0 && allocs <= 100 && bytes <= 50 * (MAX_MESSAGE + tail) as u64,
+        "{allocs} allocations, {reallocs} reallocations, {bytes} bytes for 50 reordered messages"
     );
 }
 

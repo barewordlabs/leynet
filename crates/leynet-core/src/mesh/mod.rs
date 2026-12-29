@@ -1153,6 +1153,21 @@ impl Mesh {
         now: Instant,
         out: &mut [u8; DATAGRAM],
     ) -> Result<(SocketAddr, u64, usize)> {
+        self.channel_route_into(to, scope, frame_bytes, now, ChannelRoute::Automatic, out)
+    }
+
+    /// Seal a channel frame on the requested route in caller-owned storage.
+    /// A carrier destination is logical and must only be used by its carrier.
+    #[cfg(feature = "channel")]
+    pub fn channel_route_into(
+        &mut self,
+        to: Id,
+        scope: crate::channel::AppScope,
+        frame_bytes: &[u8],
+        now: Instant,
+        route: ChannelRoute,
+        out: &mut [u8; DATAGRAM],
+    ) -> Result<(SocketAddr, u64, usize)> {
         if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
             return Err(Error::Denied);
         }
@@ -1161,7 +1176,17 @@ impl Mesh {
         }
         let revision = self.peer_path_revision(to).ok_or(Error::Denied)?;
         let parts = [&[CHANNEL, scope.wire_tag()], frame_bytes];
-        let (address, length) = self.seal_into(to, CHANNEL, parts, now, out)?;
+        let (address, length) = match route {
+            ChannelRoute::Automatic => self.seal_into(to, CHANNEL, parts, now, out)?,
+            ChannelRoute::Primary => {
+                self.check_carried(to, CHANNEL, now)?;
+                self.primary_route_into(to, parts, now, out)?
+            }
+            ChannelRoute::Carrier => {
+                self.check_carried(to, CHANNEL, now)?;
+                (carrier_address(to), self.seal_primary(to, parts, now, out)?)
+            }
+        };
         Ok((address, revision, length))
     }
 
@@ -1176,23 +1201,10 @@ impl Mesh {
         now: Instant,
         route: ChannelRoute,
     ) -> Result<(Datagram, u64)> {
-        if !self.directory.authorized(now) || !self.has_app_scope(to, scope) {
-            return Err(Error::Denied);
-        }
-        if !Self::valid_channel(frame_bytes) {
-            return Err(Error::Packet);
-        }
-        let rev = self.peer_path_revision(to).ok_or(Error::Denied)?;
-        let parts = [&[CHANNEL, scope.wire_tag()], frame_bytes];
-        let dgram = match route {
-            ChannelRoute::Automatic => self.seal(to, CHANNEL, parts, now)?,
-            ChannelRoute::Carrier => self.carried(to, CHANNEL, parts, now)?,
-            ChannelRoute::Primary => {
-                let Datagram(_, bytes) = self.carried(to, CHANNEL, parts, now)?;
-                self.wrap(to, bytes, None, now)?
-            }
-        };
-        Ok((dgram, rev))
+        let mut out = [0; DATAGRAM];
+        let (address, revision, len) =
+            self.channel_route_into(to, scope, frame_bytes, now, route, &mut out)?;
+        Ok((Datagram(address, out[..len].to_vec()), revision))
     }
 
     #[cfg(feature = "channel")]
@@ -1367,6 +1379,17 @@ impl Mesh {
         {
             return Ok((endpoint, link.seal_into(ends, parts, now, plain, out)?));
         }
+        self.primary_route_into(to, parts, now, out)
+    }
+
+    fn primary_route_into(
+        &mut self,
+        to: Id,
+        parts: [&[u8]; 2],
+        now: Instant,
+        out: &mut [u8; DATAGRAM],
+    ) -> Result<(SocketAddr, usize)> {
+        let via = self.peers.get(&to).ok_or(Error::Denied)?.peer.via;
         if let Some(via) = via
             && !self.owner_offline(now)
         {
@@ -1411,23 +1434,27 @@ impl Mesh {
         self.wrap(to, packet, None, now)
     }
 
-    fn carried(&mut self, to: Id, tag: u8, parts: [&[u8]; 2], now: Instant) -> Result<Datagram> {
+    fn check_carried(&self, to: Id, tag: u8, now: Instant) -> Result<()> {
         if !self.is_managed()
             || !self.directory.authorized(now)
             || self.policy != HostPolicy::Standard
         {
             return Err(Error::Denied);
         }
-        let peer = self.peers.get_mut(&to).ok_or(Error::Denied)?;
+        let peer = self.peers.get(&to).ok_or(Error::Denied)?;
         if !peer.link.live(now) || !peer.link.permits(tag, now) {
             return Err(Error::Unavailable);
         }
-        Ok(Datagram(
-            carrier_address(to),
-            peer.link
-                .seal((self.identity.id, to), parts, now, &mut self.scratch.plain)?,
-        ))
+        Ok(())
     }
+
+    fn carried(&mut self, to: Id, tag: u8, parts: [&[u8]; 2], now: Instant) -> Result<Datagram> {
+        self.check_carried(to, tag, now)?;
+        let mut out = [0; DATAGRAM];
+        let len = self.seal_primary(to, parts, now, &mut out)?;
+        Ok(Datagram(carrier_address(to), out[..len].to_vec()))
+    }
+
     /// Tell every connected peer that this node is leaving, so none of them
     /// waits for a timeout. Send these last: no session survives the call.
     pub fn farewell(&mut self, now: Instant) -> Vec<Datagram> {
@@ -1782,7 +1809,8 @@ impl Mesh {
     }
 
     /// Like [`Self::receive`], but writes a payload to `out`, which it clears
-    /// first. `out` holds no payload after any other action.
+    /// first. `out` holds no payload after any other action. A relay may move
+    /// its allocation into the returned datagram. Recycle it after transmission.
     pub fn receive_into(
         &mut self,
         address: SocketAddr,
@@ -2025,9 +2053,12 @@ impl Mesh {
                     }
                     return Ok(ReceivedAction::None);
                 }
-                let datagram = self.envelope(inner.to, FORWARD, body, now)?;
+                let mut wire = [0; DATAGRAM];
+                let (address, len) =
+                    self.seal_into(inner.to, FORWARD, [&[FORWARD], body], now, &mut wire)?;
+                out.extend_from_slice(&wire[..len]);
                 self.forwarded = self.forwarded.saturating_add(1);
-                Ok(ReceivedAction::Send(datagram))
+                Ok(ReceivedAction::Send(Datagram(address, std::mem::take(out))))
             }
             FORWARD if via.is_none() => {
                 self.process_into(address, Some(from), Packet::parse(body)?, now, false, out)

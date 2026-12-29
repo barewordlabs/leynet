@@ -9,6 +9,12 @@ use crate::identity::{Id, Identity, card_id};
 mod roaming;
 
 #[test]
+fn idle_roster_links_have_a_fixed_memory_budget() {
+    // Includes the offer override present only in test builds.
+    assert!(size_of::<super::link::Link>() <= 512);
+}
+
+#[test]
 fn delayed_packets_deliver_once_without_rewinding_address_or_service_permission() {
     let left = Identity::from_secret([91; 32]).unwrap();
     let right = Identity::from_secret([92; 32]).unwrap();
@@ -1151,23 +1157,52 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
     pages.retain(|p| packet_destination(&p.1).ok() == Some(target.id()));
     assert_eq!(pages.len(), 1);
     assert!(pages[0].1.len() < 96);
-    // Drop the renewal. No acknowledgement means the next publication must be full.
-    let later = now + Duration::from_secs(12);
+    // Drop the renewal packet, then drop both repair acknowledgements.
+    // Each round must find the target's actual base.
+    for (seconds, expected) in [(12, 2), (16, 3)] {
+        let repair = now + Duration::from_secs(seconds);
+        pages.clear();
+        owner.refresh_roster(repair, &mut pages);
+        pages.retain(|p| packet_destination(&p.1).ok() == Some(target.id()));
+        assert_eq!(pages.len(), expected);
+        assert!(pages.iter().all(|packet| packet.1.len() < 96));
+        let mut acks = 0;
+        for packet in &pages {
+            match target.receive(marker, &packet.1, repair) {
+                Ok(Action::Send(_)) => acks += 1,
+                Err(crate::Error::Denied) => {}
+                _ => panic!("unexpected delta repair result"),
+            }
+        }
+        assert_eq!(acks, 1);
+        assert!(target.peer_status(removed, repair).is_none());
+    }
+    // The recipient's own grant is outside the delta format.
+    let later = now + Duration::from_secs(20);
+    owner
+        .peers
+        .get_mut(&target.id())
+        .unwrap()
+        .peer
+        .contact
+        .access = Access::Services;
     pages.clear();
     owner.refresh_roster(later, &mut pages);
-    assert_eq!(
-        pages
-            .iter()
-            .filter(|p| packet_destination(&p.1).ok() == Some(target.id()))
-            .count(),
-        3
-    );
+    pages.retain(|p| packet_destination(&p.1).ok() == Some(target.id()));
+    assert_eq!(pages.len(), 3);
     let first = pages
         .iter()
         .find(|p| packet_destination(&p.1).ok() == Some(target.id()))
         .unwrap();
     target.receive(marker, &first.1, later)?;
     // Replace an unfinished full view with a sparse projection crossing a page boundary.
+    owner
+        .peers
+        .get_mut(&target.id())
+        .unwrap()
+        .peer
+        .contact
+        .access = Access::Full;
     let neighbours = owner
         .peers
         .keys()
@@ -1211,7 +1246,46 @@ fn paged_directory_is_atomic_over_encrypted_links() -> crate::Result<()> {
     };
     owner.receive(marker, &ack.1, renewal)?;
     assert_eq!(target.status(renewal).len(), 33);
-    let later = renewal + Duration::from_secs(24);
+    // Changing a recipient's own grant requires a snapshot. The recipient
+    // stays excluded and an incompatible neighbor is filtered by the new grant.
+    let owner_id = owner.id();
+    owner
+        .peers
+        .get_mut(&target.id())
+        .unwrap()
+        .peer
+        .contact
+        .access = Access::Services;
+    owner
+        .peers
+        .get_mut(&neighbours[0])
+        .unwrap()
+        .peer
+        .contact
+        .access = Access::Packets;
+    sparse.clear();
+    let regrant = renewal + Duration::from_secs(4);
+    owner.refresh_roster(regrant, &mut sparse);
+    sparse.retain(|p| packet_destination(&p.1).ok() == Some(target.id()));
+    assert_eq!(sparse.len(), 1);
+    let Action::Send(ack) = target.receive(marker, &sparse[0].1, regrant)? else {
+        panic!("missing grant change acknowledgement")
+    };
+    owner.receive(marker, &ack.1, regrant)?;
+    assert_eq!(target.peers.len(), 32);
+    assert!(!target.peers.contains_key(&target.id()));
+    assert!(!target.peers.contains_key(&neighbours[0]));
+    assert_eq!(
+        target.peers[&owner_id].peer.contact.access,
+        Access::Services
+    );
+    assert!(
+        target
+            .peers
+            .values()
+            .all(|entry| entry.peer.contact.access == Access::Services)
+    );
+    let later = regrant + Duration::from_secs(24);
     target.refresh_roster(later, &mut vec![]);
     assert_eq!(target.status(later).len(), 1);
     // Exercise more than one machine word of page indices. Only two live
@@ -2129,6 +2203,187 @@ fn a_list_with_the_same_address_twice_is_fine_for_services() -> crate::Result<()
             let done = node.roster(id, &list, Duration::from_secs(60), Instant::now());
             assert_eq!(done.is_ok(), works, "{own} {access:?}: {done:?}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn received_directory_delta_work_depends_on_changed_contacts() -> crate::Result<()> {
+    use super::members::DELTA_CONTACT_VISITS;
+    let mut office = Office::new(Duration::from_secs(600))?;
+    office.run(20);
+    assert!(office.connected());
+    let owner = office.owner.id();
+    let stable = office.b.id();
+    let revision = office.a.peer_path_revision(stable);
+    let now = office.now;
+    let keys = (0..510u64)
+        .map(|n| {
+            let mut secret = [81; 32];
+            secret[..8].copy_from_slice(&n.to_be_bytes());
+            Identity::from_secret(secret)
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+    for size in [64, 128, 256, 512] {
+        let mut roster = vec![0, 0];
+        roster.extend(office.a.peer_public_key(stable).unwrap());
+        for key in &keys[..size - 2] {
+            roster.push(1);
+            roster.extend(key.public_key());
+        }
+        office
+            .a
+            .roster(owner, &roster, Duration::from_secs(600), now)?;
+        office.a.publication.current = Some([1; 8]);
+        assert_eq!(office.a.peers.len(), size);
+        let revoked = &keys[size - 3];
+        let mut delta = vec![1; 8];
+        delta.extend([2; 8]);
+        delta.push(3);
+        delta.extend(revoked.public_key());
+
+        let mut invalid = delta.clone();
+        invalid.push(0);
+        invalid.extend(office.a.peer_public_key(owner).unwrap());
+        assert!(office.a.receive_delta(owner, &invalid, now).is_err());
+        assert_eq!(office.a.publication.current, Some([1; 8]));
+        assert_eq!(office.a.peers.len(), size);
+        assert!(office.a.peers.contains_key(&revoked.id));
+
+        office.a.receive_delta(owner, &delta, now)?;
+        // Read the owner's role, look up the removed peer, and commit its removal.
+        assert_eq!(DELTA_CONTACT_VISITS.get(), 3);
+        assert_eq!(office.a.peers.len(), size - 1);
+        assert!(!office.a.active_peers.contains(&revoked.id));
+        assert!(!office.a.peers.contains_key(&revoked.id));
+        assert_eq!(office.a.peer_path_revision(stable), revision);
+        assert!(office.a.is_peer_live(stable, now));
+        assert!(office.a.receive_delta(owner, &delta, now).is_err());
+        assert_eq!(office.a.publication.current, Some([2; 8]));
+    }
+    Ok(())
+}
+
+#[test]
+fn received_directory_delta_preflights_the_final_address_owners() -> crate::Result<()> {
+    let plan = AddressPlan::default();
+    let now = Instant::now();
+    let [a, b] = twins()?;
+    let address = plan.ipv4_of(a.id);
+    let local = Identity::from_secret([79; 32])?;
+    let owner = Identity::from_secret([78; 32])?;
+    let mut member = Mesh::new(local, vec![pinned(&owner, DST)], MeshConfig::default())?;
+    member.set_managed_member(owner.id)?;
+    let mut roster = vec![0, 0];
+    roster.extend(a.public_key());
+    roster.push(1);
+    roster.extend(b.public_key());
+    member.roster(owner.id, &roster, Duration::ZERO, now)?;
+    member.publication.current = Some([1; 8]);
+    let mut delta = vec![1; 8];
+    delta.extend([2; 8]);
+    delta.push(0);
+    delta.extend(b.public_key());
+    assert!(member.receive_delta(owner.id, &delta, now).is_err());
+    assert_eq!(member.addresses.ipv4.get(&address), Some(&a.id));
+    assert_eq!(member.peer_access(b.id), Some(Access::Services));
+    delta.push(3);
+    delta.extend(a.public_key());
+    member.receive_delta(owner.id, &delta, now)?;
+    assert_eq!(member.addresses.ipv4.get(&address), Some(&b.id));
+    assert_eq!(member.addresses.mac.get(&plan.mac_of(b.id)), Some(&b.id));
+    assert_eq!(member.peer_access(a.id), None);
+    assert_eq!(member.peer_access(b.id), Some(Access::Full));
+    let mut expired = vec![2; 8];
+    expired.extend([3; 8]);
+    expired.push(3);
+    expired.extend(b.public_key());
+    assert!(
+        member
+            .receive_delta(owner.id, &expired, now + Duration::from_secs(24))
+            .is_err()
+    );
+    assert_eq!(member.peer_access(b.id), Some(Access::Full));
+
+    for owner_claims_address in [false, true] {
+        let [colliding, proposed] = twins()?;
+        let alternate = Identity::from_secret([78; 32])?;
+        let (owner, local) = if owner_claims_address {
+            (colliding, alternate)
+        } else {
+            (alternate, colliding)
+        };
+        let mut member = Mesh::new(local, vec![pinned(&owner, DST)], MeshConfig::default())?;
+        member.set_managed_member(owner.id)?;
+        member.roster(owner.id, &[0], Duration::ZERO, now)?;
+        member.publication.current = Some([1; 8]);
+        let mut delta = vec![1; 8];
+        delta.extend([2; 8]);
+        delta.push(0);
+        delta.extend(proposed.public_key());
+        assert!(member.receive_delta(owner.id, &delta, now).is_err());
+        assert_eq!(member.publication.current, Some([1; 8]));
+        assert_eq!(member.peers.len(), 1);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "channel")]
+#[test]
+fn caller_owned_channel_routes_preserve_selection_and_scope() -> crate::Result<()> {
+    use super::{ChannelRoute, DATAGRAM, ReceivedAction, carrier_address};
+    use crate::channel::AppScope;
+    let mut link = Direct::new()?;
+    link.run(12);
+    let (from, to, now) = (link.owner.id(), link.member.id(), link.now);
+    assert!(link.owner.uses_shortcut(to, now));
+    let marker = MeshConfig::default().port_plan.switch_marker();
+    let scope = AppScope::try_new(9).ok_or(crate::Error::State)?;
+    let other = AppScope::try_new(11).ok_or(crate::Error::State)?;
+    link.owner.grant_app_scope(to, scope)?;
+    link.member.grant_app_scope(from, scope)?;
+    let mut wire = [0; DATAGRAM];
+    let mut received = Vec::with_capacity(DATAGRAM);
+    for route in [
+        ChannelRoute::Primary,
+        ChannelRoute::Automatic,
+        ChannelRoute::Carrier,
+    ] {
+        let frame = b"route selection";
+        assert!(matches!(
+            link.owner
+                .channel_route_into(to, other, frame, now, route, &mut wire),
+            Err(crate::Error::Denied)
+        ));
+        let (address, revision, len) = link
+            .owner
+            .channel_route_into(to, scope, frame, now, route, &mut wire)?;
+        assert_eq!(Some(revision), link.owner.peer_path_revision(to));
+        let action = match route {
+            ChannelRoute::Carrier => {
+                assert_eq!(address, carrier_address(to));
+                link.member
+                    .receive_carried_into(&wire[..len], now, &mut received)?
+            }
+            ChannelRoute::Primary => {
+                assert_eq!(address, marker);
+                link.member
+                    .receive_into(marker, &wire[..len], now, &mut received)?
+            }
+            ChannelRoute::Automatic => {
+                assert_eq!(address, SocketAddr::from(Direct::MEMBER));
+                link.member.receive_into(
+                    SocketAddr::from(Direct::OWNER),
+                    &wire[..len],
+                    now,
+                    &mut received,
+                )?
+            }
+        };
+        assert!(
+            matches!(action, ReceivedAction::Channel {from: sender, scope: grant, ..} if sender == from && grant == scope)
+        );
+        assert_eq!(received, frame);
     }
     Ok(())
 }

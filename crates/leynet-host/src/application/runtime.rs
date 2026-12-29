@@ -664,13 +664,57 @@ impl Budget {
         message.urgent() && now >= self.expedited_until
     }
 
+    /// Uncontended fast path when no messages are waiting and the channel is open.
+    /// Avoids inserting/removing a `BTreeMap` node or arming `Notify`.
+    fn try_enter_direct(&mut self, priority: Priority, bytes: usize, now: Instant) -> Option<Room> {
+        if !self.waiting.is_empty() {
+            return None;
+        }
+        let window = self.window.limit();
+        let margin = (window / 8).min(16384);
+        let used = self.active - self.urgent;
+        let foreground = priority != Priority::Background;
+        let urgent = priority == Priority::Interactive && bytes <= URGENT;
+        let fits = if foreground {
+            used + bytes <= window
+        } else {
+            let limit = window.saturating_sub(margin).max(crate::MAX_MESSAGE);
+            used - self.foreground + bytes <= limit
+        };
+        let expedite = urgent && now >= self.expedited_until;
+        let room = if fits && (self.next <= now || expedite) {
+            Room::Window
+        } else if !fits && urgent && self.urgent + bytes <= URGENT && (self.next <= now || expedite)
+        {
+            Room::Urgent
+        } else {
+            return None;
+        };
+        let was_idle = self.active == 0;
+        self.take(room, bytes);
+        if was_idle {
+            self.window.note_active(now.into_std());
+        }
+        let earliest = now.checked_sub(TIMER).unwrap_or(now);
+        let interval = bytes as f64 / f64::from(self.pacing);
+        self.next = self.next.max(earliest) + Duration::from_secs_f64(interval);
+        if expedite {
+            self.expedited_until = self.next;
+        }
+        Some(room)
+    }
+
     /// Give a message its room, and charge all its bytes to the same pacing clock.
     fn enter(&mut self, id: u64, room: Room, now: Instant) -> usize {
         let Some(message) = self.waiting.remove(&id) else {
             return 0;
         };
+        let was_idle = self.active == 0;
         self.take(room, message.bytes);
         if !matches!(room, Room::Parked) {
+            if was_idle {
+                self.window.note_active(now.into_std());
+            }
             // Allow a short burst after a late timer.
             let earliest = now.checked_sub(TIMER).unwrap_or(now);
             let interval = message.bytes as f64 / f64::from(self.pacing);
@@ -738,11 +782,17 @@ impl Permit {
 }
 impl Drop for Permit {
     fn drop(&mut self) {
+        let mut wake = false;
         if let Ok(mut s) = self.flow.state.lock() {
-            s.waiting.remove(&self.ticket);
+            if self.ticket != 0 {
+                s.waiting.remove(&self.ticket);
+            }
             s.give_back(self.room, self.bytes);
+            wake = !s.waiting.is_empty();
         }
-        self.flow.notify.notify_waiters();
+        if wake {
+            self.flow.notify.notify_waiters();
+        }
     }
 }
 pub(crate) struct Admission<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -797,6 +847,7 @@ impl Flow {
         Ok((s.window.limit(), s.window.bytes_per_second(), s.pacing))
     }
     pub(crate) fn feedback(&self, sample: Option<(u64, Option<Duration>)>) {
+        let mut wake = false;
         if let Ok(mut s) = self.state.lock() {
             if let Some((bytes, rtt)) = sample {
                 s.window.delivered(bytes, rtt, Instant::now().into_std());
@@ -822,8 +873,11 @@ impl Flow {
                     .max(crate::MAX_MESSAGE.min(self.maximum)),
             );
             s.pacing = limits.bytes_per_second.clamp(1, s.cap);
+            wake = !s.waiting.is_empty();
         }
-        self.notify.notify_waiters();
+        if wake {
+            self.notify.notify_waiters();
+        }
     }
     /// Wait for room to send a message. While the channel is not `open`, other
     /// channels do not wait for it.
@@ -840,6 +894,16 @@ impl Flow {
         let bytes = bytes.max(64);
         let ticket = {
             let mut s = self.state.lock().map_err(|_| Error::State)?;
+            let is_open = open.load(Ordering::Acquire);
+            let now = Instant::now();
+            if is_open && let Some(room) = s.try_enter_direct(priority, bytes, now) {
+                return Ok(Permit {
+                    flow: self.clone(),
+                    ticket: 0,
+                    bytes,
+                    room,
+                });
+            }
             let reserve = if priority == Priority::Interactive {
                 0
             } else {
@@ -850,13 +914,12 @@ impl Flow {
             }
             s.serial = s.serial.checked_add(1).ok_or(Error::Capacity)?;
             let ticket = s.serial;
-            let now = Instant::now();
             s.waiting.insert(
                 ticket,
                 Waiting {
                     since: now,
                     seen: now,
-                    open: open.load(Ordering::Acquire),
+                    open: is_open,
                     weight,
                     bytes,
                     priority,
@@ -872,6 +935,10 @@ impl Flow {
         };
         loop {
             let wake = self.notify.notified();
+            tokio::pin!(wake);
+            // Register before taking the state lock so concurrent `Permit::drop`
+            // or `feedback` notifications cannot slip between unlock and await.
+            wake.as_mut().enable();
             let look = {
                 let mut s = self.state.lock().map_err(|_| Error::State)?;
                 let now = Instant::now();

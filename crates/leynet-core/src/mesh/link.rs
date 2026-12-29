@@ -271,15 +271,17 @@ impl Session {
 #[derive(Default)]
 pub(super) struct Link {
     private_direct: bool,
-    opening: Option<Opening>,
+    // A roster has a link for every known peer. Allocate handshake and
+    // transport state only for attempts in flight and established sessions.
+    opening: Option<Box<Opening>>,
     // An unanswered attempt replaced early, and when to replace the current one.
-    overtaken: Option<Opening>,
+    overtaken: Option<Box<Opening>>,
     hasten: Option<Instant>,
-    offered: Option<Session>,
+    offered: Option<Box<Session>>,
     // The attempt before it. A peer that retried early may use either answer.
-    replaced: Option<Session>,
-    inbound: Option<Session>,
-    outbound: Option<Session>,
+    replaced: Option<Box<Session>>,
+    inbound: Option<Box<Session>>,
+    outbound: Option<Box<Session>>,
     /// The outbound session before the current one. The peer may not have seen
     /// the new one yet.
     former: Option<Token>,
@@ -559,7 +561,7 @@ impl Link {
             let attempt = (random()?, stamp(&mut self.stamped, now));
             let mut opening = handshake(identity, peer, attempt, true, self.private_direct, now)?;
             let bytes = send_hello(identity, peer, &mut opening, 0, self.local_offer())?;
-            self.opening = Some(opening);
+            self.opening = Some(Box::new(opening));
             return Ok(Some(bytes));
         }
         if self.outbound.is_some()
@@ -711,7 +713,7 @@ impl Link {
                 match local.negotiate(&offer) {
                     Ok(selection) => {
                         let session = opening.established(selection, now)?;
-                        self.replaced = self.offered.replace(session);
+                        self.replaced = self.offered.replace(Box::new(session));
                     }
                     Err(_) => self.incompatible = Some(now),
                 }
@@ -725,7 +727,7 @@ impl Link {
                         && o.stamp == p.sequence
                         && now.duration_since(o.created) < RETRY
                 };
-                let slot = if self.overtaken.as_ref().is_some_and(answered) {
+                let slot = if self.overtaken.as_deref().is_some_and(answered) {
                     &mut self.overtaken
                 } else {
                     &mut self.opening
@@ -763,7 +765,7 @@ impl Link {
                     // still counts until the next proof is due.
                     session.confirmed = before.confirmed;
                 }
-                self.outbound = Some(session);
+                self.outbound = Some(Box::new(session));
                 self.last_ping = None;
                 Ok(Event::Established(requested_at))
             }

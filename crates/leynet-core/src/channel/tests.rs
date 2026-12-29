@@ -727,3 +727,33 @@ fn too_many_unfinished_messages_end_the_session() -> Result<()> {
     assert!(c.is_active());
     Ok(())
 }
+
+#[test]
+fn frame_buffers_survive_burst_boundaries_then_retire() {
+    let mut sender =
+        ChannelSession::new(test_id(1), SCOPE_ALPHA, 0, 7, default_test_profile()).unwrap();
+    let now = Instant::now();
+    sender.opened = true;
+    let mut out = Vec::new();
+    let mut address = None;
+    for ms in [0, 900] {
+        let t = now + Duration::from_millis(ms);
+        let batch = sender.send_message(1, b"tiny", false, t).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(sender.spare.capacity() < SPARE);
+        sender
+            .handle_ack(sender.next_send_seq - 1, 32, &[], t, &mut out)
+            .unwrap();
+        sender.poll_retransmit_seqs(t, &mut out).unwrap();
+        let ptr = sender.spare[0].as_ptr();
+        assert_eq!(*address.get_or_insert(ptr), ptr);
+    }
+    sender
+        .poll_retransmit_seqs(now + Duration::from_secs(1), &mut out)
+        .unwrap();
+    assert_eq!(sender.spare.len(), 1);
+    sender
+        .poll_retransmit_seqs(now + Duration::from_secs(2), &mut out)
+        .unwrap();
+    assert_eq!(sender.spare.capacity(), 0);
+}

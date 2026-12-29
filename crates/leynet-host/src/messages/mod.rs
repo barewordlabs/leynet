@@ -18,16 +18,21 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, mpsc::RecvTimeoutError},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+mod payload_pool;
 mod pump;
+mod receipt;
+use payload_pool::PayloadPool;
 use pump::Pump;
+use receipt::Completion;
 
 pub use crate::channel::named::{MAX_MESSAGE, Message};
+pub use receipt::Receipt;
 /// Largest burst of paced frames before the pump looks at its other work.
 const BURST: usize = 32;
 const OPEN_LIMIT: Duration = Duration::from_secs(30);
@@ -77,9 +82,6 @@ pub struct ChannelStats {
     pub ready: bool,
 }
 
-const WAITING: u8 = 0;
-const SUBMITTED: u8 = 1;
-const CANCELLED: u8 = 2;
 struct Delivery {
     epoch: u64,
     expires: u64,
@@ -97,56 +99,11 @@ struct Pending {
     write: Write,
 }
 struct Write {
-    // A dropped send() withdraws a message that has not left. A queued one stays.
-    withdraw: bool,
     permit: Permit,
-    state: Option<Arc<AtomicU8>>,
     ticket: u64,
     expires: u64,
     message: Message,
-    done: oneshot::Sender<Result<()>>,
-}
-
-/// Delivery of one message accepted by [`MessageChannel::queue`].
-#[must_use = "a dropped receipt hides a failed delivery"]
-pub struct Receipt {
-    done: oneshot::Receiver<Result<()>>,
-    state: Option<Arc<AtomicU8>>,
-    deadline: Option<tokio::time::Instant>,
-}
-impl Receipt {
-    /// Reliable completion means cumulative peer ACK. Datagram completion
-    /// means local submission.
-    pub async fn delivered(self) -> Result<()> {
-        let state = self.state;
-        let done = async {
-            self.done.await.unwrap_or_else(|_| {
-                let submitted = state
-                    .as_ref()
-                    .is_some_and(|s| s.load(Ordering::Acquire) == SUBMITTED);
-                Err(if submitted {
-                    Error::DeliveryUncertain
-                } else {
-                    Error::State
-                })
-            })
-        };
-        match self.deadline {
-            None => done.await,
-            Some(end) => tokio::time::timeout_at(end, done)
-                .await
-                .unwrap_or_else(|_| {
-                    let submitted = state
-                        .as_ref()
-                        .is_some_and(|s| s.swap(CANCELLED, Ordering::AcqRel) == SUBMITTED);
-                    if submitted {
-                        Err(Error::DeliveryUncertain)
-                    } else {
-                        Err(Error::Expired)
-                    }
-                }),
-        }
-    }
+    done: Completion,
 }
 
 pub struct MessageChannel {
@@ -157,7 +114,7 @@ pub struct MessageChannel {
     open: Arc<AtomicBool>,
     latest: Arc<AtomicU64>,
     replacement: Arc<StdMutex<Option<Delivery>>>,
-    spare_payloads: Arc<StdMutex<Vec<Vec<u8>>>>,
+    spare_payloads: Arc<StdMutex<PayloadPool>>,
     outgoing: mpsc::Sender<Write>,
     incoming: Mutex<mpsc::Receiver<Delivery>>,
     stats: Arc<StdMutex<ChannelStats>>,
@@ -238,7 +195,7 @@ impl MessageChannel {
         };
         let latest = Arc::new(AtomicU64::new(0));
         let replacement = Arc::new(StdMutex::new(None));
-        let spare_payloads = Arc::new(StdMutex::new(Vec::new()));
+        let spare_payloads = Arc::new(StdMutex::new(PayloadPool::default()));
         let (outgoing, writes) = mpsc::channel(queue);
         let (delivery, incoming) = mpsc::channel(queue);
         let (stop, quit) = oneshot::channel();
@@ -300,7 +257,7 @@ impl MessageChannel {
                 let _ = ready.send(Err(reason));
             }
             for pending in pump.pending.drain(..) {
-                let _ = pending.write.done.send(Err(match pending.first {
+                pending.write.done.send(Err(match pending.first {
                     None => Error::DeliveryUncertain,
                     Some(_) => Error::State,
                 }));
@@ -428,7 +385,6 @@ impl MessageChannel {
                 .runtime
                 .problem(crate::Operation::Channel, "write_tickets", e)
         })?;
-        let state = withdraw.then(|| Arc::new(AtomicU8::new(WAITING)));
         let ticket = self
             .latest
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
@@ -445,29 +401,22 @@ impl MessageChannel {
                 () = self.outgoing.closed() => return Err(Error::State),
             };
             drop(admission);
-            let (done, rx) = oneshot::channel();
+            let (done, receipt) = Completion::pair(withdraw, deadline);
             let mut payload = self
                 .spare_payloads
                 .lock()
                 .ok()
-                .and_then(|mut pool| pool.pop())
-                .unwrap_or_default();
-            payload.clear();
+                .and_then(|mut pool| pool.take(data.len()))
+                .unwrap_or_else(|| Vec::with_capacity(data.len()));
             payload.extend_from_slice(data);
             slot.send(Write {
-                withdraw,
                 permit,
-                state: state.clone(),
                 ticket,
                 expires,
                 message: Message { stream_id, payload },
                 done,
             });
-            Ok(Receipt {
-                done: rx,
-                state,
-                deadline,
-            })
+            Ok(receipt)
         };
         match deadline {
             None => send.await,

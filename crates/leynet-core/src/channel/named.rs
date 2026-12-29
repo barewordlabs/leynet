@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::routed::{self, Datagram, Event, Exchange, Route};
 use super::{
     AppScope, ChannelFrameRef, ChannelProfile, ChannelSession, ChannelStepEvent, FrameKind,
-    MAX_CONCURRENT_STREAMS, MAX_FRAME_PAYLOAD, random_channel_id,
+    MAX_CONCURRENT_STREAMS, MAX_FRAME_PAYLOAD, ReceivedMessage, random_channel_id,
 };
 use crate::identity::Id;
 use crate::{Error, Instant, Result};
@@ -143,6 +143,7 @@ struct Driver {
     window: u16,
     unread: usize,
     retries: u64,
+    completed: Vec<ReceivedMessage>,
 }
 
 impl Driver {
@@ -160,6 +161,7 @@ impl Driver {
             window,
             unread: 0,
             retries: 0,
+            completed: Vec::new(),
         }
     }
     fn session(&self, id: u32) -> Result<ChannelSession> {
@@ -239,11 +241,17 @@ impl Driver {
             return Err(Error::State);
         }
         let mut needs_ack = false;
-        match session.receive_frame_step(frame, revision, now, &mut out.frames)? {
+        match session.receive_frame_step_reusing(
+            frame,
+            revision,
+            now,
+            &mut out.frames,
+            &mut self.completed,
+        )? {
             ChannelStepEvent::Opened => needs_ack = true,
             ChannelStepEvent::Acked => {}
-            ChannelStepEvent::Data { messages } => {
-                for m in messages {
+            ChannelStepEvent::Data { mut messages } => {
+                for m in messages.drain(..) {
                     if !self.remote_bound {
                         if m.stream_id != BIND || m.payload != self.binding.bytes {
                             return Err(Error::Denied);
@@ -260,6 +268,7 @@ impl Driver {
                         });
                     }
                 }
+                self.completed = messages;
                 needs_ack = true;
             }
             ChannelStepEvent::Closed | ChannelStepEvent::RemoteError { .. } => {

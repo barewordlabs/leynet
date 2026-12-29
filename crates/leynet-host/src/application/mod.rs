@@ -1422,6 +1422,7 @@ mod tests {
         // The same client goes on.
         let mut again = client.call(b"again", hour).await?;
         assert_eq!(again.next().await?.as_deref(), Some(&b"here"[..]));
+        assert_eq!(again.next().await?, None);
         server.abort();
         Ok(())
     }
@@ -1445,6 +1446,7 @@ mod tests {
         let next = tokio::spawn(async move { listener.accept().await?.respond(b"here").await });
         let mut again = client.call(b"again", Duration::from_secs(20)).await?;
         assert_eq!(again.next().await?.as_deref(), Some(&b"here"[..]));
+        assert_eq!(again.next().await?, None);
         next.await.map_err(|_| Error::State)?
     }
 
@@ -1623,7 +1625,9 @@ mod tests {
         // The channel is still the same one.
         let again = async {
             let mut call = client.call(b"again", limit).await?;
-            call.next().await
+            let reply = call.next().await?;
+            assert_eq!(call.next().await?, None);
+            Ok::<_, Error>(reply)
         };
         let answer = async { listener.accept().await?.respond(b"here").await };
         let (reply, _) = tokio::try_join!(again, answer)?;
@@ -1646,7 +1650,12 @@ mod tests {
         let limit = Duration::from_secs(20);
         let call = |body: &'static [u8]| {
             let client = client.clone();
-            async move { client.call(body, limit).await?.next().await }
+            async move {
+                let mut stream = client.call(body, limit).await?;
+                let reply = stream.next().await?;
+                assert_eq!(stream.next().await?, None);
+                Ok::<_, Error>(reply)
+            }
         };
         let (lost, _) = tokio::join!(call(b"one"), async {
             channel.receive().await?;

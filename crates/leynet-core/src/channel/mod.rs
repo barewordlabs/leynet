@@ -151,8 +151,8 @@ enum SessionState {
     Reset,
 }
 
-/// Enough recycled frame buffers for four pipelined 64 KiB messages; cleared on idle.
-const SPARE: usize = 256;
+/// Enough recycled frame buffers for up to nine pipelined 64 KiB messages; cleared on idle.
+const SPARE: usize = 512;
 
 /// Reliable ordered credit-flow-controlled `LNC1` session bound to one
 /// `(peer_id, scope, path_revision, channel_nonce)`.
@@ -181,6 +181,7 @@ pub struct ChannelSession {
     queued: VecDeque<PendingOutbound>,
     /// Buffers of acknowledged frames, for the next ones.
     spare: Vec<Vec<u8>>,
+    idle_since: Option<Instant>,
 
     // Inbound state
     expected_recv_seq: u32,
@@ -226,6 +227,7 @@ impl ChannelSession {
             inflight: VecDeque::new(),
             queued: VecDeque::new(),
             spare: Vec::new(),
+            idle_since: None,
             expected_recv_seq: 1,
             recv_window: BTreeMap::new(),
             stream_assemblies: BTreeMap::new(),
@@ -497,9 +499,11 @@ impl ChannelSession {
             .ok_or(Error::State)?;
         let ack_seq = self.expected_recv_seq.saturating_sub(1);
         let credit = self.advertised_credit();
-        if self.spare.capacity() == 0 {
-            self.spare.reserve_exact(SPARE);
-        }
+        // Size the free list for this flight, including earlier unacked frames.
+        // Tiny requests should not reserve space for 512 frame descriptors.
+        self.idle_since = None;
+        let flight = (self.queued.len() + self.inflight.len() + count).min(SPARE);
+        self.spare.reserve(flight.saturating_sub(self.spare.len()));
         for idx in 0..count {
             let offset = idx * MAX_FRAME_PAYLOAD;
             let chunk = &payload[offset..(offset + MAX_FRAME_PAYLOAD).min(payload.len())];
@@ -608,6 +612,18 @@ impl ChannelSession {
         now: Instant,
         out_seqs: &mut Vec<(u32, usize)>,
     ) -> Result<ChannelStepEvent> {
+        self.receive_frame_step_reusing(frame, path_revision, now, out_seqs, &mut Vec::new())
+    }
+
+    /// On a successful data step, moves the filled message buffer into the event.
+    fn receive_frame_step_reusing(
+        &mut self,
+        frame: ChannelFrameRef<'_>,
+        path_revision: u64,
+        now: Instant,
+        out_seqs: &mut Vec<(u32, usize)>,
+        completed: &mut Vec<ReceivedMessage>,
+    ) -> Result<ChannelStepEvent> {
         if let Some(reset) = self.on_path_revision(path_revision) {
             return Ok(ChannelStepEvent::ChannelReset(reset));
         }
@@ -630,13 +646,16 @@ impl ChannelSession {
                 if !self.opened {
                     return Err(Error::State);
                 }
-                let messages = self.handle_data_parts(
+                self.handle_data_parts(
                     frame.stream_id,
                     frame.seq,
                     frame.flags,
                     Cow::Borrowed(frame.payload),
+                    completed,
                 )?;
-                Ok(ChannelStepEvent::Data { messages })
+                Ok(ChannelStepEvent::Data {
+                    messages: std::mem::take(completed),
+                })
             }
             FrameKind::Ack => {
                 self.handle_ack(frame.ack_seq, frame.credit, frame.payload, now, out_seqs)?;
@@ -749,9 +768,16 @@ impl ChannelSession {
         if !self.is_active() {
             return Err(Error::State);
         }
-        // An idle channel keeps no buffers.
-        if self.inflight.is_empty() && self.queued.is_empty() {
+        // Polling between two bursts can observe a fully acknowledged queue.
+        // Release storage only after a sustained idle interval.
+        if self.inflight.is_empty()
+            && self.queued.is_empty()
+            && !self.spare.is_empty()
+            && now.saturating_duration_since(*self.idle_since.get_or_insert(now))
+                >= Duration::from_secs(1)
+        {
             self.spare = Vec::new();
+            self.idle_since = None;
         }
         let before = out.len();
         let timeout = self.retransmit_timeout();
@@ -963,12 +989,13 @@ impl ChannelSession {
         seq: u32,
         flags: u16,
         payload: Cow<'_, [u8]>,
-    ) -> Result<Vec<ReceivedMessage>> {
+        completed: &mut Vec<ReceivedMessage>,
+    ) -> Result<()> {
         if stream_id == 0 || seq == 0 {
             return Err(Error::Packet);
         }
         if seq < self.expected_recv_seq {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let window_end = self
             .expected_recv_seq
@@ -977,17 +1004,15 @@ impl ChannelSession {
             return Err(Error::Capacity);
         }
 
-        let mut completed = Vec::new();
         if seq == self.expected_recv_seq {
             // The next acknowledgement would cover a fragment that is refused
             // here, and the rest of its message would pass for a whole one.
-            return match self.consume_ready(stream_id, flags, payload, &mut completed) {
-                Ok(()) => Ok(completed),
-                Err(error) => {
-                    self.end(SessionState::Closed);
-                    Err(error)
-                }
-            };
+            if let Err(error) = self.consume_ready(stream_id, flags, payload, completed) {
+                self.end(SessionState::Closed);
+                completed.clear();
+                return Err(error);
+            }
+            return Ok(());
         }
 
         if let Some(existing) = self.recv_window.get(&seq) {
@@ -1007,7 +1032,7 @@ impl ChannelSession {
                 },
             );
         }
-        Ok(completed)
+        Ok(())
     }
 
     fn validate_sack(&self, ack_seq: u32, payload: &[u8]) -> Result<(u32, usize, [u32; 3])> {

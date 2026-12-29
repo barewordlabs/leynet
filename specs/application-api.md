@@ -258,11 +258,27 @@ that returns, so a crowded meeting point connects fewer of them. For larger
 deployments configure a dedicated meeting point with appropriate
 `Limits`. Outbound meeting legs share a bounded Tokio runtime.
 An unchanged large roster needs one renewal and one ACK
-per connected member every four seconds. Initial snapshots, membership
-churn and lost acknowledgments can still require quadratic total records. File size,
-descriptor budgets, the number of open channels and virtual address
-collisions can bind before the mesh limit. The address plan rejects IPv4
-and MAC collisions. Use a different key for a conflicting contact.
+per connected member every four seconds. For lost updates or ACKs, the
+owner keeps up to ten possible delta bases for 24 seconds. If there are
+more than 24,576 potential frames, a publication with no retained
+revocation sends the newest candidate and one rotating alternative per
+recipient. Revocations try every retained candidate. The owner attempts at
+most 2,048 directory frames per tick. Full snapshots cover first delivery,
+a changed recipient grant or interest graph, and bases that require more
+than 31 changes. If an unconfirmed base ages out, the owner keeps sending
+deltas from remaining bases and rotates full recovery through a limited
+cohort. Each publication reserves up to 256 pages and one eighth of
+connected recipients rounded up, with room for one larger directory to make
+progress. A member with no remaining base needs a full snapshot. A dense
+roster can still need quadratic total records when many members need
+snapshots at once.
+An alternative delta for a base the recipient no longer holds may count as
+a receive error. Only the delta that matches can renew or change its directory.
+The recipient checks and applies changes against its existing contact and
+address indexes. Other peers keep their connections.
+File size, descriptor budgets, the number of open channels and virtual
+address collisions can bind before the mesh limit. The address plan rejects
+IPv4 and MAC collisions. Use a different key for a conflicting contact.
 
 ## When the owner is away
 
