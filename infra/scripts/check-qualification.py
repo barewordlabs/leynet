@@ -24,6 +24,77 @@ def check_report(report, duration, minimum, maximum):
         raise ValueError("invalid latency distribution or p99 above budget")
 
 
+def passes(command, timeout):
+    env = os.environ.copy()
+    env.pop("LEYNET_COUNT_ALLOCS", None)
+    for measure in (False, True):
+        if measure:
+            env["LEYNET_COUNT_ALLOCS"] = "1"
+        report = json.loads(subprocess.check_output(command, env=env, timeout=timeout))
+        print(json.dumps(report, sort_keys=True), flush=True)
+        yield measure, report
+
+
+def allocation_pass(binary, mode, mib, echoes, p99_ms):
+    size = 65536
+    for measure, report in passes([binary, str(mib), str(size), str(echoes), mode], 120):
+        validate_route(report, mode, mib, echoes, p99_ms, measure)
+
+
+def validate_route(report, mode, mib, echoes, p99_ms, measure):
+    size = 65536
+    messages = mib * 1048576 // size
+    metrics = ("bulk_allocations", "bulk_allocated_bytes", "echo_allocations", "echo_allocated_bytes")
+    if (report["messages"] != messages or report["message_bytes"] != size
+            or report["verified_bytes"] != messages * size or report["echoes"] != echoes
+            or report["mode"] != mode or report["virtual_time"] is not (mode == "shaped")
+            or report["direct_afterwards"] is not (mode != "relay")):
+        raise ValueError(f"{mode} workload incomplete or wrong route")
+    if mode == "shaped" and (report["wire"]["dropped"] < 1 or report["wire"]["delivered"] < 1):
+        raise ValueError("virtual link did not exercise loss and delivery")
+    if not measure:
+        if any(report[key] is not None for key in metrics):
+            raise ValueError("unmeasured allocations must be null")
+        if not 0 <= report["echo_p50_us"] <= report["echo_p99_us"] <= p99_ms * 1000:
+            raise ValueError(f"{mode} echo latency outside budget")
+        return
+    if any(type(report[key]) is not int or report[key] <= 0 for key in metrics):
+        raise ValueError("missing allocation count or byte total")
+    # Direct delivery returns one owned buffer. The relay forwards wire
+    # buffers and the simulator also keeps a trace of network decisions.
+    volumes, per_message = {"direct": (2, 64), "warm": (2, 64),
+                            "relay": (6, 320), "shaped": (8, 384)}[mode]
+    if (not messages * size <= report["bulk_allocated_bytes"] < volumes * messages * size
+            or report["bulk_allocations"] > per_message * messages):
+        raise ValueError(f"{mode} bulk allocation outside budget")
+    if (report["echo_allocations"] > 64 * echoes
+            or report["echo_allocated_bytes"] > (65536 if mode == "shaped" else 16384) * echoes):
+        raise ValueError(f"{mode} echo allocation outside budget")
+
+
+def active_roster(binary, members):
+    pairs, messages, size = members // 2, 16, 65536
+    for measure, report in passes([binary, "active", str(members), str(pairs), str(messages), str(size)], 900):
+        if (report["members"] != members or report["pairs"] != pairs or report["message_bytes"] != size
+                or report["continued_pairs"] != pairs - 1 or report["revoked_pair_rejected"] is not True
+                or report["window_messages"] != 4):
+            raise ValueError("active roster did not replace one peer and retain the others")
+        for phase, count in (("initial_transfer", messages), ("recovery_transfer", 4)):
+            result = report[phase]
+            if (result["verified_messages"] != count * pairs or result["verified_bytes"] != count * size * pairs
+                    or not 0 <= result["direct_pairs_before"] <= pairs
+                    or not 0 <= result["direct_pairs_after"] <= pairs
+                    or not 0 < result["seconds"] <= 300
+                    or not math.isclose(result["mib_per_second"], result["verified_bytes"] / result["seconds"] / 1048576)):
+                raise ValueError(f"invalid active roster {phase} accounting")
+            for key in ("allocations", "allocated_bytes"):
+                if measure:
+                    if type(result[key]) is not int or result[key] < 1:
+                        raise ValueError(f"missing {phase} {key}")
+                elif result[key] is not None:
+                    raise ValueError("unmeasured allocations must be null")
+
+
 def doctor():
     stream = [{"running": True, "dropped": dropped, "card": "private",
                "peers": [{"relayed": True, "state": "online", "name": "private"}]}
@@ -95,6 +166,7 @@ def field(binary, seconds=3, relay=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--active-members", type=int, default=4, help="concurrent roster size (4 to 256)")
     parser.add_argument("--seconds", type=int, default=15)
     parser.add_argument("--min-mib", type=float, required=True, help="minimum verified MiB/s")
     parser.add_argument("--p99-ms", type=int, required=True, help="maximum p99 echo (milliseconds)")
@@ -102,7 +174,12 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.seconds <= 604800 or args.min_mib <= 0 or not math.isfinite(args.min_mib) or args.p99_ms <= 0:
         parser.error("invalid duration or budget")
+    if not 4 <= args.active_members <= 256:
+        parser.error("active roster needs 4 to 256 members")
     doctor()
+    for mode, mib, echoes in (("direct", 16, 256), ("warm", 16, 256), ("relay", 2, 128), ("shaped", 1, 128)):
+        allocation_pass(args.bin_dir / "throughput", mode, mib, echoes, args.p99_ms)
+    active_roster(args.bin_dir / "roster", args.active_members)
     field(args.bin_dir / "field")
     field(args.bin_dir / "field", relay=True)
     trace = args.bin_dir / "trace"

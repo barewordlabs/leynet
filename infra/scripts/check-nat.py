@@ -18,6 +18,8 @@ import subprocess
 import sys
 import time
 
+from process_line import exchange
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CASES = [("cone", "cone", False, "direct"), ("cone", "symmetric", False, "relay"),
          ("symmetric", "symmetric", False, "relay"), ("symmetric", "symmetric", True, "direct")]
@@ -90,12 +92,17 @@ class Lab:
         if ipv6:
             self.ipv6([a, b])
         docker("exec", a, "/leynet/leynet", "create", "--meeting", f"{alias}:8080", "--stun", f"{meet}:3478")
-        invite = subprocess.Popen(["docker", "exec", a, "/leynet/leynet", "invite", "--name", "far", "--yes"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        code = invite.stdout.readline()
-        docker("exec", "-i", b, "/leynet/leynet", "join", "--stun", f"{meet}:3478", input=code)
-        if invite.wait(timeout=60):
-            raise RuntimeError(f"invite: {invite.stderr.read()}")
+        with subprocess.Popen(["docker", "exec", a, "/leynet/leynet", "invite", "--name", "far", "--yes"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as invite:
+            try:
+                code = exchange(invite)
+                docker("exec", "-i", b, "/leynet/leynet", "join", "--stun", f"{meet}:3478", input=code)
+                if invite.wait(timeout=60):
+                    raise RuntimeError("invite failed")
+            finally:
+                if invite.poll() is None:
+                    invite.kill()
+                    invite.wait(timeout=5)
         docker("exec", a, "sh", "-c", "head -c 5000000 /dev/urandom > /root/file")
         docker("exec", "-d", b, "/leynet/leynet", "up", "--inbox", "/root/inbox")
         docker("exec", "-d", a, "/leynet/leynet", "up")

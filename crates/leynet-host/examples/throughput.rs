@@ -2,47 +2,18 @@
 //! be compared for the same work. Measure CPU time, instructions and memory from
 //! outside. `LEYNET_COUNT_ALLOCS=1` counts allocations, in a separate run.
 //!
-//! Arguments: MiB to move, bytes per message, number of small echoes.
-use leynet_host::{Error, IdentityProvider, LeyNet, MemoryStorage, Result, identity::Identity};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+//! Arguments: MiB to move, bytes per message, number of small echoes, optional direct/warm/relay/shaped.
+use leynet_host::{
+    Error, IdentityProvider, LeyNet, MAX_MESSAGE, MemoryStorage, Peer, Result, identity::Identity,
+};
+use std::time::Duration;
+use tokio::time::Instant;
 
-struct Counting;
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
+#[path = "support/route.rs"]
+mod route;
 
-fn note(size: usize) {
-    if COUNTING.load(Relaxed) {
-        ALLOCATIONS.fetch_add(1, Relaxed);
-        BYTES.fetch_add(size as u64, Relaxed);
-    }
-}
-fn counted() -> [u64; 2] {
-    [ALLOCATIONS.swap(0, Relaxed), BYTES.swap(0, Relaxed)]
-}
-
-// SAFETY: every call goes to the system allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, old: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        note(size);
-        unsafe { System.realloc(old, layout, size) }
-    }
-    unsafe fn dealloc(&self, old: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(old, layout) }
-    }
-}
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+#[path = "support/allocations.rs"]
+mod allocations;
 
 struct Ephemeral;
 impl IdentityProvider for Ephemeral {
@@ -50,8 +21,9 @@ impl IdentityProvider for Ephemeral {
         Identity::generate()
     }
 }
-async fn host() -> Result<LeyNet> {
+async fn host(relay: bool) -> Result<LeyNet> {
     LeyNet::builder()
+        .config(route::config(relay))
         .identity_provider(Ephemeral)
         .namespace("org.example.throughput")
         .storage(MemoryStorage::default())
@@ -70,25 +42,105 @@ fn argument(n: usize, default: u64) -> Result<u64> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let (mib, size, echoes) = (argument(1, 256)?, argument(2, 65536)?, argument(3, 1000)?);
-    let count = (mib << 20).div_ceil(size);
-    let mut message: Vec<u8> = (0..size).map(|i| (i ^ (i >> 7)) as u8).collect();
-    if message.len() < 8 {
+    let mode = std::env::args().nth(4).unwrap_or_else(|| "direct".into());
+    if !(8..=MAX_MESSAGE as u64).contains(&size) || std::env::args_os().nth(5).is_some() {
         return Err(Error::Configuration);
     }
-    let expected = message.clone();
-
-    let (owner, guest) = tokio::try_join!(host(), host())?;
+    let work = Work {
+        mib,
+        size,
+        echoes,
+        mode: &mode,
+    };
+    let relay = match mode.as_str() {
+        "direct" | "warm" => false,
+        "relay" => true,
+        #[cfg(feature = "simulation")]
+        "shaped" => return shaped(work).await,
+        _ => return Err(Error::Configuration),
+    };
+    let (owner, guest) = tokio::try_join!(host(relay), host(relay))?;
     let code = owner.invite().await?;
     let (a, b) = tokio::try_join!(owner.accept(), guest.pair(code))?;
-    // A relayed run and a direct one measure different things.
-    let wait = Instant::now();
-    while a.status()?.relayed || b.status()?.relayed {
-        if wait.elapsed() > Duration::from_secs(30) {
-            eprintln!("No direct path. A firewall may hold back a new program.");
-            return Err(Error::Unavailable);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let report = measure(a, b, work).await?;
+    owner.shutdown().await?;
+    guest.shutdown().await?;
+    println!("{report}");
+    Ok(())
+}
+
+struct Work<'a> {
+    mib: u64,
+    size: u64,
+    echoes: u64,
+    mode: &'a str,
+}
+
+#[cfg(feature = "simulation")]
+async fn shaped(work: Work<'_>) -> Result<()> {
+    use leynet_host::simulation::{Lab, Link};
+    tokio::time::pause();
+    let mut lab = Lab::new(vec![Identity::generate()?, Identity::generate()?], 41)?;
+    for (from, to) in [(0, 1), (1, 0)] {
+        lab.link(
+            from,
+            to,
+            Link {
+                delay: Duration::from_millis(20),
+                jitter_ms: 5,
+                loss_per_mille: 10,
+                duplicate_per_mille: 2,
+            },
+        )?;
+        lab.bandwidth(from, to, 2_000_000, 128_000)?;
     }
+    let operation = measure(lab.peer(0, 1)?, lab.peer(1, 0)?, work);
+    let mut report = lab.run_until(Duration::from_secs(600), operation).await?;
+    report["wire"] = serde_json::json!(lab.stats()?);
+    println!("{report}");
+    Ok(())
+}
+
+async fn measure(a: Peer, b: Peer, work: Work<'_>) -> Result<serde_json::Value> {
+    let Work {
+        mib,
+        size,
+        echoes,
+        mode,
+    } = work;
+    // Bind the channels to the requested path from the start. Opening on
+    // the relay first includes a path migration in the direct workload.
+    // A status lookup requests an on-demand peer, so query both ends.
+    let relay = mode == "relay";
+    if mode != "shaped" {
+        let wait = Instant::now();
+        loop {
+            let left = a.status()?;
+            let right = b.status()?;
+            if left.online && right.online && left.relayed == relay && right.relayed == relay {
+                break;
+            }
+            if wait.elapsed() > Duration::from_secs(30) {
+                eprintln!(
+                    "Requested {mode} route unavailable. Peer states {:?}/{:?}, direct checks {:?}/{:?}, relayed {}/{}",
+                    left.state,
+                    right.state,
+                    left.direct_check,
+                    right.direct_check,
+                    left.relayed,
+                    right.relayed
+                );
+                return Err(Error::Unavailable);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let count = (mib << 20).div_ceil(size);
+    let verified_bytes = count * size;
+    let mut message: Vec<u8> = (0..size).map(|i| (i ^ (i >> 7)) as u8).collect();
+    let expected = message.clone();
+
     let (tx, rx, ping, pong) = tokio::try_join!(
         a.channel("bulk").open(),
         b.channel("bulk").accept(),
@@ -96,7 +148,23 @@ async fn main() -> Result<()> {
         b.channel("ping").accept()
     )?;
 
-    COUNTING.store(std::env::var_os("LEYNET_COUNT_ALLOCS").is_some(), Relaxed);
+    if mode != "direct" {
+        for _ in 0..8 {
+            let (_, received) = tokio::try_join!(tx.send(&message), rx.receive())?;
+            if received != expected {
+                return Err(Error::Packet);
+            }
+            let answer = async { pong.send(pong.receive().await?).await };
+            let (_, _, heard) = tokio::try_join!(ping.send(b"warm"), answer, ping.receive())?;
+            if heard != b"warm" {
+                return Err(Error::Packet);
+            }
+        }
+    }
+    // Prepare measurement storage outside the counted regions.
+    let mut times = Vec::with_capacity(echoes as usize);
+    let measuring = std::env::var_os("LEYNET_COUNT_ALLOCS").is_some();
+    allocations::set_counting(measuring);
     let started = Instant::now();
     let send = async {
         let mut last = None;
@@ -120,9 +188,8 @@ async fn main() -> Result<()> {
     };
     tokio::try_join!(send, receive)?;
     let seconds = started.elapsed().as_secs_f64();
-    let bulk = counted();
+    let bulk = allocations::take_counts();
 
-    let mut times = Vec::with_capacity(echoes as usize);
     for _ in 0..echoes {
         let started = Instant::now();
         let answer = async { pong.send(pong.receive().await?).await };
@@ -132,22 +199,26 @@ async fn main() -> Result<()> {
         }
         times.push(started.elapsed().as_micros() as u64);
     }
-    let echo = counted();
-    COUNTING.store(false, Relaxed);
+    allocations::set_counting(false);
+    let echo = allocations::take_counts();
+    let left = a.status()?;
+    let right = b.status()?;
+    if !left.online || !right.online || left.relayed != relay || right.relayed != relay {
+        eprintln!("The requested {mode} route was lost during the workload.");
+        return Err(Error::Unavailable);
+    }
     times.sort_unstable();
-    println!(
-        "{}",
-        serde_json::json!({
-            "messages": count, "message_bytes": size, "verified_mib": mib,
-            "mib_per_second": mib as f64 / seconds,
-            "direct_afterwards": !a.status()?.relayed && !b.status()?.relayed,
-            "echo_p50_us": times[times.len() / 2],
-            "echo_p99_us": times[times.len() * 99 / 100],
-            "bulk_allocations": bulk[0], "bulk_allocated_bytes": bulk[1],
-            "echo_allocations": echo[0],
-        })
-    );
-    drop((tx, rx, ping, pong, a, b));
-    owner.shutdown().await?;
-    guest.shutdown().await
+    Ok(serde_json::json!({
+            "mode": mode, "virtual_time": mode == "shaped",
+            "messages": count, "message_bytes": size, "verified_bytes": verified_bytes,
+            "verified_mib": verified_bytes as f64 / 1048576.0, "echoes": echoes,
+            "mib_per_second": verified_bytes as f64 / 1048576.0 / seconds,
+            "direct_afterwards": !relay,
+            "echo_p50_us": times[(times.len() - 1) / 2],
+            "echo_p99_us": times[(times.len() * 99).div_ceil(100) - 1],
+            "bulk_allocations": measuring.then_some(bulk[0]),
+            "bulk_allocated_bytes": measuring.then_some(bulk[1]),
+            "echo_allocations": measuring.then_some(echo[0]),
+            "echo_allocated_bytes": measuring.then_some(echo[1]),
+    }))
 }

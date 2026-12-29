@@ -11,12 +11,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-struct NoLan;
-impl leynet_host::LocalIpProvider for NoLan {
-    fn local_ipv4(&self) -> Option<std::net::Ipv4Addr> {
-        None
-    }
-}
+#[path = "support/route.rs"]
+mod route;
 
 fn relay_only() -> bool {
     std::env::var_os("LEYNET_FIELD_RELAY_ONLY").is_some()
@@ -25,13 +21,8 @@ fn relay_only() -> bool {
 async fn open(path: &Path, namespace: &str) -> Result<LeyNet> {
     let mut key = Zeroizing::new([0; 32]);
     std::io::stdin().read_exact(key.as_mut())?;
-    let mut config = leynet_host::HostConfig::default();
-    if relay_only() {
-        config.local_ip_provider = std::sync::Arc::new(NoLan);
-        config.stun = None;
-    }
     LeyNet::builder()
-        .config(config)
+        .config(route::config(relay_only()))
         .namespace(namespace)
         .identity(Identity::from_secret(*key)?)
         .storage(FileStorage::open(path)?)

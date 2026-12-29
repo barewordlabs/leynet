@@ -54,7 +54,9 @@ async fn main() -> Result<()> {
     )?;
     let start = Instant::now();
     let mut batches = 0u64;
-    let mut histogram = vec![0u64; 40001];
+    // Use microseconds through 1 ms, then milliseconds through the timeout.
+    // Round up so a sample over the budget cannot fall in a passing bin.
+    let mut histogram = vec![0u64; 41000];
     let mut peak = Duration::ZERO;
     let mut total = Duration::ZERO;
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -77,7 +79,13 @@ async fn main() -> Result<()> {
                         return Err(Error::Packet);
                     }
                     let elapsed = started.elapsed();
-                    histogram[elapsed.as_millis().min(40000) as usize] += 1;
+                    let us = elapsed.as_nanos().div_ceil(1000);
+                    let bin = if us <= 1000 {
+                        us
+                    } else {
+                        999 + us.div_ceil(1000)
+                    };
+                    histogram[bin.min(40999) as usize] += 1;
                     peak = peak.max(elapsed);
                     total += elapsed;
                     Ok(())
@@ -97,13 +105,18 @@ async fn main() -> Result<()> {
     }
     let percentile = |percent: u64| {
         let mut cumulative = 0;
-        histogram
+        let bin = histogram
             .iter()
             .position(|&n| {
                 cumulative += n;
                 cumulative * 100 >= batches * percent
             })
-            .unwrap_or(40000)
+            .unwrap_or(40999);
+        if bin <= 1000 {
+            bin as f64 / 1000.0
+        } else {
+            (bin - 999) as f64
+        }
     };
     println!(
         "{}",
