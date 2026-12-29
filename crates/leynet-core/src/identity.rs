@@ -160,10 +160,15 @@ pub fn format_contact_card(public_key: &[u8; 32]) -> String {
 }
 
 /// Parse a `lyn1-<64hex>` contact card into its canonical 32-byte X25519 public
-/// key, rejecting noncanonical keys (`>= 2^255 - 19`) and all-zero keys.
+/// key, rejecting uppercase hex, noncanonical keys (`>= 2^255 - 19`), and
+/// low-order Curve25519 points (`specs/leynet-v1.md` §2.1–2.2).
 pub fn parse_contact_card(card: &str) -> Result<[u8; 32]> {
     let hex_part = card.strip_prefix(CARD_PREFIX).ok_or(Error::Configuration)?;
-    if hex_part.len() != 64 {
+    if hex_part.len() != 64
+        || !hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
         return Err(Error::Configuration);
     }
     let mut key = [0u8; 32];
@@ -177,15 +182,55 @@ pub fn card_id(card: &str) -> Option<Id> {
     parse_contact_card(card).ok().map(|k| Id::of_public_key(&k))
 }
 
-/// Reject noncanonical X25519 field encodings (`>= 2^255 - 19`) and zero keys.
+/// All five canonical (`< 2^255 - 19`) Curve25519 low-order u-coordinates
+/// (orders 1, 2, 4, and 8 on the curve and its quadratic twist).
+const CANONICAL_LOW_ORDER_KEYS: [[u8; 32]; 5] = [
+    // u = 0
+    [0u8; 32],
+    // u = 1
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    // u = 325606250916557431795983626356110631294008115727848805560023387167927233504
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    // u = 39382357235489614581723060781553021112529911719440698176882885853963445705823
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    // u = p - 1 = 2^255 - 20
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+/// Reject noncanonical X25519 field encodings (`>= 2^255 - 19`) and all
+/// low-order Curve25519 points (`specs/leynet-v1.md` §2.1).
 pub fn validate_public_key(key: &[u8; 32]) -> Result<()> {
-    if *key == [0; 32] {
-        return Err(Error::Configuration);
-    }
     let mut modulus = [0xffu8; 32];
     modulus[31] = 0x7f;
     modulus[0] = 0xed;
     if key.iter().rev().cmp(modulus.iter().rev()).is_ge() {
+        return Err(Error::Configuration);
+    }
+    let mut is_low_order = 0u8;
+    for bad in &CANONICAL_LOW_ORDER_KEYS {
+        let mut diff = 0u8;
+        for (a, b) in key.iter().zip(bad.iter()) {
+            diff |= a ^ b;
+        }
+        is_low_order |= u8::from(diff == 0);
+    }
+    if is_low_order != 0 {
         return Err(Error::Configuration);
     }
     Ok(())
@@ -219,12 +264,28 @@ mod tests {
         assert_eq!(card_id(&a.contact()), Some(a.id));
         assert!(parse_contact_card(&format!("bad1-{}", hex::encode(a.public_key()))).is_err());
 
-        // Noncanonical >= 2^255 - 19.
+        // Noncanonical >= 2^255 - 19 and all low-order Curve25519 points.
         let mut modulus = [0xffu8; 32];
         modulus[31] = 0x7f;
         modulus[0] = 0xed;
         assert!(parse_contact_card(&format_contact_card(&modulus)).is_err());
-        assert!(parse_contact_card(&format_contact_card(&[0; 32])).is_err());
+        for low in &CANONICAL_LOW_ORDER_KEYS {
+            assert!(validate_public_key(low).is_err(), "accepted low-order key");
+            assert!(parse_contact_card(&format_contact_card(low)).is_err());
+            assert!(
+                !StaticSecret::from([11u8; 32])
+                    .diffie_hellman(&PublicKey::from(*low))
+                    .was_contributory()
+            );
+        }
+        // High-bit / noncanonical low-order variants (u + p, high bit set).
+        for mut noncanon in CANONICAL_LOW_ORDER_KEYS {
+            noncanon[31] |= 0x80;
+            assert!(validate_public_key(&noncanon).is_err());
+        }
+        // Uppercase hex must be rejected per specs/leynet-v1.md §2.2.
+        let upper = format!("lyn1-{}", hex::encode(a.public_key()).to_ascii_uppercase());
+        assert!(parse_contact_card(&upper).is_err());
 
         // Bilateral meeting-channel rooms match symmetrically and separate domains.
         let d1 = [1u8; 8];
