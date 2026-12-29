@@ -119,10 +119,36 @@ fn wait(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
     }
     Ok(())
 }
+// NTFS can keep the directory entry's length at zero while the receiver
+// holds the file open. Query the file itself, tolerating concurrent removal.
+fn partial_bytes(inbox: &Path) -> Result<u64> {
+    let mut size = 0;
+    for entry in std::fs::read_dir(inbox)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with(".part") {
+            match std::fs::File::open(entry.path()) {
+                Ok(file) => size += file.metadata()?.len(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(size)
+}
+
 fn save(path: &Path, size: usize) -> Result<Vec<u8>> {
     let data: Vec<u8> = (0..size).map(|i| (i / 3 + i % 249) as u8).collect();
     std::fs::write(path, &data)?;
     Ok(data)
+}
+
+fn send_job_count(device: &Device) -> Result<usize> {
+    let profile: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(device.0.join("network/network.json"))?)?;
+    let jobs = profile["jobs"].as_object().into_iter().flatten();
+    Ok(jobs
+        .filter(|(key, _)| key.starts_with("leynet.send."))
+        .count())
 }
 
 #[test]
@@ -339,16 +365,7 @@ fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
     let arguments = arguments.each_ref().map(String::as_str);
     let source = path("disk.img");
     let data = save(&source, 400_000_000)?;
-    let partial = || -> Result<u64> {
-        let mut size = 0;
-        for entry in std::fs::read_dir(&inbox)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().ends_with(".part") {
-                size = entry.metadata()?.len();
-            }
-        }
-        Ok(size)
-    };
+    let partial = || partial_bytes(&inbox);
 
     let receiver = owner.up(&arguments)?;
     let sending = laptop
@@ -383,6 +400,22 @@ fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
     assert_eq!(std::fs::read_dir(&other)?.count(), 0);
     drop(changed);
     let _receiver = owner.up(&arguments)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = source.metadata()?.permissions();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))?;
+        // Privileged runners may still be able to open the file.
+        if std::fs::File::open(&source)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            let failed = laptop.run(&["resume", id])?;
+            assert!(!failed.status.success());
+            assert_eq!(partial()?, had);
+            assert_eq!(send_job_count(&laptop)?, 1);
+        }
+        std::fs::set_permissions(&source, original)?;
+    }
     let output = laptop.run(&["resume", id])?;
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -431,6 +464,98 @@ fn an_interrupted_file_continues_after_both_ends_restart() -> Result<()> {
     assert!(owner.ok(&["transfers"])?.contains("No unfinished"));
     assert_eq!(partial()?, 0);
     assert_eq!(std::fs::read_dir(&inbox)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn changed_source_withdraws_a_previous_offer_after_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (owner, laptop) = (Device(path("owner")), Device(path("laptop")));
+    owner.ok(&["create", "--lan", &format!("127.0.0.1:{}", port()?)])?;
+    join(&owner, &laptop, "laptop")?;
+    let inbox = path("inbox");
+    let receiver_args = ["--inbox", &inbox.to_string_lossy()];
+    let partial = || partial_bytes(&inbox);
+
+    for (name, offline) in [("online.bin", false), ("offline.bin", true)] {
+        let source = path(name);
+        let bytes = 128 * 1024 * 1024;
+        let fixed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = std::fs::File::create(&source)?;
+        file.set_len(bytes)?;
+        file.set_modified(fixed)?;
+        drop(file);
+        let mut receiver = Some(owner.up(&receiver_args)?);
+        let sender = Running(
+            laptop
+                .command(&["send", "owner", &source.to_string_lossy()])
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        wait("at least 1 MiB of the original file", || {
+            Ok(partial()? >= 1024 * 1024)
+        })?;
+        drop(sender);
+        assert!(partial()? < bytes, "the original send was interrupted");
+        assert_eq!(send_job_count(&laptop)?, 1, "the original job was durable");
+        let list = laptop.ok(&["transfers"])?;
+        let id = list
+            .lines()
+            .find(|line| line.ends_with(name))
+            .and_then(|line| line.split_whitespace().next())
+            .ok_or_else(|| Error::other(format!("missing queued {name}: {list}")))?;
+        // Losing access to a mounted source is not evidence of replacement.
+        // The same job and remote offset must survive a failed attempt.
+        let saved = partial()?;
+        let unavailable = path("unavailable");
+        std::fs::rename(&source, &unavailable)?;
+        let attempt = laptop.run(&["resume", id])?;
+        std::fs::rename(&unavailable, &source)?;
+        assert!(!attempt.status.success());
+        assert_eq!(send_job_count(&laptop)?, 1);
+        assert!(laptop.ok(&["transfers"])?.contains(id));
+        assert_eq!(partial()?, saved);
+
+        let mut file = std::fs::OpenOptions::new().write(true).open(&source)?;
+        file.write_all(b"replacement")?;
+        file.set_modified(fixed)?;
+        assert_eq!(file.metadata()?.len(), bytes);
+        assert_eq!(file.metadata()?.modified()?, fixed);
+        drop(file);
+
+        if offline {
+            drop(receiver.take());
+        }
+        laptop.refused(&["resume", id], "has changed or is gone")?;
+        assert_eq!(send_job_count(&laptop)?, 0, "released the bound job");
+
+        if offline {
+            assert!(partial()? >= 1024 * 1024, "receiver still offline");
+            assert!(laptop.ok(&["transfers"])?.contains(name));
+            laptop.ok(&["cancel", id])?;
+            assert!(!laptop.ok(&["transfers"])?.contains(name));
+            let _sender = laptop.up(&[])?;
+            receiver = Some(owner.up(&receiver_args)?);
+            wait("withdrawal retried after both clients restarted", || {
+                // On Windows a delete-pending file may still be listed but
+                // refuse new handles. Wait for removal, not just truncation.
+                Ok(std::fs::read_dir(&inbox)?.next().transpose()?.is_none())
+            })?;
+        }
+        assert_eq!(
+            std::fs::read_dir(&inbox)?.count(),
+            0,
+            "removed the original partial"
+        );
+        assert_eq!(owner.ok(&["transfers"])?.trim(), "No unfinished transfers.");
+        assert_eq!(
+            laptop.ok(&["transfers"])?.trim(),
+            "No unfinished transfers."
+        );
+        assert!(!inbox.join(name).exists());
+        drop(receiver);
+    }
     Ok(())
 }
 
@@ -494,16 +619,7 @@ fn a_running_client_shares_its_list_and_cancels_on_both_sides() -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     let sending = Running(sending);
-    let partial = || -> Result<u64> {
-        let mut size = 0;
-        for entry in std::fs::read_dir(&inbox)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().ends_with(".part") {
-                size = entry.metadata()?.len();
-            }
-        }
-        Ok(size)
-    };
+    let partial = || partial_bytes(&inbox);
     wait("part of the file", || Ok(partial()? > 1_000_000))?;
     drop(sending);
     let list = laptop.ok(&["transfers"])?;
@@ -1404,6 +1520,20 @@ fn queued_send_blocks_content_replacement_with_preserved_mtime() -> Result<()> {
     assert!(remaining.contains("changed_mtime.txt"), "{remaining}");
     assert!(remaining.contains("preserved_small.txt"), "{remaining}");
     assert!(remaining.contains("preserved_large.bin"), "{remaining}");
+
+    // Rejecting the modified large file before sending `Call::Offer` must leave
+    // zero zombie incoming entries on the receiver and zero leaked jobs on the sender.
+    let receiver_transfers = owner.ok(&["transfers"])?;
+    assert_eq!(
+        receiver_transfers.trim(),
+        "No unfinished transfers.",
+        "unexpected zombie incoming transfer on receiver: {receiver_transfers}"
+    );
+    assert_eq!(
+        send_job_count(&laptop)?,
+        0,
+        "leaked sender recovery jobs after changed-file refusal"
+    );
     Ok(())
 }
 

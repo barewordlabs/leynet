@@ -189,6 +189,25 @@ fn number(bytes: &[u8]) -> Result<u64> {
     ))
 }
 
+fn open_source(path: &Path) -> Result<File> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(Error::Configuration);
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        // The path could now name a FIFO or symlink in place of the file.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+        File::from(open(path, flags, Mode::empty()).map_err(std::io::Error::from)?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Configuration);
+    }
+    Ok(file)
+}
+
 /// Work on a file, away from the threads that serve the network.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
@@ -409,11 +428,8 @@ impl Peer {
         control: &TransferControl,
         job: Option<&TransferJob>,
     ) -> Result<TransferReceipt> {
-        if !fs::symlink_metadata(path).await?.is_file() {
-            return Err(Error::Configuration);
-        }
         let source = path.to_owned();
-        let file = blocking(move || Ok(File::open(source)?)).await?;
+        let file = blocking(move || open_source(&source)).await?;
         let ch = self.file_channel(name).await?;
         let result = Self::offer_file(&ch, file, control, job).await;
         // The next attempt needs the name and the room of this channel.
@@ -782,6 +798,38 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::{ChannelKind, LeyNet, MemoryStorage, identity::Identity};
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn source_open_refuses_fifo_and_checks_its_handle() -> Result<()> {
+        use rustix::fs::{OFlags, fcntl_getfl};
+
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("source");
+        std::fs::write(&source, b"contents")?;
+        let file = open_source(&source)?;
+        let flags = fcntl_getfl(&file).map_err(std::io::Error::from)?;
+        assert!(flags.contains(OFlags::NONBLOCK));
+        drop(file);
+        std::fs::remove_file(&source)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&source)
+                .status()?
+                .success()
+        );
+
+        let (done, checked) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(open_source(&source));
+        });
+        let result = checked
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Error::Expired)?;
+        worker.join().map_err(|_| Error::State)?;
+        assert!(matches!(result, Err(Error::Configuration)));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_file_on_a_drive_without_hard_links_replaces_no_other_one() -> Result<()> {

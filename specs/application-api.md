@@ -903,8 +903,26 @@ finishes or is cancelled. One device can reserve half of the budget at most,
 apart from a single larger file, so that it leaves room for others. Lowering a
 limit blocks new reservations. Existing offers in the same canonical inbox can
 resume without reserving twice. Cancelling on the sender tells the receiver,
-which removes the partial at once. If the receiver cannot be reached then, it
-drops the file 30 days after the last offer.
+which removes the partial at once. If the receiver cannot be reached, the
+sender records the withdrawal for `leynet up` to retry. An unreachable
+receiver can also drop a stale partial 30 days after the last offer.
+
+The sender records a large file offer before it goes on the wire. A later
+`leynet resume` checks that the source still matches the queued digest, even
+when its size and timestamp match. If the source changed after the offer,
+LeyNet stops that send, releases its recovery job and withdraws the old
+offer. Send the new contents as a new transfer. If the file changed before
+any offer, use `leynet cancel ID` to discard the queued entry. If the file
+cannot be read, for example because its volume is offline, the sender keeps
+the job and the receiver keeps its partial file. Restore access and resume,
+or cancel the transfer explicitly.
+
+The original send hashes the file when it plans the transfer. Resuming
+from the queue checks the digest once before retrying, even if the peer
+is offline. Connection retries check the file type, length and modification
+time. Before sending data, the host hashes the file it actually opened and
+checks it against the recorded digest. A resumed transfer also checks the
+digest of the prefix already held by the receiver.
 
 The CLI dispatches sends to up to eight recipients at once, respecting the host
 budget. A command and a running `leynet up` share the list, and only one of them

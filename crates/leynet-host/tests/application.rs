@@ -1217,6 +1217,47 @@ async fn durable_commands_deduplicate_and_reject_conflicting_retries() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn bound_transfer_rechecks_the_source_before_sending_bytes() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (owner, member) = tokio::try_join!(ephemeral(), ephemeral())?;
+    let (to, from) = join(&owner, &member).await?;
+    let folder = tempfile::tempdir()?;
+    let source = folder.path().join("source");
+    let target = folder.path().join("received");
+    let original = vec![7u8; 100_000];
+    std::fs::write(&source, &original)?;
+    let mut job = owner
+        .recovery()
+        .transfer("send", to.id(), "files", &source, None)
+        .await?;
+    job.bind_content(original.len() as u64, Sha256::digest(&original).into())
+        .await?;
+    let control = Default::default();
+    let work = async {
+        std::fs::write(&source, vec![8u8; original.len()])?;
+        let (result, rejected) = tokio::join!(
+            job.run(&control, 1),
+            from.receive_file("files", &target, 1 << 20)
+        );
+        assert!(matches!(result, Err(Error::Denied)), "{result:?}");
+        assert!(rejected.is_err());
+        assert!(job.receipt()?.is_none());
+        assert!(!target.exists());
+        std::fs::write(&source, &original)?;
+        let (sent, received) = tokio::try_join!(
+            job.run(&control, 1),
+            from.receive_file("files", &target, 1 << 20)
+        )?;
+        assert_eq!(sent.sha256, received.sha256);
+        assert_eq!(std::fs::read(&target)?, original);
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .map_err(|_| Error::Expired)?
+}
+
 /// Two members that only paired with the owner still keep work for each other
 /// across a restart: files, publications and commands.
 #[tokio::test(flavor = "multi_thread")]

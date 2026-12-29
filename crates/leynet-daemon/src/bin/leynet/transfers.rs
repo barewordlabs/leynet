@@ -7,6 +7,7 @@
 //! one, and a change of the list costs one line on the disk.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,9 +32,11 @@ use collect::{check_allowed_file, named, plain};
 use incoming::{Incoming, NO_ROOM_NOW, TOO_LARGE};
 pub use incoming::{NO_ROOM, Receiving, STALE, is_full};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Files that can wait to be sent at the same time.
 const MAX_SENDING: usize = 50_000;
+/// A disconnected peer cannot accumulate new cancellation work without bound.
+const MAX_WITHDRAWALS_PER_PEER: usize = MAX_SENDING;
 /// A file up to this size travels in one message with its content, together with
 /// others. To agree on each one alone takes far longer than to send it.
 pub const SMALL: u64 = 32 * 1024;
@@ -185,6 +188,18 @@ struct Version {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
     Send(Sending),
+    /// An offer may have reached the recipient even if its answer was lost.
+    Offered(String),
+    Withdraw {
+        peer: String,
+        token: String,
+        keep_queued: bool,
+        requested: u64,
+    },
+    Withdrew {
+        peer: String,
+        token: String,
+    },
     /// The file with this token has arrived, or nobody wants to send it.
     Sent(String),
     /// A new incoming file, or a new state of one.
@@ -206,6 +221,18 @@ struct Item {
     told: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Withdrawal {
+    keep_queued: bool,
+    requested: u64,
+}
+
+impl Withdrawal {
+    fn expired(self, now: u64) -> bool {
+        now.saturating_sub(self.requested) >= STALE
+    }
+}
+
 #[derive(Default)]
 struct List {
     /// In the order in which somebody asked for them.
@@ -217,6 +244,10 @@ struct List {
     /// Those that nobody is busy with, by device.
     idle: BTreeSet<(String, u64)>,
     resting: BTreeSet<(Instant, u64)>,
+    offered: BTreeSet<String>,
+    /// Withdrawals may outlive the outgoing entries they are for.
+    withdrawals: BTreeMap<String, BTreeMap<String, Withdrawal>>,
+    withdrawal_count: usize,
     incoming: Incoming,
 }
 
@@ -246,6 +277,7 @@ impl List {
                 self.sending.insert(at, item);
             }
             Change::Sent(token) => {
+                self.offered.remove(&token);
                 let at = self.tokens.remove(&token);
                 let Some((at, item)) = at.and_then(|at| self.sending.remove_entry(&at)) else {
                     return;
@@ -258,12 +290,44 @@ impl List {
                 }
                 self.idle.remove(&(item.entry.peer, at));
             }
+            Change::Offered(token) => {
+                self.offered.insert(token);
+            }
+            Change::Withdraw {
+                peer,
+                token,
+                keep_queued,
+                requested,
+            } => {
+                self.offered.remove(&token);
+                if let Some(at) = self.tokens.get(&token) {
+                    self.idle.remove(&(peer.clone(), *at));
+                }
+                let tokens = self.withdrawals.entry(peer).or_default();
+                let withdrawal = Withdrawal {
+                    keep_queued,
+                    requested,
+                };
+                self.withdrawal_count += usize::from(tokens.insert(token, withdrawal).is_none());
+            }
+            Change::Withdrew { peer, token } => {
+                if let Some(tokens) = self.withdrawals.get_mut(&peer) {
+                    self.withdrawal_count -= usize::from(tokens.remove(&token).is_some());
+                    if tokens.is_empty() {
+                        self.withdrawals.remove(&peer);
+                    }
+                }
+                self.touch(&token, |_| {});
+            }
             Change::Receive(entry) => self.incoming.put(entry),
             Change::Forget { peer, token } => drop(self.incoming.remove(&peer, &token)),
         }
     }
     fn item(&mut self, token: &str) -> Option<&mut Item> {
         self.sending.get_mut(self.tokens.get(token)?)
+    }
+    fn withdrawal(&self, peer: &str, token: &str) -> Option<Withdrawal> {
+        self.withdrawals.get(peer)?.get(token).copied()
     }
     /// How many commands ask for a file, if any does.
     fn queued(&self, token: &str) -> Option<usize> {
@@ -283,7 +347,8 @@ impl List {
         if let Some(until) = item.rests {
             self.resting.insert((until, at));
         }
-        match item.active || item.queued > 0 || item.rests.is_some() {
+        let busy = item.active || item.queued > 0 || item.rests.is_some();
+        match busy || self.withdrawal(&place.0, token).is_some() {
             true => self.idle.remove(&place),
             false => self.idle.insert(place),
         };
@@ -380,9 +445,39 @@ fn is_hex_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn valid_change(list: &List, change: &Change) -> bool {
+fn valid_change(list: &List, change: &Change, version: u32) -> bool {
     match change {
         Change::Send(entry) => is_hex_token(&entry.token) && Id::parse(&entry.peer).is_ok(),
+        Change::Offered(token) => {
+            version == VERSION
+                && is_hex_token(token)
+                && !list.offered.contains(token)
+                && list
+                    .tokens
+                    .get(token)
+                    .and_then(|at| list.sending.get(at))
+                    .is_some_and(|item| {
+                        item.entry.size > SMALL
+                            && list.withdrawal(&item.entry.peer, token).is_none()
+                    })
+        }
+        Change::Withdraw { peer, token, .. } => {
+            version == VERSION
+                && is_hex_token(token)
+                && Id::parse(peer).is_ok()
+                && list.withdrawal(peer, token).is_none()
+                && list
+                    .tokens
+                    .get(token)
+                    .and_then(|at| list.sending.get(at))
+                    .is_none_or(|item| item.entry.peer == *peer && item.entry.size > SMALL)
+        }
+        Change::Withdrew { peer, token } => {
+            version == VERSION
+                && list.withdrawal(peer, token).is_some_and(|withdrawal| {
+                    withdrawal.keep_queued || !list.tokens.contains_key(token)
+                })
+        }
         Change::Sent(token) => is_hex_token(token) && list.tokens.contains_key(token),
         Change::Receive(entry) => !entry.token.is_empty() && Id::parse(&entry.peer).is_ok(),
         Change::Forget { peer, token } => {
@@ -431,9 +526,10 @@ impl Journal {
             let legacy = match header.format_version {
                 1 if header.receiving.iter().all(old) => true,
                 2 => true,
-                VERSION if header.sending.is_empty() && header.receiving.is_empty() => {
-                    whole = first.ends_with(b"\n");
-                    if !whole && damage.total == 0 {
+                3 | VERSION if header.sending.is_empty() && header.receiving.is_empty() => {
+                    let terminated = first.ends_with(b"\n");
+                    whole = terminated && header.format_version == VERSION;
+                    if !terminated && damage.total == 0 {
                         damage.record(1);
                     }
                     false
@@ -469,7 +565,10 @@ impl Journal {
                     continue;
                 }
                 match serde_json::from_slice::<Change>(line) {
-                    Ok(change) if damage.total > 0 || valid_change(&list, &change) => {
+                    Ok(change)
+                        if damage.total > 0
+                            || valid_change(&list, &change, header.format_version) =>
+                    {
                         if damage.total == 0 {
                             list.apply(change);
                         }
@@ -504,7 +603,8 @@ impl Journal {
         if let Some(damage) = &self.damage {
             return Err(Failure::Message(damage.message()));
         }
-        let most = 2 * (list.sending.len() + list.incoming.all.len()) + SLACK;
+        let most =
+            2 * (list.sending.len() + list.incoming.all.len() + list.withdrawal_count) + SLACK;
         if self.size.is_none() || self.lines > most {
             return self.rewrite(list, changes);
         }
@@ -540,6 +640,13 @@ impl Journal {
         enum Line<'a> {
             Send(&'a Sending),
             Receive(&'a Receiving),
+            Offered(&'a str),
+            Withdraw {
+                peer: &'a str,
+                token: &'a str,
+                keep_queued: bool,
+                requested: u64,
+            },
         }
         let header = Header {
             format_version: VERSION,
@@ -555,13 +662,40 @@ impl Journal {
             for entry in list.incoming.all.values() {
                 write_line(&mut out, &Line::Receive(entry))?;
             }
+            for token in &list.offered {
+                write_line(&mut out, &Line::Offered(token))?;
+            }
+            for (peer, tokens) in &list.withdrawals {
+                for (
+                    token,
+                    &Withdrawal {
+                        keep_queued,
+                        requested,
+                    },
+                ) in tokens
+                {
+                    write_line(
+                        &mut out,
+                        &Line::Withdraw {
+                            peer,
+                            token,
+                            keep_queued,
+                            requested,
+                        },
+                    )?;
+                }
+            }
             for change in changes {
                 write_line(&mut out, change)?;
             }
             out.flush()
         })?;
         self.size = Some(size);
-        self.lines = list.sending.len() + list.incoming.all.len() + changes.len();
+        self.lines = list.sending.len()
+            + list.incoming.all.len()
+            + list.offered.len()
+            + list.withdrawal_count
+            + changes.len();
         Ok(())
     }
 }
@@ -603,8 +737,6 @@ struct State {
     /// commands do.
     delivered: HashMap<String, usize>,
     problems: HashMap<String, Problem>,
-    /// Cancelled files of which the other device may have a part.
-    begun: BTreeSet<String>,
     /// See [`SLOW`].
     slow: BTreeSet<String>,
     /// Offers that the disk did not take, although it seemed to have room, by device
@@ -726,7 +858,6 @@ impl Transfers {
             journal,
             delivered: HashMap::new(),
             problems: HashMap::new(),
-            begun: BTreeSet::new(),
             slow: BTreeSet::new(),
             full: HashMap::new(),
         };
@@ -908,6 +1039,7 @@ impl Transfers {
                 || !queued && item.rests.is_some()
                 || entry.peer != first.peer
                 || !alike(entry.size)
+                || list.withdrawal(&entry.peer, &entry.token).is_some()
             {
                 continue;
             }
@@ -1027,6 +1159,77 @@ impl Transfers {
         }
         Ok(())
     }
+
+    fn note_offer(&self, entry: &Sending) -> Result<()> {
+        let mut state = self.state()?;
+        if !state.list.offered.contains(&entry.token) {
+            if state
+                .list
+                .withdrawals
+                .get(&entry.peer)
+                .is_some_and(|tokens| tokens.len() >= MAX_WITHDRAWALS_PER_PEER)
+            {
+                return Err("That device has too many pending file withdrawals.".into());
+            }
+            state.save(vec![Change::Offered(entry.token.clone())], Safe::ForGood)?;
+        }
+        Ok(())
+    }
+
+    fn schedule_withdrawal(&self, entry: &Sending, keep_queued: bool) -> Result<()> {
+        let mut state = self.state()?;
+        if state.list.withdrawal(&entry.peer, &entry.token).is_none() {
+            state.save(
+                vec![Change::Withdraw {
+                    peer: entry.peer.clone(),
+                    token: entry.token.clone(),
+                    keep_queued,
+                    requested: now(),
+                }],
+                Safe::ForGood,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn pending_withdrawal(&self, peer: &str) -> Result<Option<String>> {
+        let state = self.state()?;
+        let tokens = state.list.withdrawals.get(peer);
+        Ok(tokens
+            .and_then(BTreeMap::first_key_value)
+            .map(|(token, _)| token.clone()))
+    }
+
+    fn expired_withdrawals(&self, limit: usize) -> Result<Vec<(String, String)>> {
+        let state = self.state()?;
+        let now = now();
+        let pending = state.list.withdrawals.iter().flat_map(|(peer, tokens)| {
+            tokens
+                .iter()
+                .map(move |(token, withdrawal)| (peer, token, withdrawal))
+        });
+        Ok(pending
+            .filter(|(_, _, withdrawal)| withdrawal.expired(now))
+            .take(limit)
+            .map(|(peer, token, _)| (peer.clone(), token.clone()))
+            .collect())
+    }
+
+    fn finish_withdrawal(&self, peer: &str, token: &str) -> Result<()> {
+        let mut state = self.state()?;
+        let Some(withdrawal) = state.list.withdrawal(peer, token) else {
+            return Ok(());
+        };
+        let mut changes = Vec::with_capacity(2);
+        if !withdrawal.keep_queued && state.list.tokens.contains_key(token) {
+            changes.push(Change::Sent(token.to_owned()));
+        }
+        changes.push(Change::Withdrew {
+            peer: peer.to_owned(),
+            token: token.to_owned(),
+        });
+        state.save(changes, Safe::ForGood)
+    }
 }
 
 fn prepare_file(path: &Path, folder: Option<&str>) -> Result<(u64, u64, Sha)> {
@@ -1059,6 +1262,7 @@ fn plan_prepared(
     let mut known = places.filter_map(|at| state.list.sending.get(at));
     let known = known.find(|Item { entry: s, .. }| {
         s.peer == peer.id
+            && state.list.withdrawal(&s.peer, &s.token).is_none()
             && s.folder.as_deref() == folder
             && s.size == size
             && match s.sha256 {
@@ -1084,24 +1288,36 @@ fn plan_prepared(
     })
 }
 
+/// Opens a source for reading. `None` means a successful stat established that
+/// the source is not a regular file. An I/O error leaves its identity unknown.
+fn open_regular_source(path: &Path) -> Result<Option<(File, Metadata)>> {
+    if !named(path, fs::symlink_metadata(path))?.is_file() {
+        return Ok(None);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // A FIFO could replace the file between lookup and open.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    );
+    let file = named(path, options.open(path))?;
+    let meta = named(path, file.metadata())?;
+    Ok(meta.is_file().then_some((file, meta)))
+}
+
 /// Validates policy exclusions, reads `(size, modified)`, and computes the full
 /// SHA-256 content digest of a regular file without trusting metadata alone.
 fn fingerprint(path: &Path, name: &str) -> Result<(u64, u64, Sha)> {
-    // Windows cannot open a folder like that, and a pipe would never open.
-    if !named(path, std::fs::metadata(path))?.is_file() {
-        return Err(Failure::Message(format!("{} is not a file.", plain(path))));
-    }
-    let mut file = named(path, std::fs::File::open(path))?;
-    let meta = named(path, file.metadata())?;
-    if !meta.is_file() {
-        return Err(Failure::Message(format!("{} is not a file.", plain(path))));
-    }
-    let (size, modified) = version_of(&meta);
+    let (mut file, meta) = open_regular_source(path)?
+        .ok_or_else(|| Failure::Message(format!("{} is not a file.", plain(path))))?;
+    let (size, modified) = named(path, version_of(&meta))?;
     let homes = Homes::new(crate::home::own_folders());
     check_allowed_file(path, name, size, &homes)?;
     let (sha, read_size) = hash_file(&mut file)?;
     let after = named(path, file.metadata())?;
-    if read_size != size || version_of(&after) != (size, modified) {
+    if read_size != size || named(path, version_of(&after))? != (size, modified) {
         return Err(Failure::Message(format!(
             "{} changed while being prepared. Try sending it again.",
             plain(path)
@@ -1110,26 +1326,53 @@ fn fingerprint(path: &Path, name: &str) -> Result<(u64, u64, Sha)> {
     Ok((size, modified, sha))
 }
 
-/// Verifies a queued file still satisfies exclusion policy and matches its
-/// recorded size, modification time, and, if `content` is set, SHA-256 digest.
-fn verify_queued_file(entry: &Sending, content: bool) -> Result<()> {
-    let homes = Homes::new(crate::home::own_folders());
-    check_allowed_file(&entry.path, entry.name(), entry.size, &homes)?;
-    let mut file = std::fs::File::open(&entry.path).map_err(|_| changed(entry))?;
-    let meta = file.metadata()?;
-    let same = |meta: &std::fs::Metadata| {
-        meta.is_file() && version_of(meta) == (entry.size, entry.modified)
-    };
-    if !same(&meta) {
-        return Err(changed(entry));
-    }
-    if let Some(expected) = entry.sha256.filter(|_| content) {
-        let (sha, read_size) = hash_file(&mut file)?;
-        if read_size != entry.size || sha != expected || !same(&file.metadata()?) {
-            return Err(changed(entry));
+#[derive(Debug, thiserror::Error)]
+enum SourceError {
+    #[error(transparent)]
+    Changed(Failure),
+    #[error(transparent)]
+    Unavailable(#[from] Failure),
+}
+
+impl From<SourceError> for Failure {
+    fn from(error: SourceError) -> Self {
+        match error {
+            SourceError::Changed(error) | SourceError::Unavailable(error) => error,
         }
     }
+}
+
+type SourceResult<T> = std::result::Result<T, SourceError>;
+
+fn open_queued_source(entry: &Sending) -> SourceResult<(File, Metadata)> {
+    let homes = Homes::new(crate::home::own_folders());
+    check_allowed_file(&entry.path, entry.name(), entry.size, &homes)?;
+    let (file, meta) =
+        open_regular_source(&entry.path)?.ok_or_else(|| SourceError::Changed(changed(entry)))?;
+    check_source_version(entry, &meta)?;
+    Ok((file, meta))
+}
+
+fn check_source_version(entry: &Sending, meta: &Metadata) -> SourceResult<()> {
+    if named(&entry.path, version_of(meta))? != (entry.size, entry.modified) {
+        return Err(SourceError::Changed(changed(entry)));
+    }
     Ok(())
+}
+
+/// Verifies a queued file still satisfies exclusion policy and matches its
+/// recorded size, modification time, and digest when one was recorded.
+fn verify_queued_file(entry: &Sending) -> SourceResult<Metadata> {
+    let (mut file, meta) = open_queued_source(entry)?;
+    if let Some(expected) = entry.sha256 {
+        let (sha, read_size) = hash_file(&mut file)?;
+        if read_size != entry.size || sha != expected {
+            return Err(SourceError::Changed(changed(entry)));
+        }
+        let after = named(&entry.path, file.metadata())?;
+        check_source_version(entry, &after)?;
+    }
+    Ok(meta)
 }
 
 /// Size and time of the last change, to notice a different file at the path.
@@ -1139,13 +1382,15 @@ fn version(path: &Path) -> Result<(u64, u64)> {
     if !meta.is_file() {
         return Err(Failure::Message(format!("{} is not a file.", plain(path))));
     }
-    Ok(version_of(&meta))
+    named(path, version_of(&meta))
 }
 
-fn version_of(meta: &std::fs::Metadata) -> (u64, u64) {
-    let modified = meta.modified().ok();
-    let modified = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    (meta.len(), modified.map_or(0, |t| t.as_millis() as u64))
+fn version_of(meta: &Metadata) -> std::io::Result<(u64, u64)> {
+    let modified = meta
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok((meta.len(), modified.as_millis() as u64))
 }
 
 /// Send one recorded file, from wherever it stopped. It stays on the list
@@ -1240,13 +1485,10 @@ async fn send_parcel(
         drop(running);
         return Ok((sent, String::new()));
     }
-    let mut offered = false;
-    let receipt = match send(node, entry, &mut offered, console).await {
+    let receipt = match send(node, entry, console).await {
         Ok(receipt) => receipt,
         Err(e) => {
-            if !offered {
-                forget_unused(node, entry).await;
-            }
+            forget_unused(node, entry).await;
             return Err(e);
         }
     };
@@ -1303,35 +1545,30 @@ fn pack(entries: Vec<Sending>) -> Result<(Vec<Sending>, Call)> {
                 data.extend(content);
                 packed.push(entry);
             }
-            Err(e) if packed.is_empty() => return Err(e),
+            Err(e) if packed.is_empty() => return Err(e.into()),
             Err(_) => {}
         }
     }
     Ok((packed, Call::Pack { files, data }))
 }
 
-fn read_small(entry: &Sending) -> Result<(Offer, Vec<u8>)> {
+fn read_small(entry: &Sending) -> SourceResult<(Offer, Vec<u8>)> {
     use std::io::Read;
-    let homes = Homes::new(crate::home::own_folders());
-    check_allowed_file(&entry.path, entry.name(), entry.size, &homes)?;
-    let file = std::fs::File::open(&entry.path).map_err(|_| changed(entry))?;
-    let meta = file.metadata()?;
-    let same = |meta: &std::fs::Metadata| {
-        meta.is_file() && version_of(meta) == (entry.size, entry.modified)
-    };
-    if !same(&meta) {
-        return Err(changed(entry));
-    }
+    let (file, meta) = open_queued_source(entry)?;
     let mut content = Vec::with_capacity(entry.size as usize + 1);
-    (&file).take(entry.size + 1).read_to_end(&mut content)?;
-    if content.len() as u64 != entry.size || !same(&file.metadata()?) {
-        return Err(changed(entry));
-    }
-    if let Some(expected) = entry.sha256
-        && Sha::of(&content) != expected
+    named(
+        &entry.path,
+        (&file).take(entry.size + 1).read_to_end(&mut content),
+    )?;
+    if content.len() as u64 != entry.size
+        || entry
+            .sha256
+            .is_some_and(|expected| Sha::of(&content) != expected)
     {
-        return Err(changed(entry));
+        return Err(SourceError::Changed(changed(entry)));
     }
+    let after = named(&entry.path, file.metadata())?;
+    check_source_version(entry, &after)?;
     Ok((Offer::new(entry, &meta), content))
 }
 
@@ -1343,12 +1580,82 @@ fn changed(entry: &Sending) -> Failure {
     ))
 }
 
-async fn send(
+fn stopped(entry: &Sending) -> Failure {
+    Failure::Message(format!(
+        "{} has changed or is gone. Send it again to transfer the current file.",
+        plain(&entry.path)
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum SourceCheck {
+    Content,
+    Metadata,
+}
+
+impl SourceCheck {
+    fn before_offer(entry: &Sending, attempt: u8) -> Self {
+        // Planning already hashed a new file. Only the original command
+        // has this flag: queued copies and journal replay both clear it.
+        // Always recheck restored content before the first offer, even
+        // offline, so a superseded transfer can be withdrawn.
+        if !entry.planned && attempt == 1 {
+            Self::Content
+        } else {
+            Self::Metadata
+        }
+    }
+}
+
+async fn check_source(entry: &Sending, check: SourceCheck) -> SourceResult<Metadata> {
+    let entry = entry.clone();
+    tokio::task::spawn_blocking(move || match check {
+        SourceCheck::Content => verify_queued_file(&entry),
+        SourceCheck::Metadata => open_queued_source(&entry).map(|(_, meta)| meta),
+    })
+    .await
+    .map_err(|_| Failure::from(Error::State))?
+}
+
+async fn source_refused(
     node: &Node,
     entry: &Sending,
-    offered: &mut bool,
-    console: &mut Console,
+    error: SourceError,
 ) -> Result<TransferReceipt> {
+    let error = match error {
+        SourceError::Changed(error) => error,
+        // A missing volume, permission error, or failed read can clear on retry.
+        SourceError::Unavailable(error) => return Err(error),
+    };
+    let offered = node.transfers.state()?.list.offered.contains(&entry.token);
+    // A pre-v4 transfer has no offer marker. Its bound job was created after
+    // the recipient accepted the offer.
+    let bound = recovery_item(node, entry)
+        .await?
+        .is_some_and(|item| item.details.sha256.is_some());
+    if offered || bound {
+        // Before binding, the recipient might have rejected the offer. Clear any
+        // offer-only record it has, and keep the original queued refusal visible.
+        node.transfers.schedule_withdrawal(entry, !bound)?;
+        finish_pending_withdrawal(node, &entry.peer, &entry.token).await?;
+    }
+    Err(if bound { stopped(entry) } else { error })
+}
+
+async fn send(node: &Node, entry: &Sending, console: &mut Console) -> Result<TransferReceipt> {
+    let withdrawing = node
+        .transfers
+        .state()?
+        .list
+        .withdrawal(&entry.peer, &entry.token);
+    if let Some(withdrawal) = withdrawing {
+        finish_pending_withdrawal(node, &entry.peer, &entry.token).await?;
+        return Err(if withdrawal.keep_queued {
+            changed(entry)
+        } else {
+            stopped(entry)
+        });
+    }
     let (recovery, id) = (node.net.recovery(), Id::parse(&entry.peer)?);
     let channel = file_channel(&entry.token);
     let mut job = recovery
@@ -1358,26 +1665,26 @@ async fn send(
         // An earlier run finished but could not clean up.
         return Ok(receipt);
     }
-    // The transfer reads the content itself, and ends if it is not the one from before.
-    let (checked, read) = (entry.clone(), entry.sha256.is_none());
-    tokio::task::spawn_blocking(move || verify_queued_file(&checked, read))
-        .await
-        .map_err(|_| Error::State)??;
     let peer = node.net.peer(id)?;
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match exchange(node, &peer, entry, &mut job, offered, console).await {
+        let meta = match check_source(entry, SourceCheck::before_offer(entry, attempt)).await {
+            Ok(meta) => meta,
+            Err(e) => {
+                drop(job);
+                return source_refused(node, entry, e).await;
+            }
+        };
+        match exchange(node, &peer, entry, &meta, &mut job, console).await {
             Ok(receipt) => return Ok(receipt),
-            Err(Failure::Network(Error::Denied)) if entry.sha256.is_some() => {
-                let recheck = entry.clone();
-                let still_matches =
-                    tokio::task::spawn_blocking(move || verify_queued_file(&recheck, true))
-                        .await
-                        .map_err(|_| Error::State)?;
-                return match still_matches {
-                    Err(e) => Err(e),
-                    Ok(()) => Err(Error::Denied.into()),
+            Err(e @ Failure::Network(Error::Denied | Error::Io(_) | Error::Configuration)) => {
+                return match check_source(entry, SourceCheck::Content).await {
+                    Err(e) => {
+                        drop(job);
+                        source_refused(node, entry, e).await
+                    }
+                    Ok(_) => Err(e),
                 };
             }
             Err(e) if e.passing() && attempt < 5 => {
@@ -1391,14 +1698,24 @@ async fn send(
 /// Drops the record of a transfer that never began. The network keeps only a
 /// few of them, and files that cannot be sent must not use them up for others.
 async fn forget_unused(node: &Node, entry: &Sending) {
-    let (recovery, key) = (node.net.recovery(), key(&entry.token));
-    let Ok(all) = recovery.inventory().await else {
-        return;
-    };
-    // The digest comes first in every transfer.
-    let unused = |item: &leynet_host::WorkItem| item.key == key && item.details.sha256.is_none();
-    if all.items.iter().any(unused) {
-        let _ = recovery.abandon(&key).await;
+    if recovery_item(node, entry)
+        .await
+        .is_ok_and(|item| item.is_some_and(|item| item.details.sha256.is_none()))
+    {
+        let _ = abandon_job(node, &entry.token).await;
+    }
+}
+
+async fn recovery_item(node: &Node, entry: &Sending) -> Result<Option<leynet_host::WorkItem>> {
+    let key = key(&entry.token);
+    let inventory = node.net.recovery().inventory().await?;
+    Ok(inventory.items.into_iter().find(|item| item.key == key))
+}
+
+async fn abandon_job(node: &Node, token: &str) -> Result<()> {
+    match node.net.recovery().abandon(&key(token)).await {
+        Ok(()) | Err(Error::State) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1426,15 +1743,17 @@ async fn exchange(
     node: &Node,
     peer: &Peer,
     entry: &Sending,
+    meta: &std::fs::Metadata,
     job: &mut leynet_host::TransferJob,
-    offered: &mut bool,
     console: &mut Console,
 ) -> Result<TransferReceipt> {
-    let meta = named(&entry.path, std::fs::metadata(&entry.path))?;
-    let offer = Call::Offer(Offer::new(entry, &meta));
+    node.online(peer, &entry.device).await?;
+    node.transfers.note_offer(entry)?;
+    let offer = Call::Offer(Offer::new(entry, meta));
     node.ask(peer, &peer.status()?, &offer).await?;
-    *offered = true;
     if let Some(expected) = entry.sha256 {
+        // The SDK hashes the opened file against this binding on every
+        // attempt before sending bytes, including metadata-only preflights.
         job.bind_content(entry.size, expected.bytes()).await?;
     }
     let control = TransferControl::default();
@@ -1467,16 +1786,30 @@ pub async fn keep_sending(node: Arc<Node>) -> Result<()> {
     }
     let mut sending = tokio::task::JoinSet::new();
     let (mut busy, mut turns, mut turn) = (BTreeSet::new(), HashMap::new(), 0u64);
+    let mut withdrawal_retry = HashMap::new();
+    let mut expire = tokio::time::interval(REST);
+    expire.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
+            _ = expire.tick() => {
+                for (peer, token) in node.transfers.expired_withdrawals(node.parallelism())? {
+                    if abandon_job(&node, &token).await.is_ok() {
+                        node.transfers.finish_withdrawal(&peer, &token)?;
+                    }
+                }
+            }
             Some(done) = sending.join_next(), if !sending.is_empty() => {
-                let peer: String = done.map_err(|_| Error::State)?;
+                let (peer, defer): (String, bool) = done.map_err(|_| Error::State)?;
                 busy.remove(&peer);
+                if defer {
+                    withdrawal_retry.insert(peer, Instant::now() + REST);
+                }
             }
         }
+        withdrawal_retry.retain(|_, until| *until > Instant::now());
         let online = node.devices()?.into_iter().filter(|d| d.online);
         let mut free: Vec<_> = online.map(|d| d.id).collect();
         free.retain(|id| !busy.contains(id));
@@ -1485,16 +1818,35 @@ pub async fn keep_sending(node: Arc<Node>) -> Result<()> {
             if sending.len() >= node.parallelism() {
                 break;
             }
-            let Some(entry) = node.transfers.next(&peer)? else {
-                continue;
+            let withdrawal = if withdrawal_retry.contains_key(&peer) {
+                None
+            } else {
+                node.transfers.pending_withdrawal(&peer)?
             };
+            let entry = if withdrawal.is_none() {
+                node.transfers.next(&peer)?
+            } else {
+                None
+            };
+            if withdrawal.is_none() && entry.is_none() {
+                continue;
+            }
             turn += 1;
             turns.insert(peer.clone(), turn);
             busy.insert(peer.clone());
             let node = node.clone();
             sending.spawn(async move {
-                send_unasked(&node, &entry).await;
-                peer
+                let defer = if let Some(token) = withdrawal {
+                    !finish_pending_withdrawal(&node, &peer, &token)
+                        .await
+                        .is_ok_and(|done| done)
+                } else {
+                    if let Some(entry) = entry {
+                        send_unasked(&node, &entry).await;
+                    }
+                    false
+                };
+                (peer, defer)
             });
         }
     }
@@ -1521,21 +1873,34 @@ async fn send_unasked(node: &Node, entry: &Sending) {
 /// Tell the other device that a cancelled file is not coming, so that it frees
 /// the space. False if it cannot be reached now.
 pub async fn withdraw(node: &Node, entry: &Sending) -> bool {
-    let state = node.transfers.state();
-    if !state.is_ok_and(|mut state| state.begun.remove(&entry.token)) {
-        // It has never heard of this file.
-        return true;
+    finish_pending_withdrawal(node, &entry.peer, &entry.token)
+        .await
+        .is_ok_and(|done| done)
+}
+
+async fn finish_pending_withdrawal(node: &Node, peer: &str, token: &str) -> Result<bool> {
+    let Some(withdrawal) = node.transfers.state()?.list.withdrawal(peer, token) else {
+        return Ok(true);
+    };
+    abandon_job(node, token).await?;
+    if withdrawal.expired(now()) {
+        node.transfers.finish_withdrawal(peer, token)?;
+        return Ok(true);
     }
     let tell = async {
-        let peer = node.net.peer(Id::parse(&entry.peer)?)?;
+        let peer = node.net.peer(Id::parse(peer)?)?;
         let call = Call::Withdraw {
-            token: entry.token.clone(),
+            token: token.to_owned(),
         };
         node.ask(&peer, &peer.status()?, &call).await
     };
-    tokio::time::timeout(Duration::from_secs(6), tell)
+    let told = tokio::time::timeout(Duration::from_secs(6), tell)
         .await
-        .is_ok_and(|told| told.is_ok())
+        .is_ok_and(|told| told.is_ok());
+    if told {
+        node.transfers.finish_withdrawal(peer, token)?;
+    }
+    Ok(told)
 }
 
 /// Forget an unfinished transfer.
@@ -1544,17 +1909,20 @@ pub async fn cancel(node: &Node, entry: &Sending) -> Result<()> {
         .transfers
         .start(&entry.token)?
         .ok_or("That file is on its way now. Stop leynet up first.")?;
-    let begun = match node.net.recovery().abandon(&key(&entry.token)).await {
-        Ok(()) => true,
-        // It never started, or it finished without cleaning up.
-        Err(Error::State) => false,
-        Err(e) => return Err(e.into()),
-    };
-    node.transfers.finish(&[&entry.token], false)?;
-    if begun {
-        node.transfers.state()?.begun.insert(entry.token.clone());
+    if entry.size > SMALL {
+        let known = recovery_item(node, entry).await?;
+        if known
+            .as_ref()
+            .is_some_and(|item| item.state == leynet_host::WorkState::Complete)
+        {
+            return Err(Error::Denied.into());
+        }
+        if known.is_some() || node.transfers.state()?.list.offered.contains(&entry.token) {
+            node.transfers.schedule_withdrawal(entry, false)?;
+        }
+        abandon_job(node, &entry.token).await?;
     }
-    Ok(())
+    node.transfers.finish(&[&entry.token], false)
 }
 
 #[cfg(test)]
@@ -1601,8 +1969,15 @@ pub mod tests {
             r#"{"format_version":2,"sending":[],"receiving":[{"token":"ffeeddccbbaa99887766554433221100","peer":"0011223344556677","path":"/tmp/inbox/a.txt","size":5,"digest":null,"discarded":false,"offered":1766400000,"finished":null}]}"#,
         )?;
         assert_eq!(Transfers::open(&home)?.incoming()?.len(), 1);
+        // A current header with no terminating newline is damaged, not a
+        // future version. Quarantine it without changing the original file.
+        let incomplete = format!(r#"{{"format_version":{VERSION}}}"#);
+        write("transfers.json", &incomplete)?;
+        assert!(Transfers::open(&home)?.damage().is_some());
+        assert_eq!(std::fs::read_to_string(&file)?, incomplete);
+        let future = format!("{{\"format_version\":{}}}\n", VERSION + 1);
         for unknown in [
-            r#"{"format_version":4}"#,
+            future.as_str(),
             r#"{"format_version":3,"sending":[],"receiving":[{"token":"a","peer":"b","path":"/c","size":1,"finished":null}]}"#,
         ] {
             write("transfers.json", unknown)?;
@@ -1636,6 +2011,85 @@ pub mod tests {
     }
     fn names(all: &[Sending]) -> Vec<&str> {
         all.iter().map(Sending::name).collect()
+    }
+
+    #[test]
+    fn v3_upgrade_and_v4_compaction_preserve_pending_withdrawals() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let home = Home::locate(Some(folder.path().to_owned()))?;
+        let path = home.path().join("transfers.json");
+        let cancelled = Sending {
+            size: SMALL + 1,
+            ..entry("cancelled", None)
+        };
+        let changed = Sending {
+            size: SMALL + 1,
+            ..entry("changed", None)
+        };
+        let mut v3 = Vec::new();
+        write_line(
+            &mut v3,
+            &Header {
+                format_version: 3,
+                sending: vec![],
+                receiving: vec![],
+            },
+        )?;
+        write_line(&mut v3, &Change::Send(cancelled.clone()))?;
+        write_line(&mut v3, &Change::Send(changed.clone()))?;
+        std::fs::write(&path, &v3)?;
+
+        let mut mixed = v3.clone();
+        write_line(&mut mixed, &Change::Offered(cancelled.token.clone()))?;
+        let mixed_path = folder.path().join("mixed.json");
+        std::fs::write(&mixed_path, &mixed)?;
+        let (journal, list) = Journal::open(mixed_path.clone())?;
+        assert_eq!(journal.damage.ok_or("mixed version accepted")?.lines, [4]);
+        assert!(list.sending.is_empty());
+        assert_eq!(std::fs::read(mixed_path)?, mixed);
+
+        let transfers = Transfers::open(&home)?;
+        assert_eq!(std::fs::read(&path)?, v3, "reads preserve the version");
+        transfers.note_offer(&cancelled)?;
+        let updated = std::fs::read_to_string(&path)?;
+        assert_eq!(updated.lines().next(), Some(r#"{"format_version":4}"#));
+        transfers.schedule_withdrawal(&cancelled, false)?;
+        transfers.finish(&[&cancelled.token], false)?;
+        {
+            let mut state = transfers.state()?;
+            state.save(
+                vec![Change::Withdraw {
+                    peer: PEER.to_owned(),
+                    token: changed.token.clone(),
+                    keep_queued: false,
+                    requested: now().saturating_sub(STALE),
+                }],
+                Safe::ForGood,
+            )?;
+            let State { journal, list, .. } = &mut *state;
+            journal.rewrite(list, &[])?;
+        }
+        drop(transfers);
+
+        let transfers = Transfers::open(&home)?;
+        assert_eq!(names(&transfers.sending()?), ["changed"]);
+        assert!(
+            transfers.next(PEER)?.is_none(),
+            "withdrawal prevents restart"
+        );
+        assert_eq!(transfers.state()?.list.withdrawal_count, 2);
+        assert_eq!(
+            transfers.expired_withdrawals(1)?,
+            [(PEER.to_owned(), changed.token.clone())]
+        );
+        transfers.finish_withdrawal(PEER, &cancelled.token)?;
+        transfers.finish_withdrawal(PEER, &changed.token)?;
+        drop(transfers);
+
+        let transfers = Transfers::open(&home)?;
+        assert!(transfers.pending_withdrawal(PEER)?.is_none());
+        assert!(transfers.sending()?.is_empty());
+        Ok(())
     }
 
     /// Before, each of these files had the whole list written again.
@@ -1831,17 +2285,99 @@ pub mod tests {
             .set_modified(fixed)?;
         let planned_large = transfers.plan(&laptop(), &large, None)?;
         assert_eq!(planned_large.sha256, Some(Sha::of(&original)));
-        verify_queued_file(&planned_large, true)?;
+        verify_queued_file(&planned_large)?;
         std::fs::write(&large, &replacement)?;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&large)?
             .set_modified(fixed)?;
-        let err = verify_queued_file(&planned_large, true)
+        let err = verify_queued_file(&planned_large)
             .err()
             .ok_or("expected changed error for large file")?
             .to_string();
         assert!(err.contains("has changed or is gone"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn large_file_preflight_hashes_once_across_connection_retries() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let home = Home::locate(Some(folder.path().join("home")))?;
+        std::fs::create_dir_all(home.path())?;
+        let transfers = Transfers::open(&home)?;
+        let path = folder.path().join("report.bin");
+        std::fs::write(&path, vec![7; SMALL as usize + 1])?;
+        let planned = transfers.plan(&laptop(), &path, None)?;
+        let hashes = |entry: &Sending| {
+            (1..=5)
+                .filter(|&n| matches!(SourceCheck::before_offer(entry, n), SourceCheck::Content))
+                .collect::<Vec<_>>()
+        };
+        assert!(hashes(&planned).is_empty(), "already hashed while planning");
+        let _queue = transfers.queue(std::slice::from_ref(&planned))?;
+        for list in [transfers.sending()?, Transfers::open(&home)?.sending()?] {
+            let [queued] = list.as_slice() else {
+                return Err("missing queued file".into());
+            };
+            assert_eq!(hashes(queued), [1]);
+            assert_eq!(queued.sha256, planned.sha256);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn temporarily_missing_source_can_be_checked_after_it_returns() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let home = Home::locate(Some(folder.path().join("home")))?;
+        let transfers = Transfers::open(&home)?;
+        let path = folder.path().join("report.bin");
+        let moved = folder.path().join("moved.bin");
+        std::fs::write(&path, vec![7; SMALL as usize + 1])?;
+        let planned = transfers.plan(&laptop(), &path, None)?;
+        std::fs::rename(&path, &moved)?;
+        assert!(matches!(
+            verify_queued_file(&planned),
+            Err(SourceError::Unavailable(_))
+        ));
+        std::fs::rename(&moved, &path)?;
+        verify_queued_file(&planned)?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn fifo_replacements_are_refused_without_waiting_for_a_writer() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let home = Home::locate(Some(folder.path().join("home")))?;
+        let transfers = Transfers::open(&home)?;
+        let [small, large] = ["small.bin", "large.bin"].map(|name| folder.path().join(name));
+        std::fs::write(&small, b"small")?;
+        std::fs::write(&large, vec![7; SMALL as usize + 1])?;
+        let small = transfers.plan(&laptop(), &small, None)?;
+        let large = transfers.plan(&laptop(), &large, None)?;
+        for entry in [&small, &large] {
+            std::fs::remove_file(&entry.path)?;
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&entry.path)
+                    .status()?
+                    .success()
+            );
+        }
+
+        let (done, checks) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send((
+                fingerprint(&small.path, small.name()).is_err(),
+                matches!(read_small(&small), Err(SourceError::Changed(_))),
+                matches!(verify_queued_file(&large), Err(SourceError::Changed(_))),
+            ));
+        });
+        let refused = checks
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "source check blocked on a FIFO")?;
+        worker.join().map_err(|_| Error::State)?;
+        assert_eq!(refused, (true, true, true));
         Ok(())
     }
 
